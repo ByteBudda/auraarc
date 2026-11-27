@@ -83,10 +83,13 @@ fn run() -> i32 {
     };
     let cfg_text = String::from_utf8_lossy(&cfg_bytes).to_string();
 
-    // 2. Аргументы: /S (тихо), /D=путь, /? — справка
+    // 2. Аргументы: /S (тихо), /D=путь, /P=пароль payload, /KEY=ключ,
+    //    /? — справка
     let mut silent = false;
     let mut dir_override: Option<PathBuf> = None;
     let mut elevated = false;
+    let mut arg_password: Option<String> = None;
+    let mut arg_key: Option<String> = None;
     for a in std::env::args().skip(1) {
         let lower = a.to_lowercase();
         if lower == "/s" || lower == "--silent" || lower == "-s" {
@@ -96,10 +99,17 @@ fn run() -> i32 {
         } else if lower.starts_with("/d=") {
             // путь берём из исходного аргумента: регистр сохраняется
             dir_override = Some(PathBuf::from(&a[3..]));
+        } else if lower.starts_with("/p=") || lower.starts_with("/password=") {
+            // пароль payload берём из исходного аргумента (регистр)
+            let eq = a.find('=').unwrap_or(0);
+            arg_password = Some(a[eq + 1..].to_string());
+        } else if lower.starts_with("/key=") {
+            let eq = a.find('=').unwrap_or(0);
+            arg_key = Some(a[eq + 1..].to_string());
         } else if lower == "/?" || lower == "--help" || lower == "-h" {
             installer_ui::info_box(
                 "AuraArc SFX",
-                "AuraArc SFX-установщик\n\nКлючи:\n  /S          — тихая установка без диалогов\n  /D=<путь>   — задать каталог установки\n  /?          — эта справка",
+                "AuraArc SFX-установщик\n\nКлючи:\n  /S          — тихая установка без диалогов\n  /D=<путь>   — задать каталог установки\n  /P=<пароль> — пароль payload (зашифрованный установщик)\n  /KEY=<ключ> — лицензионный ключ\n  /?          — эта справка",
             );
             return 0;
         }
@@ -187,6 +197,76 @@ fn run() -> i32 {
         }
     }
 
+    // 5c. Лицензионный ключ (раунд 56): сравнение BLAKE3-хэшей нормализо-
+    // ванного ввода. В тихом режиме без /KEY или с неверным /KEY — 1602.
+    if !setup.license_keys.is_empty() {
+        let ok = arg_key
+            .as_deref()
+            .map(|k| auraarc_core::sfx::license_key_ok(&setup.license_keys, k))
+            .unwrap_or(false);
+        if !ok && silent {
+            // втихую с ключами не ставим
+            return 1602;
+        }
+        let mut tries = 0usize;
+        while !ok {
+            let Some(input) = installer_ui::input_card(
+                &setup.title,
+                "Для установки введите лицензионный ключ:",
+                false,
+                setup.light,
+            ) else {
+                return 1602; // отмена/Esc
+            };
+            if auraarc_core::sfx::license_key_ok(&setup.license_keys, &input) {
+                break;
+            }
+            tries += 1;
+            if tries >= 3 {
+                installer_ui::error_box(
+                    &setup.title,
+                    "Неверный лицензионный ключ. Установка прервана.",
+                );
+                return 1602;
+            }
+            installer_ui::error_box(
+                &setup.title,
+                "Неверный лицензионный ключ. Остались попытки: да — попробуйте ещё раз.",
+            );
+        }
+    }
+
+    // 5d. Пароль payload (раунд 56): спрашиваем ДО распаковки. В тихом
+    // режиме без /P — установка прерывается (код 1602).
+    let payload_pass: Option<String> = if setup.password_hint.is_empty() {
+        None
+    } else {
+        match arg_password {
+            Some(p) if !p.is_empty() => Some(p),
+            _ if silent => return 1602,
+            _ => {
+                let prompt = if setup.password_hint == "1" {
+                    "Установщик защищён паролем. Введите пароль:".to_string()
+                } else {
+                    setup.password_hint.clone()
+                };
+                let mut tries = 0usize;
+                loop {
+                    match installer_ui::input_card(&setup.title, &prompt, true, setup.light) {
+                        Some(p) if !p.is_empty() => break Some(p),
+                        _ => {
+                            // пустой ввод/Отмена — с уточнением
+                            tries += 1;
+                            if tries >= 3 {
+                                return 1602;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     // 6. Вопрос перед установкой (стилизованная карточка AuraArc).
     // Каталог, выбранный в карточке через «Обзор…», имеет приоритет
     // над шаблоном из конфига — повторный диалог не показываем.
@@ -258,14 +338,14 @@ fn run() -> i32 {
         std::collections::HashSet::new()
     });
     let result = if overwrite_mode == 1 {
-        extract_with_progress(&temp_arc2, &target, silent, &setup)
+        extract_with_progress(&temp_arc2, &target, silent, &setup, payload_pass.as_deref())
     } else {
         let staging = std::env::temp_dir().join(format!(
             "AuraArcSfxOut_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&staging);
-        let res = extract_with_progress(&temp_arc2, &staging, silent, &setup);
+        let res = extract_with_progress(&temp_arc2, &staging, silent, &setup, payload_pass.as_deref());
         if let Err(e) = res {
             let _ = std::fs::remove_dir_all(&staging);
             Err(e)
@@ -493,6 +573,8 @@ fn extract_with_progress(
     target: &std::path::Path,
     silent: bool,
     setup: &crate::config::SfxSetup,
+    // раунд 56: пароль payload (зашифрованный установщик)
+    password: Option<&str>,
 ) -> Result<(), String> {
     if !silent && setup.progress {
         let (hwnd, _prog) = installer_ui::create_progress_window(&setup.extract_title, &setup.title);
@@ -500,6 +582,7 @@ fn extract_with_progress(
         PROGRESS_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let target2 = target.to_path_buf();
         let arc2 = temp_arc.to_path_buf();
+        let pass_owned = password.map(|s| s.to_string());
         std::thread::spawn(move || {
             // SFX-03: детерминированный прогресс (по числу записей);
             // раунд 54: процент по байтам (гладкий) при известном объёме
@@ -507,7 +590,12 @@ fn extract_with_progress(
             let (bytes_total, entries_total) = totals.unwrap_or((0, 0));
             sfx_progress_hook(bytes_total, entries_total);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                auraarc_core::archives::extract(&arc2, &target2)
+                match pass_owned.as_deref() {
+                    Some(p) => {
+                        auraarc_core::archives::extract_with_password(&arc2, &target2, Some(p))
+                    }
+                    None => auraarc_core::archives::extract(&arc2, &target2),
+                }
             }))
             .unwrap_or_else(|_| {
                 if installer_ui::progress_cancelled() {
@@ -528,7 +616,10 @@ fn extract_with_progress(
             .recv()
             .unwrap_or_else(|_| Err("Поток распаковки завершился аварийно".into()))
     } else {
-        auraarc_core::archives::extract(temp_arc, target)
+        match password {
+            Some(p) => auraarc_core::archives::extract_with_password(temp_arc, target, Some(p)),
+            None => auraarc_core::archives::extract(temp_arc, target),
+        }
     }
 }
 

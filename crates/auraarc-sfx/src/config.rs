@@ -33,6 +33,11 @@ pub struct SfxSetup {
     pub readme: String,
     /// Текст лицензии (карточка перед установкой).
     pub license: String,
+    /// Раунд 56: пароль payload (подсказка; "" — не требуется, "1" —
+    /// стандартный текст вопроса).
+    pub password_hint: String,
+    /// Раунд 56: лицензионные ключи (BLAKE3-хэши, lowercase hex).
+    pub license_keys: Vec<String>,
 }
 
 impl From<sfx::SfxConfig> for SfxSetup {
@@ -68,6 +73,8 @@ impl From<sfx::SfxConfig> for SfxSetup {
             image_bmp,
             readme: c.readme,
             license: c.license,
+            password_hint: c.password_hint,
+            license_keys: c.license_keys,
         }
     }
 }

@@ -60,6 +60,12 @@ pub struct SfxConfig {
     pub image: String,               // фоновая картинка карточки: base64 BMP ("" — нет)
     pub readme: String,              // README-текст ("" — нет)
     pub license: String,             // текст лицензии ("" — нет)
+    /// Раунд 56: пароль payload (подсказка/подпись диалога; "" — без пароля,
+    /// "1" — пароль есть, стандартный текст вопроса)
+    pub password_hint: String,
+    /// Раунд 56: лицензионные ключи — BLAKE3-хэши нормализованного ввода
+    /// (hex, lowercase); пусто — ключ не требуется
+    pub license_keys: Vec<String>,
 }
 
 impl Default for SfxConfig {
@@ -84,6 +90,8 @@ impl Default for SfxConfig {
             image: String::new(),
             readme: String::new(),
             license: String::new(),
+            password_hint: String::new(),
+            license_keys: Vec::new(),
         }
     }
 }
@@ -166,6 +174,10 @@ impl SfxConfig {
         if !self.license.is_empty() {
             add_line(&mut s, "License", &self.license);
         }
+        add_line(&mut s, "PasswordHint", &self.password_hint);
+        for k in &self.license_keys {
+            add_line(&mut s, "LicenseKey", k);
+        }
         s.push_str(CFG_END);
         s.push_str("\r\n");
         s
@@ -198,6 +210,8 @@ impl SfxConfig {
             image: String::new(),
             readme: String::new(),
             license: String::new(),
+            password_hint: String::new(),
+            license_keys: Vec::new(),
             // раунд 55: если ключа Light нет — тема по модулю (старые конфиги)
             light: true,
         };
@@ -256,6 +270,12 @@ impl SfxConfig {
                 "Image" => s.image = value,
                 "Readme" => s.readme = value,
                 "License" => s.license = value,
+                "PasswordHint" => s.password_hint = value,
+                "LicenseKey" => {
+                    if !value.is_empty() {
+                        s.license_keys.push(value.to_lowercase());
+                    }
+                }
                 _ => {}
             }
         }
@@ -268,6 +288,35 @@ impl SfxConfig {
         }
         s
     }
+}
+
+/// Раунд 56: нормализация ввода лицензионного ключа — без пробелов,
+/// дефисов/подчёркиваний, верхний регистр. Хэш от нормализованного вида.
+fn key_normalize(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+/// BLAKE3-хэш нормализованного ключа (hex, lowercase) — так ключи
+/// записываются в конфиг установщика: сам ключ из exe не выковырять.
+pub fn license_key_hash(input: &str) -> String {
+    blake3::hash(key_normalize(input).as_bytes()).to_hex().to_string()
+}
+
+/// Проверка ключа по списку хэшей из конфига. Пустой список = любой ввод.
+pub fn license_key_ok(keys: &[String], input: &str) -> bool {
+    if keys.is_empty() {
+        return true;
+    }
+    let norm = key_normalize(input);
+    if norm.is_empty() {
+        return false;
+    }
+    let h = blake3::hash(norm.as_bytes()).to_hex().to_string();
+    keys.iter().any(|k| k.eq_ignore_ascii_case(&h))
 }
 
 /// Разделение значения Shortcut на поля: запятая разделяет поля,
@@ -369,6 +418,8 @@ mod tests {
             image: String::new(),
             readme: String::new(),
             license: String::new(),
+            password_hint: String::new(),
+            license_keys: Vec::new(),
         };
         assert_eq!(SfxConfig::parse(&c.serialize()), c);
     }
@@ -574,4 +625,30 @@ pub fn read_installer_config(installer_bytes: &[u8]) -> Option<String> {
         return None;
     }
     String::from_utf8(installer_bytes[cfg_off..cfg_end].to_vec()).ok()
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn license_key_check() {
+        // раунд 56: нормализация ввода (пробелы/дефисы/регистр) + BLAKE3
+        let hash = license_key_hash("ABCD-1234-efgh");
+        assert_eq!(hash, license_key_hash("abcd 1234 EFGH"));
+        assert_eq!(hash, license_key_hash("abcd_1234_efgh"));
+        assert!(license_key_ok(&[hash.clone()], "ABCD-1234-EFGH"));
+        assert!(license_key_ok(&[hash.clone()], "abcd1234efgh"));
+        assert!(!license_key_ok(&[hash], "wrong-key"));
+        assert!(!license_key_ok(&[license_key_hash("k1")], ""));
+        // пустой список ключей — проверка не требуется
+        assert!(license_key_ok(&[], "anything"));
+        // хэши читаются из конфига без потерь
+        let mut c = SfxConfig::default();
+        c.password_hint = "Введите пароль:".into();
+        c.license_keys = vec![license_key_hash("секретный-ключ")];
+        let back = SfxConfig::parse(&c.serialize());
+        assert_eq!(back.password_hint, c.password_hint);
+        assert_eq!(back.license_keys, c.license_keys);
+    }
 }

@@ -43,11 +43,12 @@ fn main() {
     let archive = compress_to_bytes(
         &sources,
         &CompressOptions {
-            format: Format::SevenZip,
+            // раунд 56: payload — свой движок .aura + шифрование паролем
+            format: Format::Aura,
             level: 9,
-            password: None,
+            password: Some("пароль123".into()),
             dedup: false,
-            method: auraarc_core::aura::CompressMethod::Auto,
+            method: auraarc_core::aura::CompressMethod::Hybr,
             volume_size: None,
         },
     )
@@ -78,6 +79,9 @@ fn main() {
         image: String::new(),
         readme: "Спасибо, что используете AuraArc!".into(),
         license: String::new(),
+        // раунд 56: пароль payload + лицензионный ключ
+        password_hint: "1".into(),
+        license_keys: vec![auraarc_core::sfx::license_key_hash("AURA-2026-KEY")],
     };
 
     let stub = std::fs::read(&stub_path).expect("заглушка auraarc-sfx.exe");
@@ -93,20 +97,45 @@ fn main() {
     println!("config: run_programs={:?}", parsed.run_programs);
     println!("config: shortcuts={:?}", parsed.shortcuts);
     println!("config: readme='{}'", parsed.readme);
+    println!(
+        "config: password_hint='{}' keys={} ",
+        parsed.password_hint,
+        parsed.license_keys.len()
+    );
 
-    // тихая установка
-    let mut cmd = std::process::Command::new(&out);
-    cmd.arg("/S").arg(format!("/D={}", target.display()));
-    let status = cmd.status().expect("запуск установщика");
-    println!("код выхода: {}", status.code().unwrap_or(-1));
-
-    // проверки
     let check = |p: &str, cond: bool| {
         println!(
             "{} {p}",
             if cond { "[OK]".to_string() } else { "[FAIL]".to_string() }
         );
     };
+
+    // раунд 56: без ключа/пароля установка не выполняется (код 1602)
+    let try_run = |args: &[&str]| -> i32 {
+        let mut cmd = std::process::Command::new(&out);
+        cmd.args(args);
+        cmd.status().expect("запуск установщика").code().unwrap_or(-1)
+    };
+    let c1 = try_run(&["/S", &format!("/D={}", target.display())]);
+    check("без /KEY и /P → отказ (1602)", c1 == 1602);
+    let c2 = try_run(&[
+        "/S",
+        &format!("/D={}", target.display()),
+        "/KEY=НЕВЕРНЫЙ-КЛЮЧ",
+    ]);
+    check("неверный /KEY → отказ (1602)", c2 == 1602);
+
+    // тихая установка с верным ключом и паролем
+    let c3 = try_run(&[
+        "/S",
+        &format!("/D={}", target.display()),
+        "/KEY=AURA-2026-KEY",
+        "/P=пароль123",
+    ]);
+    println!("код выхода: {c3}");
+    check("верный /KEY+/P → код 0", c3 == 0);
+
+    // проверки
     check(
         "ran_ok.txt (RunProgram с кириллицей)",
         target.join("ran_ok.txt").exists(),

@@ -1836,3 +1836,268 @@ pub fn readme_card(title: &str, text: &str, light: bool, image: &[u8]) {
         image,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Раунд 56: карточка ввода — лицензионный ключ / пароль payload.
+// Компактное модальное окно в палитре установщика: подпись, поле
+// (с точками при password), кнопки «Продолжить»/«Отмена».
+// Enter = продолжить, Esc = отмена.
+// ---------------------------------------------------------------------------
+
+const IC_ID_EDIT: i32 = 401;
+const IC_ID_OK: i32 = 402;
+const IC_ID_CANCEL: i32 = 403;
+
+static IC_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IC_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IC_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static IC_LABEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static IC_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "system" fn input_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    const WM_COMMAND: u32 = 0x0111;
+    const WM_CTLCOLOREDIT: u32 = 0x0133;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_DESTROY: u32 = 0x0002;
+    // DM_GETDEFID: IsDialogMessage по Enter жмёт дефолт-кнопку
+    const DM_GETDEFID: u32 = 0x0400;
+    const DC_HASDEFID: u32 = 0x534B;
+    let light = IC_LIGHT.load(std::sync::atomic::Ordering::SeqCst);
+    let (bg, field, text, dim): (u32, u32, u32, u32) = if light {
+        (
+            PAL_CLASSIC.bg,
+            PAL_CLASSIC.field,
+            PAL_CLASSIC.text,
+            PAL_CLASSIC.dim,
+        )
+    } else {
+        (PAL_GLASS.bg, PAL_GLASS.field, PAL_GLASS.text, PAL_GLASS.dim)
+    };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let bgb = CreateSolidBrush(col(bg));
+            FillRect(hdc, &rc, bgb);
+            let _ = DeleteObject(HGDIOBJ(bgb.0));
+            let label = IC_LABEL.lock().unwrap().clone();
+            if !label.is_empty() {
+                let f = font(windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd), 12, false);
+                let old: HGDIOBJ = SelectObject(hdc, HGDIOBJ(f.0));
+                SetTextColor(hdc, col(dim));
+                SetBkMode(hdc, TRANSPARENT);
+                let mut r = windows::Win32::Foundation::RECT {
+                    left: 20,
+                    top: 18,
+                    right: rc.right - 20,
+                    bottom: rc.bottom - 64,
+                };
+                let mut w16 = wide(&label);
+                let _ = DrawTextW(
+                    hdc,
+                    &mut w16,
+                    &mut r,
+                    DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                SelectObject(hdc, old);
+                let _ = DeleteObject(HGDIOBJ(f.0));
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            use windows::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut core::ffi::c_void);
+            SetTextColor(hdc, col(text));
+            SetBkColor(hdc, col(field));
+            let brush = CreateSolidBrush(col(field));
+            LRESULT(brush.0 as isize)
+        }
+        DM_GETDEFID => LRESULT(
+            ((DC_HASDEFID as isize) << 16) | (IC_ID_OK as isize),
+        ),
+        WM_COMMAND => {
+            let id = (wp.0 & 0xFFFF) as i32;
+            if id == IC_ID_OK || id == IC_ID_CANCEL {
+                if id == IC_ID_OK {
+                    let edit = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IC_ID_EDIT)
+                        .unwrap_or_default();
+                    if !edit.is_invalid() {
+                        let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(edit);
+                        let mut buf = vec![0u16; len as usize + 1];
+                        windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(edit, &mut buf);
+                        *IC_TEXT.lock().unwrap() =
+                            Some(String::from_utf16_lossy(&buf[..len as usize]));
+                        IC_OK.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                IC_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = DestroyWindow(hwnd);
+                windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            IC_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+            windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Окно ввода ключа/пароля. Ok(true) — текст, None — отмена/Esc.
+pub fn input_card(title: &str, prompt: &str, password: bool, light: bool) -> Option<String> {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::Win32::Graphics::Gdi::GetStockObject;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE};
+    unsafe {
+        IC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
+        IC_OK.store(false, std::sync::atomic::Ordering::SeqCst);
+        IC_TEXT.lock().unwrap().take();
+        *IC_LABEL.lock().unwrap() = prompt.to_string();
+        IC_LIGHT.store(light, std::sync::atomic::Ordering::SeqCst);
+
+        let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null()).unwrap().into();
+        let class_name: Vec<u16> = "AuraArcSfxInput\0".encode_utf16().collect();
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            let wc = WNDCLASSW {
+                style: WNDCLASS_STYLES(0),
+                lpfnWndProc: Some(input_card_proc),
+                hInstance: hinstance,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+
+        let dpi = GetDpiForSystem();
+        let k = dpi as f32 / 96.0;
+        let style: WINDOW_STYLE = WS_CAPTION | WS_SYSMENU;
+        let mut frame = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: (420.0 * k) as i32,
+            bottom: (168.0 * k) as i32,
+        };
+        let _ = AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE(0));
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR::from_raw(class_name.as_ptr()),
+            PCWSTR::from_raw(wide(title).as_ptr()),
+            style,
+            (screen_w as i32 - (frame.right - frame.left)) / 2,
+            ((screen_h as i32 - (frame.bottom - frame.top)) / 2) * 3 / 5,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
+            None,
+            HMENU::default(),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        // поле ввода (тематизируется в WM_CTLCOLOREDIT)
+        let edit_style = WINDOW_STYLE(
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_TABSTOP.0
+                | (if password { ES_PASSWORD as u32 } else { 0 })
+                | ES_AUTOHSCROLL as u32,
+        );
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
+            PCWSTR::from_raw(wide("EDIT\0").as_ptr()),
+            PCWSTR::null(),
+            edit_style,
+            (20.0 * k) as i32,
+            (78.0 * k) as i32,
+            (380.0 * k) as i32,
+            (30.0 * k) as i32,
+            hwnd,
+            HMENU(IC_ID_EDIT as *mut core::ffi::c_void),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+        let stock = GetStockObject(windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT);
+        let _ = SendMessageW(edit, WM_SETFONT, WPARAM(stock.0 as usize), LPARAM(0));
+        // кнопки: нативные BUTTON — Tab/Enter/Esc через IsDialogMessageW
+        let mk = |label: &str, x: f32, id: i32, default: bool| {
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR::from_raw(wide("BUTTON\0").as_ptr()),
+                PCWSTR::from_raw(wide(&format!("{label}\0")).as_ptr()),
+                WINDOW_STYLE(
+                    WS_CHILD.0
+                        | WS_VISIBLE.0
+                        | WS_TABSTOP.0
+                        | (if default { BS_DEFPUSHBUTTON as u32 } else { BS_PUSHBUTTON as u32 }),
+                ),
+                (x * k) as i32,
+                (122.0 * k) as i32,
+                (110.0 * k) as i32,
+                (30.0 * k) as i32,
+                hwnd,
+                HMENU(id as *mut core::ffi::c_void),
+                hinstance,
+                None,
+            );
+        };
+        mk("Отмена", 20.0, IC_ID_CANCEL, false);
+        mk("Продолжить", 290.0, IC_ID_OK, true);
+        let _ = SendMessageW(
+            edit,
+            WM_SETFONT,
+            WPARAM(stock.0 as usize),
+            LPARAM(0),
+        );
+        let _ = SetFocus(edit);
+        let pref: u32 = 2; // DWMWCP_ROUND
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const u32 as *const core::ffi::c_void,
+            4,
+        );
+        let dark: u32 = !light as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const u32 as *const core::ffi::c_void,
+            4,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        loop {
+            let mut msg = MSG::default();
+            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                break;
+            }
+            if IsDialogMessageW(hwnd, &mut msg).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if IC_OK.load(std::sync::atomic::Ordering::SeqCst) {
+            IC_TEXT.lock().unwrap().take()
+        } else {
+            None
+        }
+    }
+}

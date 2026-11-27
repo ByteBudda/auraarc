@@ -234,6 +234,9 @@ pub struct AuraApp {
     pub sfx_image: Entity<InputState>,
     pub sfx_readme: Entity<InputState>,
     pub sfx_license: Entity<InputState>,
+    /// Раунд 56: пароль payload (шифрование .aura) и лицензионные ключи.
+    pub sfx_pw: Entity<InputState>,
+    pub sfx_keys: Entity<InputState>,
     pub sc_desktop: bool,
     pub sc_startmenu: bool,
     pub run_wait: bool,
@@ -384,6 +387,8 @@ impl AuraApp {
         let sfx_image = cx.new(|cx| InputState::new(window, cx).placeholder("PNG или JPG для фона карточек"));
         let sfx_readme = cx.new(|cx| InputState::new(window, cx).placeholder("README.txt — показывается после установки"));
         let sfx_license = cx.new(|cx| InputState::new(window, cx).placeholder("LICENSE.txt — «Принимаю/Отмена» перед установкой"));
+        let sfx_pw = cx.new(|cx| InputState::new(window, cx).placeholder("Пароль payload (опционально)"));
+        let sfx_keys = cx.new(|cx| InputState::new(window, cx).placeholder("ключ1, ключ2 — спрашиваются при установке"));
 
         let weak_self = cx.entity().downgrade();
         cx.set_global(AppRef(weak_self));
@@ -423,6 +428,8 @@ impl AuraApp {
             sfx_image,
             sfx_readme,
             sfx_license,
+            sfx_pw,
+            sfx_keys,
             sc_desktop: true,
             sc_startmenu: false,
             run_wait: true,
@@ -2157,6 +2164,8 @@ impl AuraApp {
             image: decor.0.clone(),
             readme: decor.1.clone(),
             license: decor.2.clone(),
+            password_hint: self.sfx_pw_hint(cx),
+            license_keys: self.sfx_keys_hashes(cx),
         };
         // раунд 54: payload установщика — только собственный движок:
         // .aura (HYBR). Стаб извлекает через auraarc-core::archives::extract,
@@ -2165,7 +2174,7 @@ impl AuraApp {
         let opts = CompressOptions {
             format: Format::Aura,
             level: self.level_value.min(22),
-            password: None,
+            password: self.sfx_pw_pw(cx),
             dedup: false,
             method: CompressMethod::Hybr,
             volume_size: None,
@@ -2192,6 +2201,8 @@ impl AuraApp {
                 image: decor.0.clone(),
                 readme: String::new(),
                 license: String::new(),
+                password_hint: self.sfx_pw_hint(cx),
+                license_keys: self.sfx_keys_hashes(cx),
             }
         } else {
             cfg
@@ -2343,6 +2354,29 @@ impl AuraApp {
     /// Оформление установщика: (image_b64, readme_text, license_text).
     /// Картинка конвертируется в 32bpp BMP + base64; README/лицензия — текст файлов.
     /// Ошибки показываются тостом; при ошибке соответствующее поле остаётся пустым.
+    /// Раунд 56: пароль payload — текст поля пароля (пусто → None).
+    fn sfx_pw_pw(&self, cx: &Context<Self>) -> Option<String> {
+        let pw = self.sfx_pw.read(cx).value().to_string();
+        let pw = pw.trim().to_string();
+        if pw.is_empty() { None } else { Some(pw) }
+    }
+
+    /// Раунд 56: подсказка пароля в конфиге ("1" — пароль есть).
+    fn sfx_pw_hint(&self, cx: &Context<Self>) -> String {
+        if self.sfx_pw_pw(cx).is_some() { "1".into() } else { String::new() }
+    }
+
+    /// Раунд 56: лицензионные ключи — BLAKE3-хэши нормализованного ввода.
+    /// Разделители: запятая, точка с запятой, пробелы, переводы строк.
+    fn sfx_keys_hashes(&self, cx: &Context<Self>) -> Vec<String> {
+        let raw = self.sfx_keys.read(cx).value().to_string();
+        raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(auraarc_core::sfx::license_key_hash)
+            .collect()
+    }
+
     fn sfx_decor(&self, cx: &Context<Self>) -> (String, String, String) {
         let img_path = self.sfx_image.read(cx).value().to_string();
         let image = if img_path.trim().is_empty() {
