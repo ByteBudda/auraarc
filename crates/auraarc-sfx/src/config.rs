@@ -1,0 +1,83 @@
+//! Разбор конфигурации AuraArc Install (UTF-8, Key="Value").
+//!
+//! Логика разбора единая с сериализацией и живёт в `core::sfx`
+//! (`SfxConfig::parse`) — заглушка только преобразует типы.
+
+use base64::Engine;
+use auraarc_core::sfx::{self, CFG_BEGIN, CFG_END};
+
+#[derive(Clone, Debug, Default)]
+pub struct SfxSetup {
+    pub title: String,
+    pub begin_prompt: String,
+    pub extract_title: String,
+    pub install_path: String,
+    pub run_programs: Vec<String>,
+    pub run_wait: bool,
+    pub shortcuts: Vec<(String, String, String, String)>, // loc, name, target, args
+    pub finish_message: String,
+    pub auto_start: bool,
+    pub silent: bool,
+    pub overwrite: u32,
+    pub delete_temp: bool,
+    pub elevation: bool,
+    pub progress: bool,
+    pub module: String,
+    /// Фоновая картинка карточки (BMP, 32bpp, декодировано из base64).
+    pub image_bmp: Vec<u8>,
+    /// Текст README (показывается после установки).
+    pub readme: String,
+    /// Текст лицензии (карточка перед установкой).
+    pub license: String,
+}
+
+impl From<sfx::SfxConfig> for SfxSetup {
+    fn from(c: sfx::SfxConfig) -> Self {
+        let image_bmp = if c.image.is_empty() {
+            Vec::new()
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(c.image.trim())
+                .unwrap_or_default()
+        };
+        Self {
+            title: c.title,
+            begin_prompt: c.begin_prompt,
+            extract_title: c.extract_title,
+            install_path: c.install_path,
+            run_programs: c.run_programs,
+            run_wait: c.run_wait,
+            shortcuts: c
+                .shortcuts
+                .into_iter()
+                .map(|s| (s.loc, s.name, s.target, s.args))
+                .collect(),
+            finish_message: c.finish_message,
+            auto_start: c.auto_start,
+            silent: c.silent,
+            overwrite: c.overwrite,
+            delete_temp: c.delete_temp,
+            elevation: c.elevation,
+            progress: c.progress,
+            module: c.module,
+            image_bmp,
+            readme: c.readme,
+            license: c.license,
+        }
+    }
+}
+
+/// Извлечь текстовый блок конфигурации из байтов установщика
+/// (альтернатива разбору трейлера, полезна для отладки).
+#[allow(dead_code)]
+pub fn find_config_block(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let start = text.find(CFG_BEGIN)? + CFG_BEGIN.len();
+    let end = text[start..].find(CFG_END)? + start;
+    Some(text[start..end].to_string())
+}
+
+/// Разобрать блок конфигурации.
+pub fn parse(block: &str) -> SfxSetup {
+    sfx::SfxConfig::parse(block).into()
+}

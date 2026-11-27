@@ -1,0 +1,9 @@
+# Линкер llvm-mingw для target x86_64-pc-windows-gnu
+# (тулчейн установлен локально в C:\Users\ByteBudda\.toolchain\llvm-mingw)
+[target.x86_64-pc-windows-gnu]
+linker = "C:/Users/ByteBudda/.toolchain/llvm-mingw/bin/x86_64-w64-mingw32-gcc.exe"
+ar = "C:/Users/ByteBudda/.toolchain/llvm-mingw/bin/x86_64-w64-mingw32-ar.exe"# Кодек/архиватор оптимизируем под машину пользователя (Ryzen 7 5700X):
+# авто-векторизация под нативный CPU. Бинарники не предназначены для
+# распространения на другие машины без пересборки.
+[build]
+rustflags = ["-C", "target-cpu=native"]

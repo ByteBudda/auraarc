@@ -1,0 +1,27 @@
+[package]
+name = "auraarc-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aura-arc = { workspace = true, features = ["rar"] }
+tempfile = { workspace = true }
+chrono = { workspace = true }
+
+# base64 для фоновых картинок SFX (пример sfx_probe)
+base64 = "0.22"
+
+# Формат .aura (этап 2): чанковый Zstd + BLAKE3 + индекс в футере
+zstd = { version = "0.14", features = ["zstdmt", "experimental"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+blake3 = "1"
+# Этап 07: собственный кодек HYBR (Split-LZ, BCJ2, rANS) — движок .aura
+aura-codec = { path = "../aura-codec" }
+# Этап 3: шифрование .aura — XChaCha20-Poly1305 (AEAD на чанк) + Argon2id
+chacha20poly1305 = "0.10"
+reed-solomon-erasure = "6"
+argon2 = "0.5"
+getrandom = "0.2"
+# Этап 3: зануление производного ключа и расшифрованных чанков
+zeroize = "1"
+lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "encoder"] }

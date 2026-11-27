@@ -1,0 +1,1129 @@
+//! Высокоуровневые операции с архивами через aura-arc (чистый Rust,
+//! без внешних DLL). Все функции синхронные и блокирующие — вызывайте
+//! из фонового потока.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use aura_arc::format::{default_format_detector, FormatDetector};
+use aura_arc::{ArchiveConfig, ExtractConfig};
+
+use crate::Result;
+
+// ---------------------------------------------------------------------------
+// Типы для UI
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    SevenZip,
+    Zip,
+    Tar,
+    TarGz,
+    TarBz2,
+    TarXz,
+    TarZstd,
+    /// Собственный формат AuraArc: чанковый Zstd + BLAKE3 + индекс в футере.
+    Aura,
+}
+
+impl Format {
+    /// Расширение файла архива (может быть составным: «tar.gz»).
+    pub fn ext(self) -> &'static str {
+        match self {
+            Format::SevenZip => "7z",
+            Format::Zip => "zip",
+            Format::Tar => "tar",
+            Format::TarGz => "tar.gz",
+            Format::TarBz2 => "tar.bz2",
+            Format::TarXz => "tar.xz",
+            Format::TarZstd => "tar.zst",
+            Format::Aura => "aura",
+        }
+    }
+
+    /// Название метода сжатия для строки статуса.
+    pub fn method_name(self) -> &'static str {
+        match self {
+            Format::SevenZip => "LZMA/LZMA2",
+            Format::Zip => "Deflate",
+            Format::Tar => "без сжатия (контейнер)",
+            Format::TarGz => "Gzip",
+            Format::TarBz2 => "Bzip2",
+            Format::TarXz => "XZ",
+            Format::TarZstd => "Zstd",
+            Format::Aura => "HYBR (Split-LZ, BCJ2)",
+        }
+    }
+
+    /// Формат по имени, сохранённому в настройках («7z», «zip», «tar.gz»…),
+    /// или по имени формата aura-arc («Zip», «TarGz», «SevenZ»…).
+    pub fn from_label(label: &str) -> Self {
+        // aura-arc даёт имена с заглавной буквы («Zip», «TarGz»), а настройки
+        // хранят расширения в нижнем регистре — сравниваем без учёта регистра
+        match label.to_lowercase().as_str() {
+            "zip" | "jar" | "war" | "ear" => Format::Zip,
+            "tar" => Format::Tar,
+            "targz" | "tar.gz" => Format::TarGz,
+            "tarbz2" | "tar.bz2" => Format::TarBz2,
+            "tarxz" | "tar.xz" => Format::TarXz,
+            "tarzstd" | "tar.zst" | "tar.zstd" => Format::TarZstd,
+            "aura" | "Aura" => Format::Aura,
+            _ => Format::SevenZip,
+        }
+    }
+}
+
+/// Запись архива для таблицы «Обзор».
+#[derive(Debug)]
+pub struct ArchiveEntry {
+    pub index: u32,
+    /// Полный путь внутри архива, разделители всегда `/`.
+    pub path: String,
+    /// Имя последнего компонента (без «/» на конце).
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub packed: u64,
+    /// Windows FILETIME (100-нс от 1601-01-01) даты изменения.
+    pub mtime_ft: Option<u64>,
+}
+
+pub use crate::aura::CompressMethod;
+
+#[derive(Clone)]
+pub struct CompressOptions {
+    pub format: Format,
+    /// 0 — без сжатия; 1–22 — сила (для .aura: уровень zstd, 20–22 = ultra;
+    /// для 7z/zip — их уровень 1–9).
+    pub level: u32,
+    /// Пароль (7z — AES-256, zip — AES-256, .aura — XChaCha20); None — без шифрования.
+    pub password: Option<String>,
+    /// Этап 6: дедупликация FastCDC (только .aura; остальные форматы игнорируют).
+    pub dedup: bool,
+    /// Метод сжатия (только .aura; остальные форматы игнорируют):
+    /// Авто = best-of zstd+LZMA2 на чанк.
+    pub method: CompressMethod,
+    /// Этап 09: многотомник — разрез по размеру тома (только .aura).
+    /// None — однотомный архив. Итог: `base-1.aura`, `base-2.aura`, …
+    pub volume_size: Option<u64>,
+}
+
+fn detector() -> Box<dyn FormatDetector> {
+    default_format_detector()
+}
+
+fn err_str(e: aura_arc::Error) -> String {
+    e.to_string()
+}
+
+/// Нужен ли пароль (зашифрованные 7z/zip).
+pub fn password_required(path: &Path) -> bool {
+    if is_aura(path) {
+        // этап 3: зашифрованный .aura требует пароль (флаг трейлера)
+        return aura_encrypted(path);
+    }
+    aura_arc::password_required(path).unwrap_or(false)
+}
+
+/// Зашифрован ли .aura-архив (этап 3): флаг трейлера.
+pub fn aura_encrypted(path: &Path) -> bool {
+    crate::aura::read_trailer_file(path)
+        .map(|(_, _, _, _, flags)| flags & crate::aura::FLAG_ENCRYPTED != 0)
+        .unwrap_or(false)
+}
+
+/// Архив, который движок умеет открывать (по расширению, без чтения файла).
+/// Список определяется самим aura-arc: 7z, zip/jar, tar (+gz/bz2/xz/zstd),
+/// rar, cab, cpio, ar/a/lib, lha/lzh.
+pub fn is_openable_archive(path: &Path) -> bool {
+    path.is_file() && (is_aura(path) || detector().detect(path).is_some())
+}
+
+/// Метод сжатия по расширению файла архива (для строки статуса).
+/// None — у формата нет единственного метода (rar/cab/cpio/ar/lha) или он неизвестен.
+pub fn method_for_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "aura" => Some(Format::Aura.method_name()),
+        "7z" => Some(Format::SevenZip.method_name()),
+        "zip" | "jar" | "war" | "ear" => Some(Format::Zip.method_name()),
+        "tar" => Some(Format::Tar.method_name()),
+        // одиночные gz/bz2/xz/zst движок не открывает, поэтому «архив.gz»
+        // может быть только tar-контейнером
+        "gz" | "tgz" | "tar.gz" => Some(Format::TarGz.method_name()),
+        "bz2" | "tbz2" | "tar.bz2" => Some(Format::TarBz2.method_name()),
+        "xz" | "txz" | "tar.xz" => Some(Format::TarXz.method_name()),
+        "zst" | "tzst" | "tar.zst" | "tar.zstd" => Some(Format::TarZstd.method_name()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Список записей
+// ---------------------------------------------------------------------------
+
+/// Логика фильтра «запись лежит в текущей папке / в корне архива».
+///
+/// Папки в архивах хранятся с хвостовым «/» («docs/»): без обрезки корневой
+/// фильтр `!contains('/')` исключал бы все папки (обзор «пуст» при живых
+/// счётчиках), а вход в папку сравнивал бы префикс с двойным слэшем.
+pub fn entry_in_folder(path: &str, cur_folder: &str) -> bool {
+    let name_part = path.trim_end_matches('/');
+    if cur_folder.is_empty() {
+        !name_part.contains('/')
+    } else {
+        let prefix = format!("{cur_folder}/");
+        name_part.starts_with(&prefix) && !name_part[prefix.len()..].contains('/')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        compress, entry_in_folder, extract, extract_selected, is_openable_archive, list_entries,
+        smart_root_dir, ArchiveEntry, CompressMethod, CompressOptions, Format,
+    };
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    fn entry(path: &str, is_dir: bool) -> ArchiveEntry {
+        ArchiveEntry {
+            index: 0,
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            is_dir,
+            size: 1,
+            packed: 0,
+            mtime_ft: None,
+        }
+    }
+
+    #[test]
+    fn smart_root_single_folder() {
+        let es = vec![entry("myapp/", true), entry("myapp/a.txt", false)];
+        assert_eq!(smart_root_dir(&es).as_deref(), Some("myapp"));
+    }
+
+    #[test]
+    fn smart_root_none_on_files_or_multi() {
+        // файл в корне — обёртка нужна
+        let es = vec![entry("myapp/", true), entry("myapp/a.txt", false), entry("b.txt", false)];
+        assert_eq!(smart_root_dir(&es), None);
+        // несколько корневых записей
+        let es = vec![entry("myapp/", true), entry("other/", true)];
+        assert_eq!(smart_root_dir(&es), None);
+        // пустая папка в корне
+        let es = vec![entry("empty/", true)];
+        assert_eq!(smart_root_dir(&es), None);
+    }
+
+    /// prepare_targets меняет cwd процесса — глобальное состояние;
+    /// cwd-зависимые тесты не должны идти параллельно друг другу.
+    fn cwd_lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    #[test]
+    fn root_shows_files_and_folders() {
+        assert!(entry_in_folder("readme.txt", ""));
+        assert!(entry_in_folder("docs/", "")); // папка видна в корне
+        assert!(!entry_in_folder("docs/file.txt", ""));
+        assert!(!entry_in_folder("docs/sub/", ""));
+    }
+
+    #[test]
+    fn inside_folder_shows_direct_children_only() {
+        assert!(entry_in_folder("docs/file.txt", "docs"));
+        assert!(entry_in_folder("docs/sub/", "docs")); // вложенная папка видна
+        assert!(!entry_in_folder("docs/sub/x.txt", "docs"));
+        assert!(!entry_in_folder("other/x.txt", "docs"));
+        // сама папка внутри себя не показывается
+        assert!(!entry_in_folder("docs/", "docs"));
+    }
+
+    #[test]
+    fn cyrillic_and_deep_paths() {
+        assert!(entry_in_folder("Документы/Отчёт 2026.pdf", "Документы"));
+        assert!(!entry_in_folder("Документы/Проект/файл.txt", "Документы"));
+        assert!(entry_in_folder("a/b/c/d.txt", "a/b/c"));
+    }
+
+    #[test]
+    fn openable_formats_follow_engine() {
+        let d = tempfile::tempdir().unwrap();
+        let mk = |name: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, b"").unwrap();
+            p
+        };
+        // всё, что умеет aura-arc — открывается
+        for name in [
+            "a.7z", "a.zip", "a.jar", "a.tar", "a.tgz", "a.tar.gz", "a.tar.bz2", "a.tbz2",
+            "a.tar.xz", "a.txz", "a.tar.zst", "a.tzst", "a.rar", "a.cab", "a.cpio", "a.ar",
+            "a.a", "a.lib", "a.lha", "a.lzh",
+        ] {
+            assert!(is_openable_archive(&mk(name)), "должен открываться: {name}");
+        }
+        // одиночный gz/bz2/xz/zst (не tar-контейнер) движок не читает,
+        // как и произвольные файлы
+        for name in ["a.gz", "a.bz2", "a.xz", "a.zst", "a.txt", "a.iso", "a.exe"] {
+            assert!(!is_openable_archive(&mk(name)), "не должен открываться: {name}");
+        }
+    }
+
+    #[test]
+    fn format_ext_mapping() {
+        assert_eq!(Format::SevenZip.ext(), "7z");
+        assert_eq!(Format::Zip.ext(), "zip");
+        assert_eq!(Format::Tar.ext(), "tar");
+        assert_eq!(Format::TarGz.ext(), "tar.gz");
+        assert_eq!(Format::TarBz2.ext(), "tar.bz2");
+        assert_eq!(Format::TarXz.ext(), "tar.xz");
+        assert_eq!(Format::TarZstd.ext(), "tar.zst");
+        for (label, fmt) in [
+            ("7z", Format::SevenZip),
+            ("zip", Format::Zip),
+            ("tar", Format::Tar),
+            ("tar.gz", Format::TarGz),
+            ("tar.bz2", Format::TarBz2),
+            ("tar.xz", Format::TarXz),
+            ("tar.zst", Format::TarZstd),
+            ("aura", Format::Aura),
+        ] {
+            assert_eq!(Format::from_label(label), fmt);
+        }
+        assert_eq!(Format::Aura.ext(), "aura");
+    }
+
+    /// Выборочное извлечение: из архива из 3 файлов достаём один.
+    #[test]
+    fn extract_selected_single_file() {
+        let _cwd = cwd_lock();
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("микс");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("а.txt"), b"A").unwrap();
+        std::fs::write(src.join("б.txt"), b"B").unwrap();
+        let out = d.path().join("выбор.7z");
+        let entries = list_entries(&out).unwrap_or_default(); // пусто до создания
+        assert!(entries.is_empty());
+        compress(&[src.clone()], &out, &test_opts()).unwrap();
+        let all = list_entries(&out).unwrap();
+        let files: Vec<u32> = all.iter().filter(|e| !e.is_dir).map(|e| e.index).collect();
+        assert_eq!(files.len(), 2);
+        let dest = d.path().join("выход");
+        std::fs::create_dir_all(&dest).unwrap();
+        // извлекаем только запись «микс/б.txt»
+        let idx_b = all
+            .iter()
+            .find(|e| !e.is_dir && e.path.ends_with("б.txt"))
+            .map(|e| e.index)
+            .unwrap();
+        extract_selected(&out, &dest, &[idx_b]).unwrap();
+        let got: Vec<_> = walk_files(&dest);
+        assert_eq!(got.len(), 1, "должен извлечься только б.txt: {got:?}");
+        assert!(got[0].ends_with("б.txt"));
+        let _ = files;
+    }
+
+    fn walk_files(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.push(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn test_opts() -> CompressOptions {
+        CompressOptions {
+            format: Format::SevenZip,
+            level: 5,
+            password: None,
+            dedup: false,
+            method: CompressMethod::Auto,
+            volume_size: None,
+        }
+    }
+
+    /// Полный цикл: создать → прочитать список → извлечь → сверить содержимое.
+    #[test]
+    fn compress_list_extract_roundtrip() {
+        let _cwd = cwd_lock();
+        for ext in ["tar.gz", "7z", "zip", "tar.xz", "tar.bz2", "tar.zst", "tar"] {
+            let d = tempfile::tempdir().unwrap();
+            let src = d.path().join("Данные");
+            std::fs::create_dir(&src).unwrap();
+            std::fs::write(src.join("привет.txt"), "Содержимое ✓".as_bytes()).unwrap();
+            let out = d.path().join(format!("архив.{ext}"));
+            // формат должен соответствовать расширению (раньше был хардкод TarGz)
+            let fmt = match ext {
+                "tar.gz" => Format::TarGz,
+                "7z" => Format::SevenZip,
+                "zip" => Format::Zip,
+                "tar.xz" => Format::TarXz,
+                "tar.bz2" => Format::TarBz2,
+                "tar.zst" => Format::TarZstd,
+                _ => Format::Tar,
+            };
+            compress(
+                &[src.clone()],
+                &out,
+                &CompressOptions { format: fmt, level: 5, password: None, dedup: false, method: CompressMethod::Auto, volume_size: None },
+            )
+            .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            assert!(out.exists(), "{ext}: архив не создан");
+
+            let entries = list_entries(&out).unwrap_or_else(|e| panic!("{ext}: {e}"));
+            let names: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+            assert!(
+                names.iter().any(|n| n.contains("привет.txt")),
+                "{ext}: запись не найдена: {names:?}"
+            );
+
+            let dst = d.path().join("out");
+            std::fs::create_dir(&dst).unwrap();
+            extract(&out, &dst).unwrap_or_else(|e| panic!("{ext}: {e}"));
+            let restored = dst.join("Данные").join("привет.txt");
+            let content = std::fs::read_to_string(&restored)
+                .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            assert_eq!(content, "Содержимое ✓", "{ext}: содержимое повреждено");
+        }
+    }
+}
+
+pub fn list_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
+    list_entries_with_password(path, None)
+}
+
+/// «Без тар-бомб»: анализ списка записей для умного извлечения.
+/// Если в корне архива ровно одна запись и это папка — вернуть её имя
+/// (содержимое такой папки следует распаковывать напрямую в каталог
+/// назначения, без матрёшки «Папка/Папка/файл»). Если записей несколько
+/// или в корне есть файлы — None: нужна обёртка с именем архива.
+pub fn smart_root_dir(entries: &[ArchiveEntry]) -> Option<String> {
+    // каталоги в корне хранятся как «имя/» — срезаем слэш для анализа
+    let mut roots = entries
+        .iter()
+        .filter(|e| e.path.trim_end_matches('/').find('/').is_none());
+    let first = roots.next()?;
+    if roots.next().is_some() || !first.is_dir {
+        return None;
+    }
+    let root = first.path.trim_end_matches('/').to_string();
+    // и папка не должна быть пустой (иначе распаковывать нечего)
+    let prefix = format!("{root}/");
+    let non_empty = entries.iter().any(|e| e.path.starts_with(&prefix) && e.path != first.path);
+    if non_empty {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+/// Определить формат архива по расширению/содержимому.
+pub fn detect_format(path: &Path) -> Option<Format> {
+    let det = detector();
+    let f = det.detect(path)?;
+    Some(Format::from_label(&f.name))
+}
+
+/// Общий объём архива для прогресса: (байты без сжатия, число файлов).
+/// None — список прочитать не удалось (прогресс будет без процентов).
+pub fn list_totals(path: &Path, password: Option<&str>) -> Option<(u64, u64)> {
+    let entries = list_entries_with_password(path, password).ok()?;
+    let bytes = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+    let files = entries.iter().filter(|e| !e.is_dir).count() as u64;
+    Some((bytes, files))
+}
+
+/// Список записей с паролем (для зашифрованных архивов).
+/// Это наш формат .aura (по трейлеру в конце файла).
+pub fn is_aura(path: &Path) -> bool {
+    // после обрыва append трейлера в хвосте может не быть — тогда архив
+    // опознаётся обратным сканом (open_index), а не только по последним 96 Б
+    crate::aura::read_trailer_file(path).is_some() || crate::aura::open_index(path).is_ok()
+}
+
+pub fn list_entries_with_password(path: &Path, password: Option<&str>) -> Result<Vec<ArchiveEntry>> {
+    if is_aura(path) {
+        let (index, _, _) = crate::aura::open_index(path)?;
+        // раунд 52 (кли): колонка «Сжатие» в Обзоре была всегда 0% — packed
+        // не заполнялся. Solid-чанки общие между файлами: атрибуция сжатого
+        // объёма пропорционально доле исходных байтов файла в чанке.
+        let chunk_comp: Vec<u64> = index.chunks.iter().map(|c| c.comp_len).collect();
+        let chunk_orig: Vec<u64> = index
+            .chunks
+            .iter()
+            .map(|c| (c.orig_len as u64).max(1))
+            .collect();
+        let mut entries: Vec<ArchiveEntry> = index
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let packed = if f.is_dir {
+                    0
+                } else {
+                    f.refs
+                        .iter()
+                        .map(|r| {
+                            let c = r.chunk as usize;
+                            chunk_comp
+                                .get(c)
+                                .map(|&comp| {
+                                    comp * u64::from(r.len) / chunk_orig[c]
+                                })
+                                .unwrap_or(0)
+                        })
+                        .sum()
+                };
+                ArchiveEntry {
+                    index: i as u32,
+                    path: f.name.clone(),
+                    name: f.name.trim_end_matches('/').rsplit('/').next().unwrap_or(&f.name).to_string(),
+                    is_dir: f.is_dir,
+                    size: f.size,
+                    packed,
+                    mtime_ft: f.mtime_ft,
+                }
+            })
+            .collect();
+        synthesize_dirs(&mut entries);
+        return Ok(entries);
+    }
+    let res = aura_arc::entries_with_password(path, detector().as_ref(), password)
+        .map_err(err_str)?;
+    let mut entries: Vec<ArchiveEntry> = res
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| to_entry(i as u32, e))
+        .collect();
+    synthesize_dirs(&mut entries);
+    Ok(entries)
+}
+
+/// Некоторые форматы (7z) не хранят записи каталогов — синтезируем их
+/// из путей файлов, иначе вложенные папки невидимы и в них нельзя зайти.
+fn synthesize_dirs(entries: &mut Vec<ArchiveEntry>) {
+    let existing: HashSet<String> = entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| e.path.clone())
+        .collect();
+    // ARCH-01: HashSet вместо Vec — O(1) вместо O(N²) на глубоких деревьях
+    let mut dirs: HashSet<String> = HashSet::new();
+    let mut dirs_sorted: Vec<String> = Vec::new();
+    for e in entries.iter().filter(|e| !e.is_dir) {
+        let parts: Vec<&str> = e.path.split('/').collect();
+        // только промежуточные сегменты (не сам файл)
+        let mut acc = String::new();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if part.is_empty() {
+                break;
+            }
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            let dir_path = format!("{acc}/");
+            if !existing.contains(&dir_path) && dirs.insert(dir_path.clone()) {
+                dirs_sorted.push(dir_path);
+            }
+        }
+    }
+    dirs_sorted.sort();
+    let base = entries.len() as u32;
+    for (i, p) in dirs_sorted.into_iter().enumerate() {
+        let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+        entries.push(ArchiveEntry {
+            index: base + i as u32,
+            is_dir: true,
+            name,
+            path: p,
+            size: 0,
+            packed: 0,
+            mtime_ft: None,
+        });
+    }
+}
+
+fn to_entry(index: u32, e: &aura_arc::extractor::Entry) -> ArchiveEntry {
+    // нормализация: обратные слеши → прямые; без «./» и двойных «//» —
+    // иначе такие записи выпадают из фильтра папок (считаются не в корне)
+    let mut path = e.name.replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.to_string();
+    }
+    while path.contains("//") {
+        path = path.replace("//", "/");
+    }
+    let path = path.trim_start_matches('/').to_string();
+    let is_dir = path.ends_with('/');
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    ArchiveEntry {
+        index,
+        is_dir,
+        name,
+        path,
+        size: e.original_size.unwrap_or(0),
+        packed: e.compressed_size.unwrap_or(0),
+        mtime_ft: e.date.map(naive_to_filetime),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Извлечение
+// ---------------------------------------------------------------------------
+
+/// Извлечь весь архив в каталог. `password` — для зашифрованных архивов.
+pub fn extract(path: &Path, dir: &Path) -> Result<()> {
+    extract_with_password(path, dir, None)
+}
+
+/// Извлечь с паролем.
+pub fn extract_with_password(path: &Path, dir: &Path, password: Option<&str>) -> Result<()> {
+    if is_aura(path) {
+        let (index, _, _) = crate::aura::open_index(path)?;
+        return crate::aura::extract_aura(path, dir, &index, password);
+    }
+    let builder = ExtractConfig::builder().dest(dir).overwrite(true);
+    let cfg = if let Some(p) = password {
+        builder.password(Some(p.to_string())).build()
+    } else {
+        builder.build()
+    };
+    aura_arc::extract(path, &cfg).map_err(err_str)
+}
+
+/// Извлечь только выбранные записи (индексы — позиции в списке list_entries).
+/// aura-arc не умеет частичное извлечение, поэтому архив целиком распаковывается
+/// во временный каталог, а выбранные записи переносятся в указанный.
+pub fn extract_selected(path: &Path, dir: &Path, indices: &[u32]) -> Result<()> {
+    extract_selected_with_password(path, dir, indices, None)
+}
+
+/// Извлечь выбранные записи с паролем.
+pub fn extract_selected_with_password(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    password: Option<&str>,
+) -> Result<()> {
+    if is_aura(path) {
+        let (index, _, _) = crate::aura::open_index(path)?;
+        return crate::aura::extract_selected_aura(path, dir, &index, indices, password);
+    }
+    let all = list_entries_with_password(path, password)?;
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    extract_with_password(path, temp.path(), password)?;
+    let mut errors = Vec::new();
+    for &i in indices {
+        let Some(e) = all.get(i as usize) else { continue };
+        let Some(dst) = safe_rel(dir, &e.path) else {
+            errors.push(format!("Небезопасное имя записи: {}", e.path));
+            continue;
+        };
+        let Some(src) = safe_rel(temp.path(), &e.path) else {
+            errors.push(format!("Небезопасное имя записи: {}", e.path));
+            continue;
+        };
+        if !src.exists() {
+            errors.push(format!("«{}» не найдена", e.path));
+            continue;
+        }
+        if e.is_dir {
+            if let Err(err) = std::fs::create_dir_all(&dst) {
+                errors.push(format!("{}: {err}", e.path));
+            }
+        } else {
+            if let Some(p) = dst.parent() {
+                if let Err(err) = std::fs::create_dir_all(p) {
+                    errors.push(format!("{}: {err}", e.path));
+                    continue;
+                }
+            }
+            if let Err(err) = move_or_copy(&src, &dst) {
+                errors.push(format!("{}: {err}", e.path));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Извлечь выбранные записи, НЕ трогая существующие файлы: при совпадении
+/// новый файл получает «имя (2).ext» рядом (структура каталогов сохраняется).
+pub fn extract_selected_dedup(path: &Path, dir: &Path, indices: &[u32]) -> Result<()> {
+    extract_selected_dedup_with_password(path, dir, indices, None)
+}
+
+/// То же с паролем.
+pub fn extract_selected_dedup_with_password(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    password: Option<&str>,
+) -> Result<()> {
+    let all = list_entries_with_password(path, password)?;
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    if is_aura(path) {
+        // .aura: извлекаем только выбранные записи (нужные чанки),
+        // а не весь архив ради нескольких файлов
+        let (index, _, _) = crate::aura::open_index(path)?;
+        crate::aura::extract_selected_aura(path, temp.path(), &index, indices, password)?;
+    } else {
+        extract_with_password(path, temp.path(), password)?;
+    }
+    let mut errors = Vec::new();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for &i in indices {
+        let Some(e) = all.get(i as usize) else { continue };
+        let Some(rel) = safe_rel(Path::new(""), &e.path) else {
+            errors.push(format!("Небезопасное имя записи: {}", e.path));
+            continue;
+        };
+        let src = temp.path().join(&rel);
+        if !src.exists() {
+            errors.push(format!("«{}» не найдена", e.path));
+            continue;
+        }
+        if e.is_dir {
+            let dst = dir.join(&rel);
+            if let Err(err) = std::fs::create_dir_all(&dst) {
+                errors.push(format!("{}: {err}", e.path));
+            }
+            continue;
+        }
+        let parent = rel
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let name = e
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or("файл")
+            .to_string();
+        // уникальное имя внутри родительского каталога назначения
+        let mut candidate = name.clone();
+        let mut n = 1u32;
+        loop {
+            let dst_path = dir.join(&parent).join(&candidate);
+            let lower = dst_path.to_string_lossy().to_lowercase();
+            if !used.contains(&lower) && !dst_path.exists() {
+                used.insert(lower);
+                break;
+            }
+            n += 1;
+            candidate = match name.rfind('.') {
+                Some(pos) if pos > 0 && name.len() - pos <= 6 => {
+                    format!("{} ({}){}", &name[..pos], n, &name[pos..])
+                }
+                _ => format!("{name} ({n})"),
+            };
+        }
+        let dst = dir.join(&parent).join(&candidate);
+        if let Some(p) = dst.parent() {
+            if let Err(err) = std::fs::create_dir_all(p) {
+                errors.push(format!("{}: {err}", e.path));
+                continue;
+            }
+        }
+        if let Err(err) = move_or_copy(&src, &dst) {
+            errors.push(format!("{}: {err}", e.path));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Извлечь выбранные записи БЕЗ сохранения структуры каталогов:
+/// файлы — в корень `dir` (при совпадении имён — «имя (2).ext»),
+/// пустые каталоги — в корень.
+pub fn extract_selected_flat(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    password: Option<&str>,
+) -> Result<()> {
+    extract_selected_flat_ex(path, dir, indices, password, false)
+}
+
+/// То же, но с выбором режима конфликта: `overwrite` — заменить существующие
+/// файлы; иначе существующие не трогаются и имя получает суффикс «(2)».
+pub fn extract_selected_flat_ex(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    password: Option<&str>,
+    overwrite: bool,
+) -> Result<()> {
+    let all = list_entries_with_password(path, password)?;
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    if is_aura(path) {
+        // .aura: извлекаем ВСЕ выбранные записи ОДНИМ вызовом — иначе
+        // каждый solid-чанк читается и проверяется по числу записей в нём
+        let (index, _, _) = crate::aura::open_index(path)?;
+        crate::aura::extract_selected_aura(path, temp.path(), &index, indices, password)?;
+    } else {
+        extract_with_password(path, temp.path(), password)?;
+    }
+    let mut errors = Vec::new();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for &i in indices {
+        let Some(e) = all.get(i as usize) else { continue };
+        let base = e.path.trim_end_matches('/');
+        let name = base.rsplit('/').next().unwrap_or("");
+        if name.is_empty() || name == ".." || name.contains(':') {
+            continue;
+        }
+        // исходник строится тем же безопасным путём, что и при извлечении:
+        // сырой e.path из индекса мог указать вне temp (path traversal —
+        // копирование произвольного файла с диска пользователя)
+        let Some(src) = safe_rel(temp.path(), base) else {
+            continue;
+        };
+        if e.is_dir {
+            // папку переносим целиком вместе с содержимым (без папки)
+            let dst = dir.join(name);
+            if !dst.exists() {
+                if let Err(err) = std::fs::create_dir_all(&dst) {
+                    errors.push(format!("{}: {err}", e.path));
+                }
+            }
+            if let Ok(rd) = std::fs::read_dir(&src) {
+                for f in rd.flatten() {
+                    let target = dst.join(f.file_name());
+                    if target.exists() && !overwrite {
+                        continue;
+                    }
+                    if f.path().is_dir() {
+                        let _ = copy_tree(&f.path(), &target);
+                    } else if let Err(err) = std::fs::copy(f.path(), &target) {
+                        errors.push(format!("{}: {err}", f.path().display()));
+                    }
+                }
+            }
+            continue;
+        }
+        if !src.exists() {
+            errors.push(format!("«{}» не найдена", e.path));
+            continue;
+        }
+        // уникальное имя в корне каталога (при overwrite — пишем как есть)
+        let mut candidate = name.to_string();
+        let mut n = 1u32;
+        if !overwrite {
+            loop {
+                let lower = candidate.to_lowercase();
+                if !used.contains(&lower) && !dir.join(&candidate).exists() {
+                    break;
+                }
+                // суффикс «(2)» — внутри ИМЕНИ файла, а не полного пути
+                n += 1;
+                candidate = match name.rfind('.') {
+                    Some(pos) if pos > 0 && name.len() - pos <= 6 => {
+                        format!("{} ({}){}", &name[..pos], n, &name[pos..])
+                    }
+                    _ => format!("{name} ({n})"),
+                };
+            }
+            used.insert(candidate.to_lowercase());
+        }
+        let dst = dir.join(&candidate);
+        if let Err(err) = move_or_copy(&src, &dst) {
+            errors.push(format!("{}: {err}", e.path));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Проверка целостности: отдельного «test» в aura-arc нет, поэтому архив
+/// полностью распаковывается во временный каталог (ошибка = битый архив).
+pub fn test_archive(path: &Path) -> Result<()> {
+    test_archive_with_password(path, None)
+}
+
+/// Проверка целостности с паролем.
+pub fn test_archive_with_password(path: &Path, password: Option<&str>) -> Result<()> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    extract_with_password(path, temp.path(), password)
+}
+
+// ---------------------------------------------------------------------------
+// Создание
+// ---------------------------------------------------------------------------
+
+/// Создать архив. aura-arc строит имена записей из полного пути источника
+/// (без буквы диска), поэтому перед упаковкой временно меняем текущий каталог:
+/// если все источники в одном каталоге — на него, иначе — в stage-каталог
+/// с копиями и дедупликацией имён.
+pub fn compress(files: &[PathBuf], out: &Path, opts: &CompressOptions) -> Result<()> {
+    if files.is_empty() {
+        return Err("Нет файлов для упаковки".into());
+    }
+    // собственный формат — не через aura-arc
+    if opts.format == Format::Aura {
+        if let Some(vs) = opts.volume_size {
+            return crate::aura::compress_aura_volumes_m(
+                files,
+                out,
+                opts.level,
+                opts.password.as_deref(),
+                opts.method,
+                opts.dedup,
+                vs,
+            )
+            .map(|_| ());
+        }
+        return crate::aura::compress_aura_m(
+            files,
+            out,
+            opts.level,
+            opts.password.as_deref(),
+            opts.method,
+            opts.dedup,
+        );
+    }
+    // мьютекс держим до конца операции: guard возвращает cwd в Drop,
+    // и параллельный поток мог бы вернуть «своё» cwd под наш stage
+    let _cwd_lock = cwd_process_lock();
+    let _cwd = CwdGuard::save();
+    let stage = prepare_targets(files)?;
+    let cfg = ArchiveConfig::builder()
+        .dest(out)
+        .overwrite(true)
+        .level(opts.level.min(9) as u8)
+        .password(opts.password.clone())
+        .build();
+    let res = aura_arc::archive(&stage.targets, &cfg);
+    drop(stage); // удалить stage-каталог, затем CwdGuard вернёт текущий каталог
+    res.map(|_| ()).map_err(err_str)
+}
+
+/// Создать архив в памяти (для сборки SFX-установщика).
+pub fn compress_to_bytes(files: &[PathBuf], opts: &CompressOptions) -> Result<Vec<u8>> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let tmp_arc = temp.path().join(format!("payload.{}", opts.format.ext()));
+    compress(files, &tmp_arc, opts)?;
+    std::fs::read(&tmp_arc).map_err(|e| format!("Не удалось прочитать промежуточный архив: {e}"))
+}
+
+struct CwdGuard(PathBuf);
+
+/// Смена cwd — глобальное состояние процесса: параллельная упаковка двух
+/// архивов в разных потоках меняла его друг под другом. Вход в смену cwd
+/// сериализуем общим мьютексом.
+fn cwd_process_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap()
+}
+
+impl CwdGuard {
+    fn save() -> Self {
+        CwdGuard(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+struct Stage {
+    targets: Vec<PathBuf>,
+    _temp: Option<tempfile::TempDir>,
+}
+
+/// Сообщить о файле через общий хук прогресса (этап «Подготовка»).
+fn report_stage(file: &str, size: u64, done: bool) {
+    aura_arc::progress::report_progress(file, "Подготовка", Some(size), done);
+}
+
+fn prepare_targets(files: &[PathBuf]) -> Result<Stage> {
+    // 1. Все источники в одном каталоге — копирование не требуется
+    let first_parent = files[0].parent().map(|p| p.to_path_buf());
+    let same_parent = first_parent.is_some()
+        && files
+            .iter()
+            .all(|p| p.parent().map(|x| x == first_parent.as_deref().unwrap()).unwrap_or(false));
+    if let Some(common) = &first_parent {
+        if same_parent {
+            std::env::set_current_dir(common)
+                .map_err(|e| format!("Не удалось перейти в {}: {e}", common.display()))?;
+            let targets = files
+                .iter()
+                .map(|p| p.file_name().map(PathBuf::from).unwrap_or_else(|| p.clone()))
+                .collect();
+            return Ok(Stage { targets, _temp: None });
+        }
+    }
+
+    // 2. Источники из разных каталогов: копируем в stage-каталог
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut used: HashSet<String> = HashSet::new();
+    for src in files {
+        let base = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "файл".to_string());
+        let mut name = base.clone();
+        let mut n = 1;
+        while used.contains(&name) || temp.path().join(&name).exists() {
+            let (stem, ext) = split_ext(&base);
+            name = match &ext {
+                Some(e) => format!("{stem} ({n}).{e}"),
+                None => format!("{stem} ({n})"),
+            };
+            n += 1;
+        }
+        used.insert(name.clone());
+        let dest = temp.path().join(&name);
+        if src.is_dir() {
+            copy_tree(src, &dest)?;
+        } else {
+            report_stage(&base, 0, false);
+            let copied = std::fs::copy(src, &dest)
+                .map_err(|e| format!("Не удалось скопировать {}: {e}", src.display()))?;
+            report_stage(&base, copied, true);
+        }
+    }
+    std::env::set_current_dir(temp.path())
+        .map_err(|e| format!("Не удалось перейти в stage-каталог: {e}"))?;
+    Ok(Stage {
+        targets: vec![PathBuf::from(".")],
+        _temp: Some(temp),
+    })
+}
+
+/// ARCH-02: перенос через rename на том же диске (мгновенно), фолбэк —
+/// копирование (другой том / файл занят). Применимо только к файлам во
+/// ВРЕМЕННЫХ каталогах — rename удаляет источник.
+fn move_or_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(dst.metadata().map(|m| m.len()).unwrap_or(0)),
+        Err(_) => std::fs::copy(src, dst),
+    }
+}
+
+/// Зарезервированное имя устройства Windows (CON, NUL, COM1…, LPT1…)
+/// либо компонент, который Windows молча обрежет (точка/пробел в конце):
+/// такие пути нельзя создавать — результат не совпадёт с записью архива.
+fn unsafe_win_component(s: &str) -> bool {
+    if s.ends_with('.') || s.ends_with(' ') {
+        return true;
+    }
+    let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+/// Безопасный путь в каталоге `base` для имени из индекса архива:
+/// нейтрализует «..», абсолютные пути и буквы дисков (zip-slip).
+/// None — запись не имеет допустимого пути (пропустить/ошибка).
+pub fn safe_rel(base: &Path, rel: &str) -> Option<PathBuf> {
+    let normalized = rel.replace('\\', "/");
+    let mut comps = PathBuf::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            // «..» поднимает на уровень вверх, но не выше base
+            ".." => {
+                comps.pop();
+            }
+            _ => {
+                let cleaned: String = part.chars().filter(|&c| c != ':').collect();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                // пустое/зарезервированное имя — не создаём такую запись
+                if unsafe_win_component(&cleaned) {
+                    return None;
+                }
+                comps.push(cleaned);
+            }
+        }
+    }
+    if comps.as_os_str().is_empty() {
+        None
+    } else {
+        Some(base.join(comps))
+    }
+}
+
+fn split_ext(name: &str) -> (String, Option<String>) {
+    match name.rfind('.') {
+        Some(i) if i > 0 => (name[..i].to_string(), Some(name[i + 1..].to_string())),
+        _ => (name.to_string(), None),
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        let d = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_tree(&p, &d)?;
+        } else {
+            report_stage(&p.to_string_lossy(), 0, false);
+            let copied = std::fs::copy(&p, &d).map_err(|e| format!("{}: {e}", p.display()))?;
+            report_stage(&p.to_string_lossy(), copied, true);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Время (FILETIME ↔ UNIX, без зависимостей от windows)
+// ---------------------------------------------------------------------------
+
+const EPOCH_DIFF_100NS: u64 = 11_644_473_600 * 10_000_000;
+
+fn naive_to_filetime(dt: chrono::NaiveDateTime) -> u64 {
+    let unix = dt.and_utc().timestamp();
+    if unix < 0 {
+        0
+    } else {
+        (unix as u64) * 10_000_000 + EPOCH_DIFF_100NS
+    }
+}
+
+pub fn filetime_to_unix(ft: u64) -> u64 {
+    ft.saturating_sub(EPOCH_DIFF_100NS) / 10_000_000
+}
+
+/// Метка времени записи для отображения.
+pub fn mtime_display(ft: Option<u64>) -> Option<u64> {
+    ft.map(filetime_to_unix)
+}

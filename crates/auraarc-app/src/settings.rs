@@ -1,0 +1,99 @@
+//! Настройки AuraArc: JSON-файл в %APPDATA%/AuraArc/settings.json.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Settings {
+    /// Тёмная тема (в противном случае — светлая).
+    pub dark_theme: bool,
+    /// Формат по умолчанию: "7z" | "zip".
+    pub default_format: String,
+    /// Уровень сжатия 0..9 по умолчанию.
+    pub default_level: u32,
+    /// Каталог сохранения архивов по умолчанию.
+    pub save_dir: Option<String>,
+    /// Спрашивать подтверждение при перезаписи при извлечении.
+    pub confirm_overwrite: bool,
+    /// Извлекать выделенные записи с сохранением полных путей
+    /// (иначе файлы кладутся в корень каталога, без структуры).
+    #[serde(default)]
+    pub extract_full_paths: bool,
+    /// Обычный SFX — только распаковка (без шагов установки).
+    #[serde(default)]
+    pub plain_sfx: bool,
+    /// SFX-модуль карточек установщика: "glass" | "classic".
+    #[serde(default = "default_sfx_module")]
+    pub sfx_module: String,
+    /// Последние открытые архивы (не более 6).
+    pub recent: Vec<String>,
+}
+
+fn default_sfx_module() -> String {
+    "glass".into()
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dark_theme: true,
+            default_format: "7z".into(),
+            default_level: 5,
+            save_dir: None,
+            confirm_overwrite: true,
+            extract_full_paths: false,
+            plain_sfx: false,
+            sfx_module: "glass".into(),
+            recent: Vec::new(),
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    base.join("AuraArc").join("settings.json")
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let path = settings_path();
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+                Ok(s) => s,
+                Err(_) => Self::default(),
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let path = settings_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+
+    /// Запомнить открытый архив (без дубликатов, не более 6).
+    pub fn push_recent(&mut self, path: &std::path::Path) {
+        let s = path.to_string_lossy().to_string();
+        self.recent.retain(|p| p != &s);
+        self.recent.insert(0, s);
+        self.recent.truncate(6);
+        self.save();
+    }
+
+    /// Удалить недоступный архив из списка недавних (битые записи не должны
+    /// оставаться навсегда — аудит «Главная»): вызывается при ошибке открытия.
+    pub fn remove_recent(&mut self, path: &std::path::Path) {
+        let s = path.to_string_lossy().to_string();
+        if self.recent.iter().any(|p| p == &s) {
+            self.recent.retain(|p| p != &s);
+            self.save();
+        }
+    }
+}

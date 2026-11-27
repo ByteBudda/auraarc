@@ -1,0 +1,10 @@
+/target/
+/bin/
+
+# локальные архивы и временные файлы
+*.zip
+*.7z
+*.tmp
+bin.aura
+bin.7z
+bin.zip

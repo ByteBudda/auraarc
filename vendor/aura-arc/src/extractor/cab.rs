@@ -1,0 +1,140 @@
+use std::fs::{File, create_dir_all};
+use std::path::{Path, PathBuf};
+
+use cab::{Cabinet, FileEntry};
+
+use crate::extractor::{Entries, Entry, ToteExtractor};
+use crate::{Error, Result};
+
+/// CAB (Cabinet) format extractor implementation.
+///
+/// This extractor handles Microsoft Cabinet archive files.
+pub(super) struct Extractor {}
+
+impl ToteExtractor for Extractor {
+    fn list(&self, target: PathBuf, _password: Option<&str>) -> Result<Entries> {
+        list_impl(&target, convert).map(|r| Entries::new(target, r))
+    }
+
+    fn perform(&self, target: PathBuf, base: PathBuf, _password: Option<&str>) -> Result<()> {
+        let list = list_impl(&target, |file| {
+            (file.name().to_string(), file.uncompressed_size())
+        })?;
+        let mut errs = vec![];
+        let mut cabinet = open_cabinet(&target)?;
+        for file in list {
+            if let Err(e) = write_file_impl(&mut cabinet, file, &base) {
+                errs.push(e);
+            }
+        }
+        Error::error_or((), errs)
+    }
+}
+
+fn write_file_impl(cabinet: &mut Cabinet<File>, file: (String, u32), base: &Path) -> Result<()> {
+    let file_name = file.0.clone();
+    let Some(dest_file) = crate::extractor::safe_dest(base, &file_name) else {
+        return Ok(());
+    };
+    log::info!("extracting {file_name} ({} bytes)", file.1);
+    crate::progress::report_progress(&file_name, "Извлечение", Some(u64::from(file.1)), false);
+    if let Some(parent) = dest_file.parent() {
+        create_dir_all(parent).map_err(Error::IO)?;
+    }
+    match File::create(dest_file) {
+        Ok(mut dest) => {
+            let mut file_from = cabinet.read_file(&file_name).map_err(Error::IO)?;
+            match std::io::copy(&mut file_from, &mut dest) {
+                Ok(_) => {
+                    crate::progress::report_progress(&file_name, "Извлечение", Some(u64::from(file.1)), true);
+                    Ok(())
+                }
+                Err(e) => Err(Error::IO(e)),
+            }
+        }
+        Err(e) => Err(Error::IO(e)),
+    }
+}
+
+fn open_cabinet(archive_file: &PathBuf) -> Result<Cabinet<File>> {
+    let cab_file = match File::open(archive_file) {
+        Ok(f) => f,
+        Err(e) => return Err(Error::IO(e)),
+    };
+    match Cabinet::new(cab_file) {
+        Ok(c) => Ok(c),
+        Err(e) => Err(Error::IO(e)),
+    }
+}
+
+fn list_impl<F, T>(archive_file: &PathBuf, mapper: F) -> Result<Vec<T>>
+where
+    F: Fn(&cab::FileEntry) -> T,
+{
+    let cabinet = open_cabinet(archive_file)?;
+    let mut result = vec![];
+    for folder in cabinet.folder_entries() {
+        for file in folder.file_entries() {
+            result.push(mapper(file));
+        }
+    }
+    Ok(result)
+}
+
+fn convert(f: &FileEntry) -> Entry {
+    let name = f.name().to_string();
+    let uncompressed_size = f.uncompressed_size();
+    let mtime = f.datetime().and_then(to_naive_datetime);
+    Entry::builder()
+        .name(name)
+        .original_size(uncompressed_size as u64)
+        .date(mtime)
+        .build()
+}
+
+fn to_naive_datetime(t: time::PrimitiveDateTime) -> Option<chrono::NaiveDateTime> {
+    let timestamp = t.assume_utc().unix_timestamp();
+    chrono::DateTime::from_timestamp(timestamp, 0).map(|dt| dt.naive_local())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "нужен testdata из репозитория upstream (в crates.io-тарболле отсутствует)"]
+    fn test_list_archives() {
+        let file = PathBuf::from("../testdata/test.cab");
+        let extractor = Extractor {};
+        match extractor.list(file, None) {
+            Ok(r) => {
+                let r = r.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+                assert_eq!(r.len(), 16);
+                assert_eq!(r.first(), Some("Cargo.toml".to_string()).as_ref());
+                assert_eq!(r.get(1), Some("LICENSE".to_string()).as_ref());
+                assert_eq!(r.get(2), Some("build.rs".to_string()).as_ref());
+                assert_eq!(r.get(3), Some("README.md".to_string()).as_ref());
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "нужен testdata из репозитория upstream (в crates.io-тарболле отсутствует)"]
+    fn test_extract_archive() {
+        let archive_file = PathBuf::from("../testdata/test.cab");
+        let dest = PathBuf::from("results/cab");
+        let opts = crate::ExtractConfig::builder()
+            .dest(dest)
+            .use_archive_name_dir(true)
+            .build();
+
+        match crate::extract(archive_file, &opts) {
+            Ok(_) => {
+                assert!(PathBuf::from("results/cab/test/Cargo.toml").exists());
+                std::fs::remove_dir_all(PathBuf::from("results/cab")).unwrap();
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        };
+    }
+}

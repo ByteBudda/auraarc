@@ -1,0 +1,1209 @@
+//! Разделённый LZ (этап 02): собственный парсер HYBR.
+//!
+//! Блок (после трансформа) разбирается на последовательности
+//! «литералы + совпадение (offset, length)», которые раскладываются в
+//! 5 независимых потоков:
+//! ```text
+//! literals      — байты литералов подряд (этап 03: rANS Order-1)
+//! tokens        — по байту на последовательность:
+//!                 старший нибл — код длины литералов (0..15, 15 = extra),
+//!                 младший — код длины совпадения (0..15, 15 = extra)
+//! offset_slots  — по байту: bit_length(offset-1); 0 = offset 1
+//! extra_lens    — LEB128-переменные для кодов 15 (сначала lit, потом match)
+//! offset_bits   — младшие (slot-1) бит offset-1, сырые LSB-first
+//!                 (этап 03+ НЕ энтропийно кодируются — «сырой BitWriter»)
+//! ```
+//! Декодер `join` строго обратен энкодеру; сумма потоков бит-в-бит
+//! восстанавливает вход.
+//!
+//! Скоростная часть: 4-way бакетизация — блок делится на бакеты по
+//! BUCKET_SIZE (4 МиБ), под каждый — своя пара однослотовых хеш-таблиц
+//! (hash4/hash8), так что горячий рабочий набор ≈ 1 МиБ (умещается в L3).
+//! Поиск совпадений ограничен окном max_window (до 512 МиБ; LDM-хук:
+//! на больших блоках поиск ведётся и по дальним бакетам).
+//! Уровни HYBR 1..9 управляют глубиной (lazy с 3, шаг вставки, размер
+//! таблиц). Оптимальный парсинг — этап 07.
+
+pub const MIN_MATCH: usize = 4;
+pub const BUCKET_SIZE: usize = 4 * 1024 * 1024;
+/// Максимальное окно поиска (LDM до 512 МиБ — этап 02, контракт).
+pub const MAX_WINDOW: usize = 512 * 1024 * 1024;
+pub const MAX_BLOCK: usize = 1024 * 1024 * 1024; // защита декодера от переполнения
+const SENTINEL: u32 = u32::MAX;
+
+/// Уровневые параметры HYBR (этап 07.1).
+///
+/// L1 «Fast» — кэш-линейный однопроходный LZ: маленькие таблицы,
+/// без ленивости, вставки через одну позицию.
+/// L5 «Balanced» — ленивость, плотные вставки, 4 бакета, окно 256 МиБ.
+/// L9 «Max» — большие таблицы (2^18), двойная ленивость (проверка i+1
+/// и i+2), вставка всех покрытых позиций, окно 512 МиБ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybrLevel {
+    /// Битность хеш-таблиц (размер = 1 << bits на таблицу).
+    pub bits: u32,
+    /// Ленивое совпадение (проверка позиции i+1).
+    pub lazy: bool,
+    /// Двойная ленивость (дополнительно позиция i+2) — только с lazy.
+    pub lazy2: bool,
+    /// Ленивость применяется только к совпадениям короче этого предела.
+    pub lazy_max_len: usize,
+    /// Шаг вставки позиций внутри совпадения.
+    pub insert_step: usize,
+    /// Максимум бакетных таблиц (окно = tables × BUCKET_SIZE).
+    pub max_tables: usize,
+    /// Оптимальный (DP) парсинг вместо жадного+ленивого (только L9).
+    pub optimal: bool,
+    /// Отбой поиска дальних таблиц при найденном совпадении такой длины.
+    pub good_len: usize,
+    /// Цепочечный LDM (hash8-цепи, не вытесняются шумом).
+    pub ldm_chains: bool,
+}
+
+/// HYBR-L1: Быстро.
+pub const L1: HybrLevel = HybrLevel {
+    bits: 16,
+    lazy: false,
+    lazy2: false,
+    lazy_max_len: 0,
+    insert_step: 2,
+    max_tables: 2,
+    good_len: 256,
+    ldm_chains: false,
+    optimal: false,
+};
+
+/// HYBR-L5: Сбалансированно (по умолчанию).
+pub const L5: HybrLevel = HybrLevel {
+    bits: 17,
+    lazy: true,
+    lazy2: false,
+    lazy_max_len: 32,
+    insert_step: 1,
+    max_tables: 4,
+    good_len: 512,
+    ldm_chains: false,
+    optimal: false,
+};
+
+/// HYBR-L9: Максимально.
+pub const L9: HybrLevel = HybrLevel {
+    bits: 18,
+    lazy: true,
+    lazy2: true,
+    lazy_max_len: 128,
+    insert_step: 1,
+    max_tables: 4,
+    good_len: 1024,
+    ldm_chains: true,
+    optimal: true,
+};
+
+/// Параметры по уровню 1..9.
+pub fn hybr_level_cfg(level: u32) -> HybrLevel {
+    let level = level.clamp(1, 9);
+    if level <= 2 {
+        L1
+    } else if level <= 6 {
+        L5
+    } else {
+        L9
+    }
+}
+
+/// Проверка: окупается ли совпадение длиной len на дистанции offset
+/// с учётом цены записи (token 1Б + slot 1Б + slot-1 бит офсета).
+#[inline(always)]
+/// Хеш LDM (8 байт, независимый множитель — не коллидирует со scroll
+/// hash8 основной таблицы).
+fn hash8_ldm(p: &[u8]) -> usize {
+    let v = u64::from_le_bytes([
+        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+    ]);
+    (v.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) >> (64 - LDM_BITS)) as usize
+}
+
+/// Битность head-таблицы цепочечного LDM (2^21 × 4 Б = 8 МиБ).
+const LDM_BITS: u32 = 21;
+/// Глубина обхода цепи LDM.
+const LDM_DEPTH: usize = 16;
+
+fn is_profitable_match(len: usize, offset: usize) -> bool {
+    match len {
+        0..=3 => false,
+        4 => offset < (1 << 16), // < 64 КиБ
+        5 => offset < (1 << 21), // < 2 МиБ
+        6 => offset < (1 << 25), // < 32 МиБ
+        _ => true,
+    }
+}
+
+/// Переиспользуемая память матч-файндера (без аллокаций между блоками).
+pub struct LzWorkspace {
+    tables: Vec<TablePair>,
+    // Цепочечный LDM (L9): head-таблица 2^21 + цепочка позиций (n u32).
+    // Цепи не вытесняются шумом: сохраняются ВСЕ позиции с данным хешем.
+    ldm_head: Vec<u32>,
+    ldm_chain: Vec<u32>,
+    ldm_on: bool,
+}
+
+impl Default for LzWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LzWorkspace {
+    pub fn new() -> Self {
+        Self { tables: Vec::new(), ldm_head: Vec::new(), ldm_chain: Vec::new(), ldm_on: false }
+    }
+
+    /// Подготовить под блок из n_buckets бакетов (заполнение нулями
+    /// проходит только по уже выделенным таблицам).
+    /// Сброс под конфиг уровня: не более max_tables бакетных таблиц
+    /// (окно дальнего поиска = max_tables × BUCKET_SIZE);
+    /// `ldm` — включить цепочечный дальний матч-файндер.
+    fn reset_for(&mut self, n_buckets: usize, bits: u32, max_tables: usize, n: usize, ldm: bool) {
+        let need = n_buckets.clamp(1, max_tables);
+        let want = 1usize << bits;
+        if self.tables.len() != need || self.tables[0].h4.len() != want {
+            self.tables = (0..need).map(|_| TablePair::new(bits)).collect();
+        } else {
+            for t in &mut self.tables {
+                t.h4.fill(SENTINEL);
+                t.h8.fill(SENTINEL);
+            }
+        }
+        self.ldm_on = ldm;
+        if ldm {
+            if self.ldm_head.len() != LDM_BITS as usize * 0 + (1usize << LDM_BITS) {
+                self.ldm_head = vec![SENTINEL; 1usize << LDM_BITS];
+            } else {
+                self.ldm_head.fill(SENTINEL);
+            }
+            if self.ldm_chain.len() < n {
+                self.ldm_chain = vec![SENTINEL; n.next_power_of_two()];
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SplitStreams {
+    pub literals: Vec<u8>,
+    pub tokens: Vec<u8>,
+    pub offset_slots: Vec<u8>,
+    pub extra_lens: Vec<u8>,
+    pub offset_bits: Vec<u8>,
+    /// Точное число полезных бит в offset_bits (добивка нулями до байта).
+    pub offset_bits_count: u64,
+}
+
+impl SplitStreams {
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Битовый писатель/читатель (LSB-first)
+// ---------------------------------------------------------------------
+
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u64,
+    nbits: u32,
+    count: u64,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { out: Vec::new(), acc: 0, nbits: 0, count: 0 }
+    }
+    fn write_bits(&mut self, val: u32, n: u32) {
+        if n == 0 {
+            return;
+        }
+        self.acc |= ((val as u64) & ((1u64 << n) - 1)) << self.nbits;
+        self.nbits += n;
+        self.count += n as u64;
+        while self.nbits >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    fn finish(mut self) -> (Vec<u8>, u64) {
+        if self.nbits > 0 {
+            self.out.push(self.acc as u8);
+            self.acc = 0;
+            self.nbits = 0;
+        }
+        (self.out, self.count)
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,  // байт
+    bit: u32,    // бит в текущем байте
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0, bit: 0 }
+    }
+    fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut val: u32 = 0;
+        let mut taken = 0u32;
+        while taken < n {
+            if self.pos >= self.data.len() {
+                return Err("HYBR: обрыв offset_bits".into());
+            }
+            let avail = 8 - self.bit;
+            let take = avail.min(n - taken);
+            let b = (self.data[self.pos] >> self.bit) as u32 & ((1u32 << take) - 1);
+            val |= b << taken;
+            taken += take;
+            self.bit += take;
+            if self.bit == 8 {
+                self.bit = 0;
+                self.pos += 1;
+            }
+        }
+        Ok(val)
+    }
+    /// Остаток бит до конца потока (для строгой проверки).
+    fn remaining_bits(&self) -> u64 {
+        (self.data.len() as u64 - self.pos as u64) * 8 - self.bit as u64
+    }
+}
+
+// ---------------------------------------------------------------------
+// Хеши
+// ---------------------------------------------------------------------
+
+#[inline]
+fn hash4(p: &[u8], bits: u32) -> usize {
+    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+    (v.wrapping_mul(2654435761) >> (32 - bits)) as usize
+}
+
+#[inline]
+fn hash8(p: &[u8], bits: u32) -> usize {
+    let v = u64::from_le_bytes([
+        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+    ]);
+    (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize
+}
+
+/// Длина совпадения от (cand, i) вперёд (лимит — конец данных).
+#[inline]
+fn match_len(data: &[u8], cand: usize, i: usize, cap: usize) -> usize {
+    let max = cap.min(data.len() - i);
+    let mut l = 0usize;
+    while l + 8 <= max && data[cand + l..cand + l + 8] == data[i + l..i + l + 8] {
+        l += 8;
+    }
+    while l < max && data[cand + l] == data[i + l] {
+        l += 1;
+    }
+    l
+}
+
+/// Подать позицию в таблицы (4-way: таблица выбирается по бакету).
+#[inline]
+fn insert_pos(
+    tables: &mut [TablePair],
+    data: &[u8],
+    pos: usize,
+    bits4: u32,
+    bits8: u32,
+) {
+    let b = pos / BUCKET_SIZE;
+    let t = &mut tables[b % tables.len()];
+    if pos + MIN_MATCH <= data.len() {
+        t.h4[hash4(&data[pos..], bits4)] = pos as u32;
+    }
+    if pos + 8 <= data.len() {
+        t.h8[hash8(&data[pos..], bits8)] = pos as u32;
+    }
+}
+
+struct TablePair {
+    h4: Box<[u32]>,
+    h8: Box<[u32]>,
+}
+
+impl TablePair {
+    fn new(bits: u32) -> Self {
+        Self {
+            h4: vec![SENTINEL; 1 << bits].into_boxed_slice(),
+            h8: vec![SENTINEL; 1 << bits].into_boxed_slice(),
+        }
+    }
+}
+
+/// Поиск лучшего совпадения в позиции i (без вставки позиций).
+/// 4-way: сначала таблица текущего бакета, затем (LDM-хук) дальние
+/// таблицы, если окно превышает размер бакета.
+fn find_match(
+    tables: &[TablePair],
+    data: &[u8],
+    i: usize,
+    bits4: u32,
+    bits8: u32,
+    min_len: usize,
+    good_len: usize,
+    cap_len: usize,
+) -> (usize, usize) {
+    // (offset, len); cap_len — потолок длины кандидата (DP: сегментируем
+    // длинные совпадения, чтобы не получать квадратику на повторах)
+    let mut best_len = 0usize;
+    let mut best_off = 0usize;
+    let n = data.len();
+    if i + MIN_MATCH > n {
+        return (0, 0);
+    }
+    let cur_bucket = i / BUCKET_SIZE;
+    // порядок: текущий бакет, затем предыдущие (дальше — длинные совпадения
+    // найдёт hash8; до 512 МиБ, как в контракте LDM)
+    let tb = tables.len();
+    for k in 0..tb {
+        let b = (cur_bucket + tb - k) % tb;
+        let t = &tables[b];
+        // hash4
+        let c4 = t.h4[hash4(&data[i..], bits4)];
+        if c4 != SENTINEL {
+            let c = c4 as usize;
+            if c < i {
+                let l = match_len(data, c, i, cap_len.min(n - i));
+                if l >= min_len && l > best_len && is_profitable_match(l, i - c) {
+                    best_len = l;
+                    best_off = i - c;
+                }
+            }
+        }
+        // hash8 — обычно длиннее
+        if i + 8 <= n {
+            let c8 = t.h8[hash8(&data[i..], bits8)];
+            if c8 != SENTINEL {
+                let c = c8 as usize;
+                if c < i {
+                    let l = match_len(data, c, i, cap_len.min(n - i));
+                    if l >= min_len && l > best_len && is_profitable_match(l, i - c) {
+                        best_len = l;
+                        best_off = i - c;
+                    }
+                }
+            }
+        }
+        if best_len >= good_len {
+            break; // достаточно длинно — не тратим время на дальние таблицы
+        }
+    }
+    (best_off, best_len)
+}
+
+/// Записать длину кодом+extra (LEB128) в потоки энкодера.
+#[inline]
+fn push_len_code(
+    val: usize,
+    base: usize,
+    tok: &mut u8,
+    nibble_hi: bool,
+    extra: &mut Vec<u8>,
+) {
+    let v = val - base;
+    let code = v.min(15) as u8;
+    if nibble_hi {
+        *tok |= code << 4;
+    } else {
+        *tok |= code;
+    }
+    if v >= 15 {
+        // LEB128
+        let mut x = (v - 15) as u32;
+        loop {
+            let mut b = (x & 0x7F) as u8;
+            x >>= 7;
+            if x != 0 {
+                b |= 0x80;
+            }
+            extra.push(b);
+            if x == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Вставить позицию в цепи LDM (вызывается на тех же позициях, что и
+/// insert_pos). Цепь не сбрасывается между блоками — валидность
+/// обеспечивается тем, что head обнуляется, а ссылки ведут только на
+/// позиции, вставленные в текущем блоке.
+#[inline]
+fn ldm_insert(head: &mut [u32], chain: &mut [u32], data: &[u8], pos: usize) {
+    let h = hash8_ldm(&data[pos..]);
+    chain[pos] = head[h];
+    head[h] = pos as u32;
+}
+
+/// Поиск дальнего совпадения по цепям LDM. Возвращает лучшую пару из
+/// (текущее, найденное по цепям).
+fn ldm_find(
+    head: &[u32],
+    chain: &[u32],
+    data: &[u8],
+    i: usize,
+    max_off: usize,
+    best: (usize, usize),
+    cap_len: usize,
+) -> (usize, usize) {
+    let n = data.len();
+    if i + 8 > n {
+        return best;
+    }
+    let h = hash8_ldm(&data[i..]);
+    let mut c = head[h] as usize;
+    let (mut b_off, mut b_len) = best;
+    let mut depth = LDM_DEPTH;
+    while c != SENTINEL as usize && depth > 0 {
+        if c >= i {
+            c = chain[c] as usize;
+            continue;
+        }
+        let dist = i - c;
+        if dist > max_off {
+            break; // дальше по цепи только дальше в прошлое
+        }
+        if b_len >= 128 && dist > (1 << 20) {
+            break; // достаточно близкий хороший матч — цепи дальше не нужны
+        }
+        let l = match_len(data, c, i, cap_len.min(n - i));
+        if l > b_len && is_profitable_match(l, dist) {
+            b_len = l;
+            b_off = dist;
+        }
+        if b_len >= 1024 {
+            break;
+        }
+        c = chain[c] as usize;
+        depth -= 1;
+    }
+    (b_off, b_len)
+}
+
+/// Разобрать блок на 5 потоков (см. модульную документацию).
+/// Оптимальный (DP) парсинг для L9: минимизируем оценочную стоимость
+/// кодирования по статическим ценам (литерал, токен, слот, LEB128).
+/// Один проход вперёд по позициям; совпадение можно обрезать до любой
+/// длины (тот же offset), поэтому DP перебирает и «короткие совпадения»
+/// ради длинных следующих. Сегменты по OPT_SEG — память DP ограничена.
+const OPT_SEG: usize = 4 * 1024 * 1024;
+/// Потолок длины кандидата в DP: длинные совпадения режутся на куски
+/// (потеря ~0.05% на 64 КиБ-совпадении, зато нет квадратики на повторах).
+const OPT_CAP: usize = 64 * 1024;
+/// Сколько коротких длин перебирать помимо полной (окно 256 — иначе DP
+/// не может выравниваться под период данных и фрагментирует парсинг).
+const OPT_LEN_WINDOW: usize = 256;
+
+/// Цена совпадения: токен (средняя real-цена) + slot (точная) + сырые
+/// биты офсета. (Была статической — фрагментировала парсинг.)
+
+/// Доп. LEB128-байты для длины совпадения (len-MIN > 15); цена байта —
+/// средняя по real-гистограмме extra_lens (в 1/64 бита).
+#[inline]
+fn opt_len_extra(len: usize, extra_avg: u32) -> i64 {
+    let v = len.saturating_sub(MIN_MATCH + 15);
+    (v / 127 + usize::from(v > 0)) as i64 * extra_avg as i64
+}
+
+/// Цены символов (1/64 бита) из real-гистограммы потока (Laplace +0.5).
+fn price_table(hist: &[u32; 256]) -> [u32; 256] {
+    let total: u64 = hist.iter().map(|&c| c as u64).sum();
+    let mut p = [0u32; 256];
+    if total == 0 {
+        return p;
+    }
+    for (b, &c) in hist.iter().enumerate() {
+        if c == 0 {
+            p[b] = 12 * 64; // маловероятный символ — максимум (12 бит)
+            continue;
+        }
+        let f = (c as f64 + 0.5) / (total as f64 + 128.0);
+        let bits = -f64::log2(f);
+        p[b] = ((bits * 64.0) as u32).clamp(1, 12 * 64);
+    }
+    p
+}
+
+/// Средняя цена байта потока (для varint-потоков extra_lens).
+fn avg_price(hist: &[u32; 256], p: &[u32; 256]) -> u32 {
+    let total: u64 = hist.iter().map(|&c| c as u64).sum();
+    if total == 0 {
+        return 8 * 64;
+    }
+    let sum: u64 = hist
+        .iter()
+        .enumerate()
+        .map(|(b, &c)| c as u64 * p[b] as u64)
+        .sum();
+    (sum / total) as u32
+}
+
+/// Гистограмма байтов потока.
+fn hist_of(data: &[u8]) -> [u32; 256] {
+    let mut h = [0u32; 256];
+    for &b in data {
+        h[b as usize] += 1;
+    }
+    h
+}
+
+fn split_optimal(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStreams {
+    let bits = cfg.bits;
+    let n = data.len();
+    let n_buckets = n.div_ceil(BUCKET_SIZE);
+    // Проход 1: жадный парсинг → реальные частоты потоков (цены символов).
+    ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
+    let greedy = split_greedy_core(data, cfg, ws);
+    let lit_p = price_table(&hist_of(&greedy.literals));
+    let tok_h = hist_of(&greedy.tokens);
+    let tok_p = price_table(&tok_h);
+    let tok_avg = avg_price(&tok_h, &tok_p);
+    let ex_h = hist_of(&greedy.extra_lens);
+    let ex_p = price_table(&ex_h);
+    let ex_avg = avg_price(&ex_h, &ex_p);
+    let sl_h = hist_of(&greedy.offset_slots);
+    let slot_p = price_table(&sl_h);
+    // Проход 2: DP с ценами из прохода 1.
+    ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
+    let dp = dp_parse(data, cfg, ws, &lit_p, tok_avg, ex_avg, &slot_p);
+    // Точная закодированная стоимость обоих кандидатов (rANS) — DP не может
+    // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
+    // решает реальное кодирование.
+    let g_cost = coded_total(&greedy);
+    let d_cost = coded_total(&dp);
+    if std::env::var_os("AURA_OPT_DEBUG").is_some() {
+        eprintln!(
+            "opt: greedy={} (tok={} lit={}) dp={} (tok={} lit={})",
+            g_cost,
+            greedy.tokens.len(),
+            greedy.literals.len(),
+            d_cost,
+            dp.tokens.len(),
+            dp.literals.len()
+        );
+    }
+    if d_cost < g_cost {
+        dp
+    } else {
+        greedy
+    }
+}
+
+/// Точная закодированная стоимость потоков (rANS O1/O0 + сырые биты).
+fn coded_total(s: &SplitStreams) -> u64 {
+    use crate::rans;
+    let mut total = s.offset_bits.len() as u64;
+    if !s.literals.is_empty() {
+        total += rans::encode(&s.literals, true).len() as u64;
+    }
+    for d in [&s.tokens, &s.offset_slots, &s.extra_lens] {
+        if !d.is_empty() {
+            total += rans::encode(d, false).len() as u64;
+        }
+    }
+    total
+}
+
+/// DP-парсинг с заданными ценами (единичная раскладка — emit внутри).
+#[allow(clippy::too_many_arguments)]
+fn dp_parse(
+    data: &[u8],
+    cfg: HybrLevel,
+    ws: &mut LzWorkspace,
+    lit_p: &[u32; 256],
+    tok_avg: u32,
+    ex_avg: u32,
+    slot_p: &[u32; 256],
+) -> SplitStreams {
+    let bits = cfg.bits;
+    let n = data.len();
+    let mut out = SplitStreams::default();
+    let max_off = MAX_WINDOW.min(n);
+    let mut bw = BitWriter::new();
+    let mut lit_start = 0usize;
+    let mut seg_pos = 0usize;
+    while seg_pos < n {
+        let seg_end = (seg_pos + OPT_SEG).min(n);
+        let m = seg_end - seg_pos;
+        // cost[i] — цена кодирования data[seg_pos..seg_pos+i] (1/64 бита)
+        let mut cost = vec![i64::MAX / 4; m + 1];
+        let mut choice = vec![0u32; m + 1]; // 0 = литерал, иначе длина
+        let mut cand_off = vec![0u32; m];
+        let mut cand_len = vec![0u16; m];
+        cost[0] = 0;
+        for i in 0..m {
+            let gi = seg_pos + i;
+            let c = cost[i];
+            if c >= i64::MAX / 8 {
+                continue;
+            }
+            // переход: литерал (цена по real-гистограмме литералов)
+            let lit_cost = lit_p[data[gi] as usize] as i64;
+            if c + lit_cost < cost[i + 1] {
+                cost[i + 1] = c + lit_cost;
+                choice[i + 1] = 0;
+            }
+            // переходы: совпадение (кандидат считается один раз)
+            if gi + MIN_MATCH <= n {
+                let (off, len0) = find_match(&ws.tables, data, gi, bits, bits, MIN_MATCH, cfg.good_len, OPT_CAP);
+                let (off, len0) = if len0 == 0 && ws.ldm_on && (gi & 3) == 0 {
+                    ldm_find(&ws.ldm_head, &ws.ldm_chain, data, gi, max_off, (off, len0), OPT_CAP)
+                } else {
+                    (off, len0)
+                };
+                // вставляем позицию ПОСЛЕ поиска (в кандидаты не попадёт)
+                insert_pos(&mut ws.tables, data, gi, bits, bits);
+                if ws.ldm_on && gi + 8 <= n && len0 < 4096 {
+                    // у длинного кандидата позиция и так попадёт в пак —
+                    // не забиваем LDM-цепь (важно для периодических данных)
+                    ldm_insert(&mut ws.ldm_head, &mut ws.ldm_chain, data, gi);
+                }
+                if len0 >= MIN_MATCH && off > 0 && gi >= off {
+                    let len = len0.min(m - i);
+                    cand_off[i] = off as u32;
+                    cand_len[i] = len as u16;
+                    // токен+ниблы — средняя цена real-потока; slot — точная
+                    // цена + сырые биты офсета (slot-1)
+                    let v = off - 1;
+                    let slot = (usize::BITS - v.leading_zeros()) as usize;
+                    let raw = if slot > 1 { (slot - 1) as i64 * 64 } else { 0 };
+                    let base = c + tok_avg as i64 + slot_p[slot.min(255)] as i64 + raw;
+                    // короткие длины (окно 256) целиком + максимальная
+                    let lim = len.min(MIN_MATCH + OPT_LEN_WINDOW);
+                    for l in MIN_MATCH..=lim {
+                        let to = i + l;
+                        let nc = base + opt_len_extra(l, ex_avg);
+                        if nc < cost[to] {
+                            cost[to] = nc;
+                            choice[to] = l as u32;
+                        }
+                    }
+                    if len > lim {
+                        let nc = base + opt_len_extra(len, ex_avg);
+                        if nc < cost[i + len] {
+                            cost[i + len] = nc;
+                            choice[i + len] = len as u32;
+                        }
+                    }
+                }
+            } else if gi + MIN_MATCH <= n {
+                // без кандидата — позиция всё равно идёт в таблицы
+                insert_pos(&mut ws.tables, data, gi, bits, bits);
+                if ws.ldm_on && gi + 8 <= n {
+                    ldm_insert(&mut ws.ldm_head, &mut ws.ldm_chain, data, gi);
+                }
+            }
+        }
+        // реконструкция сегмента: назад от seg_end, затем вперёд
+        let mut acts: Vec<u32> = vec![0; m]; // длина действия в позиции (0 = литерал)
+        let mut offs: Vec<u32> = vec![0; m];
+        let mut k = m;
+        while k > 0 {
+            let a = choice[k];
+            if a == 0 {
+                acts[k - 1] = 0;
+                k -= 1;
+            } else {
+                let l = a as usize;
+                acts[k - l] = a;
+                offs[k - l] = cand_off[k - l];
+                k -= l;
+            }
+        }
+        let mut p = seg_pos;
+        while p < seg_end {
+            let a = acts[p - seg_pos] as usize;
+            if a == 0 {
+                p += 1;
+                continue;
+            }
+            let off = offs[p - seg_pos] as usize;
+            // удлинение capped-совпадения: DP считал до OPT_CAP/границы
+            // сегмента, реальный матч может быть длиннее — продлеваем один
+            // раз (O(len) на эмит, не на позицию) до конца сегмента
+            let len = if cand_len[p - seg_pos] as usize == a
+                && a >= OPT_CAP.min(m - (p - seg_pos))
+                && (p - seg_pos) + a <= m
+            {
+                let lo = p - off;
+                let cap = (seg_end - p).min(n - p);
+                let ext = match_len(data, lo, p, cap);
+                ext.max(a)
+            } else {
+                a
+            };
+            // эмит: литералы [lit_start..p] + совпадение
+            let lit_len = p - lit_start;
+            let mut tok: u8 = 0;
+            push_len_code(lit_len, 0, &mut tok, true, &mut out.extra_lens);
+            push_len_code(len, MIN_MATCH, &mut tok, false, &mut out.extra_lens);
+            out.tokens.push(tok);
+            out.literals.extend_from_slice(&data[lit_start..p]);
+            let v = off as usize - 1;
+            let slot = (usize::BITS - v.leading_zeros()) as usize;
+            out.offset_slots.push(slot as u8);
+            if slot > 1 {
+                bw.write_bits((v & ((1usize << (slot - 1)) - 1)) as u32, (slot - 1) as u32);
+            }
+            p += len as usize;
+            lit_start = p;
+        }
+        seg_pos = seg_end;
+    }
+    out.literals.extend_from_slice(&data[lit_start..]);
+    let (bits_out, bits_count) = bw.finish();
+    out.offset_bits = bits_out;
+    out.offset_bits_count = bits_count;
+    out
+}
+
+pub fn split(data: &[u8], hybr_level: u32) -> SplitStreams {
+    let mut ws = LzWorkspace::new();
+    split_into(data, hybr_level, &mut ws)
+}
+
+/// То же с переиспользуемой памятью матч-файндера (без аллокаций).
+pub fn split_into(data: &[u8], hybr_level: u32, ws: &mut LzWorkspace) -> SplitStreams {
+    let cfg = hybr_level_cfg(hybr_level);
+    let bits = cfg.bits;
+    let n = data.len();
+    if n == 0 {
+        return SplitStreams::default();
+    }
+    if cfg.optimal && !std::env::var_os("AURA_NO_OPT").is_some() {
+        return split_optimal(data, cfg, ws);
+    }
+    let n_buckets = n.div_ceil(BUCKET_SIZE);
+    ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
+    split_greedy_core(data, cfg, ws)
+}
+
+/// Жадный+ленивый парсинг (тело split_into; ws уже сброшен под параметры).
+fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStreams {
+    let bits = cfg.bits;
+    let n = data.len();
+    let mut out = SplitStreams::default();
+    let mut tables = &mut ws.tables;
+    //borrow-check workaround: LDM-поля отдельно от tables
+    let (ldm_head, ldm_chain) = if ws.ldm_on {
+        (&mut ws.ldm_head, &mut ws.ldm_chain)
+    } else {
+        (&mut Vec::new(), &mut Vec::new())
+    };
+
+    let mut bw = BitWriter::new();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+    let max_off = MAX_WINDOW.min(n);
+
+    while i + MIN_MATCH <= n {
+        let (off1, len1) = find_match(&tables, data, i, bits, bits, MIN_MATCH, cfg.good_len, usize::MAX);
+        let (mut use_off, mut use_len) = if len1 == 0 && ws.ldm_on && (i & 3) == 0 {
+            ldm_find(
+                ldm_head,
+                ldm_chain,
+                data,
+                i,
+                max_off,
+                (off1, len1),
+                 usize::MAX,
+            )
+        } else {
+            (off1, len1)
+        };
+        if cfg.lazy && use_len > 0 && use_len < cfg.lazy_max_len {
+            // ленивое совпадение: если совпадение в i+1 (или i+2 на L9)
+            // лучше — пропускаем литерал(ы)
+            if i + 1 + MIN_MATCH <= n {
+                let (_, len2) =
+                    find_match(&tables, data, i + 1, bits, bits, MIN_MATCH, cfg.good_len, usize::MAX);
+                if len2 > use_len {
+                    use_off = 0;
+                    use_len = 0;
+                } else if cfg.lazy2 && use_len < 32 && i + 2 + MIN_MATCH <= n {
+                    let (_, len3) =
+                        find_match(&tables, data, i + 2, bits, bits, MIN_MATCH, cfg.good_len, usize::MAX);
+                    if len3 > use_len {
+                        use_off = 0;
+                        use_len = 0;
+                    }
+                }
+            }
+        }
+        if use_len == 0 {
+            insert_pos(&mut tables, data, i, bits, bits);
+            if ws.ldm_on && i + 8 <= n {
+                ldm_insert(ldm_head, ldm_chain, data, i);
+            }
+            i += 1;
+            continue;
+        }
+        if i - use_off > max_off {
+            i += 1;
+            continue;
+        }
+        // emit: литералы + совпадение
+        let lit_len = i - lit_start;
+        let mut tok: u8 = 0;
+        push_len_code(lit_len, 0, &mut tok, true, &mut out.extra_lens);
+        push_len_code(use_len, MIN_MATCH, &mut tok, false, &mut out.extra_lens);
+        out.tokens.push(tok);
+        out.literals.extend_from_slice(&data[lit_start..i]);
+        let v = use_off - 1;
+        let slot = (usize::BITS - v.leading_zeros()) as usize; // bit_length(v); v==0 → 0
+        out.offset_slots.push(slot as u8);
+        if slot > 1 {
+            bw.write_bits((v & ((1usize << (slot - 1)) - 1)) as u32, (slot - 1) as u32);
+        }
+        // вставляем покрытые позиции
+        let end = i + use_len;
+        let mut p = i + 1;
+        while p + MIN_MATCH <= n && p < end {
+            if (p - i) % cfg.insert_step == 0 {
+                insert_pos(&mut tables, data, p, bits, bits);
+                if ws.ldm_on && p + 8 <= n {
+                    ldm_insert(ldm_head, ldm_chain, data, p);
+                }
+            }
+            p += 1;
+        }
+        i = end;
+        lit_start = i;
+    }
+    // хвостовые литералы — без токена
+    out.literals.extend_from_slice(&data[lit_start..]);
+    let (bits_out, bits_count) = bw.finish();
+    out.offset_bits = bits_out;
+    out.offset_bits_count = bits_count;
+    out
+}
+
+#[inline]
+fn read_varint(extra: &[u8], ei: &mut usize) -> Result<u32, String> {
+    let mut x: u32 = 0;
+    let mut shift = 0;
+    loop {
+        if *ei >= extra.len() {
+            return Err("HYBR: обрыв extra_lens".into());
+        }
+        let b = extra[*ei];
+        *ei += 1;
+        x |= ((b & 0x7F) as u32) << shift;
+        if b & 0x80 == 0 {
+            return Ok(x);
+        }
+        shift += 7;
+        if shift > 28 {
+            return Err("HYBR: слишком длинный varint".into());
+        }
+    }
+}
+
+/// Собрать блок обратно из 5 потоков (строго обратен `split`).
+/// Собрать данные из потоков, восстанавливая длину из токенов
+/// (контейнер не хранит исходную длину блока отдельно от суммы потоков).
+pub fn join_auto(s: &SplitStreams) -> Result<Vec<u8>, String> {
+    join_inner(s, None)
+}
+
+pub fn join(s: &SplitStreams, orig_len: usize) -> Result<Vec<u8>, String> {
+    join_inner(s, Some(orig_len))
+}
+
+fn join_inner(s: &SplitStreams, orig_len: Option<usize>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(orig_len.unwrap_or(1 << 20));
+    let mut li = 0usize;
+    let mut ti = 0usize;
+    let mut oi = 0usize;
+    let mut ei = 0usize;
+    let mut ob = BitReader::new(&s.offset_bits);
+    while ti < s.tokens.len() {
+        let tok = s.tokens[ti];
+        ti += 1;
+        let lit_code = (tok >> 4) as usize;
+        let match_code = (tok & 0x0F) as usize;
+        let mut lit_len = lit_code;
+        if lit_code == 15 {
+            lit_len += read_varint(&s.extra_lens, &mut ei)? as usize;
+        }
+        if li + lit_len > s.literals.len() {
+            return Err("HYBR: обрыв literals".into());
+        }
+        out.extend_from_slice(&s.literals[li..li + lit_len]);
+        li += lit_len;
+        let mut m = MIN_MATCH + match_code;
+        if match_code == 15 {
+            m += read_varint(&s.extra_lens, &mut ei)? as usize;
+        }
+        if oi >= s.offset_slots.len() {
+            return Err("HYBR: обрыв offset_slots".into());
+        }
+        let slot = s.offset_slots[oi] as u32;
+        oi += 1;
+        let v: u64 = if slot == 0 {
+            0
+        } else {
+            ((1u64 << (slot - 1)) | ob.read_bits(slot - 1)? as u64) as u64
+        };
+        let offset = v as usize + 1;
+        if offset > out.len() {
+            return Err("HYBR: offset за пределами данных".into());
+        }
+        if out.len() + m > MAX_BLOCK {
+            return Err("HYBR: блок слишком велик".into());
+        }
+        out.reserve(m);
+        for _k in 0..m {
+            let b = out[out.len() - offset];
+            out.push(b);
+        }
+    }
+    // хвостовые литералы
+    if s.literals.len() - li + out.len() > MAX_BLOCK {
+        return Err("HYBR: блок слишком велик".into());
+    }
+    out.extend_from_slice(&s.literals[li..]);
+    if let Some(orig) = orig_len {
+        if out.len() != orig {
+            return Err(format!("HYBR: длина {} ≠ {}", out.len(), orig));
+        }
+    }
+    if oi != s.offset_slots.len() || ei != s.extra_lens.len() {
+        return Err("HYBR: потоки не совпали по длине".into());
+    }
+    if ob.remaining_bits() > 7 {
+        return Err("HYBR: offset_bits не исчерпан".into());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_code(len: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(len);
+        let mut seed = 0xA5A5_1234u64;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        while v.len() < len {
+            match rnd() % 8 {
+                0 | 1 => v.extend_from_slice(&[0xE8, 0, 0, 0, 0]),
+                2 => v.extend_from_slice(&[0xE9, 0, 0, 0, 0]),
+                _ => v.extend_from_slice(&(rnd() as u32).to_le_bytes()),
+            }
+        }
+        v.truncate(len);
+        v
+    }
+
+    fn synthetic_pcm(len: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(len * 2);
+        let mut seed = 0x1234_5678u64;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for i in 0..len {
+            let t = i as f64;
+            let wave = ((t * 0.01).sin() * 8000.0) + ((t * 0.001).sin() * 16000.0);
+            let s = wave as i16 + (rnd() % 128) as i16 - 64;
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn roundtrip_various() {
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"hello hybr hello hybr hello hybr".to_vec(),
+            vec![0u8; 1 << 20],
+            (0..256u32).cycle().take(700_000).flat_map(|b| b.to_le_bytes()).collect(),
+            synthetic_code(4 << 20),
+            synthetic_pcm(1 << 20),
+        ];
+        for data in &cases {
+            let s = split(data, 5);
+            let out = join(&s, data.len()).unwrap();
+            assert_eq!(&out, data, "len {}", data.len());
+        }
+    }
+
+    #[test]
+    fn long_distance_match() {
+        // копия блока из начала в конец — далеко за пределами одного бакета
+        let part = synthetic_code(512 * 1024);
+        let mut data = part.clone();
+        data.extend_from_slice(&[0xAB; 300 * 1024]);
+        data.extend_from_slice(&part);
+        let s = split(&data, 9);
+        let out = join(&s, data.len()).unwrap();
+        assert_eq!(out, data);
+        // совпадение через 300К должно быть найдено
+        assert!(s.tokens.len() > 0);
+        let max_slot = *s.offset_slots.iter().max().unwrap();
+        assert!(max_slot as u32 >= 20, "должен найтись дальний офсет, slot={max_slot}");
+    }
+
+    #[test]
+    fn streams_separated() {
+        let data = b"abcabcabcXXXXXabcabcabc";
+        let s = split(data, 9);
+        assert!(!s.tokens.is_empty(), "должны найтись совпадения");
+        assert_eq!(s.offset_slots.len(), s.tokens.len());
+        let out = join(&s, data.len()).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn level_roundtrips() {
+        let data = synthetic_code(2 << 20);
+        for lv in [1u32, 2, 5, 6, 9] {
+            let s = split(&data, lv);
+            let out = join(&s, data.len()).unwrap();
+            assert_eq!(out, data, "уровень {lv}");
+        }
+    }
+
+    /// Дальнее совпадение сквозь шум: копия блока через 9 МиБ случайных
+    /// данных. Однослотовые таблицы вытесняются шумом (λ ≈ 4 попаданий
+    /// на слот) — цепи LDM на L9 сохраняют ВСЕ позиции с данным хешем.
+    #[test]
+    fn far_repeat_through_noise() {
+        let mut rnd: u64 = 0x1234_5678;
+        let mut next = move || -> u8 {
+            rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rnd >> 33) as u8
+        };
+        let r1: Vec<u8> = (0..64 * 1024).map(|_| next()).collect();
+        let noise: Vec<u8> = (0..9 * 1024 * 1024).map(|_| next()).collect();
+        let mut data = r1.clone();
+        data.extend_from_slice(&noise);
+        data.extend_from_slice(&r1); // повтор на ~9.06 МиБ (slot 24)
+        let s5 = split(&data, 5);
+        let s9 = split(&data, 9);
+        let max_slot5 = *s5.offset_slots.iter().max().unwrap_or(&0);
+        let max_slot9 = *s9.offset_slots.iter().max().unwrap_or(&0);
+        assert_eq!(join(&s9, data.len()).unwrap(), data, "раундтрип L9");
+        assert!(max_slot9 as u32 >= 24, "L9 должен найти дальний повтор, slot={max_slot9}");
+        assert!(max_slot9 > max_slot5, "L9 должен быть лучше L5 (L5={max_slot5})");
+    }
+
+    /// Плотность уровней: L9 не хуже L5, L5 не хуже L1
+    /// (сравнение размера rANS-потоков + offset_bits).
+    #[test]
+    fn level_density_monotonic() {
+        // текстоподобные данные: слова из словаря — таблицы L1 (2^16)
+        // коллидируют, ленивость и 2^18 L9 дают лучшие матчи
+        let mut rnd: u64 = 0x9E37_79B9;
+        let mut next = move || -> u8 {
+            rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rnd >> 33) as u8
+        };
+        let mut dict: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..256 {
+            let wl = 4 + ((next() as usize) % 13);
+            dict.push((0..wl).map(|_| next()).collect());
+        }
+        let mut data = Vec::new();
+        while data.len() < 2 << 20 {
+            let idx = (next() as usize) % 256;
+            data.extend_from_slice(&dict[idx]);
+        }
+        let size = |lv: u32| -> usize {
+            let s = split(&data, lv);
+            let mut total = ((s.offset_bits_count as usize) + 7) / 8;
+            for (p, order1) in [
+                (s.literals.clone(), true),
+                (s.tokens.clone(), false),
+                (s.offset_slots.clone(), false),
+                (s.extra_lens.clone(), false),
+            ] {
+                if p.is_empty() { continue; }
+                let enc = crate::rans::encode(&p, order1);
+                total += enc.len().min(p.len());
+            }
+            total
+        };
+        let s1 = size(1);
+        let s5 = size(5);
+        let s9 = size(9);
+        assert!(s9 <= s5 && s5 <= s1, "L1={s1} L5={s5} L9={s9}");
+    }
+
+    #[test]
+    fn corrupt_rejected() {
+        let data = synthetic_code(1 << 20);
+        let mut s = split(&data, 5);
+        s.tokens.push(0xFF);
+        assert!(join(&s, data.len()).is_err());
+        let s2 = split(&data, 5);
+        let mut s3 = s2.clone();
+        s3.offset_bits.clear();
+        s3.offset_bits_count = 100;
+        assert!(join(&s3, data.len()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod opt_price_tests {
+    use super::*;
+    use crate::rans;
+
+    fn coded_total(s: &SplitStreams) -> usize {
+        let l1 = if s.literals.is_empty() { 0 } else { rans::encode(&s.literals, true).len() };
+        let o0 = |d: &[u8]| if d.is_empty() { 0 } else { rans::encode(d, false).len() };
+        let raw = s.offset_bits.len();
+        l1 + o0(&s.tokens) + o0(&s.offset_slots) + o0(&s.extra_lens) + raw
+    }
+
+    #[test]
+    fn opt_parse_beats_or_matches_greedy_on_mixed() {
+        let mut data = Vec::new();
+        for i in 0..200_000u32 {
+            data.extend_from_slice(
+                format!("строка данных {} с повторяющимся текстом\n", i % 1000).as_bytes(),
+            );
+        }
+        for i in 0..500_000 {
+            data.push((i as u64).wrapping_mul(0x9E37_79B9).to_le_bytes()[0]);
+        }
+        std::env::remove_var("AURA_NO_OPT");
+        let a = split(&data, 9);
+        std::env::set_var("AURA_NO_OPT", "1");
+        let b = split(&data, 9);
+        std::env::remove_var("AURA_NO_OPT");
+        let ca = coded_total(&a);
+        let cb = coded_total(&b);
+        eprintln!("opt coded={} (tok={} lit={}) vs gre coded={} (tok={} lit={})",
+            ca, a.tokens.len(), a.literals.len(), cb, b.tokens.len(), b.literals.len());
+        assert!(ca <= cb + cb / 200, "DP не должен проигрывать жадному больше 0.5%: {ca} vs {cb}");
+        assert_eq!(join(&a, data.len()).unwrap(), data);
+        assert_eq!(join(&b, data.len()).unwrap(), data);
+    }
+}

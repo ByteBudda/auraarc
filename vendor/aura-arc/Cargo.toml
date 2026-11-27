@@ -1,0 +1,111 @@
+# Форк totebag (автор оригинала: Haruaki Tamada, MIT) — локальный крейт AuraArc.
+# Улучшения относительно upstream:
+#  - убран CLI-слой (clap) и форматы вывода списка JSON/XML;
+#  - обход каталогов при упаковке — собственный walker: архив получает ВСЕ
+#    файлы (дефолтные .gitignore-правила upstream незаметно выбрасывали
+#    файлы), reparse-точки (junction/симлинки) не разворачиваются,
+#    глубина ограничена 64;
+#  - крейт cpio (kpea, unix-only) заменён заглушками;
+#  - патчи zip-slip (safe_dest), OleInitialize/балансировка — см. src.
+[package]
+name = "aura-arc"
+version = "0.9.0-aura.1"
+edition = "2024"
+license = "MIT"
+description = "AuraArc fork of totebag: extract/archive files in multiple formats (trimmed, no CLI)"
+publish = false
+
+[lib]
+name = "aura_arc"
+path = "src/lib.rs"
+# док-тесты upstream ссылаются на примеры CLI — в форке выключены
+# (юнит-тесты остаются)
+doctest = false
+
+[features]
+default = []
+rar = ["dep:unrar"]
+zstd-native = ["dep:zstd"]
+
+[dependencies.ar]
+version = "0.9.0"
+
+[dependencies.bzip2]
+version = "0.6.1"
+
+[dependencies.cab]
+version = "0.6.0"
+
+[dependencies.chrono]
+version = "0.4.42"
+default-features = false
+features = ["std", "clock"]
+
+# Патч AuraArc: зависимость cpio (kpea) удалена — крейт unix-only;
+# вместо неё заглушки в src/archiver/cpio.rs и src/extractor/cpio.rs.
+
+[dependencies.delharc]
+version = "0.8.0"
+features = [
+    "lh1",
+    "lz",
+]
+
+[dependencies.flate2]
+version = "1.1.5"
+default-features = false
+features = ["zlib-rs"]
+
+[dependencies.infer]
+version = "0.22.0"
+
+[dependencies.log]
+version = "0.4.28"
+
+[dependencies.lzma-rust2]
+version = "0.18.1"
+features = [
+    "xz",
+    "encoder",
+]
+
+[dependencies.ruzstd]
+version = "0.9.0"
+
+[dependencies.sevenz-rust2]
+version = "0.21.4"
+features = ["aes256"]
+
+[dependencies.tar]
+version = "0.4.44"
+
+[dependencies.tempfile]
+version = "3.24.0"
+
+[dependencies.time]
+version = "0.3.44"
+
+[dependencies.typed-builder]
+version = "0.23.2"
+
+[dependencies.unrar]
+version = "0.5.8"
+optional = true
+
+[dependencies.zip]
+version = "8.6.0"
+features = [
+    "aes-crypto",
+    "bzip2",
+    "deflate-flate2-zlib-rs",
+    "deflate64",
+    "lzma",
+    "ppmd",
+    "time",
+    "xz",
+]
+default-features = false
+
+[dependencies.zstd]
+version = "0.13.3"
+optional = true

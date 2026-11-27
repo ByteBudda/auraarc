@@ -1,0 +1,418 @@
+//! Команды контекстного меню Проводника (раунд 9): сжатие и извлечение
+//! без открытия интерфейса. Работают до инициализации gpui: результат —
+//! код выхода, ошибка видна в MessageBox (startup::fatal), успех извлечения
+//! открывает папку в Проводнике.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc};
+
+use auraarc_core::archives::{self, CompressOptions, Format};
+
+use crate::cliwin;
+use crate::settings::Settings;
+use crate::startup;
+
+/// MessageBox поверх GUI-приложения (windows_subsystem = "windows").
+fn mb_error(text: &str) {
+    startup::fatal("AuraArc", text);
+}
+
+/// Свободное имя назначения: «имя.ext», затем «имя (2).ext», «имя (3).ext»…
+fn unique_dest(dir: &Path, stem: &str, suffix: &str) -> PathBuf {
+    let mut i = 1u32;
+    loop {
+        let name = if i == 1 {
+            format!("{stem}{suffix}")
+        } else {
+            format!("{stem} ({i}){suffix}")
+        };
+        let p = dir.join(name);
+        if !p.exists() {
+            return p;
+        }
+        i += 1;
+    }
+}
+
+/// `AuraArc.exe --extract архив` — извлечь рядом, в папку с именем архива.
+/// Один аргумент на вызов: Проводник вызывает команду для каждого архива.
+pub fn run_extract(args: &[String]) -> i32 {
+    let mut code = 0;
+    for arg in args {
+        let path = PathBuf::from(arg.trim_matches('"'));
+        if !archives::is_openable_archive(&path) {
+            // .aura без трейлера — это битый/оборванный упаковочный файл
+            let aura_broken = path
+                .extension()
+                .map(|e| e.to_string_lossy().eq_ignore_ascii_case("aura"))
+                .unwrap_or(false)
+                && !archives::is_aura(&path);
+            mb_error(&format!(
+                "Не удалось открыть архив:\n{}\n\n{}",
+                path.display(),
+                if aura_broken {
+                    "Файл повреждён или упаковка была прервана — пересоздайте архив.".to_string()
+                } else {
+                    "Поддерживаются: .aura, 7z, zip, tar и tar.gz/bz2/xz/zst, rar, cab, cpio, ar, lha/lzh.".to_string()
+                }
+            ));
+            code = 1;
+            continue;
+        }
+        let parent = path.parent().unwrap_or(Path::new("."));
+        // для составных расширений («архив.tar.zst») file_stem даёт
+        // «архив.tar» — папка извлечения должна называться «архив»
+        let name_lc = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let compound_suffix = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.zstd"]
+            .iter()
+            .copied()
+            .find(|s| name_lc.ends_with(s))
+            .map(|s| s.len());
+        let stem_len = match compound_suffix {
+            Some(n) => path
+                .file_name()
+                .map(|s| s.to_string_lossy().len() - n)
+                .unwrap_or(0),
+            None => path
+                .file_stem()
+                .map(|s| s.to_string_lossy().len())
+                .unwrap_or(0),
+        };
+        let stem = path
+            .file_name()
+            .map(|s| s.to_string_lossy()[..stem_len].to_string())
+            .unwrap_or_else(|| "архив".into());
+        // Умная распаковка («без тар-бомб»): если в корне архива ровно одна
+        // папка — распаковываем её содержимое ПРЯМО в каталог архива (без
+        // матрёшки «Папка/Папка/файл»), если это не создаст конфликтов с
+        // существующими файлами. Иначе — привычная обёртка <имя архива>.
+        let direct = archives::list_entries(&path).ok().and_then(|entries| {
+            let root = archives::smart_root_dir(&entries)?;
+            let prefix = format!("{root}/");
+            // конфликт: файл каталога архива уже существует на пути записи
+            // (существующие каталоги — не конфликт: файлы лягут в них)
+            let conflict = entries.iter().any(|e| {
+                !e.is_dir && e.path != root && parent.join(e.path.strip_prefix(&prefix).unwrap_or(&e.path)).exists()
+            });
+            (!conflict).then_some(())
+        });
+        let dest = if direct.is_some() {
+            parent.to_path_buf()
+        } else {
+            unique_dest(parent, &stem, "")
+        };
+        let (bytes_total, entries_total) = archives::list_totals(&path, None)
+            .unwrap_or((0, 0));
+        let path2 = path.clone();
+        let dest2 = dest.clone();
+        let subtitle = format!(
+            "{} → {}",
+            path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+            dest.display()
+        );
+        let code_run = cliwin::run_with_progress(
+            "AuraArc — Извлечение",
+            "Извлечение архива",
+            &subtitle,
+            bytes_total,
+            entries_total,
+            cliwin::CancelCleanup::Dest {
+                dir: dest.clone(),
+                keep: Arc::new(std::collections::HashSet::new()),
+            },
+            move || archives::extract(&path2, &dest2),
+        );
+        if code_run == 2 {
+            // отменено пользователем
+            continue;
+        }
+        if code_run == 0 {
+            // прямой режим: содержимое единственной корневой папки выносим
+            // на уровень каталога архива (иначе tar-архив вида «myapp/…»
+            // дал бы «myapp/myapp/…» или двойную вложенность)
+            if direct.is_some() {
+                let root = archives::list_entries(&path)
+                    .ok()
+                    .and_then(|es| archives::smart_root_dir(&es));
+                if let Some(root) = root {
+                    let inner = dest.join(&root);
+                    if let Ok(rd) = std::fs::read_dir(&inner) {
+                        for e in rd.flatten() {
+                            let target = dest.join(e.file_name());
+                            let _ = std::fs::rename(e.path(), &target);
+                        }
+                        let _ = std::fs::remove_dir(&inner);
+                    }
+                }
+            }
+            // показать результат: открыть папку назначения
+            let _ = std::process::Command::new("explorer").arg(&dest).spawn();
+        } else {
+            // ошибка уже показана окном — только код выхода
+            code = 1;
+        }
+    }
+    code
+}
+
+/// `AuraArc.exe --compress путь [путь…]` — сжать в архив рядом с первым
+/// элементом. Формат и уровень берутся из настроек (default_format/default_level).
+/// Результат сбора мультивыбора.
+enum Batch {
+    /// Этот вызов должен сжать собранный список.
+    Compress(Vec<PathBuf>),
+    /// Путь добавлен в общую партию — сжимает первая копия процесса.
+    Yield,
+}
+
+/// Проводник с MultiSelectModel=Player вызывает команду по разу на каждый
+/// выбранный элемент. Чтобы получить ОДИН архив на всё выделение, первая
+/// копия процесса пишет пути в общий файл и ждёт ~1.2 с, пока подтянутся
+/// остальные, потом сжимает весь список; остальные копии просто
+/// дописывают свой путь и выходят.
+fn collect_batch(items: &[PathBuf]) -> Batch {
+    // ключ партии — каталог первого элемента, чтобы разные выделения
+    // в разных папках не смешивались
+    let parent = items[0]
+        .parent()
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in parent.as_bytes() {
+        h = (h ^ (*b as u64)).wrapping_mul(0x100000001b3);
+    }
+    let batch = std::env::temp_dir().join(format!("AuraArcBatch-{h:016x}.txt"));
+
+    let created = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&batch);
+    let created = match created {
+        Ok(f) => Ok(f),
+        Err(_) => {
+            // залипший batch-файл от упавшей/убитой копии навсегда ломал
+            // «Сжать в архив» (все вызовы уходили в ветку Yield). Если файлу
+            // больше минуты — он осиротевший: удаляем и пересоздаём. Гонку
+            // между живыми копиями это не ловит: окно сбора 1.4 с.
+            let stale = std::fs::metadata(&batch)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|e| e > std::time::Duration::from_secs(60))
+                .unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_file(&batch);
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&batch)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "batch",
+                ))
+            }
+        }
+    };
+    match created {
+        Ok(_) => {
+            // первая копия: пишем свои пути и ждём остальные
+            let dump = |txt: String| {
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&batch) {
+                    use std::io::Write;
+                    let _ = f.write_all(txt.as_bytes());
+                }
+            };
+            dump(
+                items
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n",
+            );
+            let start = std::time::Instant::now();
+            let mut last_len = usize::MAX;
+            while start.elapsed() < std::time::Duration::from_millis(1400) {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let len = std::fs::read_to_string(&batch)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                if len == last_len && len >= items.len() {
+                    // изменений нет уже 120 мс — считаем выделение собранным
+                    if start.elapsed() > std::time::Duration::from_millis(500) {
+                        break;
+                    }
+                }
+                last_len = len;
+            }
+            let list = std::fs::read_to_string(&batch)
+                .unwrap_or_default()
+                .lines()
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .collect::<Vec<_>>();
+            let _ = std::fs::remove_file(&batch);
+            let mut seen = std::collections::HashSet::new();
+            let unique: Vec<PathBuf> = list
+                .into_iter()
+                .filter(|p| seen.insert(p.to_string_lossy().to_lowercase()))
+                .collect();
+            Batch::Compress(unique)
+        }
+        Err(_) => {
+            // партия уже открыта другой копией — дописываем и выходим
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&batch) {
+                use std::io::Write;
+                for p in items {
+                    let _ = writeln!(f, "{}", p.display());
+                }
+            }
+            Batch::Yield
+        }
+    }
+}
+
+pub fn run_compress(args: &[String]) -> i32 {
+    if args.is_empty() {
+        mb_error("Не выбраны файлы для сжатия.");
+        return 1;
+    }
+    let items: Vec<PathBuf> = args
+        .iter()
+        .map(|a| PathBuf::from(a.trim_matches('"')))
+        .filter(|p| p.exists())
+        .collect();
+    if items.is_empty() {
+        mb_error("Выбранные файлы не найдены.");
+        return 1;
+    }
+
+    // мультивыбор: Проводник вызывает команду поэлементно — собираем всё
+    // в один архив; первый процесс ждёт остальные
+    let items = match collect_batch(&items) {
+        Batch::Yield => return 0,
+        Batch::Compress(list) => list,
+    };
+
+    let s = Settings::load();
+    let def_fmt = Format::from_label(&s.default_format);
+    let def_lvl = s.default_level.min(9);
+    // --fmt=<ext> / --level=<n> — для скриптов; иначе диалог выбора
+    // формата и уровня перед сжатием (как просили: из контекстного меню
+    // должно быть видно, во что сжимаем)
+    let mut arg_fmt: Option<Format> = None;
+    let mut arg_lvl: Option<u32> = None;
+    for a in std::env::args().skip(1) {
+        let lower = a.to_lowercase();
+        if let Some(v) = lower.strip_prefix("--fmt=") {
+            arg_fmt = Some(Format::from_label(v.trim_matches('"')));
+        } else if let Some(v) = lower.strip_prefix("--level=") {
+            arg_lvl = v.trim().parse::<u32>().ok();
+        }
+    }
+    let (fmt, lvl) = match (arg_fmt, arg_lvl) {
+        (Some(f), Some(l)) => (f, l),
+        (Some(f), None) => (f, def_lvl),
+        (None, Some(l)) => (def_fmt, l),
+        (None, None) => match crate::fmtchooser::choose(def_fmt, def_lvl) {
+            Some((f, l)) => (f, l),
+            None => return 0, // отмена
+        },
+    };
+    let opts = CompressOptions {
+        format: fmt,
+        level: lvl,
+        password: None,
+        dedup: false,
+        method: auraarc_core::aura::CompressMethod::Hybr,
+        volume_size: None,
+    };
+
+    let first = &items[0];
+    let parent = first.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let stem = first
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "архив".into());
+    let out = unique_dest(&parent, &stem, &format!(".{}", fmt.ext()));
+
+    // итоги для окна прогресса: рекурсивный обход источников
+    let (mut bytes_total, mut entries_total) = (0u64, 0u64);
+    for it in &items {
+        if it.is_file() {
+            entries_total += 1;
+            bytes_total += std::fs::metadata(it).map(|m| m.len()).unwrap_or(0);
+        } else if let Ok(md) = walkdir_total(it) {
+            bytes_total += md.0;
+            entries_total += md.1;
+        }
+    }
+    let items2 = items.clone();
+    // сжимаем во временный подкаталог «.part»: при отмене/сбое не остаётся
+    // архива с настоящим именем; при успехе переносим результат на место
+    let part_dir = out.with_extension(format!("{}_part", fmt.ext()));
+    let _ = std::fs::create_dir_all(&part_dir);
+    let out_part = part_dir.join(out.file_name().unwrap_or_else(|| std::ffi::OsStr::new("архив.7z")));
+    let out2 = out_part.clone();
+    let out_final = out.clone();
+    // подзаголовок «источники → архив»
+    let subtitle = if items.len() <= 3 {
+        items
+            .iter()
+            .map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        format!(
+            "{} и ещё {}",
+            items[0].file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+            items.len() - 1
+        )
+    } + &format!(" → {}", out.display());
+    let code = cliwin::run_with_progress(
+        "AuraArc — Сжатие",
+        "Сжатие архива",
+        &subtitle,
+        bytes_total,
+        entries_total,
+        cliwin::CancelCleanup::Files(vec![part_dir.clone()]),
+        move || {
+            archives::compress(&items2, &out2, &opts)?;
+            std::fs::rename(&out2, &out_final)
+                .map_err(|e| format!("не удалось переименовать результат: {e}"))
+        },
+    );
+    let _ = std::fs::remove_dir_all(&part_dir); // пусто после переименования
+    if code == 0 {
+        0
+    } else {
+        code
+    }
+}
+
+/// Рекурсивный обход папки: суммарный размер и число файлов.
+fn walkdir_total(dir: &Path) -> std::io::Result<(u64, u64)> {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    // (путь, глубина): reparse-точки не разворачиваем, глубина ≤ 64 —
+    // защита от вечного обхода на junction-циклах
+    let mut stack = vec![(dir.to_path_buf(), 0u32)];
+    while let Some((d, depth)) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && !crate::ops::is_reparse(&p) && depth < 64 {
+                    stack.push((p, depth + 1));
+                } else {
+                    bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                    files += 1;
+                }
+            }
+        }
+    }
+    Ok((bytes, files))
+}

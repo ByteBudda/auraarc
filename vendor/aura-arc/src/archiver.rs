@@ -1,0 +1,323 @@
+//! This module provides an interface and struct for archiving the files.
+//! The supported formats are: `ar`, `cab`, `cpio`, `7z`, `tar`, `tar.gz`,
+//! `tar.bz2`, `tar.xz`, `tar.zst`, and `zip`.
+//! `lha` and `rar` can only be extracted, never created.
+//!
+//! # Example: archiving the files
+//!
+//! ```
+//! use std::path::PathBuf;
+//!
+//! let config = aura_arc::ArchiveConfig::builder()
+//!     .dest("results/test.zip")                  // destination file.
+//!     .rebase_dir(PathBuf::from("new"))          // rebased directory in the archive file.
+//!     .overwrite(true)                           // set overwrite flag of the destination file.
+//!     .build();
+//! let targets = vec!["src", "Cargo.toml"].iter() // files to be archived.
+//!     .map(|s| PathBuf::from(s)).collect::<Vec<PathBuf>>();   
+//! match aura_arc::archive(&targets, &config) {
+//!     Ok(_) => println!("archiving is done"),
+//!     Err(e) => eprintln!("error: {:?}", e),
+//! }
+//! ```
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use crate::format::default_format_detector;
+use crate::{Error, Result};
+
+mod ar;
+mod cab;
+mod cpio;
+mod lha;
+mod os;
+mod rar;
+mod sevenz;
+mod tar;
+mod zip;
+
+/// Represents a set of entries for archiving into the resultant file.
+#[derive(Debug)]
+pub struct ArchiveEntries {
+    pub archive_file: PathBuf,
+    pub entries: Vec<ArchiveEntry>,
+    /// resultant file size (compressed size).
+    pub compressed: u64,
+}
+
+/// Represents each entry in the archive file.
+#[derive(Debug)]
+pub struct ArchiveEntry {
+    /// the source path of the entry.
+    pub path: PathBuf,
+    /// original file size.
+    pub size: u64,
+}
+
+impl ArchiveEntries {
+    pub fn new<P: AsRef<Path>>(path: P, entries: Vec<ArchiveEntry>, compressed: u64) -> Self {
+        Self {
+            archive_file: path.as_ref().to_path_buf(),
+            entries,
+            compressed,
+        }
+    }
+
+    /// Returns the total file size of the entries.
+    pub fn total(&self) -> u64 {
+        self.entries.iter().map(|e| e.size).sum()
+    }
+
+    /// the length of the entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the entries is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl ArchiveEntry {
+    pub fn new(path: PathBuf, size: u64) -> Self {
+        Self { path, size }
+    }
+
+    /// Create an instance of ArchiveEntry from the given path by obtaining the file size.
+    pub fn from<P: AsRef<Path>>(p: P) -> Self {
+        let path = p.as_ref().to_path_buf();
+        let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+        Self::new(path, size)
+    }
+}
+
+/// The trait for creating an archive file.
+/// If you want to support archiving for a new format, you need to implement the `ToteArchiver` trait.
+/// Then, the call [`perform`](ToteArchiver::perform) method of [`ToteArchiver`].
+pub trait ToteArchiver {
+    /// Perform the archiving operation.
+    /// - `file` is the destination file for the archive.
+    /// - `tps` is the list of files to be archived.
+    fn perform(
+        &self,
+        file: File,
+        targets: &[PathBuf],
+        config: &crate::ArchiveConfig,
+    ) -> Result<Vec<ArchiveEntry>>;
+
+    /// Returns true if this archiver is enabled.
+    fn enable(&self) -> bool;
+}
+
+pub(crate) fn collect_entries<P: AsRef<Path>>(
+    targets: &[P],
+    config: &crate::ArchiveConfig,
+) -> Vec<PathBuf> {
+    let mut r = vec![];
+    for path in targets {
+        let p = path.as_ref();
+        // no_recursive: только сам файл/каталог без обхода
+        if config.no_recursive {
+            r.push(p.to_path_buf());
+            continue;
+        }
+        let (meta, is_link) = match std::fs::symlink_metadata(p) {
+            Ok(m) => {
+                let link = {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        m.file_type().is_symlink()
+                    }
+                };
+                (m, link)
+            }
+            Err(_) => continue,
+        };
+        if meta.is_file() || is_link {
+            r.push(p.to_path_buf());
+        } else if meta.is_dir() {
+            // собственный walker форка: без .gitignore-правил (upstream молча
+            // выбрасывал файлы), без разворачивания ссылок, глубина ≤ 64
+            r.extend(config.collect_files(p));
+        }
+    }
+    r
+}
+
+pub fn create<P: AsRef<Path>>(dest: P) -> Result<Box<dyn ToteArchiver>> {
+    use crate::archiver::*;
+
+    let dest = dest.as_ref();
+    let fd = default_format_detector();
+    let format = fd.detect(dest);
+    match format {
+        Some(format) => {
+            let archiver: Box<dyn ToteArchiver> = match format.name.as_str() {
+                "Ar" => Box::new(ar::Archiver {}),
+                "Cab" => Box::new(cab::Archiver {}),
+                "Cpio" => Box::new(cpio::Archiver {}),
+                "Lha" => Box::new(lha::Archiver {}),
+                // RAR archiving is never supported, so the stub is compiled in
+                // regardless of the `rar` feature, which only affects extraction.
+                "Rar" => Box::new(rar::Archiver {}),
+                "SevenZ" => Box::new(sevenz::Archiver {}),
+                "Tar" => Box::new(tar::Archiver {}),
+                "TarBz2" => Box::new(tar::Bz2Archiver {}),
+                "TarGz" => Box::new(tar::GzArchiver {}),
+                "TarXz" => Box::new(tar::XzArchiver {}),
+                "TarZstd" => Box::new(tar::ZstdArchiver {}),
+                "Zip" => Box::new(zip::Archiver {}),
+                _ => return Err(Error::UnknownFormat(format.name.clone())),
+            };
+            if archiver.enable() {
+                Ok(archiver)
+            } else {
+                Err(Error::unsupported_for_archiving(&format.name))
+            }
+        }
+        None => Err(Error::Archiver(format!(
+            "{}: no suitable archiver",
+            dest.display()
+        ))),
+    }
+}
+
+/// Helpers shared by the per-format archiver tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+
+    /// The targets every archiver test packs.
+    ///
+    /// Unit tests run with the working directory set to `lib/`, so this reaches
+    /// out of the crate. The previous `["lib", "cli", "Cargo.toml"]` list
+    /// resolved to nothing from `lib/` and archived almost nothing (issue #89).
+    ///
+    /// The leading `..` is deliberate: it also covers the entry-name
+    /// normalization that keeps `..` out of the archive (issue #90).
+    pub(crate) fn targets() -> Vec<PathBuf> {
+        vec![PathBuf::from("../testdata/sample")]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_archiver() {
+        let config = crate::ArchiveConfig::builder()
+            .dest("results/test.zip")
+            .rebase_dir("rebasedir")
+            .overwrite(true)
+            .build();
+        if let Ok(p) = config.dest_file() {
+            assert_eq!(PathBuf::from("results/test.zip"), p);
+        }
+        assert!(config.overwrite);
+        assert!(!config.no_recursive);
+        assert!(config.dest_file().is_ok())
+    }
+
+    #[test]
+    fn test_target_path() {
+        let config = crate::ArchiveConfig::builder()
+            .dest("results/test.zip")
+            .rebase_dir("new")
+            .overwrite(true)
+            .build();
+
+        assert_eq!(
+            PathBuf::from("new/testdata/sample/src/archiver.rs").as_path(),
+            config.path_in_archive("testdata/sample/src/archiver.rs")
+        );
+    }
+
+    #[test]
+    fn test_target_path2() {
+        let config = crate::ArchiveConfig::builder()
+            .dest("results/test.zip")
+            //            .rebase_dir(None)
+            .overwrite(true)
+            .build();
+
+        assert_eq!(
+            PathBuf::from("testdata/sample/Cargo.toml").as_path(),
+            config.path_in_archive("testdata/sample/Cargo.toml")
+        );
+    }
+
+    /// Entry names must never climb out of the archive or start at the
+    /// filesystem root (issue #90).
+    #[test]
+    fn test_path_in_archive_is_normalized() {
+        let config = crate::ArchiveConfig::builder()
+            .dest("results/test.zip")
+            .build();
+        for (given, expected) in [
+            (
+                "../testdata/sample/Cargo.toml",
+                "testdata/sample/Cargo.toml",
+            ),
+            ("../../testdata/Cargo.toml", "testdata/Cargo.toml"),
+            ("./src/lib.rs", "src/lib.rs"),
+            ("src/../lib.rs", "lib.rs"),
+            ("/etc/hosts", "etc/hosts"),
+            ("src/lib.rs", "src/lib.rs"),
+        ] {
+            assert_eq!(
+                config.path_in_archive(given),
+                PathBuf::from(expected),
+                "for {given}"
+            );
+        }
+    }
+
+    /// The rebase prefix is applied on top of the normalized path, and is itself
+    /// normalized.
+    #[test]
+    fn test_path_in_archive_rebase_is_normalized() {
+        let config = crate::ArchiveConfig::builder()
+            .dest("results/test.zip")
+            .rebase_dir("../root")
+            .build();
+        assert_eq!(
+            config.path_in_archive("../testdata/Cargo.toml"),
+            PathBuf::from("root/testdata/Cargo.toml")
+        );
+    }
+
+    /// Without an explicit rebase directory, entry names keep their own paths --
+    /// no `./` prefix.
+    #[test]
+    fn test_path_in_archive_without_rebase() {
+        let config = crate::ArchiveConfig::builder()
+            .dest("results/test.zip")
+            .build();
+        assert_eq!(config.rebase_dir, None);
+        assert_eq!(
+            config.path_in_archive("testdata/sample/Cargo.toml"),
+            PathBuf::from("testdata/sample/Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn test_target_path3() {
+        let config = crate::ArchiveConfig::builder()
+            .dest("results/test.zip")
+            .rebase_dir("new")
+            .overwrite(true)
+            .build();
+        assert_eq!(
+            PathBuf::from("new/testdata/sample/Cargo.toml").as_path(),
+            config.path_in_archive("testdata/sample/Cargo.toml")
+        );
+    }
+}
