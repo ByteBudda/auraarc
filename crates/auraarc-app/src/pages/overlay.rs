@@ -257,10 +257,21 @@ impl AuraApp {
         // к завершённым байтам: на одно-двух больших файлах больше нет 0%
         // и «время неизвестно» до конца первого файла.
         let intra = if !done { file_size.unwrap_or(0) } else { 0 };
-        let effective_done = bytes_done + intra;
+        let mut effective_done = bytes_done + intra;
+        // 11.5 (раунд 56): прочитанный файл ещё КОДИРУЕТСЯ — не показываем
+        // 100% до done=true (одиночный большой файл долетал до 100% сразу
+        // после чтения и «висел» на 100% всю фазу кодирования)
+        if !done {
+            if let Some(t) = bytes_total.filter(|t| *t > 0) {
+                effective_done = effective_done.min(t * 97 / 100);
+            }
+        }
 
         let speed = if elapsed > 0.5 { effective_done as f64 / elapsed as f64 } else { 0.0 };
-        let eta = if speed > 0.0 {
+        // 11.5: ETA считаем только по РЕАЛЬНО завершённым байтам — скорость
+        // от интерполированного объёма фиктивна (одиночный файл: 0 завершено,
+        // ETA честно «неизвестно» до первого реально завершённого файла)
+        let eta = if bytes_done > 0 && speed > 0.0 {
             bytes_total.map(|t| (t.saturating_sub(effective_done)) as f64 / speed)
         } else {
             None
