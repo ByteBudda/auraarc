@@ -54,6 +54,9 @@ pub struct SfxConfig {
     pub elevation: bool,             // запуск с правами администратора
     pub progress: bool,              // показывать окно прогресса
     pub module: String,              // SFX-модуль: "glass" | "classic"
+    /// Раунд 55: тема установщика (светлая/тёмная) — фиксируется в конфиге
+    /// при сборке (по settings.dark_theme); старые конфиги — как модуль.
+    pub light: bool,
     pub image: String,               // фоновая картинка карточки: base64 BMP ("" — нет)
     pub readme: String,              // README-текст ("" — нет)
     pub license: String,             // текст лицензии ("" — нет)
@@ -77,6 +80,7 @@ impl Default for SfxConfig {
             elevation: false,
             progress: true,
             module: "glass".into(),
+            light: false,
             image: String::new(),
             readme: String::new(),
             license: String::new(),
@@ -150,6 +154,9 @@ impl SfxConfig {
         if !self.module.is_empty() {
             add_line(&mut s, "Module", &self.module);
         }
+        // Light пишем всегда: иначе для module=classic + light=false
+        // парсер применит старый fallback «тема по модулю»
+        add_line(&mut s, "Light", if self.light { "1" } else { "0" });
         if !self.image.is_empty() {
             add_line(&mut s, "Image", &self.image);
         }
@@ -191,7 +198,10 @@ impl SfxConfig {
             image: String::new(),
             readme: String::new(),
             license: String::new(),
+            // раунд 55: если ключа Light нет — тема по модулю (старые конфиги)
+            light: true,
         };
+        let mut light_seen = false;
         for raw in block.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with(';') {
@@ -239,11 +249,19 @@ impl SfxConfig {
                 "Elevation" => s.elevation = value == "1",
                 "Progress" => s.progress = value == "1",
                 "Module" => s.module = value,
+                "Light" => {
+                    s.light = value == "1";
+                    light_seen = true;
+                }
                 "Image" => s.image = value,
                 "Readme" => s.readme = value,
                 "License" => s.license = value,
                 _ => {}
             }
+        }
+        if !light_seen {
+            // старые конфиги: классический модуль был светлым
+            s.light = s.module == "classic";
         }
         if s.title.is_empty() {
             s.title = "AuraArc".into();
@@ -324,6 +342,7 @@ mod tests {
     #[test]
     fn roundtrip_tricky_fields() {
         let c = SfxConfig {
+            light: false,
             title: "Программа \"Альфа\"".into(),
             begin_prompt: "Установить?\r\nПуть: C:\\Program Files, версия 2".into(),
             extract_title: "Установка…\\".into(),

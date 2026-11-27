@@ -50,6 +50,7 @@ fn main() {
     .expect("сжатие 7z");
 
     let cfg = SfxConfig {
+    light: false,
         title: "AuraArc SFX Пробник".into(),
         begin_prompt: if ui_mode { "Установить приложение?".into() } else { String::new() },
         extract_title: "Установка…".into(),

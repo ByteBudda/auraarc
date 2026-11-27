@@ -22,7 +22,11 @@ pub struct SfxSetup {
     pub delete_temp: bool,
     pub elevation: bool,
     pub progress: bool,
+    /// Раунд 55: тема установщика (светлая/тёмная) из конфига.
+    /// Модуль ("glass"/"classic") больше не управляет темой.
+    #[allow(dead_code)]
     pub module: String,
+    pub light: bool,
     /// Фоновая картинка карточки (BMP, 32bpp, декодировано из base64).
     pub image_bmp: Vec<u8>,
     /// Текст README (показывается после установки).
@@ -60,6 +64,7 @@ impl From<sfx::SfxConfig> for SfxSetup {
             elevation: c.elevation,
             progress: c.progress,
             module: c.module,
+            light: c.light,
             image_bmp,
             readme: c.readme,
             license: c.license,

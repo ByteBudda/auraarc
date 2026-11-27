@@ -11,6 +11,17 @@ use gpui_component::{
 };
 
 use crate::state::AuraApp;
+
+/// Человекочитаемый размер тома: «512 МиБ» / «1,25 ГиБ».
+fn vol_name(mib: u64) -> String {
+    if mib >= 1024 && mib % 1024 != 0 {
+        format!("{:.2} ГиБ", mib as f64 / 1024.0).replace('.', ",")
+    } else if mib >= 1024 {
+        format!("{} ГиБ", mib / 1024)
+    } else {
+        format!("{} МиБ", mib)
+    }
+}
 use auraarc_core::aura::CompressMethod;
 use auraarc_ui::fmt::{fmt_size, level_name};
 use auraarc_ui::theme::{glass, rgb_h, tint, CYAN, LABEL_W, RED, TEXT_DIM, TEXT_FAINT};
@@ -383,34 +394,28 @@ impl AuraApp {
                                                 .child("Тома"),
                                         )
                                         .child(
-                                            h_flex()
-                                                .gap(px(6.0))
-                                                .children(
-                                                    [
-                                                        ("v-0", "Нет", 0u64),
-                                                        ("v-10", "10 МиБ", 10),
-                                                        ("v-100", "100 МиБ", 100),
-                                                        ("v-1g", "1 ГиБ", 1024),
-                                                    ]
-                                                    .into_iter()
-                                                    .map(|(id, label, mib)| {
-                                                        seg_button(
-                                                            id,
-                                                            label,
-                                                            self.volume_mib == mib,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                this.volume_mib = mib;
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                    }),
-                                                ),
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(220.0))
+                                                .child(Slider::new(&self.volume)),
                                         )
                                         .child(
                                             div()
+                                                .min_w(px(150.0))
                                                 .text_size(px(12.0))
-                                                .text_color(rgb_h(TEXT_FAINT))
-                                                .child("разбить архив на data-1.aura, data-2.aura…"),
+                                                .text_color(if self.volume_mib > 0 {
+                                                    rgb_h(TEXT_DIM)
+                                                } else {
+                                                    rgb_h(TEXT_FAINT)
+                                                })
+                                                .child(if self.volume_mib > 0 {
+                                                    format!(
+                                                        "{} → data-1.aura, data-2.aura…",
+                                                        vol_name(self.volume_mib)
+                                                    )
+                                                } else {
+                                                    "Нет — один файл".to_string()
+                                                }),
                                         ),
                                 )
                             }),

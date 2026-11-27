@@ -221,6 +221,8 @@ pub struct AuraApp {
     pub dedup: bool,
     /// Раунд 54: размер тома многотомного .aura в МиБ (0 = однотомный).
     pub volume_mib: u64,
+    /// Раунд 55: слайдер томов 0..8 ГиБ (МиБ).
+    pub volume: Entity<SliderState>,
 
     // SFX-установщик
     pub sfx_title: Entity<InputState>,
@@ -357,6 +359,18 @@ impl AuraApp {
             this.on_level_release(ev, cx);
         })
         .detach();
+        // Раунд 55: слайдер томов (.aura) 0..8 ГиБ шагом 32 МиБ.
+        let volume = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(8192.0)
+                .step(32.0)
+                .default_value(0.0)
+        });
+        cx.subscribe(&volume, |this, _, ev: &SliderEvent, cx| {
+            this.on_volume_release(ev, cx);
+        })
+        .detach();
 
         let sfx_title = cx.new(|cx| InputState::new(window, cx).default_value("AuraArc Установщик"));
         let sfx_begin = cx.new(|cx| InputState::new(window, cx).default_value("Установить приложение?"));
@@ -399,6 +413,7 @@ impl AuraApp {
             compress_method: CompressMethod::Hybr,
             dedup: false,
             volume_mib: 0,
+            volume,
             sfx_title,
             sfx_begin,
             sfx_path,
@@ -1998,7 +2013,7 @@ impl AuraApp {
             dedup: self.dedup,
             method: self.compress_method,
             // раунд 54: многотомность (.aura) из страницы «Создать»
-            volume_size: if self.volume_mib > 0 {
+            volume_size: if self.fmt == Format::Aura && self.volume_mib > 0 {
                 Some(self.volume_mib * 1024 * 1024)
             } else {
                 None
@@ -2136,6 +2151,9 @@ impl AuraApp {
             elevation: self.elevation,
             progress: !self.silent,
             module: self.sfx_module.clone(),
+            // раунд 55: тема установщика — как в приложении на момент сборки;
+            // полупрозрачная заливка фоновой картинки будет той же темы
+            light: !self.settings.dark_theme,
             image: decor.0.clone(),
             readme: decor.1.clone(),
             license: decor.2.clone(),
@@ -2170,6 +2188,7 @@ impl AuraApp {
                 elevation: false,
                 progress: true,
                 module: self.sfx_module.clone(),
+                light: !self.settings.dark_theme,
                 image: decor.0.clone(),
                 readme: String::new(),
                 license: String::new(),
@@ -2230,6 +2249,16 @@ impl AuraApp {
     /// Слайдер уровня сжатия: зажим по шкале выбранного формата
     /// (7z/zip/tar-семейство — 0..=9, .aura — 0..=22) и запоминание
     /// выбранного уровня как значения по умолчанию.
+    /// Раунд 55: слайдер томов (.aura) — 0 = однотомный, до 8 ГиБ.
+    pub fn on_volume_release(&mut self, ev: &SliderEvent, cx: &mut Context<Self>) {
+        if let SliderEvent::Release(v) = ev {
+            let mib = v.start().round().clamp(0.0, 8192.0) as u64;
+            // округляем к шагу 32 МиБ (вверх к ближайшему значению ползунка)
+            self.volume_mib = mib.div_ceil(32) * 32;
+            cx.notify();
+        }
+    }
+
     pub fn on_level_release(&mut self, ev: &SliderEvent, cx: &mut Context<Self>) {
         if let SliderEvent::Release(v) = ev {
             let max = auraarc_ui::fmt::max_level_for(self.fmt);

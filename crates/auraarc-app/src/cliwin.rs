@@ -21,12 +21,13 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetClientRect, KillTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetClientRect,
+    GetWindowTextLengthW, GetWindowTextW, KillTimer, SendMessageW, WINDOW_EX_STYLE,
     LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     ShowWindow, TranslateMessage, HCURSOR, HICON, HMENU, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
     SW_HIDE, SW_SHOW, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
-    WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME,
+    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
 };
 
 use aura_arc::progress::{set_progress_handler, ProgressInfo, ProgressHandler};
@@ -1308,6 +1309,253 @@ pub(crate) fn text(
         SelectObject(hdc, old);
         let _ = DeleteObject(HGDIOBJ(font.0));
         n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Раунд 55: запрос пароля для CLI-потока (контекстное меню «Извлечь здесь»
+// на зашифрованном архиве). Окно в теме настроек: подпись + EDIT (ES_PASSWORD)
+// + «ОК»/«Отмена». Enter/кнопка «ОК» — подтверждение, Esc — отмена.
+// ---------------------------------------------------------------------------
+
+const PW_ID_EDIT: i32 = 301;
+const PW_ID_OK: i32 = 302;
+const PW_ID_CANCEL: i32 = 303;
+
+unsafe extern "system" fn pw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    const WM_COMMAND: u32 = 0x0111;
+    const WM_CTLCOLOREDIT: u32 = 0x0133;
+    match msg {
+        WM_PAINT => unsafe {
+            use windows::Win32::Graphics::Gdi::*;
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let bgb = CreateSolidBrush(col(c_bg()));
+            FillRect(hdc, &rc, bgb);
+            let _ = DeleteObject(HGDIOBJ(bgb.0));
+            // подпись над полем
+            let label = PW_LABEL.lock().unwrap().clone();
+            if !label.is_empty() {
+                text(
+                    hdc,
+                    &label,
+                    20.0,
+                    20.0,
+                    340.0,
+                    40.0,
+                    c_dim(),
+                    11.0,
+                    false,
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        },
+        WM_CTLCOLOREDIT => unsafe {
+            use windows::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut core::ffi::c_void);
+            SetTextColor(hdc, col(c_text()));
+            SetBkColor(hdc, col(c_field()));
+            let brush = CreateSolidBrush(col(c_field()));
+            LRESULT(brush.0 as isize)
+        },
+        WM_COMMAND => {
+            let id = (wp.0 & 0xFFFF) as i32;
+            if id == PW_ID_OK || id == PW_ID_CANCEL {
+                unsafe { pw_finish(hwnd, id == PW_ID_OK) };
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PW_DONE.store(true, Ordering::SeqCst);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Прочитать поле пароля и закрыть окно (ok — «ОК»/Enter).
+unsafe fn pw_finish(hwnd: HWND, ok: bool) {
+    if ok {
+        // HWND поля ищем по идентификатору
+        let edit = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, PW_ID_EDIT)
+            .unwrap_or_default();
+        if !edit.is_invalid() {
+            let len = GetWindowTextLengthW(edit);
+            let mut buf = vec![0u16; len as usize + 1];
+            GetWindowTextW(edit, &mut buf);
+            *PW_TEXT.lock().unwrap() = Some(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        PW_OK.store(true, Ordering::SeqCst);
+    }
+    let _ = DestroyWindow(hwnd);
+    PostQuitMessage(0);
+}
+
+static PW_DONE: AtomicBool = AtomicBool::new(false);
+static PW_OK: AtomicBool = AtomicBool::new(false);
+static PW_TEXT: Mutex<Option<String>> = Mutex::new(None);
+static PW_LABEL: Mutex<String> = Mutex::new(String::new());
+
+/// Спросить пароль (модально). Some — «ОК», None — отмена/Esc.
+pub fn prompt_password(title: &str, label: &str) -> Option<String> {
+    set_ui_light(!crate::settings::Settings::load().dark_theme);
+    PW_DONE.store(false, Ordering::SeqCst);
+    PW_OK.store(false, Ordering::SeqCst);
+    *PW_TEXT.lock().unwrap() = None;
+    *PW_LABEL.lock().unwrap() = label.to_string();
+
+    let module = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }
+        .unwrap_or_default();
+    let class_name = pw("AuraArcPwPrompt");
+    let cursor: HCURSOR = unsafe {
+        LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW)
+    }
+    .unwrap_or_default();
+    let wc = WNDCLASSW {
+        style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(pw_proc),
+        hInstance: module.into(),
+        hIcon: HICON::default(),
+        hCursor: cursor,
+        hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(std::ptr::null_mut()),
+        lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        lpszMenuName: PCWSTR::null(),
+    };
+    let _ = unsafe { RegisterClassW(&wc) };
+
+    let k = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let style: WINDOW_STYLE = WS_CAPTION | WS_SYSMENU;
+    let ex = WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0);
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: (380.0 * k) as i32,
+        bottom: (150.0 * k) as i32,
+    };
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(
+            &mut wr, style, false, ex,
+        );
+    }
+    let title_w = pw(title);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex,
+            PCWSTR::from_raw(class_name.as_ptr()),
+            PCWSTR::from_raw(title_w.as_ptr()),
+            style,
+            windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
+            windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT,
+            wr.right - wr.left,
+            wr.bottom - wr.top,
+            None,
+            HMENU::default(),
+            windows::Win32::Foundation::HINSTANCE(module.0),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        // EDIT пароля (themed через WM_CTLCOLOREDIT)
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
+            PCWSTR::from_raw(pw("EDIT\0").as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(
+                windows::Win32::UI::WindowsAndMessaging::WS_CHILD.0
+                    | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0
+                    | windows::Win32::UI::WindowsAndMessaging::WS_TABSTOP.0
+                    | windows::Win32::UI::WindowsAndMessaging::ES_PASSWORD as u32
+                    | windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
+            ),
+            (20.0 * k) as i32,
+            (58.0 * k) as i32,
+            (340.0 * k) as i32,
+            (28.0 * k) as i32,
+            hwnd,
+            HMENU(PW_ID_EDIT as *mut core::ffi::c_void),
+            windows::Win32::Foundation::HINSTANCE(module.0),
+            None,
+        )
+        .unwrap_or_default();
+        let stock = windows::Win32::Graphics::Gdi::GetStockObject(
+            windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT,
+        );
+        let _ = SendMessageW(
+            edit,
+            windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+            WPARAM(stock.0 as usize),
+            LPARAM(0),
+        );
+        // кнопки: native BUTTON — Enter (дефолт) и Esc работают из коробки
+        let mk = |label: &str, x: f32, w: f32, id: i32, default: bool| {
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR::from_raw(pw("BUTTON\0").as_ptr()),
+                PCWSTR::from_raw(pw(&format!("{label}\0")).as_ptr()),
+                WINDOW_STYLE(
+                    windows::Win32::UI::WindowsAndMessaging::WS_CHILD.0
+                        | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0
+                        | windows::Win32::UI::WindowsAndMessaging::WS_TABSTOP.0
+                        | if default {
+                            windows::Win32::UI::WindowsAndMessaging::BS_DEFPUSHBUTTON as u32
+                        } else {
+                            windows::Win32::UI::WindowsAndMessaging::BS_PUSHBUTTON as u32
+                        },
+                ),
+                (x * k) as i32,
+                (100.0 * k) as i32,
+                (w * k) as i32,
+                (30.0 * k) as i32,
+                hwnd,
+                HMENU(id as *mut core::ffi::c_void),
+                windows::Win32::Foundation::HINSTANCE(module.0),
+                None,
+            );
+        };
+        mk("Отмена", 20.0, 100.0, PW_ID_CANCEL, false);
+        mk("ОК", 260.0, 100.0, PW_ID_OK, true);
+        let _ = SendMessageW(edit, windows::Win32::UI::WindowsAndMessaging::WM_SETFONT, WPARAM(stock.0 as usize), LPARAM(0));
+        // фокус в поле
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(edit);
+
+        let dark: u32 = !ui_is_light() as u32;
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const u32 as *const core::ffi::c_void,
+            4,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        // IsDialogMessage: Tab/Enter/Esc работают как в диалоге
+        loop {
+            let mut msg = std::mem::zeroed();
+            let got = GetMessageW(&mut msg, None, 0, 0);
+            if got.0 <= 0 {
+                break;
+            }
+            if windows::Win32::UI::WindowsAndMessaging::IsDialogMessageW(hwnd, &msg).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    if PW_OK.load(Ordering::SeqCst) {
+        PW_TEXT.lock().unwrap().take()
+    } else {
+        None
     }
 }
 

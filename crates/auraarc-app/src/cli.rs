@@ -59,6 +59,23 @@ pub fn run_extract(args: &[String]) -> i32 {
             code = 1;
             continue;
         }
+        // раунд 55: зашифрованный архив — запрос пароля ДО извлечения
+        // (контекстное меню «Извлечь здесь» на зашифрованном архиве
+        // раньше просто показывало «Неверный пароль»)
+        let password = if archives::password_required(&path) {
+            match cliwin::prompt_password(
+                "AuraArc — Пароль архива",
+                &format!(
+                    "Архив защищён паролем:\n{}",
+                    path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()
+                ),
+            ) {
+                Some(p) => Some(p),
+                None => continue, // отмена — к следующему архиву
+            }
+        } else {
+            None
+        };
         let parent = path.parent().unwrap_or(Path::new("."));
         // для составных расширений («архив.tar.zst») file_stem даёт
         // «архив.tar» — папка извлечения должна называться «архив»
@@ -131,7 +148,10 @@ pub fn run_extract(args: &[String]) -> i32 {
                 dir: dest.clone(),
                 keep: Arc::new(std::collections::HashSet::new()),
             },
-            move || archives::extract(&path2, &dest2),
+            move || match password {
+                Some(p) => archives::extract_with_password(&path2, &dest2, Some(&p)),
+                None => archives::extract(&path2, &dest2),
+            },
         );
         if code_run == 2 {
             // отменено пользователем
@@ -327,23 +347,30 @@ pub fn run_compress(args: &[String]) -> i32 {
             arg_vol = v.trim_matches('"').parse::<u64>().ok();
         }
     }
-    let (fmt, lvl) = match (arg_fmt, arg_lvl) {
-        (Some(f), Some(l)) => (f, l),
-        (Some(f), None) => (f, def_lvl),
-        (None, Some(l)) => (def_fmt, l),
+    let (fmt, lvl, vol, pw) = match (arg_fmt, arg_lvl) {
+        (Some(f), Some(l)) => (f, l, arg_vol.unwrap_or(0), None),
+        (Some(f), None) => (f, def_lvl, arg_vol.unwrap_or(0), None),
+        (None, Some(l)) => (def_fmt, l, arg_vol.unwrap_or(0), None),
         (None, None) => match crate::fmtchooser::choose(def_fmt, def_lvl) {
-            Some((f, l)) => (f, l),
+            // раунд 55: диалог возвращает также том (МиБ) и пароль
+            Some((f, l, vol, pw)) => (f, l, vol, pw),
             None => return 0, // отмена
         },
     };
     let opts = CompressOptions {
         format: fmt,
         level: lvl,
-        password: None,
+        // раунд 55: пароль из диалога (контекстное меню); шифрование —
+        // только для форматов, которые его поддерживают
+        password: pw.filter(|_| auraarc_ui::fmt::supports_password(fmt)),
         dedup: false,
         method: auraarc_core::aura::CompressMethod::Hybr,
-        // раунд 54: многотомность (.aura), --vol=<МиБ>
-        volume_size: arg_vol.filter(|v| *v > 0).map(|v| v * 1024 * 1024),
+        // раунд 54: многотомность (.aura), --vol=<МиБ> или ползунок диалога
+        volume_size: arg_vol
+            .filter(|v| *v > 0)
+            .or_else(|| if fmt == Format::Aura { Some(vol) } else { None })
+            .filter(|v| *v > 0)
+            .map(|v| v * 1024 * 1024),
     };
 
     let first = &items[0];

@@ -54,6 +54,7 @@ fn main() {
     .expect("сжатие");
 
     let cfg = SfxConfig {
+    light: false,
         title: "AuraArc Тест-Установщик".into(),
         begin_prompt: "Установить тестовое приложение?".into(),
         extract_title: "Распаковка…".into(),

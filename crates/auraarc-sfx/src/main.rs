@@ -182,7 +182,7 @@ fn run() -> i32 {
 
     // 5b. Лицензия (если задана): карточка «Принимаю/Отмена»
     if !silent && !setup.license.is_empty() {
-        if !installer_ui::license_card(&setup.title, &setup.license, setup.module == "classic", &setup.image_bmp) {
+        if !installer_ui::license_card(&setup.title, &setup.license, setup.light, &setup.image_bmp) {
             return 1602; // отмена установки пользователем
         }
     }
@@ -193,7 +193,7 @@ fn run() -> i32 {
     let mut card_dir: Option<PathBuf> = None;
     if !silent && !setup.begin_prompt.is_empty() {
         let shown = installer_ui::expand_env(setup.install_path.trim_end_matches('*'));
-        match installer_ui::ask_install(&setup.title, &setup.begin_prompt, &shown, setup.module == "classic", &setup.image_bmp) {
+        match installer_ui::ask_install(&setup.title, &setup.begin_prompt, &shown, setup.light, &setup.image_bmp) {
             Some(dir) => card_dir = Some(PathBuf::from(dir)),
             None => return 1602, // отмена установки пользователем
         }
@@ -346,9 +346,9 @@ fn run() -> i32 {
 
     // 11. Финальное сообщение + README (стилизованные карточки)
     if !silent && !setup.readme.is_empty() {
-        installer_ui::readme_card(&setup.title, &setup.readme, setup.module == "classic", &setup.image_bmp);
+        installer_ui::readme_card(&setup.title, &setup.readme, setup.light, &setup.image_bmp);
     } else if !silent && !setup.finish_message.is_empty() {
-        installer_ui::finish_card(&setup.title, &setup.finish_message, setup.module == "classic", &setup.image_bmp);
+        installer_ui::finish_card(&setup.title, &setup.finish_message, setup.light, &setup.image_bmp);
     }
     if run_after {
         run_programs();
