@@ -2,7 +2,7 @@
 
 use windows::core::{GUID, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, EndPaint, HBRUSH, PAINTSTRUCT};
+
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
@@ -359,8 +359,16 @@ pub fn run_program(dir: &str, program: &str, wait: bool) -> Result<(), String> {
 unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
+            // фон окна по теме (класс больше не несёт кисть — она одна
+            // на тему при одноразовой регистрации, а тема бывает разной)
+            use windows::Win32::Graphics::Gdi::*;
             let mut ps = PAINTSTRUCT::default();
-            let _hdc = BeginPaint(hwnd, &mut ps);
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+            let bgb = CreateSolidBrush(col(prog_bg_color()));
+            FillRect(hdc, &rc, bgb);
+            let _ = DeleteObject(HGDIOBJ(bgb.0));
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -407,23 +415,34 @@ unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             LRESULT(0)
         }
-        // тёмная подпись под полосой прогресса (STATIC-метка)
+        // подпись под полосой прогресса (STATIC-метка) — цвета по теме
         0x0138 => {
-            // WM_CTLCOLORSTATIC: тёмный фон + светлый текст.
-            // Кисть — кешированная (создаётся один раз), НЕ новая на каждый
-            // вызов: возвращённую кисть удаляет Windows, но с нашей стороны
-            // утечка хэндла при каждой перерисовке текста недопустима
+            // WM_CTLCOLORSTATIC: фон + текст. Кисть — кешированная (одна на
+            // тему), НЕ новая на каждый вызов: возвращённую кисть удаляет
+            // Windows, но утечка хэндла при каждой перерисовке недопустима
             use windows::Win32::Graphics::Gdi::*;
             unsafe {
                 let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x0003C6B9)); // TEXT_DIM 0xB9C6E0
-                SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x20110A)); // BG 0x0A1120
+                let light = PROG_LIGHT.load(std::sync::atomic::Ordering::SeqCst);
+                let (dim, bg): (u32, u32) = if light {
+                    (PAL_CLASSIC.dim, PAL_CLASSIC.bg)
+                } else {
+                    (PAL_GLASS.dim, PAL_GLASS.bg)
+                };
+                SetTextColor(hdc, col(dim));
+                SetBkColor(hdc, col(bg));
                 PROG_BG_BRUSH.with(|b| {
                     let mut slot = b.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x20110A)));
+                    match &*slot {
+                        Some((l, br)) if *l == light => {
+                            LRESULT(br.0 as isize)
+                        }
+                        _ => {
+                            let br = CreateSolidBrush(col(bg));
+                            *slot = Some((light, br));
+                            LRESULT(br.0 as isize)
+                        }
                     }
-                    LRESULT(slot.unwrap().0 as isize)
                 })
             }
         }
@@ -432,13 +451,15 @@ unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 }
 
 /// Создать окно прогресса: (окно, полоса прогресса).
-pub fn create_progress_window(title: &str, label: &str) -> (HWND, HWND) {
+pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, HWND) {
     // новая установка — сброс флага отмены прошлой (процесс одноразовый,
     // но на всякий случай держим сброс у создания окна)
     PROG_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     *PROG_CANCEL_BTN.lock().unwrap() = None;
     *PROG_TEXT.lock().unwrap() = String::new();
     *PROG_LABEL.lock().unwrap() = None;
+    // раунд 56: тема окна прогресса
+    PROG_LIGHT.store(light, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         // PROGRESS_CLASSW появляется в comctl32 v6 только после
         // InitCommonControlsEx(ICC_PROGRESS_CLASS) — без этого на части
@@ -461,7 +482,7 @@ pub fn create_progress_window(title: &str, label: &str) -> (HWND, HWND) {
             style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0),
             lpfnWndProc: Some(prog_wnd_proc),
             hInstance: hinstance,
-            hbrBackground: HBRUSH(CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x20110A)).0), // BG_DEEP 0x0A1120
+            // фон рисуем в WM_PAINT (класс — один, темы разные)
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
             ..Default::default()
@@ -513,8 +534,8 @@ pub fn create_progress_window(title: &str, label: &str) -> (HWND, HWND) {
             *PROG_CANCEL_BTN.lock().unwrap() = Some(cancel.0 as isize);
         }
 
-        // тёмный заголовок и скруглённые углы (Win10/11)
-        let dark: u32 = 1;
+        // заголовок и скруглённые углы (Win10/11): тема по настройке
+        let dark: u32 = !PROG_LIGHT.load(std::sync::atomic::Ordering::SeqCst) as u32;
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
             windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -562,9 +583,14 @@ pub fn create_progress_window(title: &str, label: &str) -> (HWND, HWND) {
         )
         .expect("progress bar");
         SendMessageW(prog, PBM_SETRANGE32 as u32, WPARAM(0), LPARAM(1000));
-        // фирменная полоса: циановая заливка на тёмном треке
-        SendMessageW(prog, 0x0409 as u32 /* PBM_SETBARCOLOR */, WPARAM(0), LPARAM(0xF8C838)); // 0x38C8F8 → BBGGRR
-        SendMessageW(prog, 0x0408 as u32 /* PBM_SETBKCOLOR */, WPARAM(0), LPARAM(0x301B10)); // 0x101B30
+        // фирменная полоса: цвета по теме (цвета — в BBGGRR)
+        let (bar, track) = if light {
+            (0xD77800, 0xFFFFFF) // классический синий 0x0078D7, белый трек
+        } else {
+            (0xF8C838, 0x301B10) // циан 0x38C8F8, тёмный трек 0x101B30
+        };
+        SendMessageW(prog, 0x0409 as u32 /* PBM_SETBARCOLOR */, WPARAM(0), LPARAM(bar));
+        SendMessageW(prog, 0x0408 as u32 /* PBM_SETBKCOLOR */, WPARAM(0), LPARAM(track));
         // запоминаем HWND полосы: WM_APP_PROGRESS из worker-потока
         // обновляет её через proc-обработчик
         *PROG_BAR.lock().unwrap() = Some(prog.0 as isize);
@@ -596,6 +622,17 @@ static PROG_CANCEL_BTN: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(
 static PROG_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// ID кнопки «Отмена» в окне прогресса.
 const PROG_BTN_CANCEL: usize = 101;
+/// Раунд 56: тема окна прогресса (светлая/тёмная) — задаётся перед созданием.
+static PROG_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Цвет фона окна прогресса по текущей теме.
+fn prog_bg_color() -> u32 {
+    if PROG_LIGHT.load(std::sync::atomic::Ordering::SeqCst) {
+        PAL_CLASSIC.bg
+    } else {
+        PAL_GLASS.bg
+    }
+}
 
 /// Установку отменили из окна прогресса?
 pub fn progress_cancelled() -> bool {
@@ -751,7 +788,7 @@ thread_local! {
     static EDIT_BRUSH: std::cell::RefCell<Option<windows::Win32::Graphics::Gdi::HBRUSH>> =
         const { std::cell::RefCell::new(None) };
     // кисть фона для WM_CTLCOLORSTATIC окна прогресса (кешируется один раз)
-    static PROG_BG_BRUSH: std::cell::RefCell<Option<windows::Win32::Graphics::Gdi::HBRUSH>> =
+    static PROG_BG_BRUSH: std::cell::RefCell<Option<(bool, windows::Win32::Graphics::Gdi::HBRUSH)>> =
         const { std::cell::RefCell::new(None) };
     // шрифт EDIT-поля карточки: создаётся в card_dialog, удаляется там же
     static CARD_EDIT_FONT: std::cell::Cell<Option<windows::Win32::Graphics::Gdi::HFONT>> =
@@ -936,24 +973,8 @@ unsafe fn draw_image_bg(
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
-            // вуаль цвета фона, чтобы текст читался
-            {
-            let alpha = if pal.bg == PAL_CLASSIC.bg { 0xD0 } else { 0xB4 };
-            let vbmp = CreateCompatibleBitmap(bdc, 1, 1);
-            let vdc = CreateCompatibleDC(bdc);
-            let old_v = SelectObject(vdc, HGDIOBJ(vbmp.0));
-            SetPixel(vdc, 0, 0, col(pal.bg));
-            let bf = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: alpha,
-                AlphaFormat: 0,
-            };
-            let _ = AlphaBlend(bdc, 0, 0, w, hgt, vdc, 0, 0, 1, 1, bf);
-            SelectObject(vdc, old_v);
-            let _ = DeleteObject(HGDIOBJ(vbmp.0));
-            let _ = DeleteDC(vdc);
-            }
+            // раунд 56: картинку НЕ тонируем — рисуется как есть; поля
+            // вокруг (contain) остаются цветом фона
             // переносим буфер на экран целиком
             let _ = BitBlt(hdc, 0, 0, w, hgt, bdc, 0, 0, SRCCOPY);
             SelectObject(bdc, old_buf);
@@ -1558,7 +1579,8 @@ fn card_dialog(
                 style: WNDCLASS_STYLES(0),
                 lpfnWndProc: Some(card_wnd_proc),
                 hInstance: hinstance,
-                hbrBackground: HBRUSH(CreateSolidBrush(col(pal.bg)).0),
+                // класс регистрируется один раз, темы бывают разные —
+                // фон карточки рисуется в WM_PAINT/WM_ERASEBKGND
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
                 ..Default::default()
@@ -1709,7 +1731,7 @@ fn card_dialog(
             &pref as *const u32 as *const core::ffi::c_void,
             4,
         );
-        let dark: u32 = 1;
+        let dark: u32 = !light as u32;
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
             windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,

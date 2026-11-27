@@ -229,9 +229,10 @@ fn run() -> i32 {
                 );
                 return 1602;
             }
+            let left = 3 - tries;
             installer_ui::error_box(
                 &setup.title,
-                "Неверный лицензионный ключ. Остались попытки: да — попробуйте ещё раз.",
+                &format!("Неверный лицензионный ключ. Попробуйте ещё раз (осталось попыток: {left})."),
             );
         }
     }
@@ -577,7 +578,7 @@ fn extract_with_progress(
     password: Option<&str>,
 ) -> Result<(), String> {
     if !silent && setup.progress {
-        let (hwnd, _prog) = installer_ui::create_progress_window(&setup.extract_title, &setup.title);
+        let (hwnd, _prog) = installer_ui::create_progress_window(&setup.extract_title, &setup.title, setup.light);
         let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
         PROGRESS_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let target2 = target.to_path_buf();
