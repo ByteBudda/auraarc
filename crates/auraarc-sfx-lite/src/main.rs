@@ -1,0 +1,261 @@
+// GUI-подсистема: заглушка не должна открывать консоль
+#![windows_subsystem = "windows"]
+//! AuraArc SFX-Lite — лёгкая заглушка распаковки (раунд 56 / L1).
+//!
+//! Стиль 7-Zip/WinRAR: диалог «Распаковать в…», окно прогресса с отменой,
+//! overwrite-вопрос (Да/Нет/Отмена), тихий режим /S, /D=<путь>.
+//! Формат файла — тот же, что у полного установщика:
+//! [PE-заглушка][архив .aura][конфиг][трейлер 64Б].
+//! Без установочных шагов (лицензии, ярлыки, RunProgram).
+
+use auraarc_sfx::common::*;
+use auraarc_sfx::config;
+use auraarc_sfx::installer_ui;
+use auraarc_core::sfx::Trailer;
+use std::path::PathBuf;
+
+fn main() {
+    let code = run();
+    std::process::exit(code);
+}
+
+fn run() -> i32 {
+    unsafe {
+        use windows::Win32::UI::HiDpi::*;
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // 1. Свой файл: трейлер в хвосте, секции читаем потоково (пик RAM
+    //    не зависит от размера вшитого архива)
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return fail("AuraArc", &format!("Не удалось определить путь: {e}")),
+    };
+    let Ok(mut exe_f) = std::fs::File::open(&exe) else {
+        return fail("AuraArc", "Не удалось прочитать файл установщика");
+    };
+    let exe_len = match exe_f.metadata().map(|m| m.len()) {
+        Ok(l) => l,
+        Err(e) => return fail("AuraArc", &format!("Не удалось прочитать файл: {e}")),
+    };
+    const TAIL_MAX: u64 = 64 * 1024;
+    let tail_len = exe_len.min(TAIL_MAX) as usize;
+    let mut tail = vec![0u8; tail_len];
+    if std::io::Seek::seek(&mut exe_f, std::io::SeekFrom::Start(exe_len - tail_len as u64)).is_err()
+        || std::io::Read::read_exact(&mut exe_f, &mut tail).is_err()
+    {
+        return fail("AuraArc", "Не удалось прочитать файл установщика");
+    }
+    let Some(trailer) = Trailer::parse(&tail) else {
+        return fail(
+            "AuraArc",
+            "Это не установщик AuraArc: трейлер не найден.\nФайл должен быть собран приложением AuraArc (SFX).",
+        );
+    };
+
+    // CRC32 по архиву+конфигу (защита от повреждённого файла)
+    let mut crc_state = auraarc_core::sfx::crc32_begin();
+    if let Err(e) = stream_range_crc(&mut exe_f, trailer.arc_offset, trailer.arc_len, &mut crc_state, None) {
+        return fail("AuraArc", &e);
+    }
+    if let Err(e) = stream_range_crc(&mut exe_f, trailer.cfg_offset, trailer.cfg_len, &mut crc_state, None) {
+        return fail("AuraArc", &e);
+    }
+    let cfg_bytes = match read_range(&mut exe_f, trailer.cfg_offset, trailer.cfg_len) {
+        Ok(b) => b,
+        Err(e) => return fail("AuraArc", &e),
+    };
+    if auraarc_core::sfx::crc32_finish(crc_state) != trailer.crc32 {
+        return fail(
+            "AuraArc",
+            "Файл установщика повреждён (не совпала контрольная сумма).\nПересоберите установщик или скачайте его заново.",
+        );
+    }
+    let arc_head = match read_range(&mut exe_f, trailer.arc_offset, trailer.arc_len.min(16 * 1024)) {
+        Ok(b) => b,
+        Err(e) => return fail("AuraArc", &e),
+    };
+    let cfg_text = String::from_utf8_lossy(&cfg_bytes).to_string();
+
+    // 2. Аргументы: /S (тихо — распаковать в каталог по умолчанию), /D=путь,
+    //    /P=пароль payload, /?
+    let mut silent = false;
+    let mut dir_override: Option<PathBuf> = None;
+    let mut arg_password: Option<String> = None;
+    for a in std::env::args().skip(1) {
+        let lower = a.to_lowercase();
+        if lower == "/s" || lower == "--silent" || lower == "-s" {
+            silent = true;
+        } else if lower.starts_with("/d=") {
+            dir_override = Some(PathBuf::from(&a[3..]));
+        } else if lower.starts_with("/p=") || lower.starts_with("/password=") {
+            let eq = a.find('=').unwrap_or(0);
+            arg_password = Some(a[eq + 1..].to_string());
+        } else if lower == "/?" || lower == "--help" || lower == "-h" {
+            installer_ui::info_box(
+                "AuraArc SFX",
+                "AuraArc SFX (лёгкий) — распаковка архива\n\nКлючи:\n  /S          — распаковать без диалогов\n  /D=<путь>   — задать каталог распаковки\n  /P=<пароль> — пароль зашифрованного архива\n  /?          — эта справка",
+            );
+            return 0;
+        }
+    }
+
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+
+    let setup = config::parse(&cfg_text);
+    if setup.silent {
+        silent = true;
+    }
+    cleanup_stale_sfx_temp();
+
+    // 3. Каталог распаковки: /D= → тихий (шаблон из конфига) → диалог.
+    //    «*» в конце шаблона (как в полном установщике) — спрашивать.
+    let (base, ask_user) = match setup.install_path.strip_suffix('*') {
+        Some(b) => (b.to_string(), true),
+        None => (setup.install_path.clone(), false),
+    };
+    let target: PathBuf = match dir_override {
+        Some(d) => d,
+        None if silent => PathBuf::from(installer_ui::expand_env(&base)),
+        None if ask_user => {
+            let shown = installer_ui::expand_env(&base);
+            match installer_ui::ask_install(
+                &setup.title,
+                "Укажите каталог для распаковки:",
+                &shown,
+                setup.light,
+                &setup.image_bmp,
+            ) {
+                Some(dir) => PathBuf::from(dir),
+                None => return 1602, // отмена
+            }
+        }
+        None => PathBuf::from(installer_ui::expand_env(&base)),
+    };
+    if let Err(e) = std::fs::create_dir_all(&target) {
+        return fail(&setup.title, &format!("Не удалось создать каталог {}: {e}", target.display()));
+    }
+
+    // 4. Архив из тела установщика → временный файл (потоково)
+    let ext = archive_format_ext(&arc_head);
+    let temp_arc = std::env::temp_dir().join(format!("AuraArcSfx_{}.{}", std::process::id(), ext));
+    if let Err(e) = stream_range_crc(
+        &mut exe_f,
+        trailer.arc_offset,
+        trailer.arc_len,
+        &mut 0,
+        Some(&temp_arc),
+    ) {
+        let _ = std::fs::remove_file(&temp_arc);
+        return fail(&setup.title, &format!("Не удалось создать временный файл: {e}"));
+    }
+
+    // 5. Пароль payload (зашифрованный архив): спросить до распаковки
+    let need_pw = auraarc_core::archives::password_required(&temp_arc);
+    let payload_pass: Option<String> = if !need_pw {
+        None
+    } else {
+        match arg_password {
+            Some(p) if !p.is_empty() => Some(p),
+            _ if silent => {
+                let _ = std::fs::remove_file(&temp_arc);
+                return fail(
+                    &setup.title,
+                    "Архив защищён паролем. В тихом режиме укажите его ключом /P=<пароль>.",
+                );
+            }
+            _ => {
+                let mut pass = None;
+                for _ in 0..3 {
+                    match installer_ui::input_card(
+                        &setup.title,
+                        "Архив защищён паролем. Введите пароль:",
+                        true,
+                        setup.light,
+                    ) {
+                        Some(p) if !p.is_empty() => {
+                            pass = Some(p);
+                            break;
+                        }
+                        _ => continue, // пустой ввод — ещё раз
+                    }
+                }
+                let Some(p) = pass else {
+                    let _ = std::fs::remove_file(&temp_arc);
+                    return 1602;
+                };
+                Some(p)
+            }
+        }
+    };
+
+    // 6. Распаковка. overwrite: 1 — перезаписывать напрямую; 0 — спросить
+    //    (Да/Нет/Отмена, 7z-стиль); 2 — пропускать существующие. Варианты 0/2
+    //    идут через staging-каталог с ручным разносом.
+    let overwrite_mode = setup.overwrite.min(2);
+    let cancellable = !silent && setup.progress;
+    let keep = if cancellable {
+        snapshot_dest(&target)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let result = if overwrite_mode == 1 {
+        extract_with_progress(&temp_arc, &target, silent, &setup, payload_pass.as_deref())
+    } else {
+        let staging = std::env::temp_dir().join(format!("AuraArcSfxOut_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&staging);
+        let res = extract_with_progress(&temp_arc, &staging, silent, &setup, payload_pass.as_deref());
+        if let Err(e) = res {
+            let _ = std::fs::remove_dir_all(&staging);
+            Err(e)
+        } else {
+            let mut skip_existing = overwrite_mode == 2;
+            if overwrite_mode == 0 && dir_has_files(&target) && !silent {
+                match installer_ui::ask3(
+                    &setup.extract_title,
+                    "Каталог распаковки не пуст.\n\n«Да» — заменить существующие файлы,\n«Нет» — пропускать существующие,\n«Отмена» — прервать распаковку.",
+                ) {
+                    Some(true) => skip_existing = false,
+                    Some(false) => skip_existing = true,
+                    None => {
+                        // отмена: чистим staging и созданное (пока ничего
+                        // не разнесено — цель не тронута)
+                        let _ = std::fs::remove_dir_all(&staging);
+                        let _ = std::fs::remove_file(&temp_arc);
+                        return 1602;
+                    }
+                }
+            }
+            let move_res = stage_move(&staging, &target, skip_existing);
+            let _ = std::fs::remove_dir_all(&staging);
+            move_res
+        }
+    };
+
+    let _ = std::fs::remove_file(&temp_arc);
+
+    if let Err(e) = result {
+        if installer_ui::progress_cancelled() {
+            // отмена из окна прогресса: удаляем только созданные файлы
+            delete_untracked(&target, &target, &keep);
+            return 1602;
+        }
+        return fail(&setup.title, &format!("Ошибка распаковки: {e}"));
+    }
+
+    // 7. Финальная карточка (только не в тихом режиме)
+    if !silent && !setup.finish_message.is_empty() {
+        installer_ui::finish_card(&setup.title, &setup.finish_message, setup.light, &setup.image_bmp);
+    }
+    0
+}
+
+fn fail(title: &str, msg: &str) -> i32 {
+    installer_ui::error_box(title, msg);
+    1
+}

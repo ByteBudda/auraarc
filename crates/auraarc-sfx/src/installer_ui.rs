@@ -15,8 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
     LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow,
-    IDC_ARROW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-    MB_YESNO, SW_SHOW, WINDOW_EX_STYLE, WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
+    IDC_ARROW, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNO, MB_YESNOCANCEL, SW_SHOW, WINDOW_EX_STYLE, WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
     WS_VISIBLE,
 };
 
@@ -77,6 +77,22 @@ pub fn ask(title: &str, text: &str) -> bool {
         let m = wide(text);
         let flags = MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST;
         MessageBoxW(None, PCWSTR::from_raw(m.as_ptr()), PCWSTR::from_raw(t.as_ptr()), flags) == IDYES
+    }
+}
+
+/// Раунд 56/L1: три варианта ответа (7z-стиль): Some(true) — «Да»
+/// (заменить все), Some(false) — «Нет» (пропускать существующие),
+/// None — «Отмена».
+pub fn ask3(title: &str, text: &str) -> Option<bool> {
+    unsafe {
+        let t = wide(title);
+        let m = wide(text);
+        let flags = MB_YESNOCANCEL | MB_SETFOREGROUND | MB_TOPMOST;
+        match MessageBoxW(None, PCWSTR::from_raw(m.as_ptr()), PCWSTR::from_raw(t.as_ptr()), flags) {
+            IDYES => Some(true),
+            IDNO => Some(false),
+            _ => None,
+        }
     }
 }
 

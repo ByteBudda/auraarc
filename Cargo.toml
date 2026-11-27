@@ -6,6 +6,7 @@ members = [
     "crates/auraarc-ui",
     "crates/auraarc-app",
     "crates/auraarc-sfx",
+    "crates/auraarc-sfx-lite",
 ]
 
 [workspace.package]
@@ -45,6 +46,7 @@ chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 auraarc-core = { path = "crates/auraarc-core" }
+auraarc-sfx = { path = "crates/auraarc-sfx" }
 auraarc-ui = { path = "crates/auraarc-ui" }
 
 # GPUI Kit (gpui-kit.com): ядро фреймворка — gpui-pre (либ `gpui`),

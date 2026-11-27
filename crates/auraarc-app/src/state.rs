@@ -2095,12 +2095,21 @@ impl AuraApp {
             self.toast_err("Дождитесь завершения текущей операции", window, cx);
             return;
         }
-        let stub_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("auraarc-sfx.exe")));
-        let Some(stub) = stub_path else {
-            self.toast_err("Не найдена заглушка auraarc-sfx.exe", window, cx);
+        // Раунд 56/L1: «Обычный SFX» собирается лёгкой заглушкой
+        // auraarc-sfx-lite (только распаковка, меньше установочных данных);
+        // полный стаб — для установщика с шагами. Отсутствие лайт-стаба —
+        // мягкий фолбэк на полный (он тоже умеет «только распаковку»).
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let Some(exe_dir) = exe_dir else {
+            self.toast_err("Не удалось определить каталог программы", window, cx);
             return;
+        };
+        let lite = exe_dir.join("auraarc-sfx-lite.exe");
+        let full = exe_dir.join("auraarc-sfx.exe");
+        let stub = if self.plain_sfx && lite.is_file() {
+            lite
+        } else {
+            full
         };
         if !stub.is_file() {
             self.toast_err("auraarc-sfx.exe должен лежать рядом с AuraArc.exe", window, cx);

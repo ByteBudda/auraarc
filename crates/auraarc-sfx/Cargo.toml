@@ -3,6 +3,10 @@ name = "auraarc-sfx"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "auraarc_sfx"
+path = "src/lib.rs"
+
 [[bin]]
 name = "auraarc-sfx"
 path = "src/main.rs"
