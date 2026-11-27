@@ -967,6 +967,14 @@ const FEC_DATA_SHARDS: usize = 128;
 /// восстанавливаются.
 const FEC_PARITY: usize = 2;
 
+/// Раунд 53: «окупается» ли FEC-блок для чанка: паритет (≈ 2 субблока на
+/// группу, минимум 2×64 КиБ) не должен съедать больше половины выигрыша
+/// сжатия. Сырые (несжимаемые) и слабосжимаемые чанки пишутся без FEC —
+/// архив никогда не становится больше исходника из-за паритета.
+fn fec_pays(orig_len: u64, comp_len: u64) -> bool {
+    let savings = orig_len.saturating_sub(comp_len);    savings > 0 && fec_blob_size(comp_len) * 2 < savings
+}
+
 /// Число субблоков чанка.
 fn fec_sub_count(comp_len: u64) -> usize {
     comp_len.div_ceil(FEC_SUB_SIZE as u64) as usize
@@ -1468,6 +1476,7 @@ struct DedupPacked {
     files: Vec<AuraFileRef>,
     chunks: Vec<AuraChunkInfo>,
     has_raw: bool,
+    has_fec: bool,
     end_pos: u64,
 }
 /// Конвейер дедуп-упаковки (S12: гибрид dedup + solid): файлы нарезаются
@@ -1497,6 +1506,7 @@ fn pack_dedup(
     let infos: std::sync::Arc<std::sync::Mutex<Vec<AuraChunkInfo>>> =
         Default::default();
     let has_raw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_fec = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let err: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let end_pos: u64 = match std::thread::scope(|s| -> Result<u64, String> {
@@ -1513,6 +1523,7 @@ fn pack_dedup(
         let writer = {
             let infos = infos.clone();
             let err = err.clone();
+            let has_fec = has_fec.clone();
             let sink_path = sink_path.to_path_buf();
             let trailer_copy = trailer_copy;
             s.spawn(move || -> Result<u64, String> {
@@ -1532,12 +1543,18 @@ fn pack_dedup(
                             pending.insert(id, (info, comp));
                             while let Some((mut info, comp)) = pending.remove(&next) {
                                 info.offset = pos;
-                                let blob = if fec {
+                                // раунд 53: FEC-блок пишется, только если
+                                // паритет съедает меньше половины выигрыша
+                                // сжатия — иначе несжимаемые данные
+                                // раздувались бы паритетом (fec_offset==0
+                                // декодер трактует как «без FEC»)
+                                let blob = if fec && fec_pays(info.orig_len as u64, comp.len() as u64) {
                                     Some(fec_encode_chunk(&comp)?)
                                 } else {
                                     None
                                 };
                                 if blob.is_some() {
+                                    has_fec.store(true, std::sync::atomic::Ordering::SeqCst);
                                     info.fec_offset = pos + comp.len() as u64;
                                 }
                                 wf.write_all(&comp).map_err(|e| e.to_string())?;
@@ -1803,6 +1820,7 @@ fn pack_dedup(
             std::mem::take(&mut *g)
         },
         has_raw: has_raw.load(std::sync::atomic::Ordering::SeqCst),
+        has_fec: has_fec.load(std::sync::atomic::Ordering::SeqCst),
         end_pos,
     })
 }
@@ -1896,7 +1914,15 @@ fn compress_aura_dedup_impl(
         None,
     )?;
 
-    let flags = crypto_flags | FLAG_HAS_FEC | FLAG_HAS_DEDUP
+    // раунд 53: FEC-флаг — только если FEC-чанки реально есть
+    // (сырые чанки без FEC, несжимаемые архивы не раздуваются)
+    let flags = crypto_flags
+        | if packed.has_fec {
+            FLAG_HAS_FEC
+        } else {
+            0
+        }
+        | FLAG_HAS_DEDUP
         | if packed.has_raw {
             FLAG_HAS_RAW_CHUNKS
         } else {
@@ -1932,6 +1958,7 @@ struct PackedOut {
     files: Vec<AuraFileRef>,
     chunks: Vec<AuraChunkInfo>,
     has_raw: bool,
+    has_fec: bool,
     end_pos: u64,
 }
 
@@ -1958,6 +1985,7 @@ fn pack_entries(
         Default::default();
     let has_raw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_fec = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let err: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let end_pos: u64 = match std::thread::scope(|s| -> Result<u64, String> {
         // backpressure: ограниченные каналы (≈2×воркеров), иначе на
@@ -1973,6 +2001,7 @@ fn pack_entries(
         let writer = {
             let infos = infos.clone();
             let err = err.clone();
+            let has_fec = has_fec.clone();
             let sink_path = sink_path.to_path_buf();
             let trailer_copy = trailer_copy;
             s.spawn(move || -> Result<u64, String> {
@@ -1994,13 +2023,16 @@ fn pack_entries(
                                 info.offset = pos;
                                 // этап 5: FEC-блок пишется сразу после чанка;
                                 // кодируется над финальными (на-дисковыми)
-                                // байтами — шифротекстом для зашифрованных
-                                let blob = if fec {
+                                // байтами — шифротекстом для зашифрованных.
+                                // раунд 53: паритет — только при достаточном
+                                // выигрыше сжатия (см. fec_pays)
+                                let blob = if fec && fec_pays(info.orig_len as u64, comp.len() as u64) {
                                     Some(fec_encode_chunk(&comp)?)
                                 } else {
                                     None
                                 };
                                 if blob.is_some() {
+                                    has_fec.store(true, std::sync::atomic::Ordering::SeqCst);
                                     info.fec_offset = pos + comp.len() as u64;
                                 }
                                 wf.write_all(&comp).map_err(|e| e.to_string())?;
@@ -2247,6 +2279,7 @@ fn pack_entries(
         files: files_out,
         chunks: chunks_out,
         has_raw: has_raw.load(std::sync::atomic::Ordering::SeqCst),
+        has_fec: has_fec.load(std::sync::atomic::Ordering::SeqCst),
         end_pos,
     })
 }
@@ -2319,7 +2352,13 @@ fn compress_aura_pw_m(
 
     let packed = pack_entries(&entries, codec_cfg, crypto_ctx, 0, true, &tmp, header_len, None)?;
 
-    let flags = crypto_flags | FLAG_HAS_FEC
+    // раунд 53: флаг FEC — только при наличии FEC-чанков
+    let flags = crypto_flags
+        | if packed.has_fec {
+            FLAG_HAS_FEC
+        } else {
+            0
+        }
         | if packed.has_raw {
             FLAG_HAS_RAW_CHUNKS
         } else {
@@ -4009,6 +4048,8 @@ mod fec_tests {
                 x as u8
             })
             .collect();
+        // раунд 53: payload сжимаемый (×0.5) — иначе FEC не окупается
+        let payload = semi_payload(8, 0x12345678);
         std::fs::write(&src, &payload).unwrap();
         let arc = d.join("fec.aura");
         compress_aura(&[src.clone()], &arc, 4).unwrap();
@@ -4031,16 +4072,8 @@ mod fec_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let src = d.join("a.txt");
-        // несжимаемый payload
-        let mut x: u32 = 0xabcdef01;
-        let data: Vec<u8> = (0..500_000u32)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                x as u8
-            })
-            .collect();
+        // сжимаемый payload (раунд 53 — иначе FEC не пишется)
+        let data = semi_payload(10, 0xabcdef01);
         std::fs::write(&src, &data).unwrap();
         let arc = d.join("fec.aura");
         compress_aura(&[src.clone()], &arc, 4).unwrap();
@@ -4061,19 +4094,10 @@ mod fec_tests {
         std::fs::create_dir_all(&d).unwrap();
         let a = d.join("a.txt");
         let b = d.join("b.txt");
-        let mut x: u32 = 0x22223333;
-        let mut mk = || -> Vec<u8> {
-            (0..400_000u32)
-                .map(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 17;
-                    x ^= x << 5;
-                    x as u8
-                })
-                .collect()
-        };
-        std::fs::write(&a, mk()).unwrap();
-        std::fs::write(&b, mk()).unwrap();
+        // раунд 53: сжимаемые файлы (иначе FEC не пишется);
+        // по 8 субблоков — выигрыш должен покрыть минимальный паритет
+        std::fs::write(&a, semi_payload(8, 0x22223333)).unwrap();
+        std::fs::write(&b, semi_payload(8, 0x44556677)).unwrap();
         let arc = d.join("fec.aura");
         compress_aura(&[a.clone()], &arc, 4).unwrap();
         append_aura(&arc, &[b.clone()], 4, None).unwrap();
@@ -4088,6 +4112,66 @@ mod fec_tests {
         assert_eq!(std::fs::read(d.join("out").join("b.txt")).unwrap(), std::fs::read(&b).unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// Раунд 53: несжимаемый контент — чанки сырые без FEC, архив
+    /// не больше исходника (паритет не раздувает).
+    #[test]
+    fn fec_skipped_on_incompressible_no_inflation() {
+        let d = std::env::temp_dir().join(format!("aura_fec4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("rnd.bin");
+        let payload = rnd_payload(2_000_000, 0xC0FFEE);
+        std::fs::write(&src, &payload).unwrap();
+        let arc = d.join("rnd.aura");
+        compress_aura(&[src.clone()], &arc, 9).unwrap();
+        let (index, _, _) = open_index(&arc).unwrap();
+        assert_eq!(
+            index.flags & FLAG_HAS_FEC,
+            0,
+            "на несжимаемых данных FEC не окупается"
+        );
+        let arc_len = std::fs::metadata(&arc).unwrap().len();
+        assert!(
+            arc_len <= payload.len() as u64 + 4096,
+            "архив ({arc_len}) не должен быть больше исходника ({}+4096)",
+            payload.len()
+        );
+        extract_aura(&arc, &d.join("out"), &index, None).unwrap();
+        assert_eq!(std::fs::read(d.join("out").join("rnd.bin")).unwrap(), payload);
+        verify_aura(&arc, &index, None).expect("verify");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Сжимаемый payload: «64 КиБ xorshift + 64 КиБ нулей» × n_subs —
+/// сжимается примерно вдвое; выигрыш покрывает минимальный FEC-паритет.
+#[cfg(test)]
+fn semi_payload(n_subs: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed;
+    let mut v = Vec::with_capacity(n_subs * 2 * FEC_SUB_SIZE);
+    for _ in 0..n_subs * FEC_SUB_SIZE {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        v.push(x as u8);
+    }
+    v.resize(n_subs * 2 * FEC_SUB_SIZE, 0);
+    v
+}
+
+/// Несжимаемый псевдослучайный буфер (xorshift) для тестов.
+#[cfg(test)]
+fn rnd_payload(n: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
 }
 
 // Этап 6: тесты FastCDC-дедупликации
@@ -4156,7 +4240,8 @@ mod dedup_tests {
         let d = std::env::temp_dir().join(format!("aura_dd2_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let payload = rnd(2_000_000, 99);
+        // раунд 53: сжимаемый payload — иначе у чанков не будет FEC
+        let payload = semi_payload(16, 99);
         let a = d.join("a.bin");
         std::fs::write(&a, &payload).unwrap();
         let arc = d.join("dd.aura");
@@ -4195,7 +4280,8 @@ mod dedup_tests {
         std::fs::create_dir_all(&d).unwrap();
         let a = d.join("a.bin");
         let b = d.join("b.bin");
-        let first = rnd(400_000, 41);
+        // раунд 53: сжимаемый payload — иначе у чанков не будет FEC-блока
+        let first = semi_payload(32, 41);
         let second = rnd(250_000, 42);
         std::fs::write(&a, &first).unwrap();
         std::fs::write(&b, &second).unwrap();
@@ -4222,7 +4308,8 @@ mod dedup_tests {
         let d = std::env::temp_dir().join(format!("aura_dd3_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let payload = rnd(1_200_000, 555);
+        // раунд 53: сжимаемый payload — иначе у чанков не будет FEC-блока
+        let payload = semi_payload(32, 555);
         let a = d.join("a.bin");
         std::fs::write(&a, &payload).unwrap();
         let arc = d.join("dd.aura");
@@ -4231,8 +4318,14 @@ mod dedup_tests {
         assert!(index.flags & FLAG_ENCRYPTED != 0);
         assert!(index.flags & FLAG_HAS_DEDUP != 0);
         // порча субблока чанка → FEC-восстановление на дедуп-архиве
-        let comp_len = index.chunks[0].comp_len as usize;
-        let off = index.chunk_offsets[0] as usize + comp_len - 300;
+        // (раунд 53: паритет есть не у всех чанков — берём FEC-чанк)
+        let ci = index
+            .chunks
+            .iter()
+            .position(|c| c.fec_offset != 0)
+            .expect("в дедуп-архиве есть FEC-чанк");
+        let comp_len = index.chunks[ci].comp_len as usize;
+        let off = index.chunk_offsets[ci] as usize + comp_len - 300;
         let mut bytes = std::fs::read(&arc).unwrap();
         for b in &mut bytes[off..off + 300] {
             *b ^= 0x5A;

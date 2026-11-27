@@ -19,11 +19,13 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetMessageW, KillTimer, LoadCursorW,
     PostQuitMessage, RegisterClassW, SetTimer, ShowWindow,
     HCURSOR, HICON, HMENU, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_SYSMENU,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WS_SYSMENU,
 };
 
 use auraarc_core::archives::Format;
@@ -34,13 +36,11 @@ use crate::cliwin::{col, pw, rr, text, C_BG, C_BORDER, C_CYAN, C_FIELD, C_HOVER,
 const ID_OK: i32 = 201;
 const ID_CANCEL: i32 = 202;
 const ID_CHIP_BASE: i32 = 210; // форматы: base + индекс
-const ID_LVL_BASE: i32 = 230; // уровни: base + 0..=max(формат)
-
-/// Уровни рисуются рядами по 10 чипов (0..=22 для .aura занимает 3 ряда).
-const LVL_PER_ROW: usize = 10;
+const ID_SLIDER: i32 = 260; // ползунок уровня
 
 static SEL_FMT: Mutex<usize> = Mutex::new(1); // 7z по умолчанию
 static SEL_LVL: Mutex<u32> = Mutex::new(5);
+static DRAG: AtomicBool = AtomicBool::new(false);
 static HOVER: AtomicI32 = AtomicI32::new(0);
 static RESULT: Mutex<Option<(Format, u32)>> = Mutex::new(None);
 static DONE: AtomicBool = AtomicBool::new(false);
@@ -91,18 +91,40 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             LRESULT(0)
         }
-        WM_MOUSEMOVE => {
+        WM_LBUTTONDOWN => {
             let x = (lp.0 & 0xFFFF) as u16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as u32 as i32;
-            let old = hover_id();
-            let h = unsafe { hit(x, y) };
-            if old != h {
-                hover_id_set(h);
+            if unsafe { hit(x, y) } == ID_SLIDER {
+                DRAG.store(true, Ordering::SeqCst);
+                unsafe { slider_set_level(x) };
+                let _ = unsafe { SetCapture(hwnd) };
                 let _ = unsafe { InvalidateRect(hwnd, None, false) };
             }
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            let x = (lp.0 & 0xFFFF) as u16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as u32 as i32;
+            if DRAG.load(Ordering::SeqCst) {
+                unsafe { slider_set_level(x) };
+                let _ = unsafe { InvalidateRect(hwnd, None, false) };
+                LRESULT(0)
+            } else {
+                let old = hover_id();
+                let h = unsafe { hit(x, y) };
+                if old != h {
+                    hover_id_set(h);
+                    let _ = unsafe { InvalidateRect(hwnd, None, false) };
+                }
+                LRESULT(0)
+            }
+        }
         WM_LBUTTONUP => {
+            if DRAG.load(Ordering::SeqCst) {
+                DRAG.store(false, Ordering::SeqCst);
+                let _ = unsafe { ReleaseCapture() };
+                LRESULT(0);
+            }
             let x = (lp.0 & 0xFFFF) as u16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as u32 as i32;
             match unsafe { hit(x, y) } {
@@ -119,10 +141,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                     }
 
-                    let _ = unsafe { InvalidateRect(hwnd, None, false) };
-                }
-                h if h >= ID_LVL_BASE && h < ID_LVL_BASE + 23 => {
-                    *SEL_LVL.lock().unwrap() = (h - ID_LVL_BASE) as u32;
                     let _ = unsafe { InvalidateRect(hwnd, None, false) };
                 }
                 ID_OK => {
@@ -155,6 +173,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+/// Уровень по x-координате внутри ползунка (клиентские, в пикселях).
+unsafe fn slider_set_level(x: i32) {
+    let (wh, _hh) = *LAST_WH.lock().unwrap();
+    let max = max_level_for(FORMAT_LIST[*SEL_FMT.lock().unwrap()].2);
+    if wh <= 48 || max == 0 {
+        return;
+    }
+    let t = ((x - 24) as f32 / (wh - 48) as f32).clamp(0.0, 1.0);
+    *SEL_LVL.lock().unwrap() = (t * max as f32).round() as u32;
+}
+
+/// Прямоугольник трека ползунка (клиентские, при k=1).
+fn slider_rect(wh: i32) -> RECT {
+    RECT {
+        left: 24,
+        top: 218,
+        right: wh - 24,
+        bottom: 246,
+    }
+}
+
 fn hover_id() -> i32 {
     HOVER.load(Ordering::SeqCst)
 }
@@ -163,7 +202,7 @@ fn hover_id_set(v: i32) {
 }
 
 /// Прямоугольники интерактивных элементов (клиентские, при k=1).
-fn rects(w: i32, k: f32) -> Vec<(i32, RECT)> {
+fn rects(_w: i32, k: f32) -> Vec<(i32, RECT)> {
     let bs = |x: f32, y: f32, bw: f32, bh: f32| RECT {
         left: (x * k) as i32,
         top: (y * k) as i32,
@@ -180,20 +219,10 @@ fn rects(w: i32, k: f32) -> Vec<(i32, RECT)> {
             bs(24.0 + col as f32 * 108.0, 96.0 + row as f32 * 44.0, 100.0, 34.0),
         ));
     }
-    // уровни по шкале выбранного формата: 0..=9 (один ряд) или 0..=22
-    // (.aura — три ряда по 10)
-    let sel = *SEL_FMT.lock().unwrap();
-    let lvl_n = max_level_for(FORMAT_LIST[sel].2) as usize + 1;
-    for i in 0..lvl_n {
-        let col = i % LVL_PER_ROW;
-        let row = i / LVL_PER_ROW;
-        v.push((
-            ID_LVL_BASE + i as i32,
-            bs(24.0 + col as f32 * 41.0, 218.0 + row as f32 * 40.0, 37.0, 30.0),
-        ));
-    }
-    let h = w; // высота берётся из LAST_WH в hit(); здесь ширина окна клиента
-    let _ = h;
+    // ползунок уровня по шкале выбранного формата (0..=9 или 0..=22 у .aura)
+    let (wh, _hh) = *LAST_WH.lock().unwrap();
+    let track_w = (wh as f32 - 48.0).max(0.0);
+    v.push((ID_SLIDER, bs(24.0, 218.0, track_w, 28.0)));
     // кнопки внизу
     let (wh, hh) = *LAST_WH.lock().unwrap();
     let y = hh as f32 - 46.0;
@@ -266,30 +295,56 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                 }
-                i if i >= ID_LVL_BASE && i < ID_LVL_BASE + 23 => {
-                    let lvl = (i - ID_LVL_BASE) as u32;
-                    let sel = lvl == sel_lvl;
-                    let label = format!("{}", lvl);
-                    let fill = if sel {
-                        C_CYAN
-                    } else if hov {
-                        C_HOVER
-                    } else {
-                        C_FIELD
-                    };
-                    rr(hdc, &r, 6, fill, Some(C_BORDER));
-                    let tcol = if sel { 0x062A44 } else { C_TEXT };
+                ID_SLIDER => {
+                    let max = max_level_for(FORMAT_LIST[sel_fmt].2);
+                    let (wh, _) = *LAST_WH.lock().unwrap();
+                    let tr = slider_rect(wh);
+                    let track_w = (tr.right - tr.left).max(1);
+                    let t = if max > 0 { sel_lvl as f32 / max as f32 } else { 0.0 };
+                    let kx = tr.left + (t * track_w as f32) as i32;
+                    // трек: заполненная часть + остаток
+                    let mut filled = tr;
+                    filled.top = 229;
+                    filled.bottom = 235;
+                    filled.right = kx.max(filled.left + 1);
+                    rr(hdc, &filled, 3, C_CYAN, None);
+                    let mut rest = tr;
+                    rest.top = 229;
+                    rest.bottom = 235;
+                    rest.left = kx;
+                    rr(hdc, &rest, 3, C_BORDER, None);
+                    // ручка
+                    let mut knob = tr;
+                    knob.left = (kx - 11).max(tr.left);
+                    knob.right = (kx + 11).min(tr.right);
+                    knob.top = 218;
+                    knob.bottom = 246;
+                    let kfill = if hov || DRAG.load(Ordering::SeqCst) { C_CYAN } else { C_FIELD };
+                    rr(hdc, &knob, 11, kfill, Some(C_BORDER));
+                    // минимальный/максимальный уровень на концах
                     let _ = text(
                         hdc,
-                        &label,
-                        r.left as f32,
-                        r.top as f32,
-                        (r.right - r.left) as f32,
-                        (r.bottom - r.top) as f32,
-                        tcol,
-                        12.0,
-                        sel,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        "0",
+                        tr.left as f32,
+                        (tr.bottom + 4) as f32,
+                        40.0 * k,
+                        16.0 * k,
+                        C_FAINT,
+                        10.0,
+                        false,
+                        DT_LEFT | DT_SINGLELINE,
+                    );
+                    let _ = text(
+                        hdc,
+                        &format!("{max}"),
+                        (tr.right - 40) as f32,
+                        (tr.bottom + 4) as f32,
+                        40.0 * k,
+                        16.0 * k,
+                        C_FAINT,
+                        10.0,
+                        false,
+                        windows::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE,
                     );
                 }
                 ID_CANCEL => {
@@ -307,19 +362,18 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
             }
         }
 
-        // имя уровня под кнопками (ряды чипов считаем по выбранному формату)
-        let lvl_rows = (max_level_for(FORMAT_LIST[sel_fmt].2) as usize + 1 + LVL_PER_ROW - 1)
-            / LVL_PER_ROW;
+        // имя уровня под ползунком
+        let max = max_level_for(FORMAT_LIST[sel_fmt].2);
         let _ = text(
             hdc,
-            auraarc_ui::fmt::level_name(sel_lvl),
+            &format!("{} — {}", sel_lvl, auraarc_ui::fmt::level_name(sel_lvl)),
             24.0 * k,
-            (218 + lvl_rows * 40 + 16) as f32 * k,
+            268.0 * k,
             w - 48.0 * k,
             20.0 * k,
-            C_DIM,
-            11.0,
-            false,
+            if sel_lvl >= max { C_CYAN } else { C_DIM },
+            11.5,
+            sel_lvl >= max,
             DT_LEFT | DT_END_ELLIPSIS,
         );
     }
