@@ -33,18 +33,53 @@ use aura_arc::progress::{set_progress_handler, ProgressInfo, ProgressHandler};
 
 use crate::startup;
 
-// Палитра (как в SFX-установщике)
-pub(crate) const C_BG: u32 = 0x0A1120;
-pub(crate) const C_PANEL: u32 = 0x101B30;
-pub(crate) const C_FIELD: u32 = 0x0D1729;
-pub(crate) const C_HOVER: u32 = 0x1A2745;
-pub(crate) const C_BORDER: u32 = 0x223452;
-pub(crate) const C_TEXT: u32 = 0xECF3FF;
-pub(crate) const C_DIM: u32 = 0xB9C6E0;
-pub(crate) const C_FAINT: u32 = 0x8291B5;
-pub(crate) const C_CYAN: u32 = 0x38C8F8;
-pub(crate) const C_BLUE: u32 = 0x2E7CF6;
-pub(crate) const C_TRACK: u32 = 0x1B2743;
+// Палитра (как в SFX-установщике). Раунд 54: светлая тема — цвета
+// выбираются функциями по настройке (UI_LIGHT ставится перед созданием
+// окна: Win32-окна сжатия/распаковки больше не игнорируют светлую тему).
+static UI_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Выбрать тему Win32-окон: true — светлая (settings.dark_theme == false).
+pub(crate) fn set_ui_light(light: bool) {
+    UI_LIGHT.store(light, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn ui_is_light() -> bool {
+    UI_LIGHT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn c_bg() -> u32 {
+    if ui_is_light() { 0xEFF3FA } else { 0x0A1120 }
+}
+pub(crate) fn c_panel() -> u32 {
+    if ui_is_light() { 0xFFFFFF } else { 0x101B30 }
+}
+pub(crate) fn c_field() -> u32 {
+    if ui_is_light() { 0xF7F9FD } else { 0x0D1729 }
+}
+pub(crate) fn c_hover() -> u32 {
+    if ui_is_light() { 0xDCE6F4 } else { 0x1A2745 }
+}
+pub(crate) fn c_border() -> u32 {
+    if ui_is_light() { 0xC7D3E6 } else { 0x223452 }
+}
+pub(crate) fn c_text() -> u32 {
+    if ui_is_light() { 0x1A2438 } else { 0xECF3FF }
+}
+pub(crate) fn c_dim() -> u32 {
+    if ui_is_light() { 0x3D4C6E } else { 0xB9C6E0 }
+}
+pub(crate) fn c_faint() -> u32 {
+    if ui_is_light() { 0x556180 } else { 0x8291B5 }
+}
+pub(crate) fn c_cyan() -> u32 {
+    if ui_is_light() { 0x0A6E97 } else { 0x38C8F8 }
+}
+pub(crate) fn c_blue() -> u32 {
+    if ui_is_light() { 0x1D5FBF } else { 0x2E7CF6 }
+}
+pub(crate) fn c_track() -> u32 {
+    if ui_is_light() { 0xD3DCE9 } else { 0x1B2743 }
+}
 
 pub(crate) fn col(c: u32) -> COLORREF {
     COLORREF(((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF))
@@ -705,6 +740,9 @@ pub fn run_with_progress(
     let slot = shared.cleanup.lock().unwrap().clone();
     *slot.lock().unwrap() = plan;
 
+    // раунд 54: палитра окна по светлой/тёмной теме (была всегда тёмной)
+    set_ui_light(!crate::settings::Settings::load().dark_theme);
+
     if !ensure_class() {
         startup::log("cliwin: RegisterClassW не удался — работа без окна");
         return match work() {
@@ -805,6 +843,7 @@ pub fn run_with_progress(
         Ok(r) => r,
         // паника воркера — не маскируем под успех (код 0 = «успех» для Проводника)
         Err(_) => {
+            startup::log("воркер прерван паникой");
             startup::fatal("AuraArc", "внутренняя ошибка операции");
             return 1;
         }
@@ -821,6 +860,7 @@ pub fn run_with_progress(
         }
     }
     if let Err(e) = res {
+        startup::log(&format!("операция не удалась: {e}"));
         startup::fatal("AuraArc", &e);
         return 1;
     }
@@ -982,14 +1022,14 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
         *LAST_WH.lock().unwrap() = (rc.right, rc.bottom);
 
         // фон
-        let bg = CreateSolidBrush(col(C_BG));
+        let bg = CreateSolidBrush(col(c_bg()));
         FillRect(hdc, rc, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
         // заголовок
-        let _ = text(hdc, &meta.header, 24.0 * k, 14.0 * k, w - 48.0 * k, 34.0 * k, C_TEXT, 17.0, true, DT_LEFT);
+        let _ = text(hdc, &meta.header, 24.0 * k, 14.0 * k, w - 48.0 * k, 34.0 * k, c_text(), 17.0, true, DT_LEFT);
         // подзаголовок «файл → путь»
-        let _ = text(hdc, &meta.subtitle, 24.0 * k, 44.0 * k, w - 48.0 * k, 20.0 * k, C_FAINT, 11.0, false, DT_LEFT);
+        let _ = text(hdc, &meta.subtitle, 24.0 * k, 44.0 * k, w - 48.0 * k, 20.0 * k, c_faint(), 11.0, false, DT_LEFT);
 
         // карточка прогресса
         let cx = 24.0 * k;
@@ -997,7 +1037,7 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
         let cy = 70.0 * k;
         let chh = 82.0 * k;
         let card = RECT { left: cx as i32, top: cy as i32, right: (cx + cw) as i32, bottom: (cy + chh) as i32 };
-        rr(hdc, &card, 10, C_PANEL, Some(C_BORDER));
+        rr(hdc, &card, 10, c_panel(), Some(c_border()));
 
         // строка: «Текущий файл: …» и процент
         let file_label = if snap.done {
@@ -1007,9 +1047,9 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
         } else {
             format!("Текущий файл: {}", snap.file)
         };
-        let _ = text(hdc, &file_label, cx + 14.0 * k, cy + 11.0 * k, cw - 28.0 * k - 68.0 * k, 18.0 * k, C_DIM, 11.0, false, DT_LEFT | DT_END_ELLIPSIS);
+        let _ = text(hdc, &file_label, cx + 14.0 * k, cy + 11.0 * k, cw - 28.0 * k - 68.0 * k, 18.0 * k, c_dim(), 11.0, false, DT_LEFT | DT_END_ELLIPSIS);
         let pct = if snap.done { String::new() } else { format!("{:.0}%", percent) };
-        let _ = text(hdc, &pct, cx + cw - 76.0 * k, cy + 10.0 * k, 62.0 * k, 20.0 * k, C_TEXT, 13.0, true, DT_RIGHT);
+        let _ = text(hdc, &pct, cx + cw - 76.0 * k, cy + 10.0 * k, 62.0 * k, 20.0 * k, c_text(), 13.0, true, DT_RIGHT);
 
         // полоса
         let bx = cx + 14.0 * k;
@@ -1017,10 +1057,10 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
         let by = cy + 40.0 * k;
         let bh = 11.0 * k;
         let track = RECT { left: bx as i32, top: by as i32, right: (bx + bw) as i32, bottom: (by + bh) as i32 };
-        rr(hdc, &track, (bh / 2.0) as i32, C_TRACK, None);
+        rr(hdc, &track, (bh / 2.0) as i32, c_track(), None);
         if percent > 0.0 {
             let fw = bw * (percent / 100.0).clamp(0.0, 1.0);
-            gradient_bar(hdc, bx, by, fw, bh, bw, C_CYAN, C_BLUE);
+            gradient_bar(hdc, bx, by, fw, bh, bw, c_cyan(), c_blue());
         }
 
         // карточки статистики 2×2
@@ -1085,20 +1125,20 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
         for (id, r) in button_rects(rc.right, rc.bottom, k) {
             let hover = HOVER.load(Ordering::SeqCst) == id && !snap.done;
             let (label, fill) = match id {
-                BTN_BG => ("В фоновый режим", if hover { C_HOVER } else { C_PANEL }),
+                BTN_BG => ("В фоновый режим", if hover { c_hover() } else { c_panel() }),
                 BTN_PAUSE => {
                     if snap.done {
                         continue;
                     }
                     (
                         if paused { "Продолжить" } else { "Пауза" },
-                        if paused || hover { C_HOVER } else { C_PANEL },
+                        if paused || hover { c_hover() } else { c_panel() },
                     )
                 }
-                BTN_CANCEL => ("Отмена", if hover { C_HOVER } else { C_PANEL }),
+                BTN_CANCEL => ("Отмена", if hover { c_hover() } else { c_panel() }),
                 _ => continue,
             };
-            rr(hdc, &r, 8, fill, Some(C_BORDER));
+            rr(hdc, &r, 8, fill, Some(c_border()));
             let _ = text(
                 hdc,
                 label,
@@ -1106,7 +1146,7 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
                 r.top as f32,
                 (r.right - r.left) as f32,
                 (r.bottom - r.top) as f32,
-                C_TEXT,
+                c_text(),
                 12.0,
                 false,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1141,9 +1181,9 @@ fn stat_card(
             right: (x + w) as i32,
             bottom: (y + h) as i32,
         };
-        rr(hdc, &r, 10, C_FIELD, Some(C_BORDER));
-        let _ = text(hdc, label, x + 12.0 * k, y + 8.0 * k, w - 24.0 * k, 18.0 * k, C_FAINT, 10.5, false, DT_LEFT);
-        let _ = text(hdc, value, x + 12.0 * k, y + 24.0 * k, w - 24.0 * k, 28.0 * k, C_TEXT, 14.0, true, DT_LEFT | DT_END_ELLIPSIS);
+        rr(hdc, &r, 10, c_field(), Some(c_border()));
+        let _ = text(hdc, label, x + 12.0 * k, y + 8.0 * k, w - 24.0 * k, 18.0 * k, c_faint(), 10.5, false, DT_LEFT);
+        let _ = text(hdc, value, x + 12.0 * k, y + 24.0 * k, w - 24.0 * k, 28.0 * k, c_text(), 14.0, true, DT_LEFT | DT_END_ELLIPSIS);
     }
 }
 

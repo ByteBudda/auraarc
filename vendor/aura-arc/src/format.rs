@@ -3,7 +3,7 @@
 //!
 //! ## Format Detection Strategies
 //!
-//! `aura-arc (totebag fork)` provides three strategies to detect the archive format of a file:
+//! `aura-arc` provides three strategies to detect the archive format of a file:
 //!
 //! 1. By file extension (default)
 //! 2. By magic number (file signature)
@@ -11,7 +11,7 @@
 //!
 //! ### By File Extension
 //!
-//! This is the default strategy used by `aura-arc (totebag fork)`.
+//! This is the default strategy used by `aura-arc`.
 //! It detects the archive format based on the file extension.
 //! For example, a file with the extension `.zip` is recognized as a Zip archive.
 //!
@@ -39,7 +39,7 @@
 //!
 //! ### Fixed format
 //!
-//! This strategy forces `aura-arc (totebag fork)` to treat the file as a specific archive format, regardless of its extension or content.
+//! This strategy forces `aura-arc` to treat the file as a specific archive format, regardless of its extension or content.
 //! This can be useful when dealing with files that have incorrect extensions or when you want to override the default format detection behavior.
 //!
 //! ```rust
@@ -168,7 +168,7 @@ pub fn is_all_archive_file<P: AsRef<Path>>(args: &[P], fd: &dyn FormatDetector) 
 }
 
 /// Find the format by its name.
-/// If the given name is unknown format for aura-arc (totebag fork), it returns `None`.
+/// If the given name is unknown format for aura-arc, it returns `None`.
 pub fn find_format_by_name<S: AsRef<str>>(name: S) -> Option<&'static Format> {
     let name = name.as_ref().to_lowercase();
     log::debug!("find format by name: {name}");

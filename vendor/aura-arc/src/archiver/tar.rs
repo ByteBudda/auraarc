@@ -162,7 +162,7 @@ mod zstd {
         write_tar(encoder.auto_finish(), targets, config)
     }
 
-    /// Maps the aura-arc (totebag fork) level (0-9) onto the zstd level range (1-22).
+    /// Maps the aura-arc level (0-9) onto the zstd level range (1-22).
     fn level_to_zstd(level: u8) -> i32 {
         match level {
             0 => 1,

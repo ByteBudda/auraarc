@@ -219,6 +219,8 @@ pub struct AuraApp {
     pub compress_method: CompressMethod,
     /// Этап 6: дедупликация FastCDC (только для .aura).
     pub dedup: bool,
+    /// Раунд 54: размер тома многотомного .aura в МиБ (0 = однотомный).
+    pub volume_mib: u64,
 
     // SFX-установщик
     pub sfx_title: Entity<InputState>,
@@ -396,6 +398,7 @@ impl AuraApp {
             level_value,
             compress_method: CompressMethod::Hybr,
             dedup: false,
+            volume_mib: 0,
             sfx_title,
             sfx_begin,
             sfx_path,
@@ -1994,7 +1997,12 @@ impl AuraApp {
             password,
             dedup: self.dedup,
             method: self.compress_method,
-            volume_size: None,
+            // раунд 54: многотомность (.aura) из страницы «Создать»
+            volume_size: if self.volume_mib > 0 {
+                Some(self.volume_mib * 1024 * 1024)
+            } else {
+                None
+            },
         };
         let text = out.to_string_lossy().to_string();
         self.out.update(cx, |s, cx| s.set_value(text, window, cx));
@@ -2132,14 +2140,16 @@ impl AuraApp {
             readme: decor.1.clone(),
             license: decor.2.clone(),
         };
-        // payload установщика всегда 7z: лучшее сжатие, один формат распаковки в стабе;
-        // шкала 7z — 0..=9 (уровень .aura 10..=22 для него неприменим)
+        // раунд 54: payload установщика — только собственный движок:
+        // .aura (HYBR). Стаб извлекает через auraarc-core::archives::extract,
+        // который распознаёт .aura по трейлеру — 7z/движки aura-arc в
+        // SFX не участвуют. Шкала уровней — .aura 0..=22.
         let opts = CompressOptions {
-            format: Format::SevenZip,
-            level: self.level_value.min(9),
+            format: Format::Aura,
+            level: self.level_value.min(22),
             password: None,
             dedup: false,
-            method: CompressMethod::Auto,
+            method: CompressMethod::Hybr,
             volume_size: None,
         };
         // Обычный SFX — только распаковка: без вопроса, ярлыков и программ

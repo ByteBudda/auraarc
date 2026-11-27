@@ -62,7 +62,7 @@ fn convert(e: &ArchiveEntry) -> Entry {
         .ok()
         .and_then(|d| DateTime::from_timestamp(d.as_secs() as i64, 0));
     // 7z хранит признак каталога флагом is_directory, имя может быть без
-    // хвостового «/» — приводим к конвенции aura-arc (totebag fork) («папка/»)
+    // хвостового «/» — приводим к конвенции aura-arc («папка/»)
     let name = if e.is_directory && !e.name.ends_with('/') {
         format!("{}/", e.name)
     } else {

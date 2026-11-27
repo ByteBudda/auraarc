@@ -13,10 +13,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
-    MessageBoxW, RegisterClassW, SendMessageW, ShowWindow, IDC_ARROW, IDYES, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, SW_SHOW, WINDOW_EX_STYLE,
-    WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
+    LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow,
+    IDC_ARROW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNO, SW_SHOW, WINDOW_EX_STYLE, WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE,
 };
 
 // Стабильные CLSID (в windows-0.58 нет констант коклассов)
@@ -43,9 +44,11 @@ pub fn post_finished(hwnd: windows::Win32::Foundation::HWND) {
 }
 
 /// Прогресс из worker-потока: не постим в уничтоженное окно.
-pub fn post_progress(hwnd: windows::Win32::Foundation::HWND, permille: u32) {
+/// Раунд 54: `text` — подпись текущего файла/процента для окна.
+pub fn post_progress(hwnd: windows::Win32::Foundation::HWND, permille: u32, text: &str) {
     unsafe {
         if windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() {
+            *PROG_TEXT.lock().unwrap() = text.to_string();
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 hwnd,
                 WM_APP_PROGRESS,
@@ -55,6 +58,11 @@ pub fn post_progress(hwnd: windows::Win32::Foundation::HWND, permille: u32) {
         }
     }
 }
+
+/// Текст подписи прогресса (обновляется воркером до поста сообщения).
+static PROG_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// HWND STATIC-метки прогресса (для обновления подписи).
+static PROG_LABEL: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
 
 pub fn wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -374,7 +382,8 @@ unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             LRESULT(0)
         }
-        // SFX-03: реальный прогресс (permille) из worker-потока
+        // SFX-03: реальный прогресс (permille) из worker-потока;
+        // раунд 54: подпись текущего файла/процента в метке
         WM_APP_PROGRESS => {
             let pos = wparam.0 as i32;
             let bar = *PROG_BAR.lock().unwrap();
@@ -385,6 +394,15 @@ unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     PBM_SETPOS as u32,
                     WPARAM(pos as usize),
                     LPARAM(0),
+                );
+            }
+            // подпись: файл + процент (в потоке окна — безопасно)
+            let label = *PROG_LABEL.lock().unwrap();
+            let text = PROG_TEXT.lock().unwrap().clone();
+            if let (Some(l), true) = (label, IsWindow(HWND(label.unwrap() as *mut _)).as_bool()) {
+                let _ = SetWindowTextW(
+                    HWND(l as *mut core::ffi::c_void),
+                    PCWSTR::from_raw(wide(&text).as_ptr()),
                 );
             }
             LRESULT(0)
@@ -419,6 +437,8 @@ pub fn create_progress_window(title: &str, label: &str) -> (HWND, HWND) {
     // но на всякий случай держим сброс у создания окна)
     PROG_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     *PROG_CANCEL_BTN.lock().unwrap() = None;
+    *PROG_TEXT.lock().unwrap() = String::new();
+    *PROG_LABEL.lock().unwrap() = None;
     unsafe {
         // PROGRESS_CLASSW появляется в comctl32 v6 только после
         // InitCommonControlsEx(ICC_PROGRESS_CLASS) — без этого на части
@@ -509,7 +529,7 @@ pub fn create_progress_window(title: &str, label: &str) -> (HWND, HWND) {
             4,
         );
 
-        CreateWindowExW(
+        let label_hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR::from_raw(wide("STATIC\0").as_ptr()),
             PCWSTR::from_raw(wide(label).as_ptr()),
@@ -524,6 +544,7 @@ pub fn create_progress_window(title: &str, label: &str) -> (HWND, HWND) {
             None,
         )
         .expect("label");
+        *PROG_LABEL.lock().unwrap() = Some(label_hwnd.0 as isize);
 
         let prog = CreateWindowExW(
             WINDOW_EX_STYLE(0),

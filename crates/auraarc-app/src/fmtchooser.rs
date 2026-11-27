@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use auraarc_core::archives::Format;
 use auraarc_ui::fmt::{max_level_for, FORMAT_LIST};
 
-use crate::cliwin::{col, pw, rr, text, C_BG, C_BORDER, C_CYAN, C_FIELD, C_HOVER, C_PANEL, C_TEXT, C_DIM, C_FAINT};
+use crate::cliwin::{col, pw, rr, text, c_bg, c_border, c_cyan, c_dim, c_faint, c_field, c_hover, c_panel, c_text};
 
 const ID_OK: i32 = 201;
 const ID_CANCEL: i32 = 202;
@@ -251,17 +251,17 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
         let _h = rc.bottom as f32;
         *LAST_WH.lock().unwrap() = (rc.right, rc.bottom);
 
-        let bg = CreateSolidBrush(col(C_BG));
+        let bg = CreateSolidBrush(col(c_bg()));
         FillRect(hdc, rc, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
         // заголовок + подзаголовок
-        let _ = text(hdc, "Сжать в архив", 24.0 * k, 14.0 * k, w - 48.0 * k, 34.0 * k, C_TEXT, 17.0, true, DT_LEFT);
-        let _ = text(hdc, "Выберите формат и уровень сжатия", 24.0 * k, 46.0 * k, w - 48.0 * k, 20.0 * k, C_FAINT, 11.0, false, DT_LEFT);
+        let _ = text(hdc, "Сжать в архив", 24.0 * k, 14.0 * k, w - 48.0 * k, 34.0 * k, c_text(), 17.0, true, DT_LEFT);
+        let _ = text(hdc, "Выберите формат и уровень сжатия", 24.0 * k, 46.0 * k, w - 48.0 * k, 20.0 * k, c_faint(), 11.0, false, DT_LEFT);
 
         // подписи секций
-        let _ = text(hdc, "Формат", 24.0 * k, 72.0 * k, 200.0 * k, 18.0 * k, C_DIM, 11.0, false, DT_LEFT);
-        let _ = text(hdc, "Сжатие", 24.0 * k, 194.0 * k, 200.0 * k, 18.0 * k, C_DIM, 11.0, false, DT_LEFT);
+        let _ = text(hdc, "Формат", 24.0 * k, 72.0 * k, 200.0 * k, 18.0 * k, c_dim(), 11.0, false, DT_LEFT);
+        let _ = text(hdc, "Сжатие", 24.0 * k, 194.0 * k, 200.0 * k, 18.0 * k, c_dim(), 11.0, false, DT_LEFT);
 
         let sel_fmt = *SEL_FMT.lock().unwrap();
         let sel_lvl = *SEL_LVL.lock().unwrap();
@@ -274,14 +274,16 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
                     let idx = (i - ID_CHIP_BASE) as usize;
                     let sel = idx == sel_fmt;
                     let (label, fill) = if sel {
-                        (FORMAT_LIST[idx].0, C_CYAN)
+                        (FORMAT_LIST[idx].0, c_cyan())
                     } else if hov {
-                        (FORMAT_LIST[idx].0, C_HOVER)
+                        (FORMAT_LIST[idx].0, c_hover())
                     } else {
-                        (FORMAT_LIST[idx].0, C_FIELD)
+                        (FORMAT_LIST[idx].0, c_field())
                     };
-                    rr(hdc, &r, 8, fill, Some(C_BORDER));
-                    let tcol = if sel { 0x062A44 } else { C_TEXT };
+                    rr(hdc, &r, 8, fill, Some(c_border()));
+                    // раунд 54: на светлом циан тёмный — текст светлый
+                    let sel_text = if crate::cliwin::ui_is_light() { 0xFFFFFF } else { 0x062A44 };
+                    let tcol = if sel { sel_text } else { c_text() };
                     let _ = text(
                         hdc,
                         label,
@@ -307,20 +309,20 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
                     filled.top = 229;
                     filled.bottom = 235;
                     filled.right = kx.max(filled.left + 1);
-                    rr(hdc, &filled, 3, C_CYAN, None);
+                    rr(hdc, &filled, 3, c_cyan(), None);
                     let mut rest = tr;
                     rest.top = 229;
                     rest.bottom = 235;
                     rest.left = kx;
-                    rr(hdc, &rest, 3, C_BORDER, None);
+                    rr(hdc, &rest, 3, c_border(), None);
                     // ручка
                     let mut knob = tr;
                     knob.left = (kx - 11).max(tr.left);
                     knob.right = (kx + 11).min(tr.right);
                     knob.top = 218;
                     knob.bottom = 246;
-                    let kfill = if hov || DRAG.load(Ordering::SeqCst) { C_CYAN } else { C_FIELD };
-                    rr(hdc, &knob, 11, kfill, Some(C_BORDER));
+                    let kfill = if hov || DRAG.load(Ordering::SeqCst) { c_cyan() } else { c_field() };
+                    rr(hdc, &knob, 11, kfill, Some(c_border()));
                     // минимальный/максимальный уровень на концах
                     let _ = text(
                         hdc,
@@ -329,7 +331,7 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
                         (tr.bottom + 4) as f32,
                         40.0 * k,
                         16.0 * k,
-                        C_FAINT,
+                        c_faint(),
                         10.0,
                         false,
                         DT_LEFT | DT_SINGLELINE,
@@ -341,21 +343,22 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
                         (tr.bottom + 4) as f32,
                         40.0 * k,
                         16.0 * k,
-                        C_FAINT,
+                        c_faint(),
                         10.0,
                         false,
                         windows::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE,
                     );
                 }
                 ID_CANCEL => {
-                    let fill = if hov { C_HOVER } else { C_PANEL };
-                    rr(hdc, &r, 8, fill, Some(C_BORDER));
-                    let _ = text(hdc, "Отмена", r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, C_TEXT, 12.0, false, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    let fill = if hov { c_hover() } else { c_panel() };
+                    rr(hdc, &r, 8, fill, Some(c_border()));
+                    let _ = text(hdc, "Отмена", r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, c_text(), 12.0, false, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
                 ID_OK => {
-                    let fill = if hov { C_HOVER } else { C_CYAN };
+                    let fill = if hov { c_hover() } else { c_cyan() };
                     rr(hdc, &r, 8, fill, None);
-                    let tcol = if hov { C_TEXT } else { 0x062A44 };
+                    let sel_text = if crate::cliwin::ui_is_light() { 0xFFFFFF } else { 0x062A44 };
+                    let tcol = if hov { c_text() } else { sel_text };
                     let _ = text(hdc, "Сжать", r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, tcol, 12.5, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
                 _ => {}
@@ -371,7 +374,7 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
             268.0 * k,
             w - 48.0 * k,
             20.0 * k,
-            if sel_lvl >= max { C_CYAN } else { C_DIM },
+            if sel_lvl >= max { c_cyan() } else { c_dim() },
             11.5,
             sel_lvl >= max,
             DT_LEFT | DT_END_ELLIPSIS,
@@ -382,6 +385,8 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
 /// Открыть диалог выбора формата. Блокирует до выбора; возвращает
 /// (формат, уровень) или None (отмена). Дефолты — из настроек.
 pub fn choose(default_fmt: Format, default_lvl: u32) -> Option<(Format, u32)> {
+    // раунд 54: диалог тоже следует светлой/тёмной теме настроек
+    crate::cliwin::set_ui_light(!crate::settings::Settings::load().dark_theme);
     *SEL_FMT.lock().unwrap() = FORMAT_LIST
         .iter()
         .position(|(_, _, f)| *f == default_fmt)

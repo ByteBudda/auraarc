@@ -52,7 +52,7 @@ fn last_modified_time(metadata: &Metadata) -> Option<DateTime> {
     DateTime::try_from(PrimitiveDateTime::new(modified.date(), modified.time())).ok()
 }
 
-/// Maps the aura-arc (totebag fork) level (0-9) onto a zip compression method and its own level.
+/// Maps the aura-arc level (0-9) onto a zip compression method and its own level.
 ///
 /// Levels 7-9 used to select Zstd, which is the one `zip` feature backed by a C
 /// library. They now select Xz, which `zip` implements through the pure Rust

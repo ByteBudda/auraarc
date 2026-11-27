@@ -26,7 +26,7 @@ debug-assertions = true
 
 # На песочнице с 4 ГБ RAM оптимизация гигантского крейта windows-0.62
 # при opt-level>=2 убивается OOM-киллером — зависимости собираем в opt-level=1,
-# а критичный по скорости архиватор (форк totebag) — в opt-level=2.
+# а критичный по скорости мультиформатный движок aura-arc — в opt-level=2.
 [profile.release.package."*"]
 opt-level = 1
 
@@ -55,7 +55,7 @@ gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12" }
 gpui-component = "0.10"
 gpui-kit-assets = "0.10"
 
-# Собственный форк totebag (aura-arc): патчи для Windows (kpea/cpio unix-only
+# Собственный мультиформатный движок aura-arc (ранее — форк totebag): патчи для Windows (kpea/cpio unix-only
 # заменён заглушками), убран CLI/serde-вывод, обход каталогов без
 # .gitignore-правил и без разворачивания junction — см. vendor/aura-arc/Cargo.toml.
 aura-arc = { path = "vendor/aura-arc" }

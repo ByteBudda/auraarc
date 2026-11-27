@@ -422,26 +422,66 @@ fn stream_range_crc(
 /// Хук прогресса воркера: обновляет окно и проверяет отмену (по образцу
 /// cliwin.rs: отмена прерывает работу развёртыванием паники, пойманной
 /// catch_unwind в extract_with_progress).
-fn sfx_progress_hook(entries_total: u64) {
+fn sfx_progress_hook(bytes_total: u64, entries_total: u64) {
     aura_arc::progress::set_progress_handler(Some(std::sync::Arc::new(
         move |info: &aura_arc::progress::ProgressInfo| {
             if installer_ui::progress_cancelled() {
                 // граница файлов — рабочая точка прерывания, как в cliwin.rs
                 panic!("AuraArc: установка отменена пользователем");
             }
-            let permille = if entries_total > 0 {
+            // раунд 54: процент по байтам (гладкий), подпись — файл + байты
+            let permille = if bytes_total > 0 {
+                (info.bytes_done.min(bytes_total) * 1000 / bytes_total) as u32
+            } else if entries_total > 0 {
                 (info.index.min(entries_total) * 1000 / entries_total) as u32
             } else {
                 0
+            };
+            let file = if info.done {
+                String::new()
+            } else {
+                let name = info
+                    .file
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&info.file)
+                    .to_string();
+                if name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{name} — ")
+                }
+            };
+            let text = if info.bytes_done > 0 {
+                format!("{}{} из {} ({},{}%)",
+                    file,
+                    fmt_bytes(info.bytes_done),
+                    fmt_bytes(bytes_total),
+                    permille / 10,
+                    permille % 10)
+            } else {
+                format!("{}%", permille / 10)
             };
             installer_ui::post_progress(
                 windows::Win32::Foundation::HWND(
                     PROGRESS_HWND.load(std::sync::atomic::Ordering::SeqCst) as *mut core::ffi::c_void,
                 ),
                 permille,
+                &text,
             );
         },
     )));
+}
+
+/// Краткий размер (КиБ/МиБ) для подписи прогресса.
+fn fmt_bytes(v: u64) -> String {
+    if v >= 1024 * 1024 {
+        format!("{:.1} МиБ", v as f64 / (1024.0 * 1024.0))
+    } else if v >= 1024 {
+        format!("{:.0} КиБ", v as f64 / 1024.0)
+    } else {
+        format!("{v} Б")
+    }
 }
 
 /// HWND окна прогресса для воркера (HWND не Send — через isize).
@@ -461,10 +501,11 @@ fn extract_with_progress(
         let target2 = target.to_path_buf();
         let arc2 = temp_arc.to_path_buf();
         std::thread::spawn(move || {
-            // SFX-03: детерминированный прогресс (по числу записей)
+            // SFX-03: детерминированный прогресс (по числу записей);
+            // раунд 54: процент по байтам (гладкий) при известном объёме
             let totals = auraarc_core::archives::list_totals(&arc2, None);
-            let entries_total = totals.map(|(_, e)| e).unwrap_or(0);
-            sfx_progress_hook(entries_total);
+            let (bytes_total, entries_total) = totals.unwrap_or((0, 0));
+            sfx_progress_hook(bytes_total, entries_total);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 auraarc_core::archives::extract(&arc2, &target2)
             }))

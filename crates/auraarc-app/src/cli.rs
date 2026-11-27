@@ -81,6 +81,14 @@ pub fn run_extract(args: &[String]) -> i32 {
                 .map(|s| s.to_string_lossy().len())
                 .unwrap_or(0),
         };
+        // раунд 54: многотомник «a-N.aura» → каталог «a», а не «a-N»
+        let stem_len = auraarc_core::volumes::parse_volume_name(path.as_path())
+            .map(|(base, _)| {
+                base.file_stem()
+                    .map(|s| s.to_string_lossy().len())
+                    .unwrap_or(stem_len)
+            })
+            .unwrap_or(stem_len);
         let stem = path
             .file_name()
             .map(|s| s.to_string_lossy()[..stem_len].to_string())
@@ -300,18 +308,23 @@ pub fn run_compress(args: &[String]) -> i32 {
 
     let s = Settings::load();
     let def_fmt = Format::from_label(&s.default_format);
-    let def_lvl = s.default_level.min(9);
+    // раунд 54: уровень по шкале формата (.aura — 0..=22, остальные 0..=9)
+    let def_lvl = s.default_level.min(auraarc_ui::fmt::max_level_for(def_fmt));
     // --fmt=<ext> / --level=<n> — для скриптов; иначе диалог выбора
     // формата и уровня перед сжатием (как просили: из контекстного меню
     // должно быть видно, во что сжимаем)
     let mut arg_fmt: Option<Format> = None;
     let mut arg_lvl: Option<u32> = None;
+    // раунд 54: --vol=<МиБ> — разбить .aura на тома data-N.aura
+    let mut arg_vol: Option<u64> = None;
     for a in std::env::args().skip(1) {
         let lower = a.to_lowercase();
         if let Some(v) = lower.strip_prefix("--fmt=") {
             arg_fmt = Some(Format::from_label(v.trim_matches('"')));
         } else if let Some(v) = lower.strip_prefix("--level=") {
             arg_lvl = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = lower.strip_prefix("--vol=") {
+            arg_vol = v.trim_matches('"').parse::<u64>().ok();
         }
     }
     let (fmt, lvl) = match (arg_fmt, arg_lvl) {
@@ -329,7 +342,8 @@ pub fn run_compress(args: &[String]) -> i32 {
         password: None,
         dedup: false,
         method: auraarc_core::aura::CompressMethod::Hybr,
-        volume_size: None,
+        // раунд 54: многотомность (.aura), --vol=<МиБ>
+        volume_size: arg_vol.filter(|v| *v > 0).map(|v| v * 1024 * 1024),
     };
 
     let first = &items[0];
@@ -359,6 +373,10 @@ pub fn run_compress(args: &[String]) -> i32 {
     let out_part = part_dir.join(out.file_name().unwrap_or_else(|| std::ffi::OsStr::new("архив.7z")));
     let out2 = out_part.clone();
     let out_final = out.clone();
+    let part_dir2 = part_dir.clone();
+    // раунд 54: признак многотомного вывода (тома stem-N.aura в part_dir)
+    let multi = opts.volume_size.is_some();
+    let opts2 = opts.clone();
     // подзаголовок «источники → архив»
     let subtitle = if items.len() <= 3 {
         items
@@ -381,9 +399,34 @@ pub fn run_compress(args: &[String]) -> i32 {
         entries_total,
         cliwin::CancelCleanup::Files(vec![part_dir.clone()]),
         move || {
-            archives::compress(&items2, &out2, &opts)?;
-            std::fs::rename(&out2, &out_final)
-                .map_err(|e| format!("не удалось переименовать результат: {e}"))
+            let part_dir = part_dir2.clone();
+            archives::compress(&items2, &out2, &opts2)?;
+            if multi {
+                // раунд 54: тома stem-N.aura лежат в part_dir — переносятся
+                // по месту итога (rename одного файла терял бы тома)
+                let stem = out_final
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let parent = out_final.parent().unwrap_or(std::path::Path::new("."));
+                let mut moved = 0usize;
+                for e in std::fs::read_dir(&part_dir).map_err(|e| e.to_string())? {
+                    let e = e.map_err(|e| e.to_string())?;
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with(&stem) && name.ends_with(".aura") {
+                        std::fs::rename(e.path(), parent.join(&name))
+                            .map_err(|er| format!("не удалось перенести {name}: {er}"))?;
+                        moved += 1;
+                    }
+                }
+                if moved == 0 {
+                    return Err("тома не найдены во временном каталоге".into());
+                }
+                Ok(())
+            } else {
+                std::fs::rename(&out2, &out_final)
+                    .map_err(|e| format!("не удалось переименовать результат: {e}"))
+            }
         },
     );
     let _ = std::fs::remove_dir_all(&part_dir); // пусто после переименования

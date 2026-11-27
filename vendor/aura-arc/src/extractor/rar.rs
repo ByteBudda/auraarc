@@ -9,7 +9,7 @@ use crate::{Error, Result};
 
 use crate::extractor::{Entries, Entry, ToteExtractor};
 
-/// Маппинг ошибок unrar в ошибки aura-arc (totebag fork)
+/// Маппинг ошибок unrar в ошибки aura-arc
 /// (MissingPassword/BadPassword → PasswordRequired).
 fn map_rar(e: UnrarError) -> Error {
     match e.code {

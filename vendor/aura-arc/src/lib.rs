@@ -1,6 +1,6 @@
-//! # Totebag
+//! # aura-arc
 //!
-//! `aura-arc (totebag fork)` is an archiving utilities that can archive and extract files supported several formats.
+//! `aura-arc` is an archiving utilities that can archive and extract files supported several formats.
 //!
 pub mod archiver;
 pub mod extractor;
@@ -485,7 +485,7 @@ fn prepare_targets<P: AsRef<Path>>(targets: &[P]) -> Vec<PathBuf> {
 #[derive(TypedBuilder, Debug, Clone)]
 pub struct ArchiveConfig {
     /// The destination file for archiving.
-    #[builder(setter(into), default = PathBuf::from("aura-arc (totebag fork).zip"))]
+    #[builder(setter(into), default = PathBuf::from("aura-arc.zip"))]
     pub dest: PathBuf,
 
     /// The compression level (available: 0 to 9, 0 is none and 9 is finest).
@@ -647,7 +647,7 @@ pub(crate) fn walk_all(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
 /// archive with `..`, is a path-traversal hazard for whoever extracts it later.
 /// The tar backend refuses such names outright, while zip, 7z, cab and cpio used
 /// to write them verbatim (issue #90). Normalizing here keeps every backend
-/// consistent and every archive aura-arc (totebag fork) produces safe to extract.
+/// consistent and every archive aura-arc produces safe to extract.
 ///
 /// The rules follow `tar(1)`, which reports "Removing leading `../' from member
 /// names" for the same inputs:

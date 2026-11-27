@@ -367,6 +367,52 @@ impl AuraApp {
                                                 .child("одинаковые чанки хранятся один раз"),
                                         ),
                                 )
+                            })
+                            // многотомность (этап 09) — только .aura: архив
+                            // режется на data-N.aura заданного размера
+                            .when(self.fmt == auraarc_core::archives::Format::Aura, |row| {
+                                row.child(
+                                    h_flex()
+                                        .gap(px(12.0))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(LABEL_W))
+                                                .text_size(px(13.0))
+                                                .text_color(rgb_h(TEXT_DIM))
+                                                .child("Тома"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap(px(6.0))
+                                                .children(
+                                                    [
+                                                        ("v-0", "Нет", 0u64),
+                                                        ("v-10", "10 МиБ", 10),
+                                                        ("v-100", "100 МиБ", 100),
+                                                        ("v-1g", "1 ГиБ", 1024),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|(id, label, mib)| {
+                                                        seg_button(
+                                                            id,
+                                                            label,
+                                                            self.volume_mib == mib,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.volume_mib = mib;
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb_h(TEXT_FAINT))
+                                                .child("разбить архив на data-1.aura, data-2.aura…"),
+                                        ),
+                                )
                             }),
                     )
                     // пароль — в такой же панели, как остальные блоки.
