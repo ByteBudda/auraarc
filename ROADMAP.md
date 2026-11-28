@@ -458,21 +458,26 @@ pre-existing links в `.aura`/ZIP/vendor, root link и успешной уста
 Для target без поддерживаемого backend сборка намеренно завершается ошибкой,
 а не переходит на небезопасный path-based fallback.
 
-**Приёмка P0 пока не подтверждена:** локальный `cargo test --locked -p aura-arc
---no-default-features --no-run` не дошёл до компиляции: crates.io index недоступен
-из этой среды, а offline-попытка ранее останавливалась на отсутствующем пакете
-`flate2`. Отдельный Linux syscall-shim harness прошёл проверки root symlink,
-dangling root symlink, вложенной directory symlink, final-file symlink, sentinel
-preservation и обычного commit; он не заменяет компиляцию с реальным `rustix` и
-интеграционные тесты приложения. При статической проверке точных bindings
-`windows-sys 0.61.2` найдены и исправлены два `bool`-поля, которым передавались
-целые литералы (`FILE_RENAME_INFO.ReplaceIfExists` и
-`FILE_DISPOSITION_INFO.DeleteFile`); это исправляет явную compile-time ошибку,
-но не является Windows build verification. Добавлен
-`.github/workflows/archive-extraction-security.yml`: на Ubuntu и Windows он
-должен запускать vendor tests и `.aura`/external ZIP full/selected/dedup/flat
-регрессии. Workflow ещё не выполнялся. До успешных Unix + Windows build/runtime
-проверок P0 не закрывать.
+**Приёмка P0 пока не подтверждена:** workspace `cargo test --locked -p aura-arc
+--no-default-features --no-run` не дошёл до компиляции: локальный онлайн-запрос к
+crates.io index завершился TLS/network error, а offline-попытка ранее
+останавливалась на отсутствующем пакете `flate2`. Отдельный harness с точными
+`safe_fs.rs`/`unix.rs` из репозитория скомпилирован против `rustix 1.1.6` (его
+checksum совпадает с `Cargo.lock`); реальные Rustix syscalls прошли 6/6 проверок
+root/nested/final symlink rejection, sentinel preservation, traversal rejection
+и commit. Это подтверждает Unix backend compile/runtime против настоящего Rustix,
+но не заменяет workspace Cargo build и `.aura`/ZIP integration tests. При
+статической проверке точных bindings `windows-sys 0.61.2` найдены и исправлены
+dва `bool`-поля, которым передавались целые литералы
+(`FILE_RENAME_INFO.ReplaceIfExists` и `FILE_DISPOSITION_INFO.DeleteFile`);
+права ancestor traversal также сужены, но это не Windows build verification.
+Добавленный `.github/workflows/archive-extraction-security.yml` содержит
+Ubuntu/Windows vendor и `.aura`/external ZIP regressions. GitHub создал run
+`46151399374`, но оба job были остановлены до запуска шагов из-за сообщения
+GitHub о failed account payments/spending limit; ни одна тестовая команда там не
+выполнилась. После восстановления Actions billing workflow нужно перезапустить.
+До успешных workspace Unix integration tests и Windows build/runtime проверок
+P0 не закрывать.
 
 - Root path задаётся вызывающей стороной: nearest existing prefix разрешается
   по caller-selected path semantics и закрепляется handle; missing suffix вместе
