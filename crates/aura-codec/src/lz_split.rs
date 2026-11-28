@@ -127,6 +127,54 @@ fn hash8_ldm(p: &[u8]) -> usize {
 const LDM_BITS: u32 = 21;
 /// Глубина обхода цепи LDM.
 const LDM_DEPTH: usize = 16;
+/// Первые 256 КиБ дают достаточно данных, чтобы оценить полезность дальнего
+/// хеш-цепочечного поиска, но стоят ничтожно мало на фоне solid-блока.
+const LDM_PROBE_BYTES: usize = 256 * 1024;
+/// При покрытии совпадениями меньше 2% LDM переходит на глубину L1;
+/// редкие rescue-пробы сохраняют шанс найти дальний повтор позже в блоке.
+const LDM_PROBE_MIN_MATCH_BYTES: usize = LDM_PROBE_BYTES / 50;
+const LDM_RESCUE_INTERVAL: usize = 256;
+const LDM_REENABLE_MATCH: usize = 128;
+
+#[derive(Default)]
+struct LdmPrefixProbe {
+    enabled: bool,
+    checked: bool,
+    matched_bytes: usize,
+    sparse_prefix: bool,
+}
+
+impl LdmPrefixProbe {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn observe_match(&mut self, pos: usize, len: usize) {
+        if self.enabled && !self.checked && pos < LDM_PROBE_BYTES {
+            self.matched_bytes += len.min(LDM_PROBE_BYTES - pos);
+        }
+    }
+
+    #[inline]
+    fn maybe_reduce_depth(&mut self, pos: usize, ldm_depth: &mut usize) {
+        if self.enabled && !self.checked && pos >= LDM_PROBE_BYTES {
+            self.checked = true;
+            if self.matched_bytes < LDM_PROBE_MIN_MATCH_BYTES {
+                *ldm_depth = 1;
+                self.sparse_prefix = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn should_rescue(&self, pos: usize) -> bool {
+        self.sparse_prefix && pos % LDM_RESCUE_INTERVAL == 0
+    }
+}
 
 fn is_profitable_match(len: usize, offset: usize) -> bool {
     match len {
@@ -461,6 +509,7 @@ fn ldm_find(
     data: &[u8],
     i: usize,
     max_off: usize,
+    depth_limit: usize,
     best: (usize, usize),
     cap_len: usize,
 ) -> (usize, usize) {
@@ -471,7 +520,7 @@ fn ldm_find(
     let h = hash8_ldm(&data[i..]);
     let mut c = head[h] as usize;
     let (mut b_off, mut b_len) = best;
-    let mut depth = LDM_DEPTH;
+    let mut depth = depth_limit.min(LDM_DEPTH);
     while c != SENTINEL as usize && depth > 0 {
         if c >= i {
             c = chain[c] as usize;
@@ -571,7 +620,13 @@ fn split_optimal(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStre
     let n_buckets = n.div_ceil(BUCKET_SIZE);
     // Проход 1: жадный парсинг → реальные частоты потоков (цены символов).
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    let greedy = split_greedy_core(data, cfg, ws);
+    let (greedy, sparse_prefix) = split_greedy_core(data, cfg, ws);
+    // DP не окупается на блоке, где даже L9 не нашёл полезных совпадений
+    // в начальной пробе. Жадный результат уже валиден; поиск цепей снижен
+    // до глубины L1 с редкими rescue-пробами на дальние повторы.
+    if sparse_prefix {
+        return greedy;
+    }
     let lit_p = price_table(&hist_of(&greedy.literals));
     let tok_h = hist_of(&greedy.tokens);
     let tok_p = price_table(&tok_h);
@@ -637,6 +692,9 @@ fn dp_parse(
     let n = data.len();
     let mut out = SplitStreams::default();
     let max_off = MAX_WINDOW.min(n);
+    let ldm_enabled = ws.ldm_on;
+    let mut ldm_depth = if ldm_enabled { LDM_DEPTH } else { 0 };
+    let mut ldm_probe = LdmPrefixProbe::new(ldm_enabled);
     let mut bw = BitWriter::new();
     let mut lit_start = 0usize;
     let mut seg_pos = 0usize;
@@ -651,6 +709,7 @@ fn dp_parse(
         cost[0] = 0;
         for i in 0..m {
             let gi = seg_pos + i;
+            ldm_probe.maybe_reduce_depth(gi, &mut ldm_depth);
             let c = cost[i];
             if c >= i64::MAX / 8 {
                 continue;
@@ -663,15 +722,40 @@ fn dp_parse(
             }
             // переходы: совпадение (кандидат считается один раз)
             if gi + MIN_MATCH <= n {
-                let (off, len0) = find_match(&ws.tables, data, gi, bits, bits, MIN_MATCH, cfg.good_len, OPT_CAP);
-                let (off, len0) = if len0 == 0 && ws.ldm_on && (gi & 3) == 0 {
-                    ldm_find(&ws.ldm_head, &ws.ldm_chain, data, gi, max_off, (off, len0), OPT_CAP)
-                } else {
-                    (off, len0)
-                };
+                let (mut off, mut len0) = find_match(
+                    &ws.tables,
+                    data,
+                    gi,
+                    bits,
+                    bits,
+                    MIN_MATCH,
+                    cfg.good_len,
+                    OPT_CAP,
+                );
+                let rescue = ldm_probe.should_rescue(gi);
+                if ldm_depth > 0
+                    && (gi & 3) == 0
+                    && (len0 == 0 || (rescue && len0 < LDM_REENABLE_MATCH))
+                {
+                    let depth = if rescue { LDM_DEPTH } else { ldm_depth };
+                    (off, len0) = ldm_find(
+                        &ws.ldm_head,
+                        &ws.ldm_chain,
+                        data,
+                        gi,
+                        max_off,
+                        depth,
+                        (off, len0),
+                        OPT_CAP,
+                    );
+                    if rescue && len0 >= LDM_REENABLE_MATCH {
+                        ldm_depth = LDM_DEPTH;
+                    }
+                }
+                ldm_probe.observe_match(gi, len0);
                 // вставляем позицию ПОСЛЕ поиска (в кандидаты не попадёт)
                 insert_pos(&mut ws.tables, data, gi, bits, bits);
-                if ws.ldm_on && gi + 8 <= n && len0 < 4096 {
+                if ldm_enabled && gi + 8 <= n && len0 < 4096 {
                     // у длинного кандидата позиция и так попадёт в пак —
                     // не забиваем LDM-цепь (важно для периодических данных)
                     ldm_insert(&mut ws.ldm_head, &mut ws.ldm_chain, data, gi);
@@ -703,12 +787,6 @@ fn dp_parse(
                             choice[i + len] = len as u32;
                         }
                     }
-                }
-            } else if gi + MIN_MATCH <= n {
-                // без кандидата — позиция всё равно идёт в таблицы
-                insert_pos(&mut ws.tables, data, gi, bits, bits);
-                if ws.ldm_on && gi + 8 <= n {
-                    ldm_insert(&mut ws.ldm_head, &mut ws.ldm_chain, data, gi);
                 }
             }
         }
@@ -793,17 +871,25 @@ pub fn split_into(data: &[u8], hybr_level: u32, ws: &mut LzWorkspace) -> SplitSt
     }
     let n_buckets = n.div_ceil(BUCKET_SIZE);
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    split_greedy_core(data, cfg, ws)
+    split_greedy_core(data, cfg, ws).0
 }
 
 /// Жадный+ленивый парсинг (тело split_into; ws уже сброшен под параметры).
-fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStreams {
+/// Второй результат — редкий префикс, при котором L9 может отказаться от DP.
+fn split_greedy_core(
+    data: &[u8],
+    cfg: HybrLevel,
+    ws: &mut LzWorkspace,
+) -> (SplitStreams, bool) {
     let bits = cfg.bits;
     let n = data.len();
     let mut out = SplitStreams::default();
+    let ldm_enabled = ws.ldm_on;
+    let mut ldm_depth = if ldm_enabled { LDM_DEPTH } else { 0 };
+    let mut ldm_probe = LdmPrefixProbe::new(ldm_enabled);
     let mut tables = &mut ws.tables;
-    //borrow-check workaround: LDM-поля отдельно от tables
-    let (ldm_head, ldm_chain) = if ws.ldm_on {
+    // borrow-check workaround: LDM-поля отдельно от tables
+    let (ldm_head, ldm_chain) = if ldm_enabled {
         (&mut ws.ldm_head, &mut ws.ldm_chain)
     } else {
         (&mut Vec::new(), &mut Vec::new())
@@ -815,20 +901,38 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> Split
     let max_off = MAX_WINDOW.min(n);
 
     while i + MIN_MATCH <= n {
-        let (off1, len1) = find_match(&tables, data, i, bits, bits, MIN_MATCH, cfg.good_len, usize::MAX);
-        let (mut use_off, mut use_len) = if len1 == 0 && ws.ldm_on && (i & 3) == 0 {
-            ldm_find(
+        ldm_probe.maybe_reduce_depth(i, &mut ldm_depth);
+        let (off1, len1) = find_match(
+            &tables,
+            data,
+            i,
+            bits,
+            bits,
+            MIN_MATCH,
+            cfg.good_len,
+            usize::MAX,
+        );
+        let rescue = ldm_probe.should_rescue(i);
+        let (mut use_off, mut use_len) = (off1, len1);
+        if ldm_depth > 0
+            && (i & 3) == 0
+            && (len1 == 0 || (rescue && len1 < LDM_REENABLE_MATCH))
+        {
+            let depth = if rescue { LDM_DEPTH } else { ldm_depth };
+            (use_off, use_len) = ldm_find(
                 ldm_head,
                 ldm_chain,
                 data,
                 i,
                 max_off,
+                depth,
                 (off1, len1),
-                 usize::MAX,
-            )
-        } else {
-            (off1, len1)
-        };
+                usize::MAX,
+            );
+            if rescue && use_len >= LDM_REENABLE_MATCH {
+                ldm_depth = LDM_DEPTH;
+            }
+        }
         if cfg.lazy && use_len > 0 && use_len < cfg.lazy_max_len {
             // ленивое совпадение: если совпадение в i+1 (или i+2 на L9)
             // лучше — пропускаем литерал(ы)
@@ -848,9 +952,12 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> Split
                 }
             }
         }
+        if use_len > 0 {
+            ldm_probe.observe_match(i, use_len);
+        }
         if use_len == 0 {
             insert_pos(&mut tables, data, i, bits, bits);
-            if ws.ldm_on && i + 8 <= n {
+            if ldm_enabled && i + 8 <= n {
                 ldm_insert(ldm_head, ldm_chain, data, i);
             }
             i += 1;
@@ -879,7 +986,7 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> Split
         while p + MIN_MATCH <= n && p < end {
             if (p - i) % cfg.insert_step == 0 {
                 insert_pos(&mut tables, data, p, bits, bits);
-                if ws.ldm_on && p + 8 <= n {
+                if ldm_enabled && p + 8 <= n {
                     ldm_insert(ldm_head, ldm_chain, data, p);
                 }
             }
@@ -888,12 +995,13 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> Split
         i = end;
         lit_start = i;
     }
+    ldm_probe.maybe_reduce_depth(i, &mut ldm_depth);
     // хвостовые литералы — без токена
     out.literals.extend_from_slice(&data[lit_start..]);
     let (bits_out, bits_count) = bw.finish();
     out.offset_bits = bits_out;
     out.offset_bits_count = bits_count;
-    out
+    (out, ldm_probe.sparse_prefix)
 }
 
 #[inline]
@@ -1088,6 +1196,47 @@ mod tests {
             let out = join(&s, data.len()).unwrap();
             assert_eq!(out, data, "уровень {lv}");
         }
+    }
+
+    #[test]
+    fn l9_adapts_search_for_sparse_prefix_but_keeps_dense_matches() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let noise: Vec<u8> = (0..320 * 1024)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 32) as u8
+            })
+            .collect();
+
+        let parse_greedy = |data: &[u8]| {
+            let cfg = hybr_level_cfg(9);
+            let mut ws = LzWorkspace::new();
+            ws.reset_for(
+                data.len().div_ceil(BUCKET_SIZE),
+                cfg.bits,
+                cfg.max_tables,
+                data.len(),
+                cfg.ldm_chains,
+            );
+            split_greedy_core(data, cfg, &mut ws)
+        };
+
+        let (sparse, sparse_prefix) = parse_greedy(&noise);
+        assert!(
+            sparse_prefix,
+            "LDM должен перейти на глубину L1 при <2% совпадений"
+        );
+        assert_eq!(join(&sparse, noise.len()).unwrap(), noise);
+
+        let dense_data = vec![0x5A; 320 * 1024];
+        let (dense, sparse_prefix) = parse_greedy(&dense_data);
+        assert!(
+            !sparse_prefix,
+            "плотные повторы должны сохранить LDM-поиск"
+        );
+        assert_eq!(join(&dense, dense_data.len()).unwrap(), dense_data);
     }
 
     /// Дальнее совпадение сквозь шум: копия блока через 9 МиБ случайных

@@ -258,8 +258,16 @@ pub fn pack_dir_fec(
         let progress_c = progress.clone();
         let reader = s.spawn(move || {
             let send = |cur: &mut Vec<u8>, idx: u32| -> Result<(), String> {
+                // Передаём владение заполненным solid-блоком без копирования,
+                // но сразу возвращаем читателю буфер полной ёмкости: после
+                // первого flush не наращиваем его заново геометрическими
+                // realloc при чтении следующего гигантского файла.
+                let block = std::mem::replace(
+                    cur,
+                    Vec::with_capacity(BLOCK_TARGET + (1 << 20)),
+                );
                 job_tx
-                    .send((idx, std::mem::take(cur)))
+                    .send((idx, block))
                     .map_err(|_| "Читатель остановлен".to_string())
             };
             let mut chunker = Chunker::new();

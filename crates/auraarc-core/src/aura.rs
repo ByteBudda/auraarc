@@ -683,24 +683,10 @@ fn lzma2_decompress(comp: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
 /// Сжатие чанка всеми кодеками конфига, возвращает (сжатое, кодек).
 /// Решение о raw — как раньше: кодек не дал 97% → сырые данные.
 fn compress_chunk_codec(data: &[u8], cfg: &CodecCfg) -> Result<(Vec<u8>, u8), String> {
-    // HYBR — собственный движок: его Split-LZ/BCJ2 сами обрабатывают
-    // машинный код, внешняя BCJ-проба aura-слоя не нужна. Дельта-пробу
-    // (PCM/WAV) оставляем: у HYBR нет собственного дельта-фильтра.
+    // HYBR — собственный движок: BCJ2 и stride-delta уже входят в block.rs.
+    // Не запускаем второй внешний delta-probe/полный HYBR-проход поверх него.
     if cfg.method == CompressMethod::Hybr {
-        let (mut best, mut best_codec) = compress_chunk_plain(data, cfg)?;
-        let mut best_filter = FILTER_NONE;
-        if let Some(stride) = best_delta_stride(data) {
-            let filtered = delta_encode(data, stride);
-            if let Ok((c2, k2)) = compress_chunk_plain(&filtered, cfg) {
-                if c2.len() < best.len() {
-                    best = c2;
-                    best_codec = k2;
-                    best_filter = delta_filter_id(stride);
-                }
-            }
-        }
-        // delta-чанк всегда сжат (comp < orig) — как в общем пути
-        return Ok((best, pack_codec(best_codec, best_filter)));
+        return compress_chunk_plain(data, cfg);
     }
     // возвращает (сжатое, упакованный codec-байт с фильтром)
     let (mut best, mut best_codec) = compress_chunk_plain(data, cfg)?;
@@ -839,8 +825,7 @@ fn compress_chunk_plain(data: &[u8], cfg: &CodecCfg) -> Result<(Vec<u8>, u8), St
     // CODEC_ZSTD игнорируется распаковкой по comp_len == orig_len).
     if cfg.method == CompressMethod::Hybr {
         if let Some(l) = cfg.hybr_level {
-            let h = aura_codec::block::compress_block_hybr(data, l)?;
-            if h.len() < data.len() {
+            if let Some(h) = aura_codec::block::compress_block_hybr_if_smaller(data, l)? {
                 return Ok((h, CODEC_HYBR));
             }
         }
@@ -885,6 +870,38 @@ fn compress_chunk_plain(data: &[u8], cfg: &CodecCfg) -> Result<(Vec<u8>, u8), St
         }
     }
     Ok((z, CODEC_ZSTD))
+}
+
+/// Сжатие уже принадлежащего worker-у чанка. На быстром HYBR-RAW bypass
+/// и при выключенном кодеке возвращаем исходный Vec владением: не создаём
+/// ни HYBR-обёртку, ни копию тех же 32 МиБ для RAW-результата.
+fn compress_chunk_owned(
+    data: Vec<u8>,
+    cfg: &CodecCfg,
+) -> Result<(Vec<u8>, u8, bool, [u8; 32]), String> {
+    let chunk_hash = *blake3::hash(&data).as_bytes();
+    if cfg.zstd.is_none() {
+        return Ok((data, CODEC_ZSTD, true, chunk_hash));
+    }
+    if cfg.method == CompressMethod::Hybr {
+        if let Some(level) = cfg.hybr_level {
+            if let Some(packed) = aura_codec::block::compress_block_hybr_if_smaller_with_hash(
+                &data,
+                level,
+                &chunk_hash,
+            )? {
+                return Ok((packed, CODEC_HYBR, false, chunk_hash));
+            }
+        }
+        return Ok((data, CODEC_ZSTD, true, chunk_hash));
+    }
+
+    let (packed, codec) = compress_chunk_codec(&data, cfg)?;
+    if packed.len() == data.len() {
+        Ok((data, codec, true, chunk_hash))
+    } else {
+        Ok((packed, codec, false, chunk_hash))
+    }
 }
 
 /// Биты флагов трейлера: архив содержит несжатые (raw) чанки —
@@ -1611,21 +1628,12 @@ fn pack_dedup(
                     if failed.load(std::sync::atomic::Ordering::SeqCst) {
                         continue;
                     }
-                    let mut raw = codec_cfg.zstd.is_none();
-                    let (comp, codec) = if raw {
-                        (data.clone(), pack_codec(CODEC_ZSTD, FILTER_NONE))
-                    } else {
-                        match compress_chunk_codec(&data, &codec_cfg) {
-                            Ok((c, cd)) => {
-                                if c.len() == data.len() {
-                                    raw = true;
-                                }
-                                (c, cd)
-                            }
-                            Err(er) => {
-                                let _ = res_tx.send(Err(er));
-                                break;
-                            }
+                    let orig_len = data.len() as u32;
+                    let (comp, codec, raw, hash) = match compress_chunk_owned(data, &codec_cfg) {
+                        Ok(result) => result,
+                        Err(er) => {
+                            let _ = res_tx.send(Err(er));
+                            break;
                         }
                     };
                     if raw {
@@ -1633,8 +1641,8 @@ fn pack_dedup(
                     }
                     let mut info = AuraChunkInfo {
                         comp_len: comp.len() as u64,
-                        orig_len: data.len() as u32,
-                        hash: *blake3::hash(&data).as_bytes(),
+                        orig_len,
+                        hash,
                         offset: 0,
                         fec_offset: 0,
                         codec,
@@ -2095,21 +2103,12 @@ fn pack_entries(
                     if failed.load(std::sync::atomic::Ordering::SeqCst) {
                         continue;
                     }
-                    let mut raw = codec_cfg.zstd.is_none();
-                    let (comp, codec) = if raw {
-                        (data.clone(), CODEC_ZSTD)
-                    } else {
-                        match compress_chunk_codec(&data, &codec_cfg) {
-                            Ok((c, cd)) => {
-                                if c.len() == data.len() {
-                                    raw = true;
-                                }
-                                (c, cd)
-                            }
-                            Err(er) => {
-                                let _ = res_tx.send(Err(er));
-                                break;
-                            }
+                    let orig_len = data.len() as u32;
+                    let (comp, codec, raw, hash) = match compress_chunk_owned(data, &codec_cfg) {
+                        Ok(result) => result,
+                        Err(er) => {
+                            let _ = res_tx.send(Err(er));
+                            break;
                         }
                     };
                     if raw {
@@ -2117,8 +2116,8 @@ fn pack_entries(
                     }
                     let mut info = AuraChunkInfo {
                         comp_len: comp.len() as u64,
-                        orig_len: data.len() as u32,
-                        hash: *blake3::hash(&data).as_bytes(),
+                        orig_len,
+                        hash,
                         offset: 0,
                         fec_offset: 0,
                         codec,
@@ -2197,19 +2196,34 @@ fn pack_entries(
                 // чанк полон — отдаём пулу на сжатие (CORE-01)
                 if buf.len() as u64 - buf_offset >= CHUNK_TARGET as u64 {
                     let take = (buf.len() as u64 - buf_offset) as usize;
-                    let data = buf[buf_offset as usize..].to_vec();
+                    let can_move = buf_offset == 0 && take == buf.len();
+                    // Полный чанк чаще всего совпадает со всем буфером:
+                    // передаём его worker-у move'ом, без 32-МиБ копии,
+                    // и сразу ставим на место пустой буфер той же ёмкости.
+                    // Защитная ветка сохраняет прежнюю семантику на случай
+                    // непрерывного хвоста в будущем.
+                    let data = if can_move {
+                        std::mem::replace(
+                            &mut buf,
+                            Vec::with_capacity(CHUNK_TARGET + 64 * 1024),
+                        )
+                    } else {
+                        buf[buf_offset as usize..].to_vec()
+                    };
                     let seq = {
                         let mut g = infos.lock().unwrap();
                         g.push(AuraChunkInfo { comp_len: 0, orig_len: take as u32, hash: [0; 32], offset: 0, fec_offset: 0, codec: 0 });
                         g.len() - 1
                     };
                     let _ = job_tx.send((seq, data));
-                    buf_offset += take as u64;
-                    if buf_offset == buf.len() as u64 {
-                        buf.clear();
-                        buf.shrink_to_fit();
-                        buf.reserve(CHUNK_TARGET + 64 * 1024);
+                    if can_move {
                         buf_offset = 0;
+                    } else {
+                        buf_offset += take as u64;
+                        if buf_offset == buf.len() as u64 {
+                            buf.clear();
+                            buf_offset = 0;
+                        }
                     }
                 }
                 let free = (CHUNK_TARGET as u64 - (buf.len() as u64 - buf_offset)) as usize;
@@ -2249,7 +2263,11 @@ fn pack_entries(
         // последний чанк
         if buf.len() as u64 > buf_offset {
             let take = (buf.len() as u64 - buf_offset) as usize;
-            let data = buf[buf_offset as usize..].to_vec();
+            let data = if buf_offset == 0 {
+                std::mem::take(&mut buf)
+            } else {
+                buf[buf_offset as usize..].to_vec()
+            };
             let seq = {
                 let mut g = infos.lock().unwrap();
                 g.push(AuraChunkInfo { comp_len: 0, orig_len: take as u32, hash: [0; 32], offset: 0, fec_offset: 0, codec: 0 });
@@ -4527,14 +4545,16 @@ mod v3_codec_tests {
         let data: Vec<u8> = (0..256 * 1024)
             .map(|i| ((i / 37) % 256) as u8)
             .collect();
-        let (comp, codec) = compress_chunk_codec(&data, &codec_cfg_for(12, CompressMethod::Hybr))
-            .unwrap();
+        let cfg = codec_cfg_for(12, CompressMethod::Hybr);
+        let (comp, codec, raw, hash) = compress_chunk_owned(data.clone(), &cfg).unwrap();
+        assert!(!raw);
+        assert_eq!(hash, *blake3::hash(&data).as_bytes());
         assert_eq!(codec_of(codec), CODEC_HYBR, "текстовые данные должен сжать HYBR");
         assert!(comp.len() < data.len() / 2);
         let info = AuraChunkInfo {
             comp_len: comp.len() as u64,
             orig_len: data.len() as u32,
-            hash: *blake3::hash(&data).as_bytes(),
+            hash,
             offset: 0,
             fec_offset: 0,
             codec,
@@ -4574,6 +4594,32 @@ mod v3_codec_tests {
         let (comp, _) = compress_chunk_codec(&data, &codec_cfg_for(0, CompressMethod::Hybr))
             .unwrap();
         assert_eq!(comp, data, "уровень 0 — без сжатия");
+    }
+
+    #[test]
+    fn hybr_raw_worker_path_reuses_input_allocation() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let data: Vec<u8> = (0..(1usize << 20))
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 32) as u8
+            })
+            .collect();
+        let expected = data.clone();
+        let input_ptr = data.as_ptr();
+        let (comp, codec, raw, hash) =
+            compress_chunk_owned(data, &codec_cfg_for(9, CompressMethod::Hybr)).unwrap();
+        assert_eq!(hash, *blake3::hash(&expected).as_bytes());
+        assert!(raw, "несжимаемый блок должен храниться RAW");
+        assert_eq!(codec_of(codec), CODEC_ZSTD);
+        assert_eq!(
+            comp.as_ptr(),
+            input_ptr,
+            "RAW-путь должен переместить исходный Vec"
+        );
+        assert_eq!(comp, expected);
     }
 
     #[test]

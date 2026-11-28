@@ -137,6 +137,90 @@ fn byte_entropy(sample: &[u8]) -> f64 {
 const DELTA_SAMPLE_CAP: usize = 1024 * 1024;
 const DELTA_ENTROPY_GAIN: f64 = 0.35;
 
+/// Быстрая проба перед дорогим HYBR-путём: четыре разнесённых образца,
+/// суммарно 64 КиБ для больших блоков.
+const RAW_PROBE_SAMPLE_LEN: usize = 16 * 1024;
+const RAW_PROBE_SAMPLE_COUNT: usize = 4;
+const RAW_PROBE_MIN_BLOCK: usize = 256 * 1024;
+const RAW_PROBE_ENTROPY: f64 = 7.92;
+const RAW_PROBE_ZSTD_RATIO: f64 = 0.985;
+
+/// Собрать неперекрывающиеся, равномерно разнесённые пробы. Небольшие
+/// блоки намеренно не пробуем: накладные расходы пробы там не окупаются.
+fn raw_probe_sample(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < RAW_PROBE_MIN_BLOCK {
+        return None;
+    }
+    let sample_len = RAW_PROBE_SAMPLE_LEN.min(data.len() / RAW_PROBE_SAMPLE_COUNT);
+    if sample_len == 0 {
+        return None;
+    }
+    let last_start = data.len() - sample_len;
+    let mut sample = Vec::with_capacity(sample_len * RAW_PROBE_SAMPLE_COUNT);
+    for i in 0..RAW_PROBE_SAMPLE_COUNT {
+        let start = last_start * i / (RAW_PROBE_SAMPLE_COUNT - 1);
+        sample.extend_from_slice(&data[start..start + sample_len]);
+    }
+    Some(sample)
+}
+
+/// Защита от ложного RAW для PCM: высокий энтропийный исходник может
+/// стать хорошо сжимаемым после stride-delta.
+fn probe_has_delta_signal(sample: &[u8], raw_entropy: f64) -> bool {
+    (1..=4).any(|stride| {
+        let filtered = delta_encode(sample, stride);
+        raw_entropy - byte_entropy(&filtered) >= DELTA_ENTROPY_GAIN
+    })
+}
+
+/// Защита от ложного RAW для кода: проверяем, даёт ли BCJ2 на тех же
+/// 64 КиБ реальное, а не только формальное число E8/E9 совпадений. В
+/// пробе тело быстро кодируется zstd-1, адреса — rANS O0/RAW (как в HYBR).
+fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
+    let split = crate::bcj2::encode(sample);
+    if split.is_trivial() {
+        return false;
+    }
+    let Ok(body) = zstd::bulk::compress(&split.body, 1) else {
+        return false;
+    };
+    let side_len = [&split.calls, &split.jmps, &split.jcc]
+        .into_iter()
+        .map(|stream| {
+            if stream.is_empty() {
+                0
+            } else {
+                crate::rans::encode(stream, false).len().min(stream.len())
+            }
+        })
+        .sum::<usize>();
+    let probe_container_overhead = 8 + 8 * 17 + 32;
+    body.len() + side_len + probe_container_overhead
+        < (sample.len() as f64 * RAW_PROBE_ZSTD_RATIO) as usize
+}
+
+/// Решающий гейт для высокоэнтропийных данных. Энтропии одной мало:
+/// она может быть высокой у PCM и машинного кода, поэтому требуем также
+/// невыигрыш zstd-1 и проверяем дешёвые delta/BCJ2-преобразования. Тогда
+/// уже сжатые видео/контейнеры уходят в RAW до Split-LZ и тяжёлого zstd,
+/// но потенциально сжимаемые данные остаются на обычном пути.
+fn should_bypass_compression(data: &[u8]) -> bool {
+    let Some(sample) = raw_probe_sample(data) else {
+        return false;
+    };
+    let entropy = byte_entropy(&sample);
+    if entropy <= RAW_PROBE_ENTROPY {
+        return false;
+    }
+    let Ok(probe) = zstd::bulk::compress(&sample, 1) else {
+        return false;
+    };
+    if probe.len() as f64 / sample.len() as f64 <= RAW_PROBE_ZSTD_RATIO {
+        return false;
+    }
+    !probe_has_delta_signal(&sample, entropy) && !probe_has_bcj2_signal(&sample)
+}
+
 /// Лучший stride дельты для PCM-подобных данных, если выгода по энтропии
 /// сэмпла достаточно велика.
 fn best_delta_stride(data: &[u8]) -> Option<usize> {
@@ -196,14 +280,34 @@ pub fn compress_plain(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
     zstd::bulk::compress(data, level as i32).map_err(|e| format!("zstd: {e}"))
 }
 
-/// Сжать блок данных (до ~32 МиБ) в контейнер HYBR.
-/// Этап 01: один поток, кодек zstd/RAW по пробе; трансформ по эвристике.
-pub fn compress_block(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
+/// Контейнер RAW сохраняет тот же HYBR v2-контракт: один RAW-поток,
+/// transform=NONE и BLAKE3 исходных данных. Его можно вернуть, не запуская
+/// ни трансформы, ни Split-LZ, ни тяжёлое сжатие.
+fn raw_block_container(data: &[u8], src_hash: &[u8; 32]) -> Vec<u8> {
+    let len = data.len() as u64;
+    let mut out = Vec::with_capacity(data.len().saturating_add(8 + 17 + 32));
+    out.extend_from_slice(&MAGIC);
+    out.push(FORMAT_VERSION);
+    out.push(TRANSFORM_NONE);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.push(CODEC_RAW);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(src_hash);
+    out
+}
+
+/// Медленный, но полноценный однопоточный fallback. `src_hash` и проверка
+/// probe передаются снаружи, чтобы HYBR не считал хеш и не сжимал повторно.
+fn compress_block_unchecked(
+    data: &[u8],
+    level: u32,
+    src_hash: &[u8; 32],
+) -> Result<Vec<u8>, String> {
     let level = level.clamp(1, 22);
     let (transformed, transform) = transform_apply(data);
     let orig_len = transformed.len() as u64;
-    // один поток (этап 01); с этапа 02 потоков будет 5 (literals/tokens/
-    // offset_slots/extra_lens/offset_bits) — раскладка заголовка та же
     let (codec, payload) = if transformed.is_empty() {
         (CODEC_RAW, transformed)
     } else {
@@ -216,28 +320,23 @@ pub fn compress_block(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
             (CODEC_RAW, transformed)
         }
     };
-    let streams = [StreamDesc {
-        codec,
-        orig_len,
-        comp_len: payload.len() as u64,
-    }];
-    let mut out = Vec::with_capacity(payload.len() + 64);
-    out.extend_from_slice(&MAGIC);
-    out.push(FORMAT_VERSION);
-    out.push(transform);
-    out.extend_from_slice(&(streams.len() as u16).to_le_bytes());
-    for s in &streams {
-        out.push(s.codec);
-        out.extend_from_slice(&s.orig_len.to_le_bytes());
-        out.extend_from_slice(&s.comp_len.to_le_bytes());
-    }
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(&blake3(data));
-    Ok(out)
+    let descs = [(codec, orig_len, payload.len() as u64)];
+    Ok(write_container(transform, &descs, &[payload], src_hash))
 }
 
-/// Гибридный путь (этапи 02–04): трансформ/BCJ2 → Split-LZ → rANS-потоки;
-/// если HYBR не даёт выигрыша против одиночного zstd-потока — фолбэк.
+/// Сжать блок данных (до ~32 МиБ) в контейнер HYBR.
+/// Перед zstd/трансформами используется энтропийный и пробный гейт;
+/// блоки, уже сжатые видео/архивным кодеком, сразу становятся CODEC_RAW.
+pub fn compress_block(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
+    if should_bypass_compression(data) {
+        return Ok(raw_block_container(data, &blake3(data)));
+    }
+    let src_hash = blake3(data);
+    compress_block_unchecked(data, level, &src_hash)
+}
+
+/// Гибридный путь (этапы 02–04): transform/BCJ2 → Split-LZ → rANS-потоки;
+/// результат сравнивается с однопоточным transform+zstd fallback.
 /// Вид кодирования потока контейнера.
 enum StreamKind {
     /// rANS Order-1 (литералы).
@@ -298,7 +397,14 @@ fn pack_streams(
 }
 
 fn write_container(transform: u8, descs: &[(u8, u64, u64)], payloads: &[Vec<u8>], src_hash: &[u8; 32]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let payload_len = payloads
+        .iter()
+        .fold(0usize, |sum, p| sum.saturating_add(p.len()));
+    let capacity = 8usize
+        .saturating_add(descs.len().saturating_mul(17))
+        .saturating_add(payload_len)
+        .saturating_add(32);
+    let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(&MAGIC);
     out.push(FORMAT_VERSION);
     out.push(transform);
@@ -329,10 +435,72 @@ fn transform_apply_simple(data: &[u8]) -> (Vec<u8>, u8) {
     }
 }
 
+#[inline]
+fn encoded_container_len(stream_count: usize, payload_len: u64) -> u64 {
+    8u64
+        .saturating_add((stream_count as u64).saturating_mul(17))
+        .saturating_add(payload_len)
+        .saturating_add(32)
+}
+
 pub fn compress_block_hybr(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
+    if should_bypass_compression(data) {
+        return Ok(raw_block_container(data, &blake3(data)));
+    }
+    let src_hash = blake3(data);
+    compress_block_hybr_unchecked(data, level, &src_hash)
+}
+
+/// Для .aura: `None` означает, что лучший вариант — хранить исходный чанк
+/// RAW. Так не создаём и сразу не выбрасываем полноценную RAW-обёртку HYBR
+/// (ещё одну копию чанка) на высокоэнтропийных блоках.
+pub fn compress_block_hybr_if_smaller(
+    data: &[u8],
+    level: u32,
+) -> Result<Option<Vec<u8>>, String> {
+    if should_bypass_compression(data) {
+        return Ok(None);
+    }
+    let src_hash = blake3(data);
+    compress_block_hybr_if_smaller_after_probe(data, level, &src_hash)
+}
+
+/// Вариант для вызывающей стороны, которая уже посчитала BLAKE3 исходного
+/// блока (например, .aura использует тот же хэш в индексе чанков).
+/// `src_hash` должен быть BLAKE3 именно `data`.
+pub fn compress_block_hybr_if_smaller_with_hash(
+    data: &[u8],
+    level: u32,
+    src_hash: &[u8; 32],
+) -> Result<Option<Vec<u8>>, String> {
+    if should_bypass_compression(data) {
+        return Ok(None);
+    }
+    compress_block_hybr_if_smaller_after_probe(data, level, src_hash)
+}
+
+fn compress_block_hybr_if_smaller_after_probe(
+    data: &[u8],
+    level: u32,
+    src_hash: &[u8; 32],
+) -> Result<Option<Vec<u8>>, String> {
+    let packed = compress_block_hybr_unchecked(data, level, src_hash)?;
+    Ok((packed.len() < data.len()).then_some(packed))
+}
+
+fn compress_block_hybr_unchecked(
+    data: &[u8],
+    level: u32,
+    src_hash: &[u8; 32],
+) -> Result<Vec<u8>, String> {
     let level = level.clamp(1, 22);
+    // Считаем настоящий fallback один раз: раньше сначала полностью
+    // сжимали raw zstd для оценки, а при проигрыше HYBR повторно проходили
+    // zstd в compress_block (уже после transform). Сравниваем готовые
+    // контейнеры, включая заголовки, и возвращаем сохранённый fallback.
+    let fallback = compress_block_unchecked(data, level, src_hash)?;
+    let fallback_len = fallback.len() as u64;
     let hybr_level = level.clamp(1, 9);
-    let plain_len = compress_plain(data, level)?.len() as u64;
 
     // 1) BCJ2-Split для кодоподобных блоков (этап 04):
     //    тело → Split-LZ (5 потоков), адреса CALL/JMP/Jcc → 3 боковых потока
@@ -352,8 +520,8 @@ pub fn compress_block_hybr(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
                     (b.jcc, StreamKind::Order0),
                 ];
                 let (descs, payloads, total) = pack_streams(&entries);
-                if total < plain_len {
-                    return Ok(write_container(TRANSFORM_BCJ2, &descs, &payloads, &blake3(data)));
+                if encoded_container_len(descs.len(), total) < fallback_len {
+                    return Ok(write_container(TRANSFORM_BCJ2, &descs, &payloads, src_hash));
                 }
             }
         }
@@ -371,12 +539,12 @@ pub fn compress_block_hybr(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
             (s.offset_bits, StreamKind::Raw),
         ];
         let (descs, payloads, total) = pack_streams(&entries);
-        if total < plain_len {
-            return Ok(write_container(transform, &descs, &payloads, &blake3(data)));
+        if encoded_container_len(descs.len(), total) < fallback_len {
+            return Ok(write_container(transform, &descs, &payloads, src_hash));
         }
     }
-    // Split-LZ не дал выигрыша — одиночный поток (внутри контейнера HYBR)
-    compress_block(data, level)
+    // Split-LZ не дал выигрыша — используем уже посчитанный fallback.
+    Ok(fallback)
 }
 /// Распаковать контейнер HYBR обратно в исходный блок.
 pub fn decompress_block(buf: &[u8]) -> Result<Vec<u8>, String> {
@@ -561,6 +729,44 @@ mod tests {
         assert_eq!(packed[5], TRANSFORM_NONE);
         assert_eq!(u16::from_le_bytes([packed[6], packed[7]]), 1);
         assert_eq!(packed[8], CODEC_RAW); // 7 байт не сжимаются
+    }
+
+    fn synthetic_noise(len: usize) -> Vec<u8> {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        (0..len)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 32) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn entropy_probe_bypasses_expensive_codecs_and_roundtrips_raw() {
+        let noise = synthetic_noise(1 << 20);
+        assert!(should_bypass_compression(&noise));
+        assert!(compress_block_hybr_if_smaller(&noise, 9).unwrap().is_none());
+
+        let packed = compress_block_hybr(&noise, 9).unwrap();
+        assert_eq!(packed[5], TRANSFORM_NONE);
+        assert_eq!(u16::from_le_bytes([packed[6], packed[7]]), 1);
+        assert_eq!(packed[8], CODEC_RAW);
+        assert_eq!(packed.len(), noise.len() + 8 + 17 + 32);
+        assert_eq!(decompress_block(&packed).unwrap(), noise);
+    }
+
+    #[test]
+    fn entropy_probe_keeps_transformable_or_compressible_data_on_slow_path() {
+        let repeated = vec![0xA5; 512 * 1024];
+        assert!(!should_bypass_compression(&repeated));
+
+        let code = synthetic_code(128 * 1024);
+        assert!(probe_has_bcj2_signal(&code));
+
+        let pcm = synthetic_pcm(64 * 1024);
+        assert!(probe_has_delta_signal(&pcm, byte_entropy(&pcm)));
     }
 
     #[test]
