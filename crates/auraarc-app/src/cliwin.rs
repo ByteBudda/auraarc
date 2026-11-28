@@ -513,7 +513,6 @@ impl Shared {
 
 static SHARED: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 static LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
-static WINDOW_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// GUI progress windows are indexed by their HWND; each receives its own
 /// shared state, cancellation and pause tokens.
 static GUI_WINDOWS: LazyLock<Mutex<HashMap<isize, Arc<Shared>>>> =
@@ -559,11 +558,6 @@ fn set_live() {
     }
 }
 
-/// Операция была отменена из CLI-окна прогресса.
-pub fn window_cancelled() -> bool {
-    WINDOW_CANCELLED.load(Ordering::SeqCst)
-}
-
 /// Мягкая отмена для CLI-window worker: очищает частичные файлы без exit.
 fn cancel_soft(shared: &Shared) {
     loop {
@@ -577,50 +571,6 @@ fn cancel_soft(shared: &Shared) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    WINDOW_CANCELLED.store(true, Ordering::SeqCst);
-}
-
-/// CLI progress callback. GUI operations use ProgressSession and never share
-/// this process-wide singleton.
-pub fn progress_hook(info: &ProgressInfo) {
-    let Some(shared) = get_shared() else { return };
-    if shared.gui {
-        return;
-    }
-    if shared.cancel.load(Ordering::SeqCst) {
-        cancel_soft(&shared);
-        panic!("AuraArc: операция отменена пользователем");
-    }
-    if shared.pause.load(Ordering::SeqCst) {
-        shared.ui.lock().unwrap().paused = true;
-        while shared.pause.load(Ordering::SeqCst) && !shared.cancel.load(Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-        shared.ui.lock().unwrap().paused = false;
-        if shared.cancel.load(Ordering::SeqCst) {
-            cancel_soft(&shared);
-            panic!("AuraArc: операция отменена пользователем");
-        }
-    }
-    shared.apply_progress(info);
-    if let Some(live) = LIVE.lock().unwrap().as_ref() {
-        live.update(info.bytes_done);
-    }
-}
-
-/// Итоговые объёмы для legacy CLI-окна.
-pub fn gui_set_totals(bytes_total: Option<u64>, entries_total: Option<u64>) {
-    let Some(shared) = get_shared() else { return };
-    if shared.gui {
-        return;
-    }
-    let mut ui = shared.ui.lock().unwrap();
-    if let Some(total) = bytes_total {
-        ui.bytes_total = total;
-    }
-    if let Some(total) = entries_total {
-        ui.entries_total = total;
     }
 }
 

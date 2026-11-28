@@ -2940,10 +2940,6 @@ impl AuraApp {
     // Параллельные операции: независимые каналы, окна и cancellation tokens
     // ------------------------------------------------------------------
 
-    pub fn begin_op(&mut self, label: &str, handle: OpHandle, cx: &mut Context<Self>) {
-        self.begin_op_config(label, handle, None, None, false, cx);
-    }
-
     pub fn begin_op_w(
         &mut self,
         label: &str,
@@ -2970,20 +2966,6 @@ impl AuraApp {
             false,
             cx,
         );
-    }
-
-    pub fn begin_op_edited(&mut self, label: &str, handle: OpHandle, cx: &mut Context<Self>) {
-        self.begin_op_edited_w(label, handle, None, cx);
-    }
-
-    pub fn begin_op_edited_w(
-        &mut self,
-        label: &str,
-        handle: OpHandle,
-        progress_window: Option<crate::cliwin::GuiWindow>,
-        cx: &mut Context<Self>,
-    ) {
-        self.begin_op_config(label, handle, progress_window, None, true, cx);
     }
 
     pub fn begin_op_edited_result_w(
