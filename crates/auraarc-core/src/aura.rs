@@ -3184,7 +3184,7 @@ pub fn extract_aura(
             let mut out_f: Option<OutFile> = if precomp {
                 None
             } else {
-                Some(new_out_file(root, &f.name, f.mtime_ft)?)
+                Some(new_out_file(&root, &f.name, f.mtime_ft)?)
             };
             for r in &f.refs {
                 if r.len == 0 {
@@ -3215,7 +3215,7 @@ pub fn extract_aura(
             if precomp {
                 // этап 7: восстановить PNG из precomp-блоба
                 let png = crate::png::png_restore(&blob).map_err(|e| format!("{}: {e}", f.name))?;
-                let mut of = new_out_file(root, &f.name, f.mtime_ft)?;
+                let mut of = new_out_file(&root, &f.name, f.mtime_ft)?;
                 of.write_all(&png).map_err(|e| format!("{}: {e}", f.name))?;
                 of.finish().map_err(|e| format!("{}: {e}", f.name))?;
             }
@@ -3433,7 +3433,7 @@ pub fn extract_selected_aura(
         let mut out_f: Option<OutFile> = if precomp {
             None
         } else {
-            Some(new_out_file(root, &f.name, f.mtime_ft)?)
+            Some(new_out_file(&root, &f.name, f.mtime_ft)?)
         };
         for r in &f.refs {
             if r.len == 0 {
@@ -3476,7 +3476,7 @@ pub fn extract_selected_aura(
         }
         if precomp {
             let png = crate::png::png_restore(&blob).map_err(|e| format!("{}: {e}", f.name))?;
-            let mut of = new_out_file(root, &f.name, f.mtime_ft)?;
+            let mut of = new_out_file(&root, &f.name, f.mtime_ft)?;
             of.write_all(&png).map_err(|e| format!("{}: {e}", f.name))?;
             of.finish().map_err(|e| format!("{}: {e}", f.name))?;
         }
