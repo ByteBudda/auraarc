@@ -10,14 +10,15 @@ use std::sync::mpsc;
 
 fn spawn_job<F>(job: F) -> OpHandle
 where
-    F: FnOnce(&mpsc::Sender<OpEvent>, &crate::cliwin::CancelSlot) + Send + 'static,
+    F: FnOnce(
+            &mpsc::Sender<OpEvent>,
+            &crate::cliwin::CancelSlot,
+            &crate::ops::CancelToken,
+            &crate::ops::PauseToken,
+        ) + Send
+        + 'static,
 {
-    use std::sync::mpsc::channel;
-    let (tx, rx) = channel::<OpEvent>();
-    let slot = crate::cliwin::new_cancel_slot();
-    let slot2 = slot.clone();
-    std::thread::spawn(move || job(&tx, &slot2));
-    OpHandle { rx, cleanup: slot }
+    crate::ops::spawn_job(job)
 }
 
 /// Уникальный временный каталог для пересборки.
@@ -29,8 +30,27 @@ fn rewrite_dir(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("AuraArcRewrite-{}-{}", tag, ms))
 }
 
+fn rebuild_temp_path(path: &Path, format: Format) -> PathBuf {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive".to_string());
+    path.with_file_name(format!(
+        "{}.new.{}.{}.{}",
+        file_name,
+        std::process::id(),
+        sequence,
+        format.ext()
+    ))
+}
+
 /// Прочитать список записей (с паролем, если нужен).
-fn entries_of(path: &Path, password: Option<&str>) -> Result<Vec<auraarc_core::archives::ArchiveEntry>, String> {
+fn entries_of(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Vec<auraarc_core::archives::ArchiveEntry>, String> {
     auraarc_core::archives::list_entries_with_password(path, password).map_err(|e| e.to_string())
 }
 
@@ -103,47 +123,59 @@ fn rebuild(
     tmp: &Path,
     password: Option<&str>,
     action: &str,
-) -> Result<String, String> {
+    tmp_out: &Path,
+    slot: &crate::cliwin::CancelSlot,
+    cancel: &crate::ops::CancelToken,
+    pause: &crate::ops::PauseToken,
+) -> Result<(String, Vec<crate::cliwin::FileReplacement>), String> {
     let opts = rebuild_opts(path, password)?;
     let sources = top_level(tmp)?;
     if sources.is_empty() {
         return Err("После изменения архив оказался пустым".to_string());
     }
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "archive".to_string());
-    // aura-arc выбирает архиватор по расширению пути вывода — поэтому
-    // временный файл должен нести настоящее расширение формата
-    // («имя.zip.new.zip»), иначе «no suitable archiver»
-    let tmp_out = path.with_file_name(format!("{}.new.{}", file_name, opts.format.ext()));
-    let _ = std::fs::remove_file(&tmp_out);
+    // Временный файл уникален для каждой операции и сохраняет исходное
+    // расширение в конце имени — архиватор выбирается по suffix.
+    *slot.lock().unwrap() =
+        crate::cliwin::CancelCleanup::Files(vec![tmp.to_path_buf(), tmp_out.to_path_buf()]);
     let totals = source_totals(&sources);
-    let _guard = install_progress(tx.clone(), "Упаковка", Some(totals.0), Some(totals.1));
-    auraarc_core::archives::compress(&sources, &tmp_out, &opts).map_err(|e| e.to_string())?;
-    // замена: исходник → резервная копия → новый файл на место исходника
-    let backup = path.with_file_name(format!("{}.bak", file_name));
-    let _ = std::fs::remove_file(&backup);
-    std::fs::rename(path, &backup).map_err(|e| format!("Не удалось заменить архив: {e}"))?;
-    if let Err(e) = std::fs::rename(&tmp_out, path) {
-        // вернуть исходник на место
-        let _ = std::fs::rename(&backup, path);
-        return Err(format!("Не удалось заменить архив: {e}"));
+    {
+        let _guard = install_progress(
+            tx.clone(),
+            "Упаковка",
+            Some(totals.0),
+            Some(totals.1),
+            cancel,
+            pause,
+        );
+        auraarc_core::archives::compress(&sources, tmp_out, &opts).map_err(|e| e.to_string())?;
     }
-    let _ = std::fs::remove_file(&backup);
-    let _ = tx.send(OpEvent::Done(Ok(format!(
-        "{} — {}",
-        action,
-        path.display()
-    ))));
-    Ok(String::new())
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Операция отменена".into());
+    }
+    // Только после полной записи и закрытия временного архива заменяем исходник.
+    let replacements = crate::ops::commit_file_set(
+        slot,
+        vec![tmp.to_path_buf(), tmp_out.to_path_buf()],
+        &[(tmp_out.to_path_buf(), path.to_path_buf())],
+        &[],
+    )?;
+    Ok((format!("{} — {}", action, path.display()), replacements))
 }
 
 /// Удалить записи из архива (indices — позиции записей).
 pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) -> OpHandle {
-    spawn_job(move |tx, _slot| {
-        let res = (|| -> Result<(), String> {
-            let tmp = rewrite_dir("del");
+    spawn_job(move |tx, slot, cancel, pause| {
+        let tmp = rewrite_dir("del");
+        let temp_output = auraarc_core::archives::detect_format(&path)
+            .map(|format| rebuild_temp_path(&path, format));
+        let mut cleanup = vec![tmp.clone()];
+        if let Some(path) = &temp_output {
+            cleanup.push(path.clone());
+        }
+        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(cleanup);
+        let mut backups = Vec::new();
+
+        let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
             std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
             let entries = entries_of(&path, password.as_deref())?;
             let targets: Vec<String> = indices
@@ -155,38 +187,75 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
                 return Err("Записи не найдены".to_string());
             }
             let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-            let _guard = install_progress(tx.clone(), "Извлечение", totals.map(|t| t.0), totals.map(|t| t.1));
-            auraarc_core::archives::extract_with_password(&path, &tmp, password.as_deref())
-                .map_err(|e| e.to_string())?;
-            // удалить выбранные пути
+            {
+                let _guard = install_progress(
+                    tx.clone(),
+                    "Извлечение",
+                    totals.map(|t| t.0),
+                    totals.map(|t| t.1),
+                    cancel,
+                    pause,
+                );
+                auraarc_core::archives::extract_with_password(&path, &tmp, password.as_deref())
+                    .map_err(|e| e.to_string())?;
+            }
             for rel in &targets {
-                let p = tmp.join(rel.replace('/', "\\"));
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else if p.is_file() {
-                    let _ = std::fs::remove_file(&p);
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Операция отменена".into());
                 }
-                // чистим опустевшие родительские каталоги
+                let target = tmp.join(rel.replace('/', "\\"));
+                if target.is_dir() {
+                    let _ = std::fs::remove_dir_all(&target);
+                } else if target.is_file() {
+                    let _ = std::fs::remove_file(&target);
+                }
                 if let Some(parent) = tmp.join(rel.replace('/', "\\")).parent() {
                     prune_empty_dirs(parent.to_path_buf(), &tmp);
                 }
             }
-            rebuild(tx, &path, &tmp, password.as_deref(), "Удалено")?;
+            let (message, replacements) = rebuild(
+                &tx,
+                &path,
+                &tmp,
+                password.as_deref(),
+                "Удалено",
+                temp_output
+                    .as_deref()
+                    .ok_or_else(|| "Не удалось определить формат архива".to_string())?,
+                slot,
+                cancel,
+                pause,
+            )?;
+            backups = replacements;
             let _ = std::fs::remove_dir_all(&tmp);
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = tx.send(OpEvent::Done(Err(e)));
+            Ok(message)
+        });
+        let cancelled = matches!(&result, Ok(message) if message == "Операция отменена");
+        if result.is_ok() && !cancelled {
+            crate::ops::remove_replacement_backups(&backups);
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+        if let Some(path) = &temp_output {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = tx.send(OpEvent::Done(result));
     })
 }
 
 /// Добавить файлы/каталоги в существующий архив (в корень).
 pub fn run_add(path: PathBuf, sources: Vec<PathBuf>, password: Option<String>) -> OpHandle {
-    spawn_job(move |tx, _slot| {
-        let res = (|| -> Result<(), String> {
-            // этап 4: .aura добавляет файлы без пересборки (append-only) —
-            // полный extract→rebuild не нужен, в разы быстрее
+    spawn_job(move |tx, slot, cancel, pause| {
+        let tmp = rewrite_dir("add");
+        let temp_output = auraarc_core::archives::detect_format(&path)
+            .map(|format| rebuild_temp_path(&path, format));
+        let mut cleanup = vec![tmp.clone()];
+        if let Some(path) = &temp_output {
+            cleanup.push(path.clone());
+        }
+        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(cleanup);
+        let mut backups = Vec::new();
+
+        let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
             if auraarc_core::archives::is_aura(&path) {
                 let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
                 let _guard = install_progress(
@@ -194,57 +263,205 @@ pub fn run_add(path: PathBuf, sources: Vec<PathBuf>, password: Option<String>) -
                     "Добавление",
                     totals.map(|t| t.0),
                     totals.map(|t| t.1),
+                    cancel,
+                    pause,
                 );
                 auraarc_core::aura::append_aura(&path, &sources, 6, password.as_deref())
                     .map_err(|e| e.to_string())?;
-                let _ = tx.send(OpEvent::Done(Ok(format!(
-                    "Добавлено — {}",
-                    path.display()
-                ))));
-                return Ok(());
+                return Ok(format!("Добавлено — {}", path.display()));
             }
-            let tmp = rewrite_dir("add");
+
             std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
             let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-            let _guard = install_progress(tx.clone(), "Извлечение", totals.map(|t| t.0), totals.map(|t| t.1));
-            auraarc_core::archives::extract_with_password(&path, &tmp, password.as_deref())
-                .map_err(|e| e.to_string())?;
-            // скопировать новые источники во временный каталог
-            for src in &sources {
-                let dest = tmp.join(
-                    src.file_name()
-                        .map(|n| n.to_os_string())
+            {
+                let _guard = install_progress(
+                    tx.clone(),
+                    "Извлечение",
+                    totals.map(|t| t.0),
+                    totals.map(|t| t.1),
+                    cancel,
+                    pause,
+                );
+                auraarc_core::archives::extract_with_password(&path, &tmp, password.as_deref())
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let (new_bytes, new_count) = source_totals(&sources);
+            let mut bytes_done = 0u64;
+            let mut entries_done = 0u64;
+            for source in &sources {
+                let target = tmp.join(
+                    source
+                        .file_name()
+                        .map(|name| name.to_os_string())
                         .unwrap_or_default(),
                 );
-                if src.is_dir() {
-                    copy_dir(src, &dest)?;
-                } else {
-                    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
-                }
+                copy_tree_tracked(
+                    &tx,
+                    source,
+                    &target,
+                    cancel,
+                    pause,
+                    &mut bytes_done,
+                    &mut entries_done,
+                    new_bytes,
+                    new_count,
+                )?;
             }
-            rebuild(tx, &path, &tmp, password.as_deref(), "Добавлено")?;
+            let (message, replacements) = rebuild(
+                &tx,
+                &path,
+                &tmp,
+                password.as_deref(),
+                "Добавлено",
+                temp_output
+                    .as_deref()
+                    .ok_or_else(|| "Не удалось определить формат архива".to_string())?,
+                slot,
+                cancel,
+                pause,
+            )?;
+            backups = replacements;
             let _ = std::fs::remove_dir_all(&tmp);
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = tx.send(OpEvent::Done(Err(e)));
+            Ok(message)
+        });
+        let cancelled = matches!(&result, Ok(message) if message == "Операция отменена");
+        if result.is_ok() && !cancelled {
+            crate::ops::remove_replacement_backups(&backups);
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+        if let Some(path) = &temp_output {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = tx.send(OpEvent::Done(result));
     })
 }
 
-/// Рекурсивное копирование каталога.
-fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    for e in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
-        let from = e.path();
-        let to = dst.join(e.file_name());
-        if from.is_dir() {
-            copy_dir(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+fn check_cancel_pause(
+    cancel: &crate::ops::CancelToken,
+    pause: &crate::ops::PauseToken,
+) -> Result<(), String> {
+    while pause.load(std::sync::atomic::Ordering::SeqCst) {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Операция отменена".into());
         }
+        std::thread::sleep(std::time::Duration::from_millis(60));
     }
-    Ok(())
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        Err("Операция отменена".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn copy_tree_tracked(
+    tx: &mpsc::Sender<OpEvent>,
+    source: &Path,
+    target: &Path,
+    cancel: &crate::ops::CancelToken,
+    pause: &crate::ops::PauseToken,
+    bytes_done: &mut u64,
+    entries_done: &mut u64,
+    bytes_total: u64,
+    entries_total: u64,
+) -> Result<(), String> {
+    check_cancel_pause(cancel, pause)?;
+    if source.is_dir() {
+        if crate::ops::is_reparse(source) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_tree_tracked(
+                tx,
+                &entry.path(),
+                &target.join(entry.file_name()),
+                cancel,
+                pause,
+                bytes_done,
+                entries_done,
+                bytes_total,
+                entries_total,
+            )?;
+        }
+        Ok(())
+    } else if crate::ops::is_reparse(source) {
+        Ok(())
+    } else {
+        let size = copy_file_tracked(
+            tx,
+            source,
+            target,
+            cancel,
+            pause,
+            *bytes_done,
+            *entries_done,
+            bytes_total,
+            entries_total,
+        )?;
+        *bytes_done = bytes_done.saturating_add(size);
+        *entries_done = entries_done.saturating_add(1);
+        Ok(())
+    }
+}
+
+fn copy_file_tracked(
+    tx: &mpsc::Sender<OpEvent>,
+    source: &Path,
+    target: &Path,
+    cancel: &crate::ops::CancelToken,
+    pause: &crate::ops::PauseToken,
+    prior_bytes: u64,
+    prior_entries: u64,
+    bytes_total: u64,
+    entries_total: u64,
+) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    let file_size = input.metadata().map_err(|e| e.to_string())?.len();
+    let mut output = std::fs::File::create(target).map_err(|e| e.to_string())?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut file_done = 0u64;
+    loop {
+        check_cancel_pause(cancel, pause)?;
+        let count = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..count])
+            .map_err(|e| e.to_string())?;
+        file_done = file_done.saturating_add(count as u64);
+        let _ = tx.send(OpEvent::Progress(crate::ops::ProgressMsg {
+            stage: "Добавление".into(),
+            file: source.to_string_lossy().to_string(),
+            index: prior_entries,
+            bytes_done: prior_bytes,
+            file_size: Some(file_size),
+            file_bytes_done: file_done,
+            done: false,
+            bytes_total: Some(bytes_total),
+            entries_total: Some(entries_total),
+        }));
+    }
+    output.flush().map_err(|e| e.to_string())?;
+    drop(output);
+    let _ = tx.send(OpEvent::Progress(crate::ops::ProgressMsg {
+        stage: "Добавление".into(),
+        file: source.to_string_lossy().to_string(),
+        index: prior_entries.saturating_add(1),
+        bytes_done: prior_bytes.saturating_add(file_size),
+        file_size: Some(file_size),
+        file_bytes_done: file_size,
+        done: true,
+        bytes_total: Some(bytes_total),
+        entries_total: Some(entries_total),
+    }));
+    Ok(file_size)
 }
 
 #[cfg(test)]
@@ -265,10 +482,7 @@ mod tests {
     /// Удаление записи из 7z и добавление её обратно (пересборка).
     #[test]
     fn delete_then_add_roundtrip() {
-        let base = std::env::temp_dir().join(format!(
-            "auraarc-rt-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("auraarc-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let src1 = base.join("a.txt");
@@ -290,10 +504,7 @@ mod tests {
         assert!(entries.iter().any(|e| e.path == "a.txt"));
 
         // удалить a.txt
-        let idx = entries
-            .iter()
-            .position(|e| e.path == "a.txt")
-            .unwrap() as u32;
+        let idx = entries.iter().position(|e| e.path == "a.txt").unwrap() as u32;
         let res = wait_done(run_delete(arc.clone(), vec![idx], None));
         assert!(res.is_ok(), "удаление: {res:?}");
         let entries2 = auraarc_core::archives::list_entries(&arc).unwrap();

@@ -18,7 +18,7 @@ use crate::state::AuraApp;
 use auraarc_core::aura::CompressMethod;
 use auraarc_ui::fmt::{fmt_size, level_name};
 use auraarc_ui::theme::{glass, rgb_h, tint, ACCENT, BAD, LINE, MUTED, SIDE, SUB, TEXT_DIM};
-use auraarc_ui::widgets::{glass_panel, page_title, section_title, seg_button};
+use auraarc_ui::widgets::{file_badge, glass_panel, page_title, section_title, seg_button};
 
 /// Человекочитаемый размер тома: «512 МиБ» / «1,25 ГиБ».
 fn vol_name(mib: u64) -> String {
@@ -502,17 +502,7 @@ pub(super) fn source_row(
         .my(px(1.0))
         .rounded(px(6.0))
         .hover(|style| style.bg(glass(0.045)))
-        .child(if is_dir {
-            Icon::new(IconName::FolderClosed)
-                .text_color(rgb_h(ACCENT))
-                .with_size(gpui_component::Size::XSmall)
-                .into_any_element()
-        } else {
-            Icon::new(IconName::File)
-                .text_color(rgb_h(MUTED))
-                .with_size(gpui_component::Size::XSmall)
-                .into_any_element()
-        })
+        .child(file_badge(&name, is_dir))
         .child(
             div()
                 .flex_1()

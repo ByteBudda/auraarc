@@ -29,19 +29,17 @@ impl AuraApp {
                 "Откройте архив с диска или перетащите его в окно",
             )))
         } else {
-            let rows = v_flex().w_full().overflow_hidden().children(
-                recent
-                    .iter()
-                    .enumerate()
-                    .map(|(index, path)| {
-                        recent_row(
-                            index,
-                            path,
-                            index + 1 == recent.len(),
-                            self.recent_archive_info.get(path).copied(),
-                        )
-                    }),
-            );
+            let rows = v_flex()
+                .w_full()
+                .overflow_hidden()
+                .children(recent.iter().enumerate().map(|(index, path)| {
+                    recent_row(
+                        index,
+                        path,
+                        index + 1 == recent.len(),
+                        self.recent_archive_info.get(path).copied(),
+                    )
+                }));
             glass_panel().w_full().overflow_hidden().child(rows)
         };
 
@@ -171,7 +169,7 @@ fn recent_row(
             .child("🔒")
             .into_any_element()
     } else {
-        Icon::new(IconName::File)
+        Icon::new(gpui_kit_assets::IconName::FileArchive)
             .with_size(gpui_component::Size::Small)
             .text_color(rgb_h(ACCENT))
             .into_any_element()

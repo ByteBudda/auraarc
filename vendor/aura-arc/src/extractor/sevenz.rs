@@ -91,15 +91,22 @@ fn extract(mut file: &File, base: PathBuf, password: Option<&str>) -> Result<()>
             let Some(relative) = safe_relative(&entry.name) else {
                 return Ok(true);
             };
-            crate::progress::report_progress(&entry.name, "Извлечение", Some(entry.size), false);
+            let name = entry.name.clone();
+            crate::progress::report_progress(&name, "Извлечение", Some(entry.size), false);
             if entry.is_directory() {
                 root.create_dir_all(&relative)?;
             } else {
                 let mut output = root.create_file(&relative)?;
-                std::io::copy(reader, &mut output)?;
+                let mut progress_reader = crate::progress::ProgressReader::new(
+                    reader,
+                    name.clone(),
+                    "Извлечение",
+                    Some(entry.size),
+                );
+                std::io::copy(&mut progress_reader, &mut output)?;
                 output.commit()?;
             }
-            crate::progress::report_progress(&entry.name, "Извлечение", Some(entry.size), true);
+            crate::progress::report_progress(&name, "Извлечение", Some(entry.size), true);
             Ok(true)
         }) {
             return Err(match e {

@@ -58,24 +58,36 @@ impl ToteExtractor for Extractor {
 fn write_data_impl(reader: &mut LhaDecodeReader<File>, root: &SafeDir) -> Result<()> {
     let header = reader.header();
     let name = header.parse_pathname();
+    let is_directory = header.is_directory();
+    let original_size = header.original_size as u64;
+    let compression = header.compression;
     let Some(relative) = safe_relative(&name.to_string_lossy()) else {
         return Ok(());
     };
-    if header.is_directory() {
+    if is_directory {
         root.create_dir_all(&relative).map_err(Error::IO)?;
     } else if reader.is_decoder_supported() {
-        log::info!("extracting {:?} ({} bytes)", name, header.original_size);
+        log::info!("extracting {:?} ({} bytes)", name, original_size);
+        let size = original_size;
+        let display = name.to_string_lossy().into_owned();
+        crate::progress::report_progress(&display, "Извлечение", Some(size), false);
         let mut output = root.create_file(&relative).map_err(Error::IO)?;
-        copy(reader, &mut output).map_err(Error::IO)?;
+        {
+            let mut progress_reader = crate::progress::ProgressReader::new(
+                reader,
+                display.clone(),
+                "Извлечение",
+                Some(size),
+            );
+            copy(&mut progress_reader, &mut output).map_err(Error::IO)?;
+        }
         if let Err(e) = reader.crc_check() {
             return Err(Error::Fatal(Box::new(e)));
         }
         output.commit().map_err(Error::IO)?;
-    } else if !header.is_directory() {
-        log::info!(
-            "{name:?}: unsupported compression method ({:?})",
-            header.compression
-        );
+        crate::progress::report_progress(&display, "Извлечение", Some(size), true);
+    } else if !is_directory {
+        log::info!("{name:?}: unsupported compression method ({compression:?})");
     }
     Ok(())
 }

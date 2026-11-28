@@ -1,20 +1,19 @@
 //! Состояние приложения AuraArc и все действия пользователя.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::time::Instant;
 use auraarc_core::archives::{list_entries, ArchiveEntry, CompressMethod, CompressOptions, Format};
 use gpui::{App, AppContext as _, AsyncWindowContext, Context, Entity, Global, WeakEntity, Window};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::notification::Notification;
 use gpui_component::slider::{SliderEvent, SliderState};
 use gpui_component::WindowExt;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::assoc;
-use crate::rewrite;
-use crate::vault;
 use crate::dialog;
 use crate::ops::{self, OpEvent, OpHandle};
+use crate::rewrite;
 use crate::settings::Settings;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -62,7 +61,16 @@ impl Default for SortKey {
 // оверлеев: Esc закрывает оверлей пароля либо конфликт файлов.
 gpui::actions!(
     auraarc,
-    [BrowseEnter, BrowseBack, BrowseUpLevel, BrowseSelectAll, BrowsePreview, BrowseExtractSel, BrowseDelete, OverlayCancel]
+    [
+        BrowseEnter,
+        BrowseBack,
+        BrowseUpLevel,
+        BrowseSelectAll,
+        BrowsePreview,
+        BrowseExtractSel,
+        BrowseDelete,
+        OverlayCancel
+    ]
 );
 
 /// Уникальный временный каталог для превью файлов из архива.
@@ -107,11 +115,10 @@ fn overwrite_conflicts(
     selected: Option<&Vec<u32>>,
     pw: Option<&str>,
 ) -> (usize, Vec<u32>, usize) {
-    let entries =
-        match auraarc_core::archives::list_entries_with_password(path, pw) {
-            Ok(e) => e,
-            Err(_) => return (0, Vec::new(), 0),
-        };
+    let entries = match auraarc_core::archives::list_entries_with_password(path, pw) {
+        Ok(e) => e,
+        Err(_) => return (0, Vec::new(), 0),
+    };
     let mut conflicts = 0usize;
     let mut conflict_files = Vec::new();
     let mut total = 0usize;
@@ -134,22 +141,27 @@ fn overwrite_conflicts(
 }
 
 pub struct RunningOp {
+    pub id: u64,
     pub label: String,
     pub started: Instant,
-    /// Номер операции (для отсечения устаревших событий старых лупов).
-    seq: u64,
-    // живой прогресс (обновляется событиями Progress)
+    // Живой прогресс (обновляется событиями Progress).
     pub stage: String,
     pub file: String,
     pub index: u64,
     pub bytes_done: u64,
     pub file_size: Option<u64>,
-    /// Текущая запись завершена (done=false → file_size — частичный объём).
+    pub file_bytes_done: u64,
+    /// Текущая запись завершена; не означает завершение всей операции.
     pub done: bool,
     pub bytes_total: Option<u64>,
     pub entries_total: Option<u64>,
-    /// Отдельное окно прогресса (как у контекстного меню). Когда оно
-    /// открыто — оверлей внутри главного окна не рисуется.
+    pub cancel: ops::CancelToken,
+    pub pause: ops::PauseToken,
+    /// Папка результата: после успеха предложить открыть её.
+    pub result_folder: Option<PathBuf>,
+    /// Успешное изменение текущего архива требует перечитать список.
+    pub reload_on_success: bool,
+    /// Отдельное окно прогресса; None — использовать оверлей GPUI.
     pub window: Option<crate::cliwin::GuiWindow>,
 }
 
@@ -248,13 +260,11 @@ pub struct AuraApp {
 
     // Настройки и операции
     pub settings: Settings,
-    pub op: Option<RunningOp>,
-    /// Показывать подробный оверлей прогресса поверх отдельного окна операции.
-    pub op_details_open: bool,
-    /// Счётчик операций: луп опроса сравнивает seq, чтобы не применять
-    /// события устаревшей операции к новой.
+    /// Все активные операции; каждое задание имеет свой канал, токены и окно.
+    pub operations: HashMap<u64, RunningOp>,
+    /// ID операции, детали которой показываются в GPUI-оверлее.
+    pub op_details_open: Option<u64>,
     op_seq: u64,
-    poll_task: Option<gpui::Task<()>>,
 
     /// Метаданные недавних архивов загружаются в фоновом потоке.
     pub recent_archive_info: HashMap<String, RecentArchiveInfo>,
@@ -322,8 +332,7 @@ impl AuraApp {
         let fmt_default = Format::from_label(&settings.default_format);
         let out = cx.new(|cx| {
             let def = default_save_dir(&settings);
-            InputState::new(window, cx)
-                .placeholder(format!("{}\\Архив.{}", def, fmt_default.ext()))
+            InputState::new(window, cx).placeholder(format!("{}\\Архив.{}", def, fmt_default.ext()))
         });
         // Enter в поле пути Create = «Создать» (кнопка «Создать архив» без мыши)
         cx.subscribe(&out, |_this, _, ev: &InputEvent, cx| {
@@ -331,7 +340,9 @@ impl AuraApp {
                 cx.spawn(async move |this, cx| {
                     if let Some(entity) = this.upgrade() {
                         let _ = cx.update(|app| {
-                            let Some(window) = app.active_window() else { return };
+                            let Some(window) = app.active_window() else {
+                                return;
+                            };
                             let _ = window.update(app, |_, window, app| {
                                 entity.update(app, |this, cx| this.start_create(window, cx));
                             });
@@ -354,7 +365,9 @@ impl AuraApp {
                 .masked(true)
         });
 
-        let level_value = settings.default_level.min(auraarc_ui::fmt::max_level_for(fmt_default));
+        let level_value = settings
+            .default_level
+            .min(auraarc_ui::fmt::max_level_for(fmt_default));
         let level = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -379,21 +392,36 @@ impl AuraApp {
         })
         .detach();
 
-        let sfx_title = cx.new(|cx| InputState::new(window, cx).default_value("AuraArc Установщик"));
-        let sfx_begin = cx.new(|cx| InputState::new(window, cx).default_value("Установить приложение?"));
-        let sfx_path = cx.new(|cx| InputState::new(window, cx).default_value("%LocalAppData%\\AuraArc*"));
+        let sfx_title =
+            cx.new(|cx| InputState::new(window, cx).default_value("AuraArc Установщик"));
+        let sfx_begin =
+            cx.new(|cx| InputState::new(window, cx).default_value("Установить приложение?"));
+        let sfx_path =
+            cx.new(|cx| InputState::new(window, cx).default_value("%LocalAppData%\\AuraArc*"));
         let sfx_run = cx.new(|cx| InputState::new(window, cx).placeholder("app.exe --start"));
         let sfx_fin = cx.new(|cx| InputState::new(window, cx).placeholder("Установка завершена!"));
         let sfx_out = cx.new(|cx| {
             let def = default_save_dir(&settings);
             InputState::new(window, cx).placeholder(format!("{}\\Installer.exe", def))
         });
-        let sfx_image = cx.new(|cx| InputState::new(window, cx).placeholder("PNG или JPG для фона карточек"));
-        let sfx_ico = cx.new(|cx| InputState::new(window, cx).placeholder("app.ico — иконка exe, окон и ярлыков установщика"));
-        let sfx_readme = cx.new(|cx| InputState::new(window, cx).placeholder("README.txt — показывается после установки"));
-        let sfx_license = cx.new(|cx| InputState::new(window, cx).placeholder("LICENSE.txt — «Принимаю/Отмена» перед установкой"));
-        let sfx_pw = cx.new(|cx| InputState::new(window, cx).placeholder("Пароль payload (опционально)"));
-        let sfx_keys = cx.new(|cx| InputState::new(window, cx).placeholder("ключ1, ключ2 — спрашиваются при установке"));
+        let sfx_image =
+            cx.new(|cx| InputState::new(window, cx).placeholder("PNG или JPG для фона карточек"));
+        let sfx_ico = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("app.ico — иконка exe, окон и ярлыков установщика")
+        });
+        let sfx_readme = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("README.txt — показывается после установки")
+        });
+        let sfx_license = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("LICENSE.txt — «Принимаю/Отмена» перед установкой")
+        });
+        let sfx_pw =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Пароль payload (опционально)"));
+        let sfx_keys = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("ключ1, ключ2 — спрашиваются при установке")
+        });
 
         let weak_self = cx.entity().downgrade();
         cx.set_global(AppRef(weak_self));
@@ -445,10 +473,9 @@ impl AuraApp {
             plain_sfx: settings.plain_sfx,
             sfx_module: settings.sfx_module.clone(),
             settings,
-            op: None,
-            op_details_open: false,
+            operations: HashMap::new(),
+            op_details_open: None,
             op_seq: 0,
-            poll_task: None,
             recent_archive_info: HashMap::new(),
             recent_info_generation: 0,
             pw: None,
@@ -458,7 +485,10 @@ impl AuraApp {
             pw_field,
             pw_entry,
             pw_busy: false,
-            assoc_list: assoc::ASSOC_EXTS.iter().map(|e| (e.to_string(), assoc::is_fully_associated(e))).collect(),
+            assoc_list: assoc::ASSOC_EXTS
+                .iter()
+                .map(|e| (e.to_string(), assoc::is_fully_associated(e)))
+                .collect(),
             menu_compress: assoc::menu_state().0,
             menu_extract: assoc::menu_state().1,
             drag_pending: None,
@@ -576,35 +606,16 @@ impl AuraApp {
         window.push_notification(Notification::error(msg.into()), cx);
     }
 
-    /// true, если уже идёт фоновая операция (при этом показывает тост).
-    /// Пока операции открывают отдельное окно прогресса, главное окно
-    /// остаётся активным — запуски надо держать по одному.
-    pub fn busy_notify(&self, cx: &mut App) -> bool {
-        if self.op.is_none() {
-            return false;
-        }
-        if let Some(wh) = cx.active_window() {
-            let _ = wh.update(cx, |_, window, cx| {
-                window.push_notification(
-                    Notification::error("Дождитесь завершения текущей операции"),
-                    cx,
-                );
-            });
-        }
-        true
+    /// Параллельные операции разрешены; старая проверка занятости
+    /// оставлена для совместимости обработчиков, но больше не блокирует запуск.
+    pub fn busy_notify(&self, _cx: &mut App) -> bool {
+        false
     }
-
-    pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.page = page;
-        cx.notify();
-    }
-
-    // ------------------------------------------------------------------
-    // Обзор архива
-    // ------------------------------------------------------------------
 
     /// Открыть архив: список записей, метод сжатия, страница «Обзор».
     pub fn open_archive(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Не переносим пароль предыдущего архива на новый контекст.
+        self.set_last_password(None);
         // зашифрованный архив — сначала пароль (оверлей «Открыть»)
         if auraarc_core::archives::password_required(&path) {
             self.ask_password(PwMode::Browse, path, PathBuf::new(), None, cx);
@@ -632,6 +643,9 @@ impl AuraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Переключение архива очищает старый пароль; защищённый путь
+        // устанавливает новый только после успешной проверки.
+        self.set_last_password(None);
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -675,8 +689,9 @@ impl AuraApp {
     /// Поток «Открыть архив»: диалог → открытие.
     pub fn open_archive_flow(&self, window: &Window, cx: &Context<Self>) {
         let rx = dialog::open_archive_dialog("Открыть архив");
-        cx.spawn_in(window, async move |_this, mut cx| {
-            match dialog::await_dialog(rx, &mut cx).await {
+        cx.spawn_in(
+            window,
+            async move |_this, mut cx| match dialog::await_dialog(rx, &mut cx).await {
                 Ok(Some(path)) => {
                     with_app(&mut cx, |app_entity, window, app| {
                         app_entity.update(app, |this, cx| this.open_archive(path, window, cx));
@@ -684,14 +699,16 @@ impl AuraApp {
                 }
                 Ok(None) => {}
                 Err(msg) => show_dialog_error(&mut cx, msg).await,
-            }
-        })
+            },
+        )
         .detach();
     }
 
     /// Удалить выбранные записи из архива (пересборка) с подтверждением.
     pub fn delete_selected_flow(&self, window: &Window, cx: &Context<Self>) {
-        let Some(path) = self.arc_path.clone() else { return };
+        let Some(path) = self.arc_path.clone() else {
+            return;
+        };
         let indices: Vec<u32> = self.selected.iter().copied().collect();
         if indices.is_empty() {
             return;
@@ -699,7 +716,9 @@ impl AuraApp {
         let n = indices.len();
         cx.spawn_in(window, async move |_, cx| {
             let _ = cx.update(|_window, app| {
-                let Some(window) = app.active_window() else { return };
+                let Some(window) = app.active_window() else {
+                    return;
+                };
                 let _ = window.update(app, |_, window, cx| {
                     window.open_alert_dialog(cx, move |alert, _window, _cx| {
                         let path = path.clone();
@@ -712,38 +731,99 @@ impl AuraApp {
                             .ok_text("Удалить")
                             .cancel_text("Отмена")
                             .on_ok(move |_, _, app| {
-                                if let Some(weak) = app.try_global::<AppRef>().map(|r| r.0.clone()) {
+                                if let Some(weak) = app.try_global::<AppRef>().map(|r| r.0.clone())
+                                {
                                     let _ = weak.update(app, |this, cx| {
                                         let path = path.clone();
                                         let indices = indices.clone();
-                                        let pw = if auraarc_core::archives::password_required(&path) {
+                                        let pw = if auraarc_core::archives::password_required(&path)
+                                        {
                                             this.last_password.clone()
                                         } else {
                                             None
                                         };
                                         match pw {
-                                            Some(p) if auraarc_core::archives::password_required(&path) => {
+                                            Some(p)
+                                                if auraarc_core::archives::password_required(
+                                                    &path,
+                                                ) =>
+                                            {
                                                 if this.busy_notify(cx) {
                                                     return;
                                                 }
-                                                let handle =
-                                                    rewrite::run_delete(path.clone(), indices.clone(), Some(p));
-                                                this.begin_op_edited("Удаление из архива…", handle, cx);
+                                                let handle = rewrite::run_delete(
+                                                    path.clone(),
+                                                    indices.clone(),
+                                                    Some(p),
+                                                );
+                                                let subtitle = path.to_string_lossy().to_string();
+                                                let gw = crate::cliwin::gui_open(
+                                                    "AuraArc — Удаление",
+                                                    "Изменение архива",
+                                                    &subtitle,
+                                                    handle.cleanup.clone(),
+                                                    handle.cancel.clone(),
+                                                    handle.pause.clone(),
+                                                    this.settings.dark_theme,
+                                                );
+                                                let result_dir = path
+                                                    .parent()
+                                                    .unwrap_or(std::path::Path::new("."))
+                                                    .to_path_buf();
+                                                this.begin_op_edited_result_w(
+                                                    "Удаление из архива…",
+                                                    handle,
+                                                    gw,
+                                                    result_dir,
+                                                    cx,
+                                                );
                                             }
-                                            _ if auraarc_core::archives::password_required(&path) => {
+                                            _ if auraarc_core::archives::password_required(
+                                                &path,
+                                            ) =>
+                                            {
                                                 // пароль неизвестен — запрос через оверлей
                                                 if this.busy_notify(cx) {
                                                     return;
                                                 }
-                                                this.ask_password(PwMode::Delete, path, PathBuf::new(), Some(indices), cx);
+                                                this.ask_password(
+                                                    PwMode::Delete,
+                                                    path,
+                                                    PathBuf::new(),
+                                                    Some(indices),
+                                                    cx,
+                                                );
                                             }
                                             _ => {
                                                 if this.busy_notify(cx) {
                                                     return;
                                                 }
-                                                let handle =
-                                                    rewrite::run_delete(path.clone(), indices.clone(), None);
-                                                this.begin_op_edited("Удаление из архива…", handle, cx);
+                                                let handle = rewrite::run_delete(
+                                                    path.clone(),
+                                                    indices.clone(),
+                                                    None,
+                                                );
+                                                let subtitle = path.to_string_lossy().to_string();
+                                                let gw = crate::cliwin::gui_open(
+                                                    "AuraArc — Удаление",
+                                                    "Изменение архива",
+                                                    &subtitle,
+                                                    handle.cleanup.clone(),
+                                                    handle.cancel.clone(),
+                                                    handle.pause.clone(),
+                                                    this.settings.dark_theme,
+                                                );
+                                                let result_dir = path
+                                                    .parent()
+                                                    .unwrap_or(std::path::Path::new("."))
+                                                    .to_path_buf();
+                                                this.begin_op_edited_result_w(
+                                                    "Удаление из архива…",
+                                                    handle,
+                                                    gw,
+                                                    result_dir,
+                                                    cx,
+                                                );
                                             }
                                         }
                                     });
@@ -759,7 +839,9 @@ impl AuraApp {
 
     /// Добавить файлы/каталоги в открытый архив (пересборка).
     pub fn add_to_archive_flow(&self, window: &Window, cx: &Context<Self>) {
-        let Some(path) = self.arc_path.clone() else { return };
+        let Some(path) = self.arc_path.clone() else {
+            return;
+        };
         let rx = dialog::open_files_dialog("Добавить в архив");
         cx.spawn_in(window, async move |_, mut cx| {
             let paths = match dialog::await_dialog(rx, &mut cx).await {
@@ -801,7 +883,21 @@ impl AuraApp {
             return;
         }
         let handle = rewrite::run_add(path.clone(), sources, pw);
-        self.begin_op_edited("Добавление в архив…", handle, cx);
+        let subtitle = path.to_string_lossy().to_string();
+        let gw = crate::cliwin::gui_open(
+            "AuraArc — Добавление",
+            "Изменение архива",
+            &subtitle,
+            handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
+            self.settings.dark_theme,
+        );
+        let result_dir = path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        self.begin_op_edited_result_w("Добавление в архив…", handle, gw, result_dir, cx);
     }
 
     /// Запрос пароля для добавления файлов в защищённый архив.
@@ -849,10 +945,7 @@ impl AuraApp {
                 _ => {}
             }
             let ord = match key {
-                SortKey::Name => a
-                    .path
-                    .to_lowercase()
-                    .cmp(&b.path.to_lowercase()),
+                SortKey::Name => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
                 SortKey::Size => a.size.cmp(&b.size),
                 SortKey::Packed => a.packed.cmp(&b.packed),
                 SortKey::Date => a.mtime_ft.cmp(&b.mtime_ft),
@@ -901,7 +994,9 @@ impl AuraApp {
         if vis.is_empty() {
             return;
         }
-        let Some(&entry_idx) = vis.get(pos) else { return };
+        let Some(&entry_idx) = vis.get(pos) else {
+            return;
+        };
         if ctrl {
             if self.selected.contains(&entry_idx) {
                 self.selected.remove(&entry_idx);
@@ -1001,7 +1096,12 @@ impl AuraApp {
             String::new()
         } else {
             let comps: Vec<&str> = self.cur_folder.split('/').collect();
-            comps.iter().take(part).copied().collect::<Vec<_>>().join("/")
+            comps
+                .iter()
+                .take(part)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("/")
         };
         self.navigate_to(target);
         cx.notify();
@@ -1028,7 +1128,9 @@ impl AuraApp {
     /// (извлечение во временный каталог + ShellExecute).
     /// Ошибки показываются тостом (аудит: раньше были молчаливыми).
     pub fn preview_entries(&mut self, indices: Vec<u32>, cx: &mut Context<Self>) {
-        let Some(path) = self.arc_path.clone() else { return };
+        let Some(path) = self.arc_path.clone() else {
+            return;
+        };
         let rel = indices
             .iter()
             .filter_map(|i| self.entries.get(*i as usize))
@@ -1086,9 +1188,14 @@ impl AuraApp {
 
     /// Очистить временные каталоги превью от прошлых сессий.
     pub fn cleanup_previews() {
-        let Ok(rd) = std::env::temp_dir().read_dir() else { return };
+        let Ok(rd) = std::env::temp_dir().read_dir() else {
+            return;
+        };
         for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with("AuraArcPreview-") {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with("AuraArcPreview-")
+            {
                 // удаляем только СТАРЫЕ каталоги: при открытии архива из
                 // архива внешний процесс только что создал каталог превью
                 // и запустил новый экземпляр — если новый экземпляр сразу
@@ -1136,7 +1243,12 @@ impl AuraApp {
 
     /// Добавить источники. Страницу НЕ меняет: потоки вызываются с той
     /// страницы, где пользователь работает («Создать» или «SFX»).
-    pub fn add_sources(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn add_sources(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         for p in paths {
             if !self.sources.contains(&p) {
                 self.sources.push(p);
@@ -1152,8 +1264,12 @@ impl AuraApp {
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| "архив".to_string());
-                let def_text = dir.join(format!("{stem}.{ext}")).to_string_lossy().to_string();
-                self.out.update(cx, |s, cx| s.set_value(def_text, window, cx));
+                let def_text = dir
+                    .join(format!("{stem}.{ext}"))
+                    .to_string_lossy()
+                    .to_string();
+                self.out
+                    .update(cx, |s, cx| s.set_value(def_text, window, cx));
             }
         }
         cx.notify();
@@ -1220,7 +1336,12 @@ impl AuraApp {
     // Перетаскивание файлов в окно
     // ------------------------------------------------------------------
 
-    pub fn handle_dropped(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+    pub fn handle_dropped(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dropping = false;
         if paths.is_empty() {
             return;
@@ -1260,8 +1381,12 @@ impl AuraApp {
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| "архив".to_string());
-                let def_text = dir.join(format!("{stem}.{ext}")).to_string_lossy().to_string();
-                self.out.update(cx, |s, cx| s.set_value(def_text, window, cx));
+                let def_text = dir
+                    .join(format!("{stem}.{ext}"))
+                    .to_string_lossy()
+                    .to_string();
+                self.out
+                    .update(cx, |s, cx| s.set_value(def_text, window, cx));
             }
             self.toast_ok(format!("Добавлено источников: {added}"), window, cx);
         }
@@ -1274,7 +1399,9 @@ impl AuraApp {
 
     /// Извлечь всё (selected = None) или выбранные записи.
     pub fn extract_flow(&self, selected: Option<Vec<u32>>, window: &Window, cx: &Context<Self>) {
-        let Some(path) = self.arc_path.clone() else { return };
+        let Some(path) = self.arc_path.clone() else {
+            return;
+        };
         let confirm = self.settings.confirm_overwrite;
         let rx = dialog::pick_folder_dialog("Куда извлечь");
         cx.spawn_in(window, async move |_, mut cx| {
@@ -1328,21 +1455,28 @@ impl AuraApp {
                     }
                     let subtitle = format!(
                         "{} → {}",
-                        path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+                        path.file_name()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default(),
                         dir.display()
                     );
+                    let result_dir = dir.clone();
                     let handle = match selected {
                         None => ops::run_extract(path, dir.clone()),
-                        Some(idx) => ops::run_extract_selected_ex(path, dir, idx, None, flat, false),
+                        Some(idx) => {
+                            ops::run_extract_selected_ex(path, dir, idx, None, flat, false)
+                        }
                     };
                     let gw = crate::cliwin::gui_open(
                         "AuraArc — Извлечение",
                         "Извлечение архива",
                         &subtitle,
                         handle.cleanup.clone(),
+                        handle.cancel.clone(),
+                        handle.pause.clone(),
                         this.settings.dark_theme,
                     );
-                    this.begin_op_w(label, handle, gw, cx);
+                    this.begin_op_result_w(label, handle, gw, result_dir, cx);
                 });
             });
         })
@@ -1365,7 +1499,10 @@ impl AuraApp {
         let flat = !self.settings.extract_full_paths;
         let subtitle = format!(
             "{} → {}",
-            p.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+            p.path
+                .file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
             p.dir.display()
         );
         let handle = match (&p.selected, pw) {
@@ -1374,18 +1511,25 @@ impl AuraApp {
             (Some(idx), None) => {
                 ops::run_extract_selected_ex(p.path, p.dir.clone(), idx.clone(), None, flat, true)
             }
-            (Some(idx), Some(pw)) => {
-                ops::run_extract_selected_ex(p.path, p.dir.clone(), idx.clone(), Some(pw), flat, true)
-            }
+            (Some(idx), Some(pw)) => ops::run_extract_selected_ex(
+                p.path,
+                p.dir.clone(),
+                idx.clone(),
+                Some(pw),
+                flat,
+                true,
+            ),
         };
         let gw = crate::cliwin::gui_open(
             "AuraArc — Извлечение",
             "Извлечение архива",
             &subtitle,
             handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
             self.settings.dark_theme,
         );
-        self.begin_op_w(label, handle, gw, cx);
+        self.begin_op_result_w(label, handle, gw, p.dir.clone(), cx);
     }
 
     /// Диалог конфликта: «Пропустить существующие» — распаковка без
@@ -1401,11 +1545,12 @@ impl AuraApp {
         let path = p.path.clone();
         let pw2 = pw.clone();
         cx.spawn(async move |this, cx| {
-            let entries =
-                auraarc_core::archives::list_entries_with_password(&path, pw2.as_deref());
+            let entries = auraarc_core::archives::list_entries_with_password(&path, pw2.as_deref());
             if let Some(entity) = this.upgrade() {
                 let _ = cx.update(|app| {
-                    let Some(win) = app.active_window() else { return };
+                    let Some(win) = app.active_window() else {
+                        return;
+                    };
                     let _ = win.update(app, |_, _window, cx| {
                         entity.update(cx, |this, cx| {
                             let Ok(entries) = entries else {
@@ -1451,21 +1596,28 @@ impl AuraApp {
         let flat = !self.settings.extract_full_paths;
         let subtitle = format!(
             "{} → {}",
-            p.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+            p.path
+                .file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
             p.dir.display()
         );
         let handle = match pw {
             None => ops::run_extract_selected_ex(p.path, p.dir.clone(), indices, None, flat, false),
-            Some(pw) => ops::run_extract_selected_ex(p.path, p.dir.clone(), indices, Some(pw), flat, false),
+            Some(pw) => {
+                ops::run_extract_selected_ex(p.path, p.dir.clone(), indices, Some(pw), flat, false)
+            }
         };
         let gw = crate::cliwin::gui_open(
             "AuraArc — Извлечение",
             "Извлечение архива",
             &subtitle,
             handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
             self.settings.dark_theme,
         );
-        self.begin_op_w(label, handle, gw, cx);
+        self.begin_op_result_w(label, handle, gw, p.dir.clone(), cx);
     }
 
     /// Диалог конфликта: «Отмена».
@@ -1488,11 +1640,12 @@ impl AuraApp {
         let path = p.path.clone();
         let pw2 = pw.clone();
         cx.spawn(async move |this, cx| {
-            let entries =
-                auraarc_core::archives::list_entries_with_password(&path, pw2.as_deref());
+            let entries = auraarc_core::archives::list_entries_with_password(&path, pw2.as_deref());
             if let Some(entity) = this.upgrade() {
                 let _ = cx.update(|app| {
-                    let Some(win) = app.active_window() else { return };
+                    let Some(win) = app.active_window() else {
+                        return;
+                    };
                     let _ = win.update(app, |_, _window, cx| {
                         entity.update(cx, |this, cx| {
                             let Ok(entries) = entries else {
@@ -1530,7 +1683,10 @@ impl AuraApp {
         let flat = !self.settings.extract_full_paths;
         let subtitle = format!(
             "{} → {}",
-            p.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+            p.path
+                .file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
             p.dir.display()
         );
         let handle = ops::run_extract_rename(p.path, p.dir.clone(), indices, pw, flat);
@@ -1539,18 +1695,18 @@ impl AuraApp {
             "Извлечение архива",
             &subtitle,
             handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
             self.settings.dark_theme,
         );
-        self.begin_op_w(label, handle, gw, cx);
+        self.begin_op_result_w(label, handle, gw, p.dir.clone(), cx);
     }
 
     /// Проверка целостности (полная распаковка во временный каталог).
     pub fn test_flow(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.arc_path.clone() else { return };
-        if self.op.is_some() {
-            self.toast_err("Дождитесь завершения текущей операции", _window, cx);
+        let Some(path) = self.arc_path.clone() else {
             return;
-        }
+        };
         if auraarc_core::archives::password_required(&path) {
             let dir = std::env::temp_dir();
             self.ask_password(PwMode::Test, path, dir, None, cx);
@@ -1563,6 +1719,8 @@ impl AuraApp {
             "Проверка целостности",
             &subtitle,
             handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
             self.settings.dark_theme,
         );
         self.begin_op_w("Проверка целостности…", handle, gw, cx);
@@ -1572,8 +1730,7 @@ impl AuraApp {
     // Пароль зашифрованного архива (оверлей)
     // ------------------------------------------------------------------
 
-    /// Открыть оверлей ввода пароля.
-    /// Открыть «Обзор» с уже проверенным (вне UI-потока) паролем из хранилища.
+    /// Перейти к «Обзору» с паролем, проверенным в текущем сеансе.
     pub fn apply_browse_password(
         &mut self,
         entries: Vec<ArchiveEntry>,
@@ -1582,12 +1739,11 @@ impl AuraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_last_password(Some(pw));
         self.apply_browse(entries, path, window, cx);
+        self.set_last_password(Some(pw));
     }
 
-    /// Только установка состояния оверлея пароля, без I/O (vault/чтение
-    /// индекса выполняет вызывающая сторона вне UI-потока).
+    /// Только установка состояния оверлея пароля, без I/O.
     pub fn show_pw_overlay(&mut self, mode: PwMode, path: PathBuf, cx: &mut Context<Self>) {
         let prompt = PwPrompt {
             path,
@@ -1611,8 +1767,7 @@ impl AuraApp {
         self.last_password = pw;
     }
 
-    /// Сохранённый пароль из хранилища — проверяем и выполняем сразу,
-    /// без оверлея ввода (используется из кликов — здесь Root не под lease).
+    /// Запросить пароль для защищённого архива; credentials не кэшируются.
     pub fn ask_password(
         &mut self,
         mode: PwMode,
@@ -1621,49 +1776,7 @@ impl AuraApp {
         selected: Option<Vec<u32>>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(stored) = vault::load_password(&path) {
-            if auraarc_core::archives::list_entries_with_password(&path, Some(stored.as_str()))
-                .is_ok()
-            {
-                let prompt = PwPrompt {
-                    path: path.clone(),
-                    dir,
-                    selected,
-                    extra: Vec::new(),
-                    mode,
-                };
-                self.set_last_password(Some(stored.to_string()));
-                if mode == PwMode::Browse {
-                    let path2 = path.clone();
-                    let stored2 = stored.clone();
-                    cx.spawn(async move |this, cx| {
-                        if let Some(entity) = this.upgrade() {
-                            let _ = cx.update(|app| {
-                                let Some(window) = app.active_window() else { return };
-                                let _ = window.update(app, |_, window, app| {
-                                    entity.update(app, |this, cx| {
-                                        if let Ok(entries) =
-                                            auraarc_core::archives::list_entries_with_password(
-                                                &path2,
-                                                Some(stored2.as_str()),
-                                            )
-                                        {
-                                            this.apply_browse(entries, path2.clone(), window, cx);
-                                        }
-                                    });
-                                });
-                            });
-                        }
-                    })
-                    .detach();
-                } else {
-                    self.run_with_verified_password(prompt, stored.to_string(), cx);
-                }
-                return;
-            }
-            // сохранённый пароль не подходит — удаляем из хранилища
-            vault::delete_password(&path);
-        }
+        // Пароль всегда вводится явно; сохранённые credentials больше не читаем.
         let prompt = PwPrompt {
             path,
             dir,
@@ -1676,8 +1789,7 @@ impl AuraApp {
         cx.notify();
     }
 
-    /// Выполнить операцию с уже проверенным паролем
-    /// (пароль сохраняется в хранилище и в last_password).
+    /// Выполнить операцию с уже проверенным паролем.
     fn run_with_verified_password(
         &mut self,
         prompt: PwPrompt,
@@ -1685,7 +1797,6 @@ impl AuraApp {
         cx: &mut Context<Self>,
     ) {
         self.set_last_password(Some(pass.clone()));
-        let _ = vault::save_password(&prompt.path, &pass);
         if self.busy_notify(cx) {
             return;
         }
@@ -1744,19 +1855,16 @@ impl AuraApp {
     }
 
     /// Запуск фоновых операций с проверенным паролем (Extract/Test/Delete/Add).
-    fn start_pw_op(
-        &mut self,
-        prompt: PwPrompt,
-        pass: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_pw_op(&mut self, prompt: PwPrompt, pass: String, cx: &mut Context<Self>) {
         let flat = !self.settings.extract_full_paths;
         let (label, handle) = match prompt.mode {
             PwMode::Extract => (
                 // терминология аудита: одна операция — «Извлечение»
                 "Извлечение…",
                 match prompt.selected {
-                    None => ops::run_extract_pw(prompt.path.clone(), prompt.dir.clone(), pass.clone()),
+                    None => {
+                        ops::run_extract_pw(prompt.path.clone(), prompt.dir.clone(), pass.clone())
+                    }
                     Some(idx) => ops::run_extract_selected_ex(
                         prompt.path.clone(),
                         prompt.dir.clone(),
@@ -1781,37 +1889,67 @@ impl AuraApp {
             ),
             PwMode::Add => (
                 "Добавление в архив…",
-                rewrite::run_add(prompt.path.clone(), prompt.extra.clone(), Some(pass.clone())),
+                rewrite::run_add(
+                    prompt.path.clone(),
+                    prompt.extra.clone(),
+                    Some(pass.clone()),
+                ),
             ),
             PwMode::Browse => return, // обрабатывается отдельно
         };
-        // распаковка/проверка — с окном прогресса (как у контекстного меню);
-        // правка архива (удаление/добавление) — с оверлеем
-        let gw = match prompt.mode {
-            PwMode::Extract => {
-                let subtitle = format!(
+        let (title, header, subtitle) = match prompt.mode {
+            PwMode::Extract => (
+                "AuraArc — Извлечение",
+                "Извлечение архива",
+                format!(
                     "{} → {}",
-                    prompt.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+                    prompt
+                        .path
+                        .file_name()
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default(),
                     prompt.dir.display()
-                );
-                crate::cliwin::gui_open(
-                    "AuraArc — Извлечение",
-                    "Извлечение архива",
-                    &subtitle,
-                    handle.cleanup.clone(),
-                    self.settings.dark_theme,
-                )
-            }
-            PwMode::Test => crate::cliwin::gui_open(
+                ),
+            ),
+            PwMode::Test => (
                 "AuraArc — Проверка",
                 "Проверка целостности",
-                &prompt.path.to_string_lossy(),
-                handle.cleanup.clone(),
-                self.settings.dark_theme,
+                prompt.path.to_string_lossy().to_string(),
             ),
-            _ => None,
+            PwMode::Delete => (
+                "AuraArc — Удаление",
+                "Изменение архива",
+                prompt.path.to_string_lossy().to_string(),
+            ),
+            PwMode::Add => (
+                "AuraArc — Добавление",
+                "Изменение архива",
+                prompt.path.to_string_lossy().to_string(),
+            ),
+            PwMode::Browse => return,
         };
-        self.begin_op_w(label, handle, gw, cx);
+        let gw = crate::cliwin::gui_open(
+            title,
+            header,
+            &subtitle,
+            handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
+            self.settings.dark_theme,
+        );
+        match prompt.mode {
+            PwMode::Extract => self.begin_op_result_w(label, handle, gw, prompt.dir.clone(), cx),
+            PwMode::Test => self.begin_op_w(label, handle, gw, cx),
+            PwMode::Delete | PwMode::Add => {
+                let result_dir = prompt
+                    .path
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_path_buf();
+                self.begin_op_edited_result_w(label, handle, gw, result_dir, cx);
+            }
+            PwMode::Browse => {}
+        }
     }
 
     /// Показать оверлей пароля снова (после неверного пароля).
@@ -1848,7 +1986,9 @@ impl AuraApp {
             let res = auraarc_core::archives::list_entries_with_password(&check_path, Some(&pass2));
             let Some(entity) = this.upgrade() else { return };
             let _ = cx.update(|app| {
-                let Some(window) = app.active_window() else { return };
+                let Some(window) = app.active_window() else {
+                    return;
+                };
                 let _ = window.update(app, |_, window, app| {
                     entity.update(app, |this, cx| {
                         this.pw_busy = false;
@@ -1864,11 +2004,19 @@ impl AuraApp {
                             Ok(entries) => {
                                 if pw_prompt.mode == PwMode::Browse {
                                     let path = check_path.clone();
-                                    this.set_last_password(Some(pass2.clone()));
-                                    let _ = vault::save_password(&path, &pass2);
-                                    this.apply_browse(entries, path, window, cx);
+                                    this.apply_browse_password(
+                                        entries,
+                                        path,
+                                        pass2.clone(),
+                                        window,
+                                        cx,
+                                    );
                                 } else {
-                                    this.run_with_verified_password(pw_prompt.clone(), pass2.clone(), cx);
+                                    this.run_with_verified_password(
+                                        pw_prompt.clone(),
+                                        pass2.clone(),
+                                        cx,
+                                    );
                                 }
                             }
                         }
@@ -1924,7 +2072,8 @@ impl AuraApp {
                     with_app(&mut cx, |app_entity, window, app| {
                         app_entity.update(app, |this, cx| {
                             let text = path.to_string_lossy().to_string();
-                            this.sfx_ico.update(cx, |s, cx| s.set_value(text, window, cx));
+                            this.sfx_ico
+                                .update(cx, |s, cx| s.set_value(text, window, cx));
                             cx.notify();
                         });
                     });
@@ -1945,7 +2094,8 @@ impl AuraApp {
                     with_app(&mut cx, |app_entity, window, app| {
                         app_entity.update(app, |this, cx| {
                             let text = path.to_string_lossy().to_string();
-                            this.sfx_out.update(cx, |s, cx| s.set_value(text, window, cx));
+                            this.sfx_out
+                                .update(cx, |s, cx| s.set_value(text, window, cx));
                             cx.notify();
                         });
                     });
@@ -1961,7 +2111,10 @@ impl AuraApp {
     pub fn browse_sfx_image_flow(&self, window: &Window, cx: &Context<Self>) {
         let rx = dialog::open_file_dialog_filtered(
             "Фоновая картинка установщика",
-            &[("Изображения", "*.png;*.jpg;*.jpeg;*.bmp"), ("Все файлы", "*.*")],
+            &[
+                ("Изображения", "*.png;*.jpg;*.jpeg;*.bmp"),
+                ("Все файлы", "*.*"),
+            ],
         );
         cx.spawn_in(window, async move |_, mut cx| {
             match dialog::await_dialog(rx, &mut cx).await {
@@ -1969,7 +2122,8 @@ impl AuraApp {
                     with_app(&mut cx, |app_entity, window, app| {
                         app_entity.update(app, |this, cx| {
                             let text = path.to_string_lossy().to_string();
-                            this.sfx_image.update(cx, |s, cx| s.set_value(text, window, cx));
+                            this.sfx_image
+                                .update(cx, |s, cx| s.set_value(text, window, cx));
                             cx.notify();
                         });
                     });
@@ -1993,7 +2147,8 @@ impl AuraApp {
                     with_app(&mut cx, |app_entity, window, app| {
                         app_entity.update(app, |this, cx| {
                             let text = path.to_string_lossy().to_string();
-                            this.sfx_readme.update(cx, |s, cx| s.set_value(text, window, cx));
+                            this.sfx_readme
+                                .update(cx, |s, cx| s.set_value(text, window, cx));
                             cx.notify();
                         });
                     });
@@ -2017,7 +2172,8 @@ impl AuraApp {
                     with_app(&mut cx, |app_entity, window, app| {
                         app_entity.update(app, |this, cx| {
                             let text = path.to_string_lossy().to_string();
-                            this.sfx_license.update(cx, |s, cx| s.set_value(text, window, cx));
+                            this.sfx_license
+                                .update(cx, |s, cx| s.set_value(text, window, cx));
                             cx.notify();
                         });
                     });
@@ -2035,10 +2191,6 @@ impl AuraApp {
             self.toast_err("Добавьте файлы или папки", window, cx);
             return;
         }
-        if self.op.is_some() {
-            self.toast_err("Дождитесь завершения текущей операции", window, cx);
-            return;
-        }
         let raw = self.out.read(cx).value().to_string();
         let ext = self.fmt.ext();
         // пустой путь — имя по умолчанию: каталог + имя первого источника
@@ -2051,7 +2203,8 @@ impl AuraApp {
                 .unwrap_or_else(|| "архив".to_string());
             let def = dir.join(format!("{stem}.{ext}"));
             let def_text = def.to_string_lossy().to_string();
-            self.out.update(cx, |s, cx| s.set_value(def_text.clone(), window, cx));
+            self.out
+                .update(cx, |s, cx| s.set_value(def_text.clone(), window, cx));
             cx.notify();
             def_text
         } else {
@@ -2079,7 +2232,10 @@ impl AuraApp {
             Some(pass_raw)
         } else {
             self.toast_err(
-                format!("Формат {} не поддерживает пароль — пароль проигнорирован", self.fmt.ext()),
+                format!(
+                    "Формат {} не поддерживает пароль — пароль проигнорирован",
+                    self.fmt.ext()
+                ),
                 window,
                 cx,
             );
@@ -2100,7 +2256,9 @@ impl AuraApp {
         };
         let text = out.to_string_lossy().to_string();
         self.out.update(cx, |s, cx| s.set_value(text, window, cx));
-        if out.exists() {
+        let existing_volumes =
+            opts.format == Format::Aura && !ops::existing_volume_paths(&out).is_empty();
+        if out.exists() || existing_volumes {
             // раунд 8: раньше существующий архив перезаписывался молча
             let out2 = out.clone();
             let sources2 = self.sources.clone();
@@ -2117,27 +2275,23 @@ impl AuraApp {
                     .on_ok(move |_, _, app| {
                         if let Some(weak) = app.try_global::<AppRef>().map(|r| r.0.clone()) {
                             let _ = weak.update(app, |this, cx| {
-                                if this.op.is_some() {
-                                    if let Some(wh) = cx.active_window() {
-                                        let _ = wh.update(cx, |_, window, cx| {
-                                            window.push_notification(
-                                                Notification::error("Дождитесь завершения текущей операции"),
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                    return;
-                                }
-                                let handle = ops::run_compress(sources.clone(), out.clone(), opts.clone());
+                                let handle =
+                                    ops::run_compress(sources.clone(), out.clone(), opts.clone());
                                 let subtitle = compress_subtitle(&sources, &out);
                                 let gw = crate::cliwin::gui_open(
                                     "AuraArc — Сжатие",
                                     "Сжатие архива",
                                     &subtitle,
                                     handle.cleanup.clone(),
+                                    handle.cancel.clone(),
+                                    handle.pause.clone(),
                                     this.settings.dark_theme,
                                 );
-                                this.begin_op_w("Сжатие…", handle, gw, cx);
+                                let result_dir = out
+                                    .parent()
+                                    .unwrap_or(std::path::Path::new("."))
+                                    .to_path_buf();
+                                this.begin_op_result_w("Сжатие…", handle, gw, result_dir, cx);
                             });
                         }
                         true
@@ -2152,19 +2306,21 @@ impl AuraApp {
             "Сжатие архива",
             &subtitle,
             handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
             self.settings.dark_theme,
         );
-        self.begin_op_w("Сжатие…", handle, gw, cx);
+        let result_dir = out
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        self.begin_op_result_w("Сжатие…", handle, gw, result_dir, cx);
     }
 
     /// Собрать SFX-установщик (страница «SFX»).
     pub fn start_build_sfx(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sources.is_empty() {
             self.toast_err("Добавьте содержимое установщика", window, cx);
-            return;
-        }
-        if self.op.is_some() {
-            self.toast_err("Дождитесь завершения текущей операции", window, cx);
             return;
         }
         // Lite и Full используют разные исполняемые модули. Не подменяем
@@ -2219,7 +2375,11 @@ impl AuraApp {
                     if auraarc_core::sfx::parse_ico(&bytes).is_none() {
                         let msg = format!("SFX-иконка {ico_path}: не является корректным .ico — установщик будет собран без своей иконки");
                         let _ = crate::startup::log(&msg);
-                        self.toast_err("Файл иконки не является корректным .ico — сборка пойдёт без иконки", window, cx);
+                        self.toast_err(
+                            "Файл иконки не является корректным .ico — сборка пойдёт без иконки",
+                            window,
+                            cx,
+                        );
                         (String::new(), Vec::new())
                     } else {
                         (
@@ -2230,7 +2390,11 @@ impl AuraApp {
                 }
                 Err(e) => {
                     let _ = crate::startup::log(&format!("SFX-иконка {ico_path}: {e}"));
-                    self.toast_err(format!("Иконка не прочитана: {e} — сборка пойдёт без иконки"), window, cx);
+                    self.toast_err(
+                        format!("Иконка не прочитана: {e} — сборка пойдёт без иконки"),
+                        window,
+                        cx,
+                    );
                     (String::new(), Vec::new())
                 }
             }
@@ -2239,7 +2403,10 @@ impl AuraApp {
         let shortcut_icon = if ico_b64.is_empty() || run.is_empty() {
             String::new()
         } else {
-            format!("%TARGET%\\{}", run.split_whitespace().next().unwrap_or(&run))
+            format!(
+                "%TARGET%\\{}",
+                run.split_whitespace().next().unwrap_or(&run)
+            )
         };
 
         let cfg = auraarc_core::sfx::SfxConfig {
@@ -2247,7 +2414,10 @@ impl AuraApp {
             begin_prompt: if self.silent { String::new() } else { begin },
             extract_title: title.clone(),
             install_path: install_path.clone(),
-            run_programs: vec![run.clone()].into_iter().filter(|s| !s.is_empty()).collect(),
+            run_programs: vec![run.clone()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect(),
             run_wait: self.run_wait,
             shortcuts: {
                 let mut v = Vec::new();
@@ -2364,7 +2534,27 @@ impl AuraApp {
                                     cfg.clone(),
                                     ico.clone(),
                                 );
-                                this.begin_op("Сборка установщика…", handle, cx);
+                                let subtitle = compress_subtitle(&sources, &out);
+                                let gw = crate::cliwin::gui_open(
+                                    "AuraArc — SFX",
+                                    "Сборка установщика",
+                                    &subtitle,
+                                    handle.cleanup.clone(),
+                                    handle.cancel.clone(),
+                                    handle.pause.clone(),
+                                    this.settings.dark_theme,
+                                );
+                                let result_dir = out
+                                    .parent()
+                                    .unwrap_or(std::path::Path::new("."))
+                                    .to_path_buf();
+                                this.begin_op_result_w(
+                                    "Сборка установщика…",
+                                    handle,
+                                    gw,
+                                    result_dir,
+                                    cx,
+                                );
                             });
                         }
                         true
@@ -2372,8 +2562,29 @@ impl AuraApp {
             });
             return;
         }
-        let handle = ops::run_build_sfx(self.sources.clone(), stub, out.clone(), opts, cfg, ico_bytes);
-        self.begin_op("Сборка установщика…", handle, cx);
+        let handle = ops::run_build_sfx(
+            self.sources.clone(),
+            stub,
+            out.clone(),
+            opts,
+            cfg,
+            ico_bytes,
+        );
+        let subtitle = compress_subtitle(&self.sources, &out);
+        let gw = crate::cliwin::gui_open(
+            "AuraArc — SFX",
+            "Сборка установщика",
+            &subtitle,
+            handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
+            self.settings.dark_theme,
+        );
+        let result_dir = out
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        self.begin_op_result_w("Сборка установщика…", handle, gw, result_dir, cx);
     }
 
     // ------------------------------------------------------------------
@@ -2489,12 +2700,20 @@ impl AuraApp {
     fn sfx_pw_pw(&self, cx: &Context<Self>) -> Option<String> {
         let pw = self.sfx_pw.read(cx).value().to_string();
         let pw = pw.trim().to_string();
-        if pw.is_empty() { None } else { Some(pw) }
+        if pw.is_empty() {
+            None
+        } else {
+            Some(pw)
+        }
     }
 
     /// Раунд 56: подсказка пароля в конфиге ("1" — пароль есть).
     fn sfx_pw_hint(&self, cx: &Context<Self>) -> String {
-        if self.sfx_pw_pw(cx).is_some() { "1".into() } else { String::new() }
+        if self.sfx_pw_pw(cx).is_some() {
+            "1".into()
+        } else {
+            String::new()
+        }
     }
 
     /// Раунд 56: лицензионные ключи — BLAKE3-хэши нормализованного ввода.
@@ -2556,7 +2775,13 @@ impl AuraApp {
     }
 
     /// Установить/снять ассоциацию по значению переключателя (v=true — установить).
-    pub fn set_association_ext(&mut self, ext: &str, v: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_association_ext(
+        &mut self,
+        ext: &str,
+        v: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let res = if v {
             assoc::set_association(ext)
         } else {
@@ -2590,7 +2815,11 @@ impl AuraApp {
                 cx,
             );
         } else {
-            self.toast_err("Нет установленных ассоциаций для восстановления", window, cx);
+            self.toast_err(
+                "Нет установленных ассоциаций для восстановления",
+                window,
+                cx,
+            );
         }
         self.assoc_list = assoc::ASSOC_EXTS
             .iter()
@@ -2612,8 +2841,11 @@ impl AuraApp {
                 let (c, _) = assoc::menu_state();
                 self.menu_compress = c;
                 self.toast_ok(
-                    if c { "Команда «Сжать в архив» добавлена в меню Проводника" }
-                    else { "Команда «Сжать в архив» удалена из меню" },
+                    if c {
+                        "Команда «Сжать в архив» добавлена в меню Проводника"
+                    } else {
+                        "Команда «Сжать в архив» удалена из меню"
+                    },
                     window,
                     cx,
                 );
@@ -2636,8 +2868,11 @@ impl AuraApp {
                 let (_, e) = assoc::menu_state();
                 self.menu_extract = e;
                 self.toast_ok(
-                    if e { "Команда «Извлечь здесь» добавлена в меню Проводника" }
-                    else { "Команда «Извлечь здесь» удалена из меню" },
+                    if e {
+                        "Команда «Извлечь здесь» добавлена в меню Проводника"
+                    } else {
+                        "Команда «Извлечь здесь» удалена из меню"
+                    },
                     window,
                     cx,
                 );
@@ -2652,7 +2887,9 @@ impl AuraApp {
         if self.page != Page::Browse {
             return;
         }
-        let Some(path) = self.arc_path.clone() else { return };
+        let Some(path) = self.arc_path.clone() else {
+            return;
+        };
         // чтение индекса — в фоне: для большого/сетевого архива это секунды,
         // а вызов выполняется на UI-потоке после завершения операции
         let pw = if auraarc_core::archives::password_required(&path) {
@@ -2664,7 +2901,9 @@ impl AuraApp {
             let res = auraarc_core::archives::list_entries_with_password(&path, pw.as_deref());
             if let Some(entity) = this.upgrade() {
                 let _ = cx.update(|app| {
-                    let Some(window) = app.active_window() else { return };
+                    let Some(window) = app.active_window() else {
+                        return;
+                    };
                     let _ = window.update(app, |_, window, cx| {
                         entity.update(cx, |this, cx| match res {
                             Ok(entries) => {
@@ -2691,35 +2930,43 @@ impl AuraApp {
     }
 
     // ------------------------------------------------------------------
-    // Операции: оверлей + опрос завершения
+    // ------------------------------------------------------------------
+    // Параллельные операции: независимые каналы, окна и cancellation tokens
     // ------------------------------------------------------------------
 
     pub fn begin_op(&mut self, label: &str, handle: OpHandle, cx: &mut Context<Self>) {
-        self.begin_op_w(label, handle, None, cx);
+        self.begin_op_config(label, handle, None, None, false, cx);
     }
 
-    /// Операция с отдельным окном прогресса (как у контекстного меню).
     pub fn begin_op_w(
         &mut self,
         label: &str,
         handle: OpHandle,
-        window: Option<crate::cliwin::GuiWindow>,
+        progress_window: Option<crate::cliwin::GuiWindow>,
         cx: &mut Context<Self>,
     ) {
-        self.begin_op_edited_w(label, handle, window, cx);
+        self.begin_op_config(label, handle, progress_window, None, false, cx);
     }
 
-    /// Как begin_op, но по успеху операции архив перечитывается (правка).
-    /// Каждый луп владеет СВОИМ receiver'ом (rx забирается из handle, а не
-    /// живёт в RunningOp): даже если луп предыдущей операции ещё не вышел,
-    /// он не может вычитывать события новой — и наоборот. Дополнительно
-    /// события применяются только пока эта операция текущая (seq).
-    pub fn begin_op_edited(
+    pub fn begin_op_result_w(
         &mut self,
         label: &str,
         handle: OpHandle,
+        progress_window: Option<crate::cliwin::GuiWindow>,
+        result_folder: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        self.begin_op_config(
+            label,
+            handle,
+            progress_window,
+            Some(result_folder),
+            false,
+            cx,
+        );
+    }
+
+    pub fn begin_op_edited(&mut self, label: &str, handle: OpHandle, cx: &mut Context<Self>) {
         self.begin_op_edited_w(label, handle, None, cx);
     }
 
@@ -2727,154 +2974,220 @@ impl AuraApp {
         &mut self,
         label: &str,
         handle: OpHandle,
-        window: Option<crate::cliwin::GuiWindow>,
+        progress_window: Option<crate::cliwin::GuiWindow>,
         cx: &mut Context<Self>,
     ) {
-        self.op_seq += 1;
-        let seq = self.op_seq;
+        self.begin_op_config(label, handle, progress_window, None, true, cx);
+    }
+
+    pub fn begin_op_edited_result_w(
+        &mut self,
+        label: &str,
+        handle: OpHandle,
+        progress_window: Option<crate::cliwin::GuiWindow>,
+        result_folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_op_config(
+            label,
+            handle,
+            progress_window,
+            Some(result_folder),
+            true,
+            cx,
+        );
+    }
+
+    fn begin_op_config(
+        &mut self,
+        label: &str,
+        handle: OpHandle,
+        progress_window: Option<crate::cliwin::GuiWindow>,
+        result_folder: Option<PathBuf>,
+        reload_on_success: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.op_seq = self.op_seq.wrapping_add(1);
+        let id = self.op_seq;
         let rx = handle.rx;
-        self.op_details_open = false;
-        self.op = Some(RunningOp {
-            label: label.to_string(),
-            started: Instant::now(),
-            seq,
-            stage: String::new(),
-            file: String::new(),
-            index: 0,
-            bytes_done: 0,
-            file_size: None,
-            done: true,
-            bytes_total: None,
-            entries_total: None,
-            window,
-        });
+        let cancel = handle.cancel;
+        let pause = handle.pause;
+        let has_progress_window = progress_window.is_some();
+        self.operations.insert(
+            id,
+            RunningOp {
+                id,
+                label: label.to_string(),
+                started: Instant::now(),
+                stage: String::new(),
+                file: String::new(),
+                index: 0,
+                bytes_done: 0,
+                file_size: None,
+                file_bytes_done: 0,
+                done: false,
+                bytes_total: None,
+                entries_total: None,
+                cancel,
+                pause,
+                result_folder,
+                reload_on_success,
+                window: progress_window,
+            },
+        );
+        self.op_details_open = if has_progress_window { None } else { Some(id) };
         cx.notify();
-        // Опрос завершения + обновление таймера оверлея (без окна: уведомление
-        // доставляется через активное окно приложения)
-        let task = cx.spawn(async move |_, cx| loop {
-            let mut still_running = false;
-            let done = {
-                let mut result = None;
-                // вычитываем ВСЕ накопившиеся события из СВОЕГО канала,
-                // запоминаем последний прогресс
-                let mut progress = None;
-                loop {
-                    match rx.try_recv() {
-                        Ok(OpEvent::Progress(m)) => {
-                            progress = Some(m);
-                        }
-                        Ok(OpEvent::Done(res)) => {
-                            result = Some(res);
-                            break;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            if crate::cliwin::window_cancelled() {
-                                // пользователь нажал «Отмена» в окне прогресса:
-                                // воркер прерван штатно, а не аварийно
-                                result = Some(Ok("Операция отменена".to_string()));
-                            } else {
-                                result = Some(Err("Фоновая операция завершилась аварийно".into()));
-                            }
-                            break;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+
+        // Сворачиваем только если прогресс остаётся доступен в отдельном окне.
+        // При отказе Win32 остаётся GPUI-оверлей в главном окне.
+        if has_progress_window {
+            cx.minimize_window();
+        }
+
+        let task = cx.spawn(async move |_, mut cx| loop {
+            let mut progress: Option<ops::ProgressMsg> = None;
+            let mut result: Option<std::result::Result<String, String>> = None;
+            loop {
+                match rx.try_recv() {
+                    Ok(OpEvent::Progress(message)) => progress = Some(message),
+                    Ok(OpEvent::Done(completed)) => {
+                        result = Some(completed);
+                        break;
                     }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        result = Some(if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            Ok("Операция отменена".to_string())
+                        } else {
+                            Err("Фоновая операция завершилась аварийно".to_string())
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 }
-                cx.update(|app| {
-                    if let Some(appref) = app.try_global::<AppRef>() {
-                        if let Some(entity) = appref.0.upgrade() {
-                            entity.update(app, |this, cx| {
-                                // применяем события только если операция всё
-                                // ещё текущая (новая операция уже сменила op)
-                                if this.op.as_ref().map(|o| o.seq) == Some(seq) {
-                                    if let Some(opm) = this.op.as_mut() {
-                                        if let Some(m) = &progress {
-                                            opm.stage = m.stage.clone();
-                                            opm.file = m.file.clone();
-                                            opm.index = m.index;
-                                            opm.bytes_done = m.bytes_done;
-                                            opm.file_size = m.file_size;
-                                            opm.done = m.done;
-                                            opm.bytes_total = m.bytes_total;
-                                            opm.entries_total = m.entries_total;
-                                        }
-                                        if result.is_some() {
-                                            // окно прогресса: показать итог и закрыть
-                                            if let Some(w) = opm.window.take() {
-                                                w.finish(match &result {
-                                                    Some(Ok(_)) => None,
-                                                    Some(Err(e)) => Some(e.as_str()),
-                                                    None => Some("внутренняя ошибка"),
-                                                });
+            }
+
+            let mut completion: Option<(Option<PathBuf>, bool)> = None;
+            let completed_result = result.as_ref();
+            let _ = cx.update(|app| {
+                if let Some(appref) = app.try_global::<AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        entity.update(app, |this, cx| {
+                            if let Some(operation) = this.operations.get_mut(&id) {
+                                if let Some(message) = &progress {
+                                    operation.stage = message.stage.clone();
+                                    operation.file = message.file.clone();
+                                    operation.index = message.index;
+                                    operation.bytes_done = message.bytes_done;
+                                    operation.file_size = message.file_size;
+                                    operation.file_bytes_done = message.file_bytes_done;
+                                    operation.done = message.done;
+                                    operation.bytes_total = message.bytes_total;
+                                    operation.entries_total = message.entries_total;
+                                    if let Some(native) = &operation.window {
+                                        native.update(message);
+                                    }
+                                }
+                                if let Some(done_result) = completed_result {
+                                    if let Some(native) = &operation.window {
+                                        let status = match done_result {
+                                            Ok(message) if message == "Операция отменена" => {
+                                                Some(message.as_str())
                                             }
-                                            this.op = None;
-                                            this.op_details_open = false;
-                                        } else {
-                                            still_running = true;
-                                        }
-                                    }
-                                    cx.notify();
-                                }
-                                // иначе: устаревшие события молча выбрасываем
-                            });
-                        }
-                    }
-                });
-                result
-            };
-            if let Some(res) = done {
-                // Оконные действия (тосты, перечитывание) — через defer:
-                // прямой window.update из асинхронного таска влетает в идущую
-                // отрисовку и роняет приложение (Root while it is already
-                // being updated — паника при открытии мелкого архива,
-                // когда перечисление завершается в тот же кадр).
-                cx.update(move |app| {
-                    app.defer(move |app| {
-                        let Some(window) = app.active_window() else { return };
-                        let _ = window.update(app, |_, window, cx| match res {
-                            Ok(msg) => {
-                                // правка архива (добавление/удаление) — перечитываем
-                                // список, чтобы обзор показал новое содержимое
-                                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
-                                    if let Some(entity) = appref.0.upgrade() {
-                                        entity.update(cx, |this, cx| {
-                                            this.reload_after_edit(window, cx);
-                                        });
+                                            Err(error) => Some(error.as_str()),
+                                            _ => None,
+                                        };
+                                        native.finish(status);
                                     }
                                 }
-                                window.push_notification(Notification::success(msg), cx)
                             }
-                            Err(e) => {
-                                // ошибка связана с паролем — показать оверлей снова
-                                let pw_related = e.contains("пароль")
-                                    || e.to_lowercase().contains("password");
-                                let appref = cx.try_global::<crate::state::AppRef>();
-                                let entity = appref.and_then(|r| r.0.upgrade());
-                                if pw_related {
-                                    if let Some(entity) = entity {
-                                        entity.update(cx, |this, cx| {
-                                            this.reask_password();
-                                            this.pw_entry
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            cx.notify();
-                                        });
+
+                            if let Some(done_result) = completed_result {
+                                if let Some(operation) = this.operations.remove(&id) {
+                                    if this.op_details_open == Some(id) {
+                                        this.op_details_open = this
+                                            .operations
+                                            .values()
+                                            .find(|op| op.window.is_none())
+                                            .map(|op| op.id);
+                                    }
+                                    let successful = !matches!(done_result, Ok(message) if message == "Операция отменена");
+                                    completion = Some((
+                                        if successful { operation.result_folder } else { None },
+                                        successful && operation.reload_on_success,
+                                    ));
+                                }
+                                if let Some(Err(error)) = completed_result {
+                                    if error.contains("пароль")
+                                        || error.to_lowercase().contains("password")
+                                    {
+                                        this.reask_password();
                                     }
                                 }
-                                window.push_notification(Notification::error(e), cx)
+                                cx.notify();
+                            } else if progress.is_some() {
+                                cx.notify();
                             }
                         });
-                    });
-                });
-                return;
+                    }
+                }
+            });
+
+            if let Some(done_result) = result {
+                if let Some((folder, reload_on_success)) = completion {
+                    if reload_on_success && done_result.is_ok() {
+                        let _ = cx.update(|app| {
+                            app.defer(|app| {
+                                let Some(active) = app.active_window() else { return };
+                                let _ = active.update(app, |_, window, cx| {
+                                    if let Some(appref) = cx.try_global::<AppRef>() {
+                                        if let Some(entity) = appref.0.upgrade() {
+                                            entity.update(cx, |this, cx| {
+                                                this.reload_after_edit(window, cx);
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    crate::cliwin::show_operation_completion(done_result, folder);
+                }
+                break;
             }
-            if !still_running {
-                return;
-            }
+
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(120))
+                .timer(std::time::Duration::from_millis(100))
                 .await;
         });
-        self.poll_task = Some(task);
+        task.detach();
+    }
+
+    pub fn cancel_operation(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(operation) = self.operations.get_mut(&id) {
+            operation
+                .cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            operation
+                .pause
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(window) = &operation.window {
+                window.request_cancel();
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_pause_operation(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(operation) = self.operations.get_mut(&id) {
+            let paused = !operation.pause.load(std::sync::atomic::Ordering::SeqCst);
+            operation
+                .pause
+                .store(paused, std::sync::atomic::Ordering::SeqCst);
+            if let Some(window) = &operation.window {
+                window.set_paused(paused);
+            }
+            cx.notify();
+        }
     }
 }
 
@@ -2886,7 +3199,11 @@ impl AuraApp {
 fn compress_subtitle(sources: &[PathBuf], out: &std::path::Path) -> String {
     let first = sources
         .first()
-        .map(|p| p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default())
+        .map(|p| {
+            p.file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     let head = if sources.len() > 1 {
         format!("{} и ещё {}", first, sources.len() - 1)
@@ -2957,7 +3274,11 @@ pub fn default_save_dir(settings: &Settings) -> String {
     settings
         .save_dir
         .clone()
-        .or_else(|| std::env::var("USERPROFILE").ok().map(|h| format!("{h}\\Documents")))
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|h| format!("{h}\\Documents"))
+        })
         .unwrap_or_else(|| "C:\\Users\\Общий".to_string())
 }
 

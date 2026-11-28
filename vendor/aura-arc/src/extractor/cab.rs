@@ -41,7 +41,14 @@ fn write_file_impl(cabinet: &mut Cabinet<File>, file: (String, u32), root: &Safe
     crate::progress::report_progress(&file_name, "Извлечение", Some(u64::from(file.1)), false);
     let mut output = root.create_file(&relative).map_err(Error::IO)?;
     let mut file_from = cabinet.read_file(&file_name).map_err(Error::IO)?;
-    std::io::copy(&mut file_from, &mut output).map_err(Error::IO)?;
+    let size = u64::from(file.1);
+    let mut progress_reader = crate::progress::ProgressReader::new(
+        &mut file_from,
+        file_name.clone(),
+        "Извлечение",
+        Some(size),
+    );
+    std::io::copy(&mut progress_reader, &mut output).map_err(Error::IO)?;
     output.commit().map_err(Error::IO)?;
     crate::progress::report_progress(&file_name, "Извлечение", Some(u64::from(file.1)), true);
     Ok(())

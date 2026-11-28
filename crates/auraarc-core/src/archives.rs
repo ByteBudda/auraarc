@@ -1152,11 +1152,6 @@ struct Stage {
     _temp: Option<tempfile::TempDir>,
 }
 
-/// Сообщить о файле через общий хук прогресса (этап «Подготовка»).
-fn report_stage(file: &str, size: u64, done: bool) {
-    aura_arc::progress::report_progress(file, "Подготовка", Some(size), done);
-}
-
 fn prepare_targets(files: &[PathBuf]) -> Result<Stage> {
     // 1. Все источники в одном каталоге — копирование не требуется
     let first_parent = files[0].parent().map(|p| p.to_path_buf());
@@ -1208,10 +1203,7 @@ fn prepare_targets(files: &[PathBuf]) -> Result<Stage> {
         if src.is_dir() {
             copy_tree(src, &dest)?;
         } else {
-            report_stage(&base, 0, false);
-            let copied = std::fs::copy(src, &dest)
-                .map_err(|e| format!("Не удалось скопировать {}: {e}", src.display()))?;
-            report_stage(&base, copied, true);
+            copy_staged_file(src, &dest, &base)?;
         }
     }
     std::env::set_current_dir(temp.path())
@@ -1236,13 +1228,26 @@ fn copy_file_into_safe(src: &Path, root: &SafeDir, relative: &Path) -> std::io::
         ));
     }
     let mut input = std::fs::File::open(src)?;
-    let modified = input.metadata()?.modified().ok();
+    let source_metadata = input.metadata()?;
+    let size = source_metadata.len();
+    let modified = source_metadata.modified().ok();
+    let display = relative.to_string_lossy().into_owned();
+    aura_arc::progress::report_progress(&display, "Подготовка", Some(size), false);
     let mut output = root.create_file(relative)?;
-    let copied = std::io::copy(&mut input, &mut output)?;
+    let copied = aura_arc::progress::copy_with_progress(
+        &mut input,
+        &mut output,
+        &display,
+        "Подготовка",
+        Some(size),
+    )?;
     if let Some(time) = modified {
         let _ = output.set_modified(time);
     }
     output.commit()?;
+    // The extraction phase already counted this entry; report the safe-copy
+    // tail as partial work so it stays responsive without double-counting it.
+    aura_arc::progress::report_progress_partial(&display, "Подготовка", Some(size), copied);
     Ok(copied)
 }
 
@@ -1335,12 +1340,39 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         if p.is_dir() {
             copy_tree(&p, &d)?;
         } else {
-            report_stage(&p.to_string_lossy(), 0, false);
-            let copied = std::fs::copy(&p, &d).map_err(|e| format!("{}: {e}", p.display()))?;
-            report_stage(&p.to_string_lossy(), copied, true);
+            copy_staged_file(&p, &d, &p.to_string_lossy())?;
         }
     }
     Ok(())
+}
+
+fn copy_staged_file(src: &Path, dst: &Path, display: &str) -> Result<u64> {
+    use std::io::Write;
+    let metadata = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    aura_arc::progress::report_progress(display, "Подготовка", Some(metadata.len()), false);
+    let mut input = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let mut output = std::fs::File::create(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let copied = aura_arc::progress::copy_with_progress(
+        &mut input,
+        &mut output,
+        display,
+        "Подготовка",
+        Some(metadata.len()),
+    )
+    .map_err(|e| format!("{}: {e}", src.display()))?;
+    output
+        .flush()
+        .map_err(|e| format!("{}: {e}", dst.display()))?;
+    drop(output);
+    std::fs::set_permissions(dst, metadata.permissions())
+        .map_err(|e| format!("{}: {e}", dst.display()))?;
+    aura_arc::progress::report_progress_partial(
+        display,
+        "Подготовка",
+        Some(metadata.len()),
+        copied,
+    );
+    Ok(copied)
 }
 
 // ---------------------------------------------------------------------------

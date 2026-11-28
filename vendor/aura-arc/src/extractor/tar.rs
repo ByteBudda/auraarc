@@ -147,7 +147,13 @@ fn extract_tar<R: Read>(mut archive: tar::Archive<R>, base: PathBuf) -> Result<(
             crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
         } else if entry.header().entry_type().is_file() {
             let mut output = root.create_file(&relative).map_err(Error::IO)?;
-            std::io::copy(&mut entry, &mut output).map_err(Error::IO)?;
+            let mut progress_reader = crate::progress::ProgressReader::new(
+                &mut entry,
+                pdisplay.clone(),
+                "Извлечение",
+                Some(size),
+            );
+            std::io::copy(&mut progress_reader, &mut output).map_err(Error::IO)?;
             output.commit().map_err(Error::IO)?;
             crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
         }

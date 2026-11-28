@@ -64,22 +64,20 @@ impl ToteExtractor for Extractor {
                 root.create_dir_all(&relative).map_err(Error::IO)?;
                 continue;
             }
-            log::info!("extracting {} ({} bytes)", file.name(), file.size());
-            crate::progress::report_progress(
-                &file.name().to_string(),
-                "Извлечение",
-                Some(file.size()),
-                false,
-            );
+            let name = file.name().to_string();
+            let size = file.size();
+            log::info!("extracting {} ({} bytes)", name, size);
+            crate::progress::report_progress(&name, "Извлечение", Some(size), false);
             let mut out = root.create_file(&relative).map_err(Error::IO)?;
-            copy(&mut file, &mut out).map_err(Error::IO)?;
-            out.commit().map_err(Error::IO)?;
-            crate::progress::report_progress(
-                &file.name().to_string(),
+            let mut progress_reader = crate::progress::ProgressReader::new(
+                &mut file,
+                name.clone(),
                 "Извлечение",
-                Some(file.size()),
-                true,
+                Some(size),
             );
+            copy(&mut progress_reader, &mut out).map_err(Error::IO)?;
+            out.commit().map_err(Error::IO)?;
+            crate::progress::report_progress(&name, "Извлечение", Some(size), true);
         }
         Ok(())
     }

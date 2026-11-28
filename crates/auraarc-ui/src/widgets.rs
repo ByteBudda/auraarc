@@ -6,6 +6,7 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable};
+use gpui_kit_assets::IconName as AssetIconName;
 
 use crate::theme::{
     card_line, glass, rgb_h, tint, ACCENT, ACCENT_HOVER, ACCENT_TEXT, BG, CYAN, MUTED, PANEL,
@@ -99,53 +100,38 @@ pub fn toolbar_button(
     }
 }
 
-/// Плита-иконка файла с цветом по расширению (как в референсе).
+/// Компактный файл-бейдж: пиктограмма по типу файла и мягкий цветовой акцент.
 pub fn file_badge(path: &str, is_dir: bool) -> AnyElement {
     let color = crate::fmt::badge_color(path, is_dir);
-    if is_dir {
-        return h_flex()
-            .justify_center()
-            .w(px(24.0))
-            .h(px(25.0))
-            .rounded(px(7.0))
-            .bg(tint(color, 0.16))
-            .border_1()
-            .border_color(tint(color, 0.45))
-            .child(
-                Icon::new(IconName::FolderClosed)
-                    .text_color(tint(color, 0.95))
-                    .with_size(gpui_component::Size::Small),
-            )
-            .into_any_element();
-    }
-    let ext = crate::fmt::ext_of(path)
-        .map(|e| {
-            // считаем символы, а не байты: кириллическое «.док» — 3 символа,
-            // но 6 байт UTF-8 и раньше заменялось на «файл».
-            // UI-02: длинные расширения ОБРЕЗАЕМ до 4 символов в верхнем
-            // регистре (TORR, YAML, LOCK) вместо обезличенного «файл»
-            let e = e.to_uppercase();
-            if e.chars().count() > 4 {
-                e.chars().take(4).collect()
-            } else {
-                e
-            }
-        })
-        .unwrap_or_else(|| "ФАЙЛ".into());
+    let icon = if is_dir {
+        AssetIconName::FolderClosed
+    } else {
+        match crate::fmt::file_icon_kind(path) {
+            crate::fmt::FileIconKind::Archive => AssetIconName::FileArchive,
+            crate::fmt::FileIconKind::Code => AssetIconName::FileCode,
+            crate::fmt::FileIconKind::Document => AssetIconName::FileText,
+            crate::fmt::FileIconKind::Spreadsheet => AssetIconName::FileSpreadsheet,
+            crate::fmt::FileIconKind::Image => AssetIconName::FileImage,
+            crate::fmt::FileIconKind::Audio => AssetIconName::FileMusic,
+            crate::fmt::FileIconKind::Video => AssetIconName::FileVideoCamera,
+            crate::fmt::FileIconKind::Application => AssetIconName::FileCog,
+            crate::fmt::FileIconKind::Generic => AssetIconName::File,
+        }
+    };
+
     h_flex()
+        .items_center()
         .justify_center()
         .w(px(24.0))
         .h(px(25.0))
         .rounded(px(7.0))
-        .bg(tint(color, 0.16))
+        .bg(tint(color, 0.13))
         .border_1()
-        .border_color(tint(color, 0.45))
+        .border_color(tint(color, 0.34))
         .child(
-            div()
-                .text_size(px(8.5))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(tint(color, 0.98))
-                .child(ext),
+            Icon::new(icon)
+                .text_color(tint(color, 0.96))
+                .with_size(gpui_component::Size::Small),
         )
         .into_any_element()
 }

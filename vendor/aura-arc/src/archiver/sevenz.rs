@@ -80,8 +80,12 @@ fn process_file(szw: &mut ArchiveWriter<File>, target: &Path, dest_path: &Path) 
     let size = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
     crate::progress::report_progress(&name, "Упаковка", Some(size), false);
     let source = File::open(target).map_err(Error::IO)?;
+    let source = crate::progress::ProgressReader::new(source, name.clone(), "Упаковка", Some(size));
     let res = szw
-        .push_archive_entry(ArchiveEntry::from_path(dest_path, name.clone()), Some(source))
+        .push_archive_entry(
+            ArchiveEntry::from_path(dest_path, name.clone()),
+            Some(source),
+        )
         .map(|_| ())
         .map_err(|e| Error::Archiver(e.to_string()));
     if res.is_ok() {

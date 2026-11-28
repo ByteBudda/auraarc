@@ -73,7 +73,13 @@ impl ToteExtractor for Extractor {
                 let next = header.extract_to(&staged).map_err(map_rar)?;
                 let mut source = File::open(staged).map_err(Error::IO)?;
                 let mut output = root.create_file(&relative).map_err(Error::IO)?;
-                std::io::copy(&mut source, &mut output).map_err(Error::IO)?;
+                let mut progress_reader = crate::progress::ProgressReader::new(
+                    &mut source,
+                    name.clone(),
+                    "Извлечение",
+                    Some(unpacked),
+                );
+                std::io::copy(&mut progress_reader, &mut output).map_err(Error::IO)?;
                 output.commit().map_err(Error::IO)?;
                 crate::progress::report_progress(&name, "Извлечение", Some(unpacked), true);
                 next

@@ -16,8 +16,7 @@ use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable, TitleBar};
 
 use crate::state::{AppRef, AuraApp, Page};
 use auraarc_ui::theme::{
-    glass, rgb_h, tint, ACCENT, ACCENT_HOVER, ACCENT_TEXT, ACCENT_WASH, BG, GOOD, LINE, MUTED,
-    PANEL, RAISED, SIDE, SUB, TEXT,
+    glass, rgb_h, tint, ACCENT, ACCENT_WASH, BG, GOOD, LINE, MUTED, PANEL, RAISED, SIDE, SUB, TEXT,
 };
 use auraarc_ui::widgets::{background_layer, toolbar_button};
 
@@ -74,7 +73,9 @@ impl Render for AuraApp {
                 d.child(self.render_password_overlay(cx))
             })
             .when(self.ow.is_some(), |d| d.child(self.render_ow_overlay(cx)))
-            .when(self.op.is_some(), |d| d.child(self.render_op_overlay(cx)))
+            .when(self.op_details_open.is_some(), |d| {
+                d.child(self.render_op_overlay(cx))
+            })
             .when(self.dropping, |d| d.child(overlay::drop_overlay()))
             // Esc закрывает открытый модальный оверлей (пароль/конфликт файлов).
             .on_action(
@@ -405,7 +406,9 @@ impl AuraApp {
             )
             .child(div().flex_1());
 
-        if let Some(op) = &self.op {
+        let total_operations = self.operations.len();
+        for op in self.operations.values().take(3) {
+            let id = op.id;
             let percent = operation_percent(op);
             let stage = if op.stage.is_empty() {
                 op.label.clone()
@@ -418,7 +421,7 @@ impl AuraApp {
             let fill_width = percent.map(|value| value as f32 * 0.58).unwrap_or(10.0);
             bar = bar.child(
                 h_flex()
-                    .id("status-operation-progress")
+                    .id(("status-operation-progress", id))
                     .h(px(21.0))
                     .px(px(7.0))
                     .gap(px(7.0))
@@ -429,13 +432,13 @@ impl AuraApp {
                     .border_color(rgb_h(LINE))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb_h(RAISED)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.op_details_open = true;
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.op_details_open = Some(id);
                         cx.notify();
                     }))
                     .child(
                         div()
-                            .max_w(px(190.0))
+                            .max_w(px(150.0))
                             .text_size(px(10.0))
                             .text_color(rgb_h(SUB))
                             .truncate()
@@ -461,6 +464,14 @@ impl AuraApp {
                     ),
             );
         }
+        if total_operations > 3 {
+            bar = bar.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb_h(MUTED))
+                    .child(format!("+{}", total_operations - 3)),
+            );
+        }
 
         bar.child(
             div()
@@ -473,15 +484,13 @@ impl AuraApp {
 
 fn operation_percent(op: &crate::state::RunningOp) -> Option<u32> {
     if let Some(total) = op.bytes_total.filter(|total| *total > 0) {
-        let partial = if op.done {
-            0
-        } else {
-            op.file_size.unwrap_or(0)
-        };
+        let partial = if op.done { 0 } else { op.file_bytes_done };
         let done = op.bytes_done.saturating_add(partial).min(total);
-        Some((done as f64 * 100.0 / total as f64).round() as u32)
+        // 100% зарезервировано до OpEvent::Done: запись/контейнер/индекс
+        // могут ещё закрываться после чтения последнего байта.
+        Some((done as f64 * 100.0 / total as f64).round().min(99.0) as u32)
     } else if let Some(total) = op.entries_total.filter(|total| *total > 0) {
-        Some((op.index.min(total) * 100 / total) as u32)
+        Some((op.index.min(total) * 100 / total).min(99))
     } else {
         None
     }
@@ -574,28 +583,40 @@ fn sidebar_item(
     }
 }
 
-/// Двухцветный badge бренда в titlebar.
+/// Небуквенный орбитальный знак бренда, повторяющий значок AuraArc для EXE.
 fn logo_mark() -> Div {
     div()
         .relative()
         .size(px(23.0))
         .rounded(px(6.0))
         .overflow_hidden()
-        .bg(gpui::linear_gradient(
-            135.0,
-            gpui::linear_color_stop(rgb_h(ACCENT), 0.0),
-            gpui::linear_color_stop(rgb_h(ACCENT_HOVER), 1.0),
-        ))
+        .bg(gpui::rgb(0x0B1120))
+        // Два пересекающихся «спутника» и светлое ядро вместо монограммы.
         .child(
             div()
-                .relative()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb_h(ACCENT_TEXT))
-                .child("A"),
+                .absolute()
+                .left(px(7.0))
+                .top(px(3.0))
+                .size(px(12.0))
+                .rounded_full()
+                .bg(gpui::rgb(0x8758F5)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(4.0))
+                .top(px(9.0))
+                .size(px(12.0))
+                .rounded_full()
+                .bg(gpui::rgb(0x27C5EF)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(9.0))
+                .top(px(9.0))
+                .size(px(5.0))
+                .rounded_full()
+                .bg(gpui::rgb(0xB6E3FF)),
         )
 }

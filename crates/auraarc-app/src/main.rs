@@ -3,25 +3,25 @@
 #![windows_subsystem = "windows"]
 
 mod assoc;
-mod vault;
 mod cli;
 mod cliwin;
-mod fmtchooser;
 mod dialog;
-mod dragout;
-mod uchoice;
 mod dragimg;
+mod dragout;
+mod fmtchooser;
 mod ops;
 mod pages;
 mod rewrite;
 mod settings;
 mod startup;
 mod state;
+mod uchoice;
+mod vault;
 
-use gpui::{prelude::*, px, App, Bounds, WindowBounds, WindowOptions, size};
+use gpui::{prelude::*, px, size, App, Bounds, WindowBounds, WindowOptions};
+use gpui_component::{init as init_ui, Root, TitleBar};
 use gpui_kit_assets::AllAssets;
 use gpui_platform::application;
-use gpui_component::{init as init_ui, Root, TitleBar};
 
 use state::{AuraApp, Page};
 
@@ -69,32 +69,55 @@ fn main() {
     }
     startup::log("предпусковая проверка пройдена, запуск gpui");
 
+    // Пароли из старых версий больше не используются: очищаем только записи
+    // с префиксом AuraArc, не затрагивая остальные credentials пользователя.
+    let removed_passwords = vault::clear_legacy_passwords();
+    if removed_passwords > 0 {
+        startup::log(&format!(
+            "очищено сохранённых паролей архивов AuraArc: {removed_passwords}"
+        ));
+    }
+
     // Иконки форматов: записать на диск и обновить DefaultIcon уже
     // установленных ассоциаций (иконки форматов появились позже самих ассоциаций).
     // AURAARC_SKIP_SHELL=1 отключает все shell-операции (диагностика мерцания).
-    if std::env::var("AURAARC_SKIP_SHELL").map(|v| v != "1").unwrap_or(true) {
+    if std::env::var("AURAARC_SKIP_SHELL")
+        .map(|v| v != "1")
+        .unwrap_or(true)
+    {
         let skip = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
         if !skip("AURAARC_SKIP_ICONS") {
             let n_icons = assoc::repair_icons();
             if n_icons > 0 {
-                startup::log(&format!("repair_icons: {} ассоциаций получили иконки форматов", n_icons));
+                startup::log(&format!(
+                    "repair_icons: {} ассоциаций получили иконки форматов",
+                    n_icons
+                ));
             }
         }
         if !skip("AURAARC_SKIP_ASSOC") {
             let n_old = uchoice::cleanup_stale_old();
             if n_old > 0 {
-                startup::log(&format!("cleanup_stale_old: удалено осевших UserChoiceOld-*: {n_old}"));
+                startup::log(&format!(
+                    "cleanup_stale_old: удалено осевших UserChoiceOld-*: {n_old}"
+                ));
             }
             let n_fixed = assoc::repair_associations();
             if !skip("AURAARC_SKIP_UCHOICE") {
                 let n_uc = uchoice::repair_user_choice();
                 if n_uc > 0 {
-                    startup::log(&format!("repair_user_choice: {} ассоциаций получили UserChoice", n_uc));
+                    startup::log(&format!(
+                        "repair_user_choice: {} ассоциаций получили UserChoice",
+                        n_uc
+                    ));
                     assoc::notify_shell_changed_public();
                 }
             }
             if n_fixed > 0 {
-                startup::log(&format!("repair_associations: {} ассоциаций переустановлены (были неполные)", n_fixed));
+                startup::log(&format!(
+                    "repair_associations: {} ассоциаций переустановлены (были неполные)",
+                    n_fixed
+                ));
             }
         }
         if !skip("AURAARC_SKIP_MENU") {
@@ -160,17 +183,13 @@ fn main() {
                         let busy = cx
                             .try_global::<state::AppRef>()
                             .and_then(|r| r.0.upgrade())
-                            .map(|e| e.read(cx).op.is_some())
+                            .map(|e| !e.read(cx).operations.is_empty())
                             .unwrap_or(false);
                         if busy {
                             if let Some(appref) = cx.try_global::<state::AppRef>() {
                                 if let Some(entity) = appref.0.upgrade() {
                                     entity.update(cx, |this, cx| {
-                                        this.toast_err(
-                                            "Дождитесь завершения операции",
-                                            window,
-                                            cx,
-                                        );
+                                        this.toast_err("Дождитесь завершения операции", window, cx);
                                     });
                                 }
                             }
@@ -194,58 +213,40 @@ fn main() {
             // до первого WM_PAINT — без гонки.
             if let Some(path) = cli_archive {
                 cx.defer(move |app| {
-                    // Открытие разбито на два слоя: I/O выполняется вне
-                    // window.update, а обновление состояния — внутри; тост
-                    // об ошибке — через AnyWindowHandle (active_window).
-                    // ВАЖНО: и vault (CredRead), и list_entries_with_password
-                    // (парс индекса) — тоже ВНЕ window.update, иначе первый
-                    // кадр замирает на секунды на больших/сетевых архивах.
-                    let opened = auraarc_core::archives::list_entries(&path);
-                    let needs_pw = auraarc_core::archives::password_required(&path);
-                    // проверка сохранённого пароля — вне lease
-                    let mut vault_ok: Option<String> = None;
-                    if needs_pw {
-                        if let Some(stored) = vault::load_password(&path) {
-                            if auraarc_core::archives::list_entries_with_password(
-                                &path,
-                                Some(stored.as_str()),
-                            )
-                            .is_ok()
-                            {
-                                vault_ok = Some(stored.to_string());
-                            } else {
-                                vault::delete_password(&path);
+                    // Пароль всегда спрашиваем при запуске с защищённым архивом:
+                    // старые записи из Credential Manager больше не читаются.
+                    if auraarc_core::archives::password_required(&path) {
+                        let _ = window.update(app, |_root, _window, cx| {
+                            if let Some(appref) = cx.try_global::<state::AppRef>() {
+                                if let Some(entity) = appref.0.upgrade() {
+                                    entity.update(cx, |this, cx| {
+                                        this.show_pw_overlay(
+                                            state::PwMode::Browse,
+                                            path.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }
                             }
-                        }
+                        });
+                        return;
                     }
-                    match opened {
+
+                    // I/O выполняется вне window.update; ошибка показывается
+                    // через AnyWindowHandle, чтобы не обращаться к Root под lease.
+                    match auraarc_core::archives::list_entries(&path) {
                         Ok(entries) => {
-                            let pw = vault_ok.clone();
                             let _ = window.update(app, |_root, window, cx| {
                                 if let Some(appref) = cx.try_global::<state::AppRef>() {
                                     if let Some(entity) = appref.0.upgrade() {
                                         entity.update(cx, |this, cx| {
-                                            if let Some(pw) = pw {
-                                                this.apply_browse_password(
-                                                    entries,
-                                                    path.clone(),
-                                                    pw,
-                                                    window,
-                                                    cx,
-                                                );
-                                            } else {
-                                                this.apply_browse(entries, path.clone(), window, cx);
-                                            }
+                                            this.apply_browse(entries, path.clone(), window, cx);
                                         });
                                     }
                                 }
                             });
                         }
-                        Err(e) if !needs_pw => {
-                            // тост об ошибке — через AnyWindowHandle (active_window),
-                            // НЕ через типизированный window — типизированный
-                            // WindowHandle::update держит lease Root весь колбэк,
-                            // а push_notification читает Root → паника
+                        Err(e) => {
                             let msg = format!("Не удалось открыть архив: {e}");
                             app.defer(move |app| {
                                 if let Some(win) = app.active_window() {
@@ -261,19 +262,6 @@ fn main() {
                                 }
                             });
                         }
-                        _ => {}
-                    }
-                    if needs_pw {
-                        // оверлей пароля: ТОЛЬКО установка состояния, без I/O
-                        let _ = window.update(app, |_root, _window, cx| {
-                            if let Some(appref) = cx.try_global::<state::AppRef>() {
-                                if let Some(entity) = appref.0.upgrade() {
-                                    entity.update(cx, |this, cx| {
-                                        this.show_pw_overlay(state::PwMode::Browse, path.clone(), cx);
-                                    });
-                                }
-                            }
-                        });
                     }
                 });
             } else {

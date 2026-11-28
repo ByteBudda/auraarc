@@ -53,26 +53,31 @@ fn extract_ar<R: Read>(mut archive: ar::Archive<R>, base: PathBuf) -> Result<()>
         let Some(relative) = safe_relative(&path.to_string_lossy()) else {
             continue;
         };
-        if is_file(header.mode())
-            && let Err(e) = write_to(&mut entry, &root, &relative, &mut errs)
-        {
-            errs.push(e);
+        if is_file(header.mode()) {
+            let display = path.to_string_lossy().into_owned();
+            crate::progress::report_progress(&display, "Извлечение", Some(size), false);
+            match write_to(&mut entry, &root, &relative, &display, size) {
+                Ok(()) => {
+                    crate::progress::report_progress(&display, "Извлечение", Some(size), true)
+                }
+                Err(error) => errs.push(error),
+            }
         }
     }
-    Ok(())
+    Error::error_or_else(|| (), errs)
 }
 
 fn write_to<R: Read>(
     entry: &mut ar::Entry<R>,
     root: &SafeDir,
     relative: &Path,
-    errs: &mut Vec<Error>,
+    name: &str,
+    size: u64,
 ) -> Result<()> {
     let mut output = root.create_file(relative).map_err(Error::IO)?;
-    if let Err(error) = std::io::copy(entry, &mut output) {
-        errs.push(Error::IO(error));
-        return Ok(());
-    }
+    let mut progress_reader =
+        crate::progress::ProgressReader::new(entry, name.to_string(), "Извлечение", Some(size));
+    std::io::copy(&mut progress_reader, &mut output).map_err(Error::IO)?;
     output.commit().map_err(Error::IO)
 }
 
