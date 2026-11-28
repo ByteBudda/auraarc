@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use aura_arc::extractor::SafeDir;
 use aura_arc::format::{default_format_detector, FormatDetector};
 use aura_arc::{ArchiveConfig, ExtractConfig};
 
@@ -206,7 +207,11 @@ mod tests {
     #[test]
     fn smart_root_none_on_files_or_multi() {
         // файл в корне — обёртка нужна
-        let es = vec![entry("myapp/", true), entry("myapp/a.txt", false), entry("b.txt", false)];
+        let es = vec![
+            entry("myapp/", true),
+            entry("myapp/a.txt", false),
+            entry("b.txt", false),
+        ];
         assert_eq!(smart_root_dir(&es), None);
         // несколько корневых записей
         let es = vec![entry("myapp/", true), entry("other/", true)];
@@ -258,16 +263,36 @@ mod tests {
         };
         // всё, что умеет aura-arc — открывается
         for name in [
-            "a.7z", "a.zip", "a.jar", "a.tar", "a.tgz", "a.tar.gz", "a.tar.bz2", "a.tbz2",
-            "a.tar.xz", "a.txz", "a.tar.zst", "a.tzst", "a.rar", "a.cab", "a.cpio", "a.ar",
-            "a.a", "a.lib", "a.lha", "a.lzh",
+            "a.7z",
+            "a.zip",
+            "a.jar",
+            "a.tar",
+            "a.tgz",
+            "a.tar.gz",
+            "a.tar.bz2",
+            "a.tbz2",
+            "a.tar.xz",
+            "a.txz",
+            "a.tar.zst",
+            "a.tzst",
+            "a.rar",
+            "a.cab",
+            "a.cpio",
+            "a.ar",
+            "a.a",
+            "a.lib",
+            "a.lha",
+            "a.lzh",
         ] {
             assert!(is_openable_archive(&mk(name)), "должен открываться: {name}");
         }
         // одиночный gz/bz2/xz/zst (не tar-контейнер) движок не читает,
         // как и произвольные файлы
         for name in ["a.gz", "a.bz2", "a.xz", "a.zst", "a.txt", "a.iso", "a.exe"] {
-            assert!(!is_openable_archive(&mk(name)), "не должен открываться: {name}");
+            assert!(
+                !is_openable_archive(&mk(name)),
+                "не должен открываться: {name}"
+            );
         }
     }
 
@@ -355,6 +380,104 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn make_test_dir_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_test_dir_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        let output = std::process::Command::new("cmd.exe")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap_or_else(|error| panic!("unable to run mklink /J for test: {error}"));
+        assert!(
+            output.status.success(),
+            "unable to create test junction: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    #[cfg(unix)]
+    fn make_test_file_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_test_file_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
+            Err(error) => panic!("unable to create test symlink: {error}"),
+        }
+    }
+
+    #[test]
+    fn external_zip_full_selected_dedup_and_flat_reject_preexisting_links() {
+        let _cwd = cwd_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("source");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("payload.txt"), b"archive payload").unwrap();
+        let archive = temp.path().join("linked.zip");
+        let opts = CompressOptions {
+            format: Format::Zip,
+            ..test_opts()
+        };
+        compress(&[src], &archive, &opts).unwrap();
+        let entries = list_entries(&archive).unwrap();
+        let file_index = entries
+            .iter()
+            .find(|entry| !entry.is_dir && entry.path.ends_with("payload.txt"))
+            .unwrap()
+            .index;
+
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let sentinel = outside.join("sentinel.txt");
+        std::fs::write(&sentinel, b"do not change").unwrap();
+
+        let full = temp.path().join("out-full");
+        std::fs::create_dir(&full).unwrap();
+        if !make_test_dir_link(&full.join("source"), &outside) {
+            eprintln!("skipping external link integration: symlink privilege unavailable");
+            return;
+        }
+        assert!(extract(&archive, &full).is_err());
+        assert!(!outside.join("payload.txt").exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not change");
+
+        let selected = temp.path().join("out-selected");
+        std::fs::create_dir(&selected).unwrap();
+        assert!(make_test_dir_link(&selected.join("source"), &outside));
+        assert!(extract_selected(&archive, &selected, &[file_index]).is_err());
+        assert!(!outside.join("payload.txt").exists());
+
+        let dedup = temp.path().join("out-dedup");
+        std::fs::create_dir(&dedup).unwrap();
+        assert!(make_test_dir_link(&dedup.join("source"), &outside));
+        assert!(super::extract_selected_dedup(&archive, &dedup, &[file_index]).is_err());
+        assert!(!outside.join("payload.txt").exists());
+
+        let flat = temp.path().join("out-flat");
+        std::fs::create_dir(&flat).unwrap();
+        if make_test_file_link(&flat.join("payload.txt"), &sentinel) {
+            assert!(
+                super::extract_selected_flat_ex(&archive, &flat, &[file_index], None, true,)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not change");
+        } else {
+            eprintln!("skipping final-file symlink case: symlink privilege unavailable");
+        }
+    }
+
     /// Полный цикл: создать → прочитать список → извлечь → сверить содержимое.
     #[test]
     fn compress_list_extract_roundtrip() {
@@ -378,7 +501,14 @@ mod tests {
             compress(
                 &[src.clone()],
                 &out,
-                &CompressOptions { format: fmt, level: 5, password: None, dedup: false, method: CompressMethod::Auto, volume_size: None },
+                &CompressOptions {
+                    format: fmt,
+                    level: 5,
+                    password: None,
+                    dedup: false,
+                    method: CompressMethod::Auto,
+                    volume_size: None,
+                },
             )
             .unwrap_or_else(|e| panic!("{ext}: {e}"));
             assert!(out.exists(), "{ext}: архив не создан");
@@ -394,8 +524,8 @@ mod tests {
             std::fs::create_dir(&dst).unwrap();
             extract(&out, &dst).unwrap_or_else(|e| panic!("{ext}: {e}"));
             let restored = dst.join("Данные").join("привет.txt");
-            let content = std::fs::read_to_string(&restored)
-                .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            let content =
+                std::fs::read_to_string(&restored).unwrap_or_else(|e| panic!("{ext}: {e}"));
             assert_eq!(content, "Содержимое ✓", "{ext}: содержимое повреждено");
         }
     }
@@ -422,7 +552,9 @@ pub fn smart_root_dir(entries: &[ArchiveEntry]) -> Option<String> {
     let root = first.path.trim_end_matches('/').to_string();
     // и папка не должна быть пустой (иначе распаковывать нечего)
     let prefix = format!("{root}/");
-    let non_empty = entries.iter().any(|e| e.path.starts_with(&prefix) && e.path != first.path);
+    let non_empty = entries
+        .iter()
+        .any(|e| e.path.starts_with(&prefix) && e.path != first.path);
     if non_empty {
         Some(root)
     } else {
@@ -454,7 +586,10 @@ pub fn is_aura(path: &Path) -> bool {
     crate::aura::read_trailer_file(path).is_some() || crate::aura::open_index(path).is_ok()
 }
 
-pub fn list_entries_with_password(path: &Path, password: Option<&str>) -> Result<Vec<ArchiveEntry>> {
+pub fn list_entries_with_password(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Vec<ArchiveEntry>> {
     if is_aura(path) {
         let (index, _, _) = crate::aura::open_index(path)?;
         // раунд 52 (кли): колонка «Сжатие» в Обзоре была всегда 0% — packed
@@ -480,9 +615,7 @@ pub fn list_entries_with_password(path: &Path, password: Option<&str>) -> Result
                             let c = r.chunk as usize;
                             chunk_comp
                                 .get(c)
-                                .map(|&comp| {
-                                    comp * u64::from(r.len) / chunk_orig[c]
-                                })
+                                .map(|&comp| comp * u64::from(r.len) / chunk_orig[c])
                                 .unwrap_or(0)
                         })
                         .sum()
@@ -490,7 +623,13 @@ pub fn list_entries_with_password(path: &Path, password: Option<&str>) -> Result
                 ArchiveEntry {
                     index: i as u32,
                     path: f.name.clone(),
-                    name: f.name.trim_end_matches('/').rsplit('/').next().unwrap_or(&f.name).to_string(),
+                    name: f
+                        .name
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&f.name)
+                        .to_string(),
                     is_dir: f.is_dir,
                     size: f.size,
                     packed,
@@ -501,8 +640,8 @@ pub fn list_entries_with_password(path: &Path, password: Option<&str>) -> Result
         synthesize_dirs(&mut entries);
         return Ok(entries);
     }
-    let res = aura_arc::entries_with_password(path, detector().as_ref(), password)
-        .map_err(err_str)?;
+    let res =
+        aura_arc::entries_with_password(path, detector().as_ref(), password).map_err(err_str)?;
     let mut entries: Vec<ArchiveEntry> = res
         .entries
         .iter()
@@ -545,7 +684,12 @@ fn synthesize_dirs(entries: &mut Vec<ArchiveEntry>) {
     dirs_sorted.sort();
     let base = entries.len() as u32;
     for (i, p) in dirs_sorted.into_iter().enumerate() {
-        let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+        let name = p
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
         entries.push(ArchiveEntry {
             index: base + i as u32,
             is_dir: true,
@@ -632,35 +776,27 @@ pub fn extract_selected_with_password(
     let all = list_entries_with_password(path, password)?;
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     extract_with_password(path, temp.path(), password)?;
+    let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut errors = Vec::new();
     for &i in indices {
-        let Some(e) = all.get(i as usize) else { continue };
-        let Some(dst) = safe_rel(dir, &e.path) else {
+        let Some(e) = all.get(i as usize) else {
+            continue;
+        };
+        let Some(relative) = safe_rel(Path::new(""), &e.path) else {
             errors.push(format!("Небезопасное имя записи: {}", e.path));
             continue;
         };
-        let Some(src) = safe_rel(temp.path(), &e.path) else {
-            errors.push(format!("Небезопасное имя записи: {}", e.path));
-            continue;
-        };
+        let src = temp.path().join(&relative);
         if !src.exists() {
             errors.push(format!("«{}» не найдена", e.path));
             continue;
         }
         if e.is_dir {
-            if let Err(err) = std::fs::create_dir_all(&dst) {
+            if let Err(err) = root.create_dir_all(&relative) {
                 errors.push(format!("{}: {err}", e.path));
             }
-        } else {
-            if let Some(p) = dst.parent() {
-                if let Err(err) = std::fs::create_dir_all(p) {
-                    errors.push(format!("{}: {err}", e.path));
-                    continue;
-                }
-            }
-            if let Err(err) = move_or_copy(&src, &dst) {
-                errors.push(format!("{}: {err}", e.path));
-            }
+        } else if let Err(err) = copy_file_into_safe(&src, &root, &relative) {
+            errors.push(format!("{}: {err}", e.path));
         }
     }
     if errors.is_empty() {
@@ -693,63 +829,70 @@ pub fn extract_selected_dedup_with_password(
     } else {
         extract_with_password(path, temp.path(), password)?;
     }
+    let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut errors = Vec::new();
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     for &i in indices {
-        let Some(e) = all.get(i as usize) else { continue };
-        let Some(rel) = safe_rel(Path::new(""), &e.path) else {
+        let Some(e) = all.get(i as usize) else {
+            continue;
+        };
+        let Some(relative) = safe_rel(Path::new(""), &e.path) else {
             errors.push(format!("Небезопасное имя записи: {}", e.path));
             continue;
         };
-        let src = temp.path().join(&rel);
+        let src = temp.path().join(&relative);
         if !src.exists() {
             errors.push(format!("«{}» не найдена", e.path));
             continue;
         }
         if e.is_dir {
-            let dst = dir.join(&rel);
-            if let Err(err) = std::fs::create_dir_all(&dst) {
-                errors.push(format!("{}: {err}", e.path));
+            if let Err(error) = root.create_dir_all(&relative) {
+                errors.push(format!("{}: {error}", e.path));
             }
             continue;
         }
-        let parent = rel
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
-        let name = e
-            .path
-            .rsplit('/')
-            .next()
-            .unwrap_or("файл")
-            .to_string();
-        // уникальное имя внутри родительского каталога назначения
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        if let Err(error) = root.create_dir_all(parent) {
+            errors.push(format!("{}: {error}", e.path));
+            continue;
+        }
+        let name = relative
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "файл".to_string());
+        // Уникальное имя внутри родительского каталога назначения. Проверка
+        // выполняется относительно SafeDir и не следует final symlink.
         let mut candidate = name.clone();
         let mut n = 1u32;
-        loop {
-            let dst_path = dir.join(&parent).join(&candidate);
-            let lower = dst_path.to_string_lossy().to_lowercase();
-            if !used.contains(&lower) && !dst_path.exists() {
-                used.insert(lower);
-                break;
+        let selected = loop {
+            let candidate_rel = parent.join(&candidate);
+            let lower = candidate_rel.to_string_lossy().to_lowercase();
+            if !used.contains(&lower) {
+                match root.entry_exists(&candidate_rel) {
+                    Ok(false) => {
+                        used.insert(lower);
+                        break true;
+                    }
+                    Ok(true) => {}
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", e.path));
+                        break false;
+                    }
+                }
             }
             n += 1;
             candidate = match name.rfind('.') {
                 Some(pos) if pos > 0 && name.len() - pos <= 6 => {
-                    format!("{} ({}){}", &name[..pos], n, &name[pos..])
+                    format!("{} ({n})", &name[..pos]) + &name[pos..]
                 }
                 _ => format!("{name} ({n})"),
             };
+        };
+        if !selected {
+            continue;
         }
-        let dst = dir.join(&parent).join(&candidate);
-        if let Some(p) = dst.parent() {
-            if let Err(err) = std::fs::create_dir_all(p) {
-                errors.push(format!("{}: {err}", e.path));
-                continue;
-            }
-        }
-        if let Err(err) = move_or_copy(&src, &dst) {
-            errors.push(format!("{}: {err}", e.path));
+        if let Err(error) = copy_file_into_safe(&src, &root, &parent.join(&candidate)) {
+            errors.push(format!("{}: {error}", e.path));
         }
     }
     if errors.is_empty() {
@@ -790,41 +933,76 @@ pub fn extract_selected_flat_ex(
     } else {
         extract_with_password(path, temp.path(), password)?;
     }
+    let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut errors = Vec::new();
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     for &i in indices {
-        let Some(e) = all.get(i as usize) else { continue };
-        let base = e.path.trim_end_matches('/');
-        let name = base.rsplit('/').next().unwrap_or("");
+        let Some(e) = all.get(i as usize) else {
+            continue;
+        };
+        let Some(relative) = safe_rel(Path::new(""), e.path.trim_end_matches('/')) else {
+            errors.push(format!("Небезопасное имя записи: {}", e.path));
+            continue;
+        };
+        let Some(name_os) = relative.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy().into_owned();
         if name.is_empty() || name == ".." || name.contains(':') {
             continue;
         }
-        // исходник строится тем же безопасным путём, что и при извлечении:
-        // сырой e.path из индекса мог указать вне temp (path traversal —
-        // копирование произвольного файла с диска пользователя)
-        let Some(src) = safe_rel(temp.path(), base) else {
-            continue;
-        };
+        let src = temp.path().join(&relative);
         if e.is_dir {
-            // папку переносим целиком вместе с содержимым (без папки)
-            let dst = dir.join(name);
-            if !dst.exists() {
-                if let Err(err) = std::fs::create_dir_all(&dst) {
-                    errors.push(format!("{}: {err}", e.path));
-                }
+            // Папку переносим целиком в одноимённый каталог в корне назначения.
+            let target = PathBuf::from(&name);
+            if let Err(error) = root.create_dir_all(&target) {
+                errors.push(format!("{}: {error}", e.path));
+                continue;
             }
-            if let Ok(rd) = std::fs::read_dir(&src) {
-                for f in rd.flatten() {
-                    let target = dst.join(f.file_name());
-                    if target.exists() && !overwrite {
+            let entries = match std::fs::read_dir(&src) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", e.path));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", e.path));
                         continue;
                     }
-                    if f.path().is_dir() {
-                        let _ = copy_tree(&f.path(), &target);
-                    } else if let Err(err) = std::fs::copy(f.path(), &target) {
-                        errors.push(format!("{}: {err}", f.path().display()));
+                };
+                let child_source = entry.path();
+                let child_target = target.join(entry.file_name());
+                let file_type = match entry.file_type() {
+                    Ok(file_type) => file_type,
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", child_source.display()));
+                        continue;
+                    }
+                };
+                if file_type.is_dir() {
+                    if let Err(error) =
+                        copy_tree_into_safe(&child_source, &root, &child_target, overwrite)
+                    {
+                        errors.push(format!("{}: {error}", child_source.display()));
+                    }
+                } else if file_type.is_file() {
+                    match root.entry_exists(&child_target) {
+                        Ok(true) if !overwrite => continue,
+                        Ok(_) => {}
+                        Err(error) => {
+                            errors.push(format!("{}: {error}", child_source.display()));
+                            continue;
+                        }
+                    }
+                    if let Err(error) = copy_file_into_safe(&child_source, &root, &child_target) {
+                        errors.push(format!("{}: {error}", child_source.display()));
                     }
                 }
+                // Symlinks and special files in the private staging tree are not copied.
             }
             continue;
         }
@@ -832,29 +1010,39 @@ pub fn extract_selected_flat_ex(
             errors.push(format!("«{}» не найдена", e.path));
             continue;
         }
-        // уникальное имя в корне каталога (при overwrite — пишем как есть)
-        let mut candidate = name.to_string();
+        // Уникальное имя в корне каталога (при overwrite — пишем как есть).
+        let mut candidate = name.clone();
         let mut n = 1u32;
         if !overwrite {
-            loop {
+            let selected = loop {
                 let lower = candidate.to_lowercase();
-                if !used.contains(&lower) && !dir.join(&candidate).exists() {
-                    break;
+                if !used.contains(&lower) {
+                    match root.entry_exists(Path::new(&candidate)) {
+                        Ok(false) => {
+                            used.insert(lower);
+                            break true;
+                        }
+                        Ok(true) => {}
+                        Err(error) => {
+                            errors.push(format!("{}: {error}", e.path));
+                            break false;
+                        }
+                    }
                 }
-                // суффикс «(2)» — внутри ИМЕНИ файла, а не полного пути
                 n += 1;
                 candidate = match name.rfind('.') {
                     Some(pos) if pos > 0 && name.len() - pos <= 6 => {
-                        format!("{} ({}){}", &name[..pos], n, &name[pos..])
+                        format!("{} ({n}){}", &name[..pos], &name[pos..])
                     }
                     _ => format!("{name} ({n})"),
                 };
+            };
+            if !selected {
+                continue;
             }
-            used.insert(candidate.to_lowercase());
         }
-        let dst = dir.join(&candidate);
-        if let Err(err) = move_or_copy(&src, &dst) {
-            errors.push(format!("{}: {err}", e.path));
+        if let Err(error) = copy_file_into_safe(&src, &root, Path::new(&candidate)) {
+            errors.push(format!("{}: {error}", e.path));
         }
     }
     if errors.is_empty() {
@@ -942,7 +1130,9 @@ struct CwdGuard(PathBuf);
 /// сериализуем общим мьютексом.
 fn cwd_process_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap()
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap()
 }
 
 impl CwdGuard {
@@ -971,18 +1161,27 @@ fn prepare_targets(files: &[PathBuf]) -> Result<Stage> {
     // 1. Все источники в одном каталоге — копирование не требуется
     let first_parent = files[0].parent().map(|p| p.to_path_buf());
     let same_parent = first_parent.is_some()
-        && files
-            .iter()
-            .all(|p| p.parent().map(|x| x == first_parent.as_deref().unwrap()).unwrap_or(false));
+        && files.iter().all(|p| {
+            p.parent()
+                .map(|x| x == first_parent.as_deref().unwrap())
+                .unwrap_or(false)
+        });
     if let Some(common) = &first_parent {
         if same_parent {
             std::env::set_current_dir(common)
                 .map_err(|e| format!("Не удалось перейти в {}: {e}", common.display()))?;
             let targets = files
                 .iter()
-                .map(|p| p.file_name().map(PathBuf::from).unwrap_or_else(|| p.clone()))
+                .map(|p| {
+                    p.file_name()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| p.clone())
+                })
                 .collect();
-            return Ok(Stage { targets, _temp: None });
+            return Ok(Stage {
+                targets,
+                _temp: None,
+            });
         }
     }
 
@@ -1023,14 +1222,53 @@ fn prepare_targets(files: &[PathBuf]) -> Result<Stage> {
     })
 }
 
-/// ARCH-02: перенос через rename на том же диске (мгновенно), фолбэк —
-/// копирование (другой том / файл занят). Применимо только к файлам во
-/// ВРЕМЕННЫХ каталогах — rename удаляет источник.
-fn move_or_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(dst.metadata().map(|m| m.len()).unwrap_or(0)),
-        Err(_) => std::fs::copy(src, dst),
+/// Copy a staged file into a `SafeDir`-checked destination. A temporary sibling
+/// plus atomic replacement means an existing final symlink/hard link is never
+/// opened and modified; parent-path race resistance depends on the SafeDir
+/// backend and is not guaranteed by its current path-based implementation.
+fn copy_file_into_safe(src: &Path, root: &SafeDir, relative: &Path) -> std::io::Result<u64> {
+    let metadata = std::fs::symlink_metadata(src)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "staged source is not a regular file",
+        ));
     }
+    let mut input = std::fs::File::open(src)?;
+    let modified = input.metadata()?.modified().ok();
+    let mut output = root.create_file(relative)?;
+    let copied = std::io::copy(&mut input, &mut output)?;
+    if let Some(time) = modified {
+        let _ = output.set_modified(time);
+    }
+    output.commit()?;
+    Ok(copied)
+}
+
+/// Recursively copy a staged directory without following any symlinks in the
+/// staging tree; every destination operation remains relative to SafeDir.
+fn copy_tree_into_safe(
+    src: &Path,
+    root: &SafeDir,
+    relative: &Path,
+    overwrite: bool,
+) -> std::io::Result<()> {
+    root.create_dir_all(relative)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = relative.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_tree_into_safe(&source, root, &target, overwrite)?;
+        } else if file_type.is_file() {
+            if !overwrite && root.entry_exists(&target)? {
+                continue;
+            }
+            copy_file_into_safe(&source, root, &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Зарезервированное имя устройства Windows (CON, NUL, COM1…, LPT1…)

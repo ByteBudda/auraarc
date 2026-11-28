@@ -1,4 +1,4 @@
-use std::fs::create_dir_all;
+use std::fs::File;
 use std::path::PathBuf;
 
 use chrono::DateTime;
@@ -7,7 +7,7 @@ use unrar::error::{Code as UnrarCode, UnrarError};
 
 use crate::{Error, Result};
 
-use crate::extractor::{Entries, Entry, ToteExtractor};
+use crate::extractor::{Entries, Entry, SafeDir, ToteExtractor, safe_relative};
 
 /// Маппинг ошибок unrar в ошибки aura-arc
 /// (MissingPassword/BadPassword → PasswordRequired).
@@ -45,6 +45,9 @@ impl ToteExtractor for Extractor {
     }
 
     fn perform(&self, archive_file: PathBuf, base: PathBuf, password: Option<&str>) -> Result<()> {
+        let root = SafeDir::open(&base).map_err(Error::IO)?;
+        let staging = tempfile::tempdir().map_err(Error::IO)?;
+        let mut staged_index = 0u64;
         let archive = match password {
             Some(p) => unrar::Archive::with_password(&archive_file, p),
             None => unrar::Archive::new(&archive_file),
@@ -57,24 +60,26 @@ impl ToteExtractor for Extractor {
                 .to_str()
                 .unwrap_or("unknown")
                 .to_string();
-            let dest = base.join(&name);
             let unpacked = header.entry().unpacked_size as u64;
-            file = if header.entry().is_file() {
-                log::info!(
-                    "extracting {} ({} bytes)",
-                    name,
-                    unpacked
-                );
+            file = if let Some(relative) = safe_relative(&name).filter(|_| header.entry().is_file())
+            {
+                log::info!("extracting {} ({} bytes)", name, unpacked);
                 crate::progress::report_progress(&name, "Извлечение", Some(unpacked), false);
-                if let Err(e) = create_dir_all(dest.parent().unwrap()) {
-                    return Err(Error::IO(e));
-                }
-                let next = header.extract_to(&dest).map_err(map_rar)?;
+                // unrar's extract_to API accepts a path rather than an open
+                // handle. Decode into a private, freshly-created temp root, then
+                // copy through SafeDir so a destination link is never followed.
+                let staged = staging.path().join(format!("entry-{staged_index}"));
+                staged_index += 1;
+                let next = header.extract_to(&staged).map_err(map_rar)?;
+                let mut source = File::open(staged).map_err(Error::IO)?;
+                let mut output = root.create_file(&relative).map_err(Error::IO)?;
+                std::io::copy(&mut source, &mut output).map_err(Error::IO)?;
+                output.commit().map_err(Error::IO)?;
                 crate::progress::report_progress(&name, "Извлечение", Some(unpacked), true);
                 next
             } else {
                 header.skip().map_err(map_rar)?
-            }
+            };
         }
         Ok(())
     }

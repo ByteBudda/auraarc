@@ -30,5 +30,7 @@ fn main() {
         .expect("не удалось запустить windres");
     assert!(status.success(), "windres вернул ошибку при сборке app.rc");
 
-    println!("cargo:rustc-link-arg-bins={}", obj.display());
+    // Attach the resource object only to the main GUI executable, not any
+    // additional binary targets built with `--all-targets`.
+    println!("cargo:rustc-link-arg-bin=AuraArc={}", obj.display());
 }

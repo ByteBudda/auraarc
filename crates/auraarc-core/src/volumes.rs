@@ -126,7 +126,10 @@ pub fn parse_volume_name(path: &Path) -> Option<(PathBuf, u32)> {
 /// Возвращает (тома (путь, размер), номер известного тома).
 pub fn find_volumes(any_path: &Path) -> Result<(Vec<(PathBuf, u64)>, u32), String> {
     let Some((stem, known)) = parse_volume_name(any_path) else {
-        return Err(format!("{}: это не том многотомного архива", any_path.display()));
+        return Err(format!(
+            "{}: это не том многотомного архива",
+            any_path.display()
+        ));
     };
     let dir = stem.parent().unwrap_or(Path::new("."));
     let stem_name = stem
@@ -135,8 +138,7 @@ pub fn find_volumes(any_path: &Path) -> Result<(Vec<(PathBuf, u64)>, u32), Strin
         .unwrap_or_default();
     // собираем все тома с этим stem в каталоге
     let mut found: Vec<(u32, PathBuf, u64)> = Vec::new();
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for e in entries.flatten() {
         let p = e.path();
         if let Some((st, n)) = parse_volume_name(&p) {
@@ -160,7 +162,10 @@ pub fn find_volumes(any_path: &Path) -> Result<(Vec<(PathBuf, u64)>, u32), Strin
     }
     if found.is_empty() {
         // известный том не существует — честная ошибка с его номером
-        let p = volume_path(&PathBuf::from(format!("{}/{}", dir.display(), stem_name)), known);
+        let p = volume_path(
+            &PathBuf::from(format!("{}/{}", dir.display(), stem_name)),
+            known,
+        );
         return Err(format!("том {} не найден", p.display()));
     }
     let vols: Vec<(PathBuf, u64)> = found.into_iter().map(|(_, p, l)| (p, l)).collect();
@@ -206,7 +211,11 @@ impl AuraReader {
                 acc += len;
                 ends.push(acc);
             }
-            Ok(Self::Multi { vols, ends, cur: None })
+            Ok(Self::Multi {
+                vols,
+                ends,
+                cur: None,
+            })
         } else {
             Ok(Self::Single(File::open(path).map_err(|e| e.to_string())?))
         }

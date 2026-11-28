@@ -14,7 +14,12 @@ impl ToteExtractor for Extractor {
         Err(crate::Error::UnsupportedFormat("Cpio".into()))
     }
 
-    fn perform(&self, _archive_file: PathBuf, _base: PathBuf, _password: Option<&str>) -> Result<()> {
+    fn perform(
+        &self,
+        _archive_file: PathBuf,
+        _base: PathBuf,
+        _password: Option<&str>,
+    ) -> Result<()> {
         Err(crate::Error::UnsupportedFormat("Cpio".into()))
     }
 }

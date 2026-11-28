@@ -1,11 +1,11 @@
-use std::fs::{File, create_dir_all};
+use std::fs::File;
 use std::io::copy;
 use std::path::PathBuf;
 
 use chrono::NaiveDateTime;
 use zip::read::ZipFile;
 
-use crate::extractor::{Entries, Entry, ToteExtractor, safe_dest};
+use crate::extractor::{Entries, Entry, SafeDir, ToteExtractor, safe_relative};
 use crate::{Error, Result};
 
 /// The unix mode recorded for entries whose archive does not carry one
@@ -36,6 +36,7 @@ impl ToteExtractor for Extractor {
     }
 
     fn perform(&self, archive_file: PathBuf, base: PathBuf, password: Option<&str>) -> Result<()> {
+        let root = SafeDir::open(&base).map_err(Error::IO)?;
         let mut zip = open(&archive_file)?;
         for i in 0..zip.len() {
             let pass = password.map(|p| p.as_bytes().to_vec());
@@ -54,23 +55,31 @@ impl ToteExtractor for Extractor {
                     f
                 }
             };
-            let Some(dest) = safe_dest(&base, file.name()) else {
+            let Some(relative) = safe_relative(file.name()) else {
                 continue;
             };
             if !file.is_file() {
                 // каталог без потока (в т.ч. пустой): создаём, иначе пустые
                 // папки пропадают при извлечении
-                create_dir_all(&dest).map_err(Error::IO)?;
+                root.create_dir_all(&relative).map_err(Error::IO)?;
                 continue;
             }
             log::info!("extracting {} ({} bytes)", file.name(), file.size());
-            crate::progress::report_progress(&file.name().to_string(), "Извлечение", Some(file.size()), false);
-            if let Some(parent) = dest.parent() {
-                create_dir_all(parent).map_err(Error::IO)?;
-            }
-            let mut out = File::create(dest).map_err(Error::IO)?;
+            crate::progress::report_progress(
+                &file.name().to_string(),
+                "Извлечение",
+                Some(file.size()),
+                false,
+            );
+            let mut out = root.create_file(&relative).map_err(Error::IO)?;
             copy(&mut file, &mut out).map_err(Error::IO)?;
-            crate::progress::report_progress(&file.name().to_string(), "Извлечение", Some(file.size()), true);
+            out.commit().map_err(Error::IO)?;
+            crate::progress::report_progress(
+                &file.name().to_string(),
+                "Извлечение",
+                Some(file.size()),
+                true,
+            );
         }
         Ok(())
     }
@@ -80,9 +89,9 @@ impl ToteExtractor for Extractor {
             return false;
         };
         (0..zip.len()).any(|i| {
-            let r = zip.by_index(i).map(|f| {
-                f.encrypted() || matches!(f.compression(), zip::CompressionMethod::Aes)
-            });
+            let r = zip
+                .by_index(i)
+                .map(|f| f.encrypted() || matches!(f.compression(), zip::CompressionMethod::Aes));
             // zip 8.6: by_index без пароля на зашифрованной записи возвращает ошибку
             // («Password required to decrypt file») — это и есть признак шифрования
             r.unwrap_or(true)

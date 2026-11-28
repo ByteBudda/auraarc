@@ -43,29 +43,29 @@ pub struct ShortcutSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SfxConfig {
     pub title: String,
-    pub begin_prompt: String,        // "" — без вопроса
-    pub extract_title: String,       // заголовок окна прогресса
-    pub install_path: String,        // с переменными окружения; "*" в конце — спросить пользователя
-    pub run_programs: Vec<String>,   // относительно каталога установки; %TARGET% — путь установки
-    pub run_wait: bool,              // ждать завершения RunProgram
+    pub begin_prompt: String,      // "" — без вопроса
+    pub extract_title: String,     // заголовок окна прогресса
+    pub install_path: String,      // с переменными окружения; "*" в конце — спросить пользователя
+    pub run_programs: Vec<String>, // относительно каталога установки; %TARGET% — путь установки
+    pub run_wait: bool,            // ждать завершения RunProgram
     pub shortcuts: Vec<ShortcutSpec>,
-    pub finish_message: String,      // "" — без сообщения
-    pub auto_start: bool,            // запустить RunProgram после закрытия
-    pub silent: bool,                // без диалогов
-    pub overwrite: u32,              // 0 — спрашивать, 1 — перезаписывать, 2 — пропускать
+    pub finish_message: String, // "" — без сообщения
+    pub auto_start: bool,       // запустить RunProgram после закрытия
+    pub silent: bool,           // без диалогов
+    pub overwrite: u32,         // 0 — спрашивать, 1 — перезаписывать, 2 — пропускать
     pub delete_temp: bool,
-    pub elevation: bool,             // запуск с правами администратора
-    pub progress: bool,              // показывать окно прогресса
-    pub module: String,              // SFX-модуль: "glass" | "classic"
+    pub elevation: bool, // запуск с правами администратора
+    pub progress: bool,  // показывать окно прогресса
+    pub module: String,  // SFX-модуль: "glass" | "classic"
     /// Раунд 55: тема установщика (светлая/тёмная) — фиксируется в конфиге
     /// при сборке (по settings.dark_theme); старые конфиги — как модуль.
     pub light: bool,
-    pub image: String,               // фоновая картинка карточки: base64 BMP ("" — нет)
+    pub image: String, // фоновая картинка карточки: base64 BMP ("" — нет)
     /// Раунд 57: иконка окон установщика — base64 PNG или ICO ("" — нет).
     /// Стаб делает HICON через CreateIconFromResourceEx → WM_SETICON.
     pub icon: String,
-    pub readme: String,              // README-текст ("" — нет)
-    pub license: String,             // текст лицензии ("" — нет)
+    pub readme: String,  // README-текст ("" — нет)
+    pub license: String, // текст лицензии ("" — нет)
     /// Раунд 56: пароль payload (подсказка/подпись диалога; "" — без пароля,
     /// "1" — пароль есть, стандартный текст вопроса)
     pub password_hint: String,
@@ -130,7 +130,11 @@ impl SfxConfig {
         add_line(&mut s, "ExtractTitle", &self.extract_title);
         add_line(&mut s, "InstallPath", &self.install_path);
         for (i, rp) in self.run_programs.iter().enumerate() {
-            let key = if i == 0 { "RunProgram".to_string() } else { format!("RunProgram{}", i + 1) };
+            let key = if i == 0 {
+                "RunProgram".to_string()
+            } else {
+                format!("RunProgram{}", i + 1)
+            };
             add_line(&mut s, &key, rp);
         }
         if self.run_wait {
@@ -169,8 +173,10 @@ impl SfxConfig {
             s.push_str("Elevation=\"1\"\r\n");
         }
         if self.progress {
-            s.push_str("Progress=\"1\"
-");
+            s.push_str(
+                "Progress=\"1\"
+",
+            );
         }
         if !self.module.is_empty() {
             add_line(&mut s, "Module", &self.module);
@@ -238,7 +244,9 @@ impl SfxConfig {
             if line.is_empty() || line.starts_with(';') {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let key = k.trim().to_string();
             // снять ровно одну пару кавычек (trim_matches съел бы и экранированную
             // \" на краю значения); сырое значение — для Shortcut
@@ -267,10 +275,16 @@ impl SfxConfig {
                             loc: un(&fields[0]),
                             name: un(&fields[1]),
                             target: un(&fields[2]),
-                            args: fields.get(3).map(|p| unescape(p.trim())).unwrap_or_default(),
+                            args: fields
+                                .get(3)
+                                .map(|p| unescape(p.trim()))
+                                .unwrap_or_default(),
                             // раунд 57: 5-е поле — иконка ярлыка (опционально;
                             // старые конфиги из 4 полей — пустая иконка)
-                            icon: fields.get(4).map(|p| unescape(p.trim())).unwrap_or_default(),
+                            icon: fields
+                                .get(4)
+                                .map(|p| unescape(p.trim()))
+                                .unwrap_or_default(),
                         });
                     }
                 }
@@ -325,7 +339,9 @@ fn key_normalize(input: &str) -> String {
 /// BLAKE3-хэш нормализованного ключа (hex, lowercase) — так ключи
 /// записываются в конфиг установщика: сам ключ из exe не выковырять.
 pub fn license_key_hash(input: &str) -> String {
-    blake3::hash(key_normalize(input).as_bytes()).to_hex().to_string()
+    blake3::hash(key_normalize(input).as_bytes())
+        .to_hex()
+        .to_string()
 }
 
 /// Проверка ключа по списку хэшей из конфига. Пустой список = любой ввод.
@@ -420,7 +436,7 @@ mod tests {
         ico.extend_from_slice(&32u16.to_le_bytes());
         ico.extend_from_slice(&(img1.len() as u32).to_le_bytes());
         ico.extend_from_slice(&22u32.to_le_bytes()); // 6 + 2*16
-        // запись 2: 32x32
+                                                     // запись 2: 32x32
         ico.extend_from_slice(&[32, 32, 0, 0]);
         ico.extend_from_slice(&1u16.to_le_bytes());
         ico.extend_from_slice(&32u16.to_le_bytes());
@@ -490,7 +506,8 @@ mod tests {
 
     #[test]
     fn parse_skips_comments_and_markers() {
-        let block = ";;!@AuraArcInstall@!UTF-8!\n; комментарий\nTitle=\"X\"\n;;!@AuraArcInstallEnd@!\n";
+        let block =
+            ";;!@AuraArcInstall@!UTF-8!\n; комментарий\nTitle=\"X\"\n;;!@AuraArcInstallEnd@!\n";
         let c = SfxConfig::parse(block);
         assert_eq!(c.title, "X");
         // отсутствующие строки → нейтральные значения (как у заглушки),
@@ -697,7 +714,11 @@ pub fn parse_ico(ico: &[u8]) -> Option<Vec<IcoEntry>> {
     for i in 0..count {
         let e = 6 + i * 16;
         let width = if ico[e] == 0 { 256 } else { ico[e] as u32 };
-        let height = if ico[e + 1] == 0 { 256 } else { ico[e + 1] as u32 };
+        let height = if ico[e + 1] == 0 {
+            256
+        } else {
+            ico[e + 1] as u32
+        };
         let colors = ico[e + 2] as u16;
         let planes = rd16(e + 4);
         let bit_count = rd16(e + 6);
@@ -742,7 +763,9 @@ pub fn build_group_icon(entries: &[IcoEntry], first_id: u16) -> Vec<u8> {
 /// Первая картинка из .ico (данные RT_ICON как есть: BMP с заголовком
 /// или PNG) — для HICON в окнах установщика через CreateIconFromResourceEx.
 pub fn ico_first_image(ico: &[u8]) -> Option<Vec<u8>> {
-    parse_ico(ico).map(|v| v.into_iter().next().map(|e| e.data)).flatten()
+    parse_ico(ico)
+        .map(|v| v.into_iter().next().map(|e| e.data))
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -767,7 +790,11 @@ pub fn crc32_feed(state: &mut u32, data: &[u8]) {
         for (i, e) in t.iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
             }
             *e = c;
         }
@@ -796,7 +823,8 @@ pub fn build_installer(
     let cfg_text = cfg.serialize().into_bytes();
     let dll = embed_dll.unwrap_or(&[]);
 
-    let mut out = Vec::with_capacity(stub.len() + dll.len() + archive.len() + cfg_text.len() + TRAILER_SIZE);
+    let mut out =
+        Vec::with_capacity(stub.len() + dll.len() + archive.len() + cfg_text.len() + TRAILER_SIZE);
     out.extend_from_slice(stub);
 
     let dll_offset = if dll.is_empty() { 0 } else { out.len() as u64 };

@@ -1,11 +1,11 @@
-use std::fs::{File, create_dir_all};
+use std::fs::File;
 use std::io::copy;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::DateTime;
 use delharc::{LhaDecodeReader, LhaHeader};
 
-use crate::extractor::{Entries, Entry, ToteExtractor};
+use crate::extractor::{Entries, Entry, SafeDir, ToteExtractor, safe_relative};
 use crate::{Error, Result};
 
 /// LHA/LZH format extractor implementation.
@@ -35,10 +35,11 @@ impl ToteExtractor for Extractor {
     }
 
     fn perform(&self, archive_file: PathBuf, base: PathBuf, _password: Option<&str>) -> Result<()> {
+        let root = SafeDir::open(&base).map_err(Error::IO)?;
         let mut reader = delharc::parse_file(archive_file).map_err(Error::IO)?;
         let mut errs = vec![];
         loop {
-            if let Err(e) = write_data_impl(&mut reader, &base) {
+            if let Err(e) = write_data_impl(&mut reader, &root) {
                 errs.push(e);
             }
             match reader.next_file() {
@@ -54,22 +55,22 @@ impl ToteExtractor for Extractor {
     }
 }
 
-fn write_data_impl(reader: &mut LhaDecodeReader<File>, base: &Path) -> Result<()> {
+fn write_data_impl(reader: &mut LhaDecodeReader<File>, root: &SafeDir) -> Result<()> {
     let header = reader.header();
     let name = header.parse_pathname();
-    let Some(dest) = crate::extractor::safe_dest(base, &name.to_string_lossy()) else {
+    let Some(relative) = safe_relative(&name.to_string_lossy()) else {
         return Ok(());
     };
-    if reader.is_decoder_supported() {
+    if header.is_directory() {
+        root.create_dir_all(&relative).map_err(Error::IO)?;
+    } else if reader.is_decoder_supported() {
         log::info!("extracting {:?} ({} bytes)", name, header.original_size);
-        if let Some(parent) = dest.parent() {
-            create_dir_all(parent).map_err(Error::IO)?;
-        }
-        let mut dest = File::create(dest).map_err(Error::IO)?;
-        copy(reader, &mut dest).map_err(Error::IO)?;
+        let mut output = root.create_file(&relative).map_err(Error::IO)?;
+        copy(reader, &mut output).map_err(Error::IO)?;
         if let Err(e) = reader.crc_check() {
             return Err(Error::Fatal(Box::new(e)));
-        };
+        }
+        output.commit().map_err(Error::IO)?;
     } else if !header.is_directory() {
         log::info!(
             "{name:?}: unsupported compression method ({:?})",

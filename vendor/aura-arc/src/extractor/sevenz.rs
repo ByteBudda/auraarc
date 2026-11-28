@@ -5,7 +5,7 @@ use crate::{Error, Result};
 use chrono::DateTime;
 use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Password};
 
-use crate::extractor::{Entries, Entry, ToteExtractor};
+use crate::extractor::{Entries, Entry, SafeDir, ToteExtractor, safe_relative};
 
 /// Number of threads `BlockDecoder` may use. Kept at 1 so that extraction stays
 /// deterministic and does not spawn threads behind the caller's back.
@@ -77,6 +77,7 @@ fn convert(e: &ArchiveEntry) -> Entry {
 }
 
 fn extract(mut file: &File, base: PathBuf, password: Option<&str>) -> Result<()> {
+    let root = SafeDir::open(&base).map_err(Error::IO)?;
     let password = to_password(password);
     let archive = match Archive::read(&mut file, &password) {
         Ok(reader) => reader,
@@ -87,11 +88,17 @@ fn extract(mut file: &File, base: PathBuf, password: Option<&str>) -> Result<()>
         let block_decoder =
             BlockDecoder::new(THREAD_COUNT, block_index, &archive, &password, &mut file);
         if let Err(e) = block_decoder.for_each_entries(&mut |entry, reader| {
-            let Some(d) = crate::extractor::safe_dest(&base, &entry.name) else {
+            let Some(relative) = safe_relative(&entry.name) else {
                 return Ok(true);
             };
             crate::progress::report_progress(&entry.name, "Извлечение", Some(entry.size), false);
-            sevenz_rust2::default_entry_extract_fn(entry, reader, &d)?;
+            if entry.is_directory() {
+                root.create_dir_all(&relative)?;
+            } else {
+                let mut output = root.create_file(&relative)?;
+                std::io::copy(reader, &mut output)?;
+                output.commit()?;
+            }
             crate::progress::report_progress(&entry.name, "Извлечение", Some(entry.size), true);
             Ok(true)
         }) {

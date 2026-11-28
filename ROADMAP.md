@@ -361,20 +361,24 @@ brotli-эксперименты, ProjFS) снимаются с приорите�
 воспроизводимых рисках и новых пользовательских регрессиях; новые числа по
 плотности/скорости не добавлены.
 
-### 12.0 — Срочные пользовательские регрессии: EXE и HYBR progress (P0/P1)
+### 12.0 — Срочные пользовательские регрессии: EXE, HYBR progress и распаковка (P0/P1)
 
-Оба пункта сообщены пользователем 2026-11-28; пока не воспроизведены в этом
-окружении. Разобрать их **первыми** до обычных P1 оптимизаций/benchmark.
+Пункты раздела сообщены пользователем 2026-11-28; пока не воспроизведены в
+этом окружении. Разобрать их **первыми** до обычных P1 оптимизаций/benchmark.
 
-- **P0 — Windows build/icon [BLOCKED]:** у `AuraArc.exe` пропала иконка;
-  последняя строка `crates/auraarc-app/build.rs` (ссылка на собранный
-  `auraarc_res.o`) по отчёту пользователя вызвала duplicate resources и сбой
-  компиляции. В репозитории `app.rc` и `assets/auraarc.ico` на месте; app build
-  script содержит одну ссылку на ресурсный объект. Не удалять её вслепую.
-  В текущем окружении нет Windows Rust target, `windres` или свежего PE; нужен
-  точный linker log и чистый Windows GNU Release build, чтобы исключить второе
-  подключение/устаревшие артефакты. **Приёмка:** сборка без duplicate resources;
-  свежий PE содержит ожидаемые ресурсы, значок виден у `AuraArc.exe`.
+- **P0 — Windows build/icon [PATCHED; WINDOWS BUILD PENDING]:** пользователь
+  подтвердил, что строка `cargo:rustc-link-arg-bins` в
+  `crates/auraarc-app/build.rs` ломает сборку с duplicate resources. Заменил её
+  на target-specific `cargo:rustc-link-arg-bin=AuraArc=...`, чтобы объект
+  `auraarc_res.o` подключался только к основному EXE. `cargo metadata --no-deps`
+  подтверждает, что бинарная цель называется `AuraArc`; standalone build-script
+  smoke test с fake `windres` создал объект и выдал именно новый directive.
+  Это проверяет выбор цели/вывод build script, но **не линковку и не исправление
+  duplicate resources**. `app.rc` и `assets/auraarc.ico` оставлены. В окружении
+  нет Windows Rust target/`windres`; для приёмки нужен чистый Windows GNU Release
+  build и просмотр ресурсов свежего PE. **Приёмка:** линковка без duplicate
+  resources; в PE есть ожидаемые RT_ICON/RT_GROUP_ICON и значок виден у
+  `AuraArc.exe`.
 - **P1 — циклический процент HYBR UI [PATCH + LOGIC TESTS DONE; RUNTIME PENDING]:**
   уточнение пользователя — на UE5 `.ucas` процент падает, затем плавно
   возвращается примерно по 1% и снова падает; ранее указанные 6700/3707 MB
@@ -388,19 +392,79 @@ brotli-эксперименты, ProjFS) снимаются с приорите�
   файлах; подтвердить, что процент не убывает/не зацикливается, затем сделать
   короткий UE5 `.pak/.ucas` roundtrip/hash.
 
+- **P0 — волнообразная распаковка `.aura` и подвисание I/O [MITIGATION PATCHED; END-TO-END PENDING]:**
+  уточнение пользователя: Windows, скорость/нагрузка меняется волнами, CPU
+  процесса AuraArc — 3–10%; операция обычно завершается, файлы выглядят
+  корректно, но иногда I/O подвисает и компьютер зависает. CPU/ядра, RAM, размер
+  архива, MB/s, full/selected режим и dedup-флаг неизвестны. Пользователь
+  связывает freeze с очередью диска/висящими IRP, но независимых Performance
+  Monitor/ETW данных пока нет.
+
+  **Проверка гипотезы записи:** `.aura` extractor не пишет из decoder workers и
+  не использует отдельный writer thread: обычный full path упорядочивает
+  результаты в consumer/caller thread; dedup/selected также пишет в том же
+  потоке, который выполняет extraction. `File::create` открывает output с
+  нулевой позицией, `OutFile::write` делегирует `File::write`; эти пути не делают
+  `seek` и вызывают `write_all` последовательно по refs каждого файла. Поэтому
+  принудительная запись нулей из-за seek за EOF и запись чанков по произвольным
+  offset не подтверждаются исходником. Реальные FastCDC constants — 512 KiB–4
+  MiB (среднее около 1 MiB), не 16–64 KiB; записи по refs остаются последовательно
+  упорядочены на выходе. I/O background priority (`SetThreadPriority` и др.) в
+  этих путях не выставляется. Это статическая проверка кода, не Windows I/O trace.
+
+  **Найденный memory-risk и mitigation в рабочей копии:** до патча bounded
+  `sync_channel` полного `extract_aura` обходился через unbounded `ready`; выбранные
+  чанки целиком складывались в HashMap до записи; dedup заранее ставил все refs
+  файла в очередь и использовал unbounded result channel. Теперь full path держит
+  permit до записи/сброса результата и ограничивает окно четырьмя чанками;
+  selected/dedup используют on-demand FIFO-кэш до 160 MiB. Цена: selected/dedup
+  декодируют последовательно, throughput не измерен. Reorder/backpressure logic
+  вынесена в std-only `crates/auraarc-core/src/extract_order.rs`, используемый
+  полным extractor; прямой `rustc --test` для этого production-модуля прошёл
+  **2/2**: ограничение permit-окна и прогресс при задержанном первом чанке с
+  sparse IDs; бинарник тестов повторён 20 раз без сбоев. `rustfmt` разобрал
+  `aura.rs`, `git diff --check` чист. Это проверяет
+  scheduler helper, но не весь extractor: Cargo test блокирован отсутствующим
+  `flate2`, реальные `.aura` roundtrip/hash, peak memory, throughput и Windows
+  runtime не проверены. Лимит full path — по числу чанков, не строгий byte
+  budget; precomp-PNG blob требует отдельного бюджета.
+
+  **Дальше:** подтвердить full/selected/dedup roundtrip и output hashes на
+  запущенном crate; отдельной интеграционной проверкой задержать первый read
+  реального full extractor на архиве с append/sparse chunk IDs; измерить peak
+  RSS/commit/pagefile и throughput. На машине пользователя записать Avg. Disk
+  Queue Length, active time/latency/throughput, CPU/ядра, размер архива и тип
+  накопителя во время волны. Disk queue hypothesis пока не воспроизведена; пункт
+  остаётся открытым.
+
 ### 12.1 — Изоляция извлечения от symlink/junction (P0)
 
-`safe_rel`/vendor `safe_dest` защищают только строковый путь. Harness с точными
-функциями `safe_rel` воспроизвёл запись через заранее созданную symlink вне
-корня; сам `.aura`-extractor и Windows junction/reparse ещё не запускались.
+Harness с точными функциями `safe_rel` воспроизвёл запись через заранее
+созданную symlink вне корня. В рабочей копии добавлен промежуточный слой
+`SafeDir`/`SafeFile`: он проверяет существующие компоненты через
+`symlink_metadata` (в Windows — также бит `FILE_ATTRIBUTE_REPARSE_POINT`),
+создаёт файл во временном sibling-файле и переносит извлечение `.aura`,
+внешних форматов и selected/dedup/flat-copy путей на эти helpers. Добавлены
+регрессионные тесты для pre-existing directory/file symlinks в `.aura`, ZIP и
+vendor extractor.
 
-- Ввести безопасное открытие относительно корня с запретом перехода через
-  symlink/reparse point на каждом компоненте; не полагаться на одну проверку
-  `canonicalize` (TOCTOU).
+**P0 остаётся открытым:** helpers всё ещё path-based (`symlink_metadata`,
+`create_dir`, `NamedTempFile::new_in`, `persist`); конкурентная замена каталога
+между проверкой и операцией оставляет TOCTOU. Добавленные integration-тесты не
+запускались: `cargo test -p auraarc-core --offline --no-run` блокируется
+отсутствующим в offline index `flate2`. Добавлен Windows-only helper, который
+создаёт настоящий junction через `cmd.exe /C mklink /J`, однако Windows runtime
+не запускался; финальный file-symlink case может пропуститься, если нет нужной
+привилегии.
+
+- Перевести обход компонентов и создание/rename на handle-relative операции,
+  запрещающие переход через symlink/reparse point на каждом компоненте; не
+  полагаться на path-check перед записью или одну проверку `canonicalize`.
 - Одинаковая политика для `.aura`, внешних форматов и выборочного извлечения.
 - **Приёмка:** Unix symlink + Windows junction/reparse, файл/каталог,
   полный/выборочный extract и враждебный archive entry; ни одна операция
-  не создаёт/перезаписывает путь за пределами destination root.
+  не создаёт/перезаписывает путь за пределами destination root. Запустить
+  интеграционные тесты на Unix и Windows.
 
 ### 12.2 — Декодирование недоверенных HYBR/HYSD без panic (P1)
 

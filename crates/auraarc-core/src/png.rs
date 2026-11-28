@@ -190,7 +190,8 @@ pub fn png_restore(blob: &[u8]) -> Result<Vec<u8>, String> {
     }
     let raw = &blob[p..p + raw_len];
     let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(raw).map_err(|e| format!("precomp-PNG: {e}"))?;
+    enc.write_all(raw)
+        .map_err(|e| format!("precomp-PNG: {e}"))?;
     let idat = enc.finish().map_err(|e| format!("precomp-PNG: {e}"))?;
     let mut chunk = Vec::with_capacity(12 + idat.len());
     chunk.extend_from_slice(&(idat.len() as u32).to_be_bytes());
@@ -211,7 +212,10 @@ mod tests {
         // IDAT разворачивается больше RAW_CAP — precomp должен отказаться
         let bomb = vec![0u8; RAW_CAP + 1];
         let png = make_test_png(&bomb, 1024, 1024);
-        assert!(png_precomp(&png).is_none(), "бомба не должна перепаковываться");
+        assert!(
+            png_precomp(&png).is_none(),
+            "бомба не должна перепаковываться"
+        );
     }
 
     #[test]

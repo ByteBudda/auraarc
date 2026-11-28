@@ -1,9 +1,9 @@
-use std::fs::{File, create_dir_all};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::path::PathBuf;
 
 use cab::{Cabinet, FileEntry};
 
-use crate::extractor::{Entries, Entry, ToteExtractor};
+use crate::extractor::{Entries, Entry, SafeDir, ToteExtractor, safe_relative};
 use crate::{Error, Result};
 
 /// CAB (Cabinet) format extractor implementation.
@@ -17,13 +17,14 @@ impl ToteExtractor for Extractor {
     }
 
     fn perform(&self, target: PathBuf, base: PathBuf, _password: Option<&str>) -> Result<()> {
+        let root = SafeDir::open(&base).map_err(Error::IO)?;
         let list = list_impl(&target, |file| {
             (file.name().to_string(), file.uncompressed_size())
         })?;
         let mut errs = vec![];
         let mut cabinet = open_cabinet(&target)?;
         for file in list {
-            if let Err(e) = write_file_impl(&mut cabinet, file, &base) {
+            if let Err(e) = write_file_impl(&mut cabinet, file, &root) {
                 errs.push(e);
             }
         }
@@ -31,29 +32,19 @@ impl ToteExtractor for Extractor {
     }
 }
 
-fn write_file_impl(cabinet: &mut Cabinet<File>, file: (String, u32), base: &Path) -> Result<()> {
+fn write_file_impl(cabinet: &mut Cabinet<File>, file: (String, u32), root: &SafeDir) -> Result<()> {
     let file_name = file.0.clone();
-    let Some(dest_file) = crate::extractor::safe_dest(base, &file_name) else {
+    let Some(relative) = safe_relative(&file_name) else {
         return Ok(());
     };
     log::info!("extracting {file_name} ({} bytes)", file.1);
     crate::progress::report_progress(&file_name, "Извлечение", Some(u64::from(file.1)), false);
-    if let Some(parent) = dest_file.parent() {
-        create_dir_all(parent).map_err(Error::IO)?;
-    }
-    match File::create(dest_file) {
-        Ok(mut dest) => {
-            let mut file_from = cabinet.read_file(&file_name).map_err(Error::IO)?;
-            match std::io::copy(&mut file_from, &mut dest) {
-                Ok(_) => {
-                    crate::progress::report_progress(&file_name, "Извлечение", Some(u64::from(file.1)), true);
-                    Ok(())
-                }
-                Err(e) => Err(Error::IO(e)),
-            }
-        }
-        Err(e) => Err(Error::IO(e)),
-    }
+    let mut output = root.create_file(&relative).map_err(Error::IO)?;
+    let mut file_from = cabinet.read_file(&file_name).map_err(Error::IO)?;
+    std::io::copy(&mut file_from, &mut output).map_err(Error::IO)?;
+    output.commit().map_err(Error::IO)?;
+    crate::progress::report_progress(&file_name, "Извлечение", Some(u64::from(file.1)), true);
+    Ok(())
 }
 
 fn open_cabinet(archive_file: &PathBuf) -> Result<Cabinet<File>> {
