@@ -115,23 +115,45 @@ fn code_like(data: &[u8]) -> bool {
     count * 200 >= scanned
 }
 
-fn byte_entropy(sample: &[u8]) -> f64 {
-    if sample.is_empty() {
+fn entropy_from_histogram(hist: &[u64; 256], sample_len: usize) -> f64 {
+    if sample_len == 0 {
         return 0.0;
     }
-    let mut hist = [0u64; 256];
-    for &b in sample {
-        hist[b as usize] += 1;
-    }
-    let n = sample.len() as f64;
-    let mut e = 0.0;
-    for &h in &hist {
-        if h > 0 {
-            let p = h as f64 / n;
-            e -= p * p.log2();
+    let n = sample_len as f64;
+    let mut entropy = 0.0;
+    for &count in hist {
+        if count > 0 {
+            let p = count as f64 / n;
+            entropy -= p * p.log2();
         }
     }
-    e
+    entropy
+}
+
+fn byte_entropy(sample: &[u8]) -> f64 {
+    let mut hist = [0u64; 256];
+    for &byte in sample {
+        hist[byte as usize] += 1;
+    }
+    entropy_from_histogram(&hist, sample.len())
+}
+
+/// Compute the entropy of the stride-delta output without allocating and
+/// materializing a second copy of the sample.
+fn delta_byte_entropy(sample: &[u8], stride: usize) -> f64 {
+    if stride == 0 {
+        return byte_entropy(sample);
+    }
+    let mut hist = [0u64; 256];
+    let prefix_len = stride.min(sample.len());
+    for &byte in &sample[..prefix_len] {
+        hist[byte as usize] += 1;
+    }
+    for i in prefix_len..sample.len() {
+        let delta = sample[i].wrapping_sub(sample[i - stride]);
+        hist[delta as usize] += 1;
+    }
+    entropy_from_histogram(&hist, sample.len())
 }
 
 const DELTA_SAMPLE_CAP: usize = 1024 * 1024;
@@ -168,8 +190,7 @@ fn raw_probe_sample(data: &[u8]) -> Option<Vec<u8>> {
 /// стать хорошо сжимаемым после stride-delta.
 fn probe_has_delta_signal(sample: &[u8], raw_entropy: f64) -> bool {
     (1..=4).any(|stride| {
-        let filtered = delta_encode(sample, stride);
-        raw_entropy - byte_entropy(&filtered) >= DELTA_ENTROPY_GAIN
+        raw_entropy - delta_byte_entropy(sample, stride) >= DELTA_ENTROPY_GAIN
     })
 }
 
@@ -235,7 +256,7 @@ fn best_delta_stride(data: &[u8]) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
     for stride in 1..=4usize {
         let aligned = sample.len() - sample.len() % stride;
-        let e = byte_entropy(&delta_encode(&sample[..aligned], stride));
+        let e = delta_byte_entropy(&sample[..aligned], stride);
         if raw - e >= DELTA_ENTROPY_GAIN && best.map_or(true, |(_, be)| e < be) {
             best = Some((stride, e));
         }
@@ -361,10 +382,15 @@ fn split_ws(data: &[u8], hybr_level: u32) -> crate::lz_split::SplitStreams {
     })
 }
 
-/// Упаковать потоки: rANS O1/O0 либо RAW — что короче.
-fn pack_streams(streams: &[(Vec<u8>, StreamKind)]) -> (Vec<(u8, u64, u64)>, Vec<Vec<u8>>, u64) {
-    let mut descs = Vec::with_capacity(streams.len());
-    let mut payloads = Vec::with_capacity(streams.len());
+/// Упаковать потоки: rANS O1/O0 либо RAW — что короче. Берёт потоки
+/// во владение, чтобы RAW-полезную нагрузку можно было передать без клона.
+fn pack_streams(
+    streams: impl IntoIterator<Item = (Vec<u8>, StreamKind)>,
+) -> (Vec<(u8, u64, u64)>, Vec<Vec<u8>>, u64) {
+    let mut streams = streams.into_iter();
+    let capacity = streams.size_hint().0;
+    let mut descs = Vec::with_capacity(capacity);
+    let mut payloads = Vec::with_capacity(capacity);
     for (p, kind) in streams {
         if p.is_empty() {
             descs.push((CODEC_RAW, 0, 0));
@@ -374,11 +400,11 @@ fn pack_streams(streams: &[(Vec<u8>, StreamKind)]) -> (Vec<(u8, u64, u64)>, Vec<
         match kind {
             StreamKind::Raw => {
                 descs.push((CODEC_RAW, p.len() as u64, p.len() as u64));
-                payloads.push(p.clone());
+                payloads.push(p);
             }
             k => {
                 let order1 = matches!(k, StreamKind::Order1);
-                let rans_payload = crate::rans::encode(p, order1);
+                let rans_payload = crate::rans::encode(&p, order1);
                 if rans_payload.len() < p.len() {
                     descs.push((
                         if order1 { CODEC_RANS_O1 } else { CODEC_RANS_O0 },
@@ -388,7 +414,7 @@ fn pack_streams(streams: &[(Vec<u8>, StreamKind)]) -> (Vec<(u8, u64, u64)>, Vec<
                     payloads.push(rans_payload);
                 } else {
                     descs.push((CODEC_RAW, p.len() as u64, p.len() as u64));
-                    payloads.push(p.clone());
+                    payloads.push(p);
                 }
             }
         }
@@ -553,7 +579,7 @@ fn compress_block_hybr_unchecked(
                     (b.jmps, StreamKind::Order0),
                     (b.jcc, StreamKind::Order0),
                 ];
-                let (descs, payloads, total) = pack_streams(&entries);
+                let (descs, payloads, total) = pack_streams(entries);
                 if encoded_container_len(descs.len(), total) < fallback_len {
                     return Ok(write_container(TRANSFORM_BCJ2, &descs, &payloads, src_hash));
                 }
@@ -572,7 +598,7 @@ fn compress_block_hybr_unchecked(
             (s.extra_lens, StreamKind::Order0),
             (s.offset_bits, StreamKind::Raw),
         ];
-        let (descs, payloads, total) = pack_streams(&entries);
+        let (descs, payloads, total) = pack_streams(entries);
         if encoded_container_len(descs.len(), total) < fallback_len {
             return Ok(write_container(transform, &descs, &payloads, src_hash));
         }
@@ -978,6 +1004,23 @@ mod tests {
                 (seed >> 32) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn delta_entropy_matches_materialized_transform() {
+        for len in 0..=128 {
+            let sample: Vec<u8> = (0..len)
+                .map(|i| ((i * 73 + len * 19) & 0xff) as u8)
+                .collect();
+            for stride in 1..=4 {
+                let expected = byte_entropy(&delta_encode(&sample, stride));
+                assert_eq!(
+                    delta_byte_entropy(&sample, stride),
+                    expected,
+                    "len={len}, stride={stride}"
+                );
+            }
+        }
     }
 
     #[test]
