@@ -277,6 +277,36 @@ impl Shared {
         self.ui.lock().unwrap().clone()
     }
 
+    /// Применить событие прогресса. Частичные события для больших `.aura`
+    /// файлов уже несут накопленный offset; не перезапускаем таймер оценки
+    /// на каждом таком событии, иначе процент откатывается к базовому и
+    /// медленно «догоняет» до следующего callback.
+    fn apply_progress(&self, info: &ProgressInfo) {
+        let new_file = {
+            let mut ui = self.ui.lock().unwrap();
+            let new_file = !info.done && ui.file != info.file;
+            ui.stage = info.stage.clone();
+            ui.file = if info.done {
+                String::new()
+            } else {
+                info.file.clone()
+            };
+            ui.bytes_done = info.bytes_done;
+            ui.entries_done = info.index;
+            ui.done = false;
+            new_file
+        };
+
+        if info.done {
+            *self.cur_size.lock().unwrap() = 0;
+        } else {
+            if new_file {
+                *self.cur_start.lock().unwrap() = std::time::Instant::now();
+            }
+            *self.cur_size.lock().unwrap() = info.file_size.unwrap_or(0);
+        }
+    }
+
     fn percent(&self) -> f32 {
         self.percent_est() as f32
     }
@@ -393,23 +423,7 @@ pub fn progress_hook(info: &ProgressInfo) {
             panic!("AuraArc: операция отменена пользователем");
         }
     }
-    {
-        let mut ui = shared.ui.lock().unwrap();
-        ui.stage = info.stage.clone();
-        ui.file = if info.done {
-            String::new()
-        } else {
-            info.file.clone()
-        };
-        ui.bytes_done = info.bytes_done;
-        ui.entries_done = info.index;
-    }
-    if info.done {
-        *shared.cur_size.lock().unwrap() = 0;
-    } else {
-        *shared.cur_size.lock().unwrap() = info.file_size.unwrap_or(0);
-        *shared.cur_start.lock().unwrap() = std::time::Instant::now();
-    }
+    shared.apply_progress(info);
     if let Some(live) = LIVE.lock().unwrap().as_ref() {
         live.update(info.bytes_done);
     }
@@ -692,24 +706,7 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
                 cancel_exit(&s);
             }
         }
-        {
-            let mut ui = s.ui.lock().unwrap();
-            ui.stage = info.stage.clone();
-            ui.file = if info.done {
-                String::new()
-            } else {
-                info.file.clone()
-            };
-            ui.bytes_done = info.bytes_done;
-            ui.entries_done = info.index;
-            ui.done = false;
-        }
-        if info.done {
-            *s.cur_size.lock().unwrap() = 0;
-        } else {
-            *s.cur_size.lock().unwrap() = info.file_size.unwrap_or(0);
-            *s.cur_start.lock().unwrap() = std::time::Instant::now();
-        }
+        s.apply_progress(info);
         live.update(info.bytes_done);
     });
     set_progress_handler(Some(handler));
@@ -1649,5 +1646,68 @@ mod cancel_cleanup_tests {
         run_cleanup(&CancelCleanup::None);
         assert!(d.join("x.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod progress_estimate_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn progress(file: &str, bytes_done: u64, file_size: u64, done: bool) -> ProgressInfo {
+        ProgressInfo {
+            file: file.into(),
+            stage: "Упаковка".into(),
+            index: 0,
+            bytes_done,
+            file_size: Some(file_size),
+            done,
+        }
+    }
+
+    #[test]
+    fn partial_updates_for_same_file_keep_estimation_clock() {
+        let shared = Shared::new(true);
+        shared.ui.lock().unwrap().bytes_total = 64 * 1024 * 1024;
+
+        shared.apply_progress(&progress("Game.ucas", 0, 4 * 1024 * 1024, false));
+        let anchor = std::time::Instant::now() - Duration::from_secs(2);
+        *shared.cur_start.lock().unwrap() = anchor;
+        let before = shared.estimate_bytes();
+
+        // HYBR emits cumulative partial offsets as `.ucas` is read. An update
+        // must not restart the per-file interpolation at zero every few MiB.
+        shared.apply_progress(&progress("Game.ucas", 0, 8 * 1024 * 1024, false));
+
+        assert_eq!(*shared.cur_start.lock().unwrap(), anchor);
+        assert!(
+            shared.estimate_bytes() >= before,
+            "same-file partial progress regressed"
+        );
+    }
+
+    #[test]
+    fn new_file_starts_a_fresh_estimation_clock_after_completed_bytes() {
+        let shared = Shared::new(true);
+        shared.ui.lock().unwrap().bytes_total = 64 * 1024 * 1024;
+
+        shared.apply_progress(&progress("Game.ucas", 0, 8 * 1024 * 1024, false));
+        let old_anchor = std::time::Instant::now() - Duration::from_secs(10);
+        *shared.cur_start.lock().unwrap() = old_anchor;
+        shared.apply_progress(&progress(
+            "Game.ucas",
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+            true,
+        ));
+        shared.apply_progress(&progress(
+            "Game.pak",
+            8 * 1024 * 1024,
+            4 * 1024 * 1024,
+            false,
+        ));
+
+        assert!(*shared.cur_start.lock().unwrap() > old_anchor);
+        assert!(shared.estimate_bytes() >= (8 * 1024 * 1024) as f64);
     }
 }
