@@ -254,7 +254,10 @@ fn transform_apply(data: &[u8]) -> (Vec<u8>, u8) {
         }
     }
     if let Some(stride) = best_delta_stride(data) {
-        return (delta_encode(data, stride), TRANSFORM_DELTA1 + stride as u8 - 1);
+        return (
+            delta_encode(data, stride),
+            TRANSFORM_DELTA1 + stride as u8 - 1,
+        );
     }
     (data.to_vec(), TRANSFORM_NONE)
 }
@@ -312,8 +315,8 @@ fn compress_block_unchecked(
         (CODEC_RAW, transformed)
     } else {
         let tlen = transformed.len();
-        let comp = zstd::bulk::compress(&transformed, level as i32)
-            .map_err(|e| format!("zstd: {e}"))?;
+        let comp =
+            zstd::bulk::compress(&transformed, level as i32).map_err(|e| format!("zstd: {e}"))?;
         if comp.len() < tlen * RAW_THRESHOLD_PCT / 100 {
             (CODEC_ZSTD, comp)
         } else {
@@ -359,9 +362,7 @@ fn split_ws(data: &[u8], hybr_level: u32) -> crate::lz_split::SplitStreams {
 }
 
 /// Упаковать потоки: rANS O1/O0 либо RAW — что короче.
-fn pack_streams(
-    streams: &[(Vec<u8>, StreamKind)],
-) -> (Vec<(u8, u64, u64)>, Vec<Vec<u8>>, u64) {
+fn pack_streams(streams: &[(Vec<u8>, StreamKind)]) -> (Vec<(u8, u64, u64)>, Vec<Vec<u8>>, u64) {
     let mut descs = Vec::with_capacity(streams.len());
     let mut payloads = Vec::with_capacity(streams.len());
     for (p, kind) in streams {
@@ -396,7 +397,12 @@ fn pack_streams(
     (descs, payloads, total)
 }
 
-fn write_container(transform: u8, descs: &[(u8, u64, u64)], payloads: &[Vec<u8>], src_hash: &[u8; 32]) -> Vec<u8> {
+fn write_container(
+    transform: u8,
+    descs: &[(u8, u64, u64)],
+    payloads: &[Vec<u8>],
+    src_hash: &[u8; 32],
+) -> Vec<u8> {
     let payload_len = payloads
         .iter()
         .fold(0usize, |sum, p| sum.saturating_add(p.len()));
@@ -437,8 +443,7 @@ fn transform_apply_simple(data: &[u8]) -> (Vec<u8>, u8) {
 
 #[inline]
 fn encoded_container_len(stream_count: usize, payload_len: u64) -> u64 {
-    8u64
-        .saturating_add((stream_count as u64).saturating_mul(17))
+    8u64.saturating_add((stream_count as u64).saturating_mul(17))
         .saturating_add(payload_len)
         .saturating_add(32)
 }
@@ -454,10 +459,7 @@ pub fn compress_block_hybr(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
 /// Для .aura: `None` означает, что лучший вариант — хранить исходный чанк
 /// RAW. Так не создаём и сразу не выбрасываем полноценную RAW-обёртку HYBR
 /// (ещё одну копию чанка) на высокоэнтропийных блоках.
-pub fn compress_block_hybr_if_smaller(
-    data: &[u8],
-    level: u32,
-) -> Result<Option<Vec<u8>>, String> {
+pub fn compress_block_hybr_if_smaller(data: &[u8], level: u32) -> Result<Option<Vec<u8>>, String> {
     if should_bypass_compression(data) {
         return Ok(None);
     }
@@ -548,6 +550,14 @@ fn compress_block_hybr_unchecked(
 }
 /// Распаковать контейнер HYBR обратно в исходный блок.
 pub fn decompress_block(buf: &[u8]) -> Result<Vec<u8>, String> {
+    decompress_block_limited(buf, DECOMP_CAP)
+}
+
+/// Распаковать блок с ограничением на размер восстановленного результата.
+/// Дополнительный бюджет нужен для контейнеров, чей формат задаёт меньший
+/// допустимый объём блока, чем общий лимит публичного декодера.
+pub(crate) fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    let max_output = max_output.min(DECOMP_CAP);
     if buf.len() < 8 || buf[..4] != MAGIC {
         return Err("HYBR: неверная сигнатура".into());
     }
@@ -560,53 +570,107 @@ pub fn decompress_block(buf: &[u8]) -> Result<Vec<u8>, String> {
     if cnt == 0 || cnt > 64 {
         return Err(format!("HYBR: некорректное число потоков {cnt}"));
     }
+    if transform == TRANSFORM_BCJ2 && cnt != 8 {
+        return Err(format!("HYBR: BCJ2 требует 8 потоков, получено {cnt}"));
+    }
+    if transform != TRANSFORM_BCJ2 && cnt != 1 && cnt != 5 {
+        return Err(format!(
+            "HYBR: неподдерживаемая комбинация transform={transform}, streams={cnt}"
+        ));
+    }
+
+    // В v2 последние 32 байта — digest, а не payload. Все размеры ниже
+    // проверяются относительно этой границы, чтобы таблица потоков не могла
+    // захватить или обходить поле целостности.
+    let data_end = if version == FORMAT_VERSION {
+        buf.len()
+            .checked_sub(32)
+            .ok_or("HYBR: обрыв в поле BLAKE3")?
+    } else {
+        buf.len()
+    };
+    let max_stream_total = match cnt {
+        1 => max_output,
+        5 => max_output
+            .checked_mul(2)
+            .ok_or("HYBR: лимит потоков переполнен")?,
+        8 => max_output
+            .checked_mul(3)
+            .ok_or("HYBR: лимит потоков переполнен")?,
+        _ => return Err("HYBR: неподдерживаемое число потоков".into()),
+    };
+    let max_stream_len = max_stream_total.min(DECOMP_CAP);
+
     let mut pos = 8usize;
     let mut descs = Vec::with_capacity(cnt);
     for _ in 0..cnt {
-        if buf.len() < 17 || pos > buf.len() - 17 {
-            return Err("HYBR: обрыв в таблице потоков".into());
-        }
+        let end = pos
+            .checked_add(17)
+            .filter(|&end| end <= data_end)
+            .ok_or("HYBR: обрыв в таблице потоков")?;
         descs.push(StreamDesc {
             codec: buf[pos],
             orig_len: u64::from_le_bytes(buf[pos + 1..pos + 9].try_into().unwrap()),
             comp_len: u64::from_le_bytes(buf[pos + 9..pos + 17].try_into().unwrap()),
         });
-        pos += 17;
+        pos = end;
     }
-    let mut streams: Vec<Vec<u8>> = Vec::with_capacity(cnt);
+
+    // Суммарный лимит не даёт заголовку запросить до 64 отдельных 1-GiB
+    // аллокаций. Для Split-LZ оставлен запас на токены и боковые BCJ2-потоки.
+    let mut stream_total = 0usize;
+    let mut expected_lens = Vec::with_capacity(cnt);
     for (i, d) in descs.iter().enumerate() {
-        let need = d.comp_len as usize;
-        if need > buf.len() || pos > buf.len() - need {
-            return Err(format!("HYBR: обрыв в потоке {i}"));
-        }
-        let payload = &buf[pos..pos + need];
-        pos += need;
-        if d.orig_len as usize > DECOMP_CAP {
+        let orig_len = usize::try_from(d.orig_len)
+            .map_err(|_| format!("HYBR: длина потока {i} вне адресного пространства"))?;
+        if orig_len > max_stream_len {
             return Err(format!("HYBR: поток {i} слишком велик"));
         }
+        stream_total = stream_total
+            .checked_add(orig_len)
+            .filter(|&sum| sum <= max_stream_total)
+            .ok_or("HYBR: суммарная длина потоков превышает лимит")?;
+        expected_lens.push(orig_len);
+    }
+
+    let mut streams: Vec<Vec<u8>> = Vec::with_capacity(cnt);
+    for (i, (d, &orig_len)) in descs.iter().zip(&expected_lens).enumerate() {
+        let need = usize::try_from(d.comp_len)
+            .map_err(|_| format!("HYBR: длина payload потока {i} вне адресного пространства"))?;
+        let end = pos
+            .checked_add(need)
+            .filter(|&end| end <= data_end)
+            .ok_or_else(|| format!("HYBR: обрыв в потоке {i}"))?;
+        let payload = &buf[pos..end];
+        pos = end;
         let raw = match d.codec {
-            CODEC_RAW => payload.to_vec(),
-            CODEC_ZSTD => zstd::bulk::decompress(payload, d.orig_len as usize)
+            CODEC_RAW => {
+                if payload.len() != orig_len {
+                    return Err(format!("HYBR: поток {i}: размер не совпал"));
+                }
+                let mut raw = Vec::new();
+                raw.try_reserve_exact(payload.len())
+                    .map_err(|_| format!("HYBR: не удалось выделить поток {i}"))?;
+                raw.extend_from_slice(payload);
+                raw
+            }
+            CODEC_ZSTD => zstd::bulk::decompress(payload, orig_len)
                 .map_err(|e| format!("HYBR: поток {i}: zstd: {e}"))?,
-            CODEC_RANS_O0 => crate::rans::decode(payload, d.orig_len as usize)
-                .map_err(|e| format!("HYBR: поток {i}: {e}"))?,
-            CODEC_RANS_O1 => crate::rans::decode(payload, d.orig_len as usize)
+            CODEC_RANS_O0 | CODEC_RANS_O1 => crate::rans::decode(payload, orig_len)
                 .map_err(|e| format!("HYBR: поток {i}: {e}"))?,
             _ => return Err(format!("HYBR: поток {i}: неизвестный кодек {}", d.codec)),
         };
-        if raw.len() as u64 != d.orig_len {
+        if raw.len() != orig_len {
             return Err(format!("HYBR: поток {i}: размер не совпал"));
         }
         streams.push(raw);
     }
-    // 5 потоков = гибридный Split-LZ (этап 02); 1 поток = одиночный кодек;
-    // 8 потоков = BCJ2 (этап 04): 5 Split-LZ тела + 3 боковых адреса
-    let joined_cap = descs.iter().map(|s| s.orig_len as usize).sum::<usize>().min(DECOMP_CAP);
+    if pos != data_end {
+        return Err("HYBR: лишние данные после потоков".into());
+    }
+
     if transform == TRANSFORM_BCJ2 {
-        if cnt != 8 {
-            return Err(format!("HYBR: BCJ2 требует 8 потоков, получено {cnt}"));
-        }
-        // валидность боковых потоков (операнды abs32 — кратно 4)
+        // Валидность боковых потоков (операнды abs32 — кратно 4).
         for k in 5..8 {
             if streams[k].len() % 4 != 0 {
                 return Err(format!("HYBR: BCJ2 боковой поток {k} не кратен 4"));
@@ -620,15 +684,21 @@ pub fn decompress_block(buf: &[u8]) -> Result<Vec<u8>, String> {
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        let body = crate::lz_split::join_auto(&s)?;
-        let orig = body.len()
-            + streams[5].len()
-            + streams[6].len()
-            + streams[7].len();
+        let body = crate::lz_split::join_auto_limited(&s, max_output)?;
+        let side_len = streams[5..8].iter().try_fold(0usize, |sum, side| {
+            sum.checked_add(side.len())
+                .ok_or("HYBR: длина боковых потоков переполнена")
+        })?;
+        let orig = body
+            .len()
+            .checked_add(side_len)
+            .filter(|&len| len <= max_output)
+            .ok_or("HYBR: восстановленный BCJ2-блок превышает лимит")?;
         let out = crate::bcj2::decode(&body, &streams[5], &streams[6], &streams[7], orig)?;
         verify_v2(buf, version, &out)?;
         return Ok(out);
     }
+
     let joined = if cnt == 5 {
         let s = crate::lz_split::SplitStreams {
             literals: std::mem::take(&mut streams[0]),
@@ -638,15 +708,14 @@ pub fn decompress_block(buf: &[u8]) -> Result<Vec<u8>, String> {
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        crate::lz_split::join_auto(&s)?
+        crate::lz_split::join_auto_limited(&s, max_output)?
     } else {
-        let mut j: Vec<u8> = Vec::with_capacity(joined_cap);
-        for raw in streams {
-            j.extend_from_slice(&raw);
-        }
-        j
+        streams.pop().ok_or("HYBR: поток потерян")?
     };
     let out = transform_inverse(joined, transform)?;
+    if out.len() > max_output {
+        return Err("HYBR: восстановленный блок превышает лимит".into());
+    }
     verify_v2(buf, version, &out)?;
     Ok(out)
 }
@@ -669,12 +738,142 @@ fn verify_v2(buf: &[u8], version: u8, out: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn v1_block(transform: u8, streams: &[(u8, u64, &[u8])]) -> Vec<u8> {
+        let mut block = Vec::new();
+        block.extend_from_slice(&MAGIC);
+        block.push(1); // v1: no trailing BLAKE3 field
+        block.push(transform);
+        block.extend_from_slice(&(streams.len() as u16).to_le_bytes());
+        for &(codec, orig_len, payload) in streams {
+            block.push(codec);
+            block.extend_from_slice(&orig_len.to_le_bytes());
+            block.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        }
+        for &(_, _, payload) in streams {
+            block.extend_from_slice(payload);
+        }
+        block
+    }
+
+    #[test]
+    fn bounded_decompression_limits_raw_and_split_lz_output() {
+        let oversized_raw = v1_block(TRANSFORM_NONE, &[(CODEC_RAW, 101, &[])]);
+        assert!(decompress_block_limited(&oversized_raw, 100).is_err());
+
+        let literals = [b'a'];
+        let tokens = [0x1F]; // один литерал, затем длинное совпадение
+        let offset_slots = [0]; // расстояние 1
+        let extra_lens = [0xC8, 0x01]; // LEB128 200
+        let offset_bits: &[u8] = &[];
+        let streams = [
+            (CODEC_RAW, 1, &literals[..]),
+            (CODEC_RAW, 1, &tokens[..]),
+            (CODEC_RAW, 1, &offset_slots[..]),
+            (CODEC_RAW, 2, &extra_lens[..]),
+            (CODEC_RAW, 0, offset_bits),
+        ];
+        let split_block = v1_block(TRANSFORM_NONE, &streams);
+        assert!(decompress_block_limited(&split_block, 100).is_err());
+        assert_eq!(decompress_block(&split_block).unwrap().len(), 220);
+    }
+
+    #[test]
+    fn malformed_rans_and_split_streams_return_errors_through_block_api() {
+        // A valid encoded single-byte payload with its stream count changed
+        // to four exercises the old `orig_len - stream_index` underflow.
+        let encoded = crate::rans::encode(&[7], false);
+        let table_end = 2 + 512;
+        let mut too_many_streams = encoded[..table_end].to_vec();
+        too_many_streams[1] = 4;
+        too_many_streams.extend_from_slice(&encoded[table_end..table_end + 4]);
+        let initial_state = (1u32 << 23).to_le_bytes();
+        too_many_streams.extend_from_slice(&initial_state);
+        too_many_streams.extend_from_slice(&initial_state);
+        too_many_streams.extend_from_slice(&initial_state);
+        too_many_streams.extend_from_slice(&encoded[table_end + 4..table_end + 8]);
+        too_many_streams.extend_from_slice(&0u32.to_le_bytes());
+        too_many_streams.extend_from_slice(&0u32.to_le_bytes());
+        too_many_streams.extend_from_slice(&0u32.to_le_bytes());
+        too_many_streams.extend_from_slice(&encoded[table_end + 8..]);
+        let block = v1_block(TRANSFORM_NONE, &[(CODEC_RANS_O0, 1, &too_many_streams)]);
+        assert!(decompress_block(&block).is_err());
+
+        let mut invalid_context = crate::rans::encode(b"a", true);
+        invalid_context[2 + 16 * 512] = 16;
+        let block = v1_block(TRANSFORM_NONE, &[(CODEC_RANS_O1, 1, &invalid_context)]);
+        assert!(decompress_block(&block).is_err());
+
+        let literals: &[u8] = &[];
+        let tokens = [0x0F];
+        let offset_slots = [65];
+        let extra_lens = [0];
+        let offset_bits: &[u8] = &[];
+        let split = [
+            (CODEC_RAW, 0, literals),
+            (CODEC_RAW, 1, &tokens[..]),
+            (CODEC_RAW, 1, &offset_slots[..]),
+            (CODEC_RAW, 1, &extra_lens[..]),
+            (CODEC_RAW, 0, offset_bits),
+        ];
+        let block = v1_block(TRANSFORM_NONE, &split);
+        assert!(decompress_block(&block).is_err());
+    }
+
+    #[test]
+    fn seeded_malformed_hybr_corpus_never_panics_through_public_api() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut state = 0xB10C_A11Cu64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        for case in 0..256usize {
+            let version = if next() & 1 == 0 { 1 } else { FORMAT_VERSION };
+            let transform = (next() % 8) as u8;
+            let stream_count = if transform == TRANSFORM_BCJ2 {
+                8
+            } else if next() & 1 == 0 {
+                1
+            } else {
+                5
+            };
+            let mut block = Vec::new();
+            block.extend_from_slice(&MAGIC);
+            block.push(version);
+            block.push(transform);
+            block.extend_from_slice(&(stream_count as u16).to_le_bytes());
+            let mut payloads = Vec::new();
+            for _ in 0..stream_count {
+                let codec = (next() % 5) as u8;
+                let orig_len = (next() % 129) as u64;
+                let comp_len = (next() % 129) as u64;
+                block.push(codec);
+                block.extend_from_slice(&orig_len.to_le_bytes());
+                block.extend_from_slice(&comp_len.to_le_bytes());
+                for _ in 0..comp_len {
+                    payloads.push((next() >> 32) as u8);
+                }
+            }
+            block.extend_from_slice(&payloads);
+            if version == FORMAT_VERSION {
+                block.extend_from_slice(&[0; 32]);
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| decompress_block(&block)));
+            assert!(outcome.is_ok(), "HYBR malformed seed {case} panicked");
+        }
+    }
+
     fn synthetic_code(len: usize) -> Vec<u8> {
         // грубая имитация x86-кода: много E8/E9-проколов
         let mut v = Vec::with_capacity(len);
         let mut seed = 0xA5A5_1234u64;
         let mut rnd = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as u32
         };
         while v.len() < len {
@@ -692,7 +891,9 @@ mod tests {
         let mut v = Vec::with_capacity(len * 2);
         let mut seed = 0x1234_5678u64;
         let mut rnd = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as u32
         };
         for i in 0..len {
@@ -710,7 +911,11 @@ mod tests {
             Vec::new(),
             b"hello hybr".to_vec(),
             vec![0u8; 1 << 20],
-            (0..256u32).cycle().take(700_000).flat_map(|b| b.to_le_bytes()).collect(),
+            (0..256u32)
+                .cycle()
+                .take(700_000)
+                .flat_map(|b| b.to_le_bytes())
+                .collect(),
             synthetic_code(3 << 20),
             synthetic_pcm(1 << 20),
         ];

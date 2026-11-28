@@ -30,6 +30,8 @@ const M: u32 = 1 << S;
 const MASK: u32 = M - 1;
 const L: u32 = 1 << 23;
 const X_MAX_BASE: u32 = (L >> S) << 8; // 2^19; порог = X_MAX_BASE * freq
+/// Максимальный декодируемый поток совпадает с лимитом блока HYBR.
+const MAX_DECODE_LEN: usize = 1024 * 1024 * 1024;
 /// Число чередующихся потоков.
 pub const N: usize = 4;
 /// Порог параллельного декодирования (байты выхода).
@@ -56,8 +58,8 @@ impl Table {
             let mut sum: u64 = 0;
             for s in 0..256 {
                 if counts[s] > 0 {
-                    let f = ((counts[s] as u64 * M as u64 + total / 2) / total)
-                        .clamp(1, M as u64) as u32;
+                    let f = ((counts[s] as u64 * M as u64 + total / 2) / total).clamp(1, M as u64)
+                        as u32;
                     freq[s] = f;
                     sum += f as u64;
                 }
@@ -256,7 +258,9 @@ fn decode_substream(
     init_ctx: u8,
     order1: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(orig_len_sub);
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len_sub)
+        .map_err(|_| "rANS: не удалось выделить память для подпотока")?;
     let mut x = state;
     let mut pos = 0usize;
     let mut ctx = init_ctx as usize;
@@ -296,19 +300,30 @@ fn decode_substream(
 /// Декодировать payload, созданный `encode`. orig_len — длина исходного
 /// потока (берётся из контейнера). Подпотоки декодируются параллельно.
 pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
-    if orig_len == 0 {
-        if payload.len() >= 2 && payload[1] == 0 {
-            return Ok(Vec::new());
-        }
-        return Err("rANS: пустой поток с не-пустым payload".into());
+    if orig_len > MAX_DECODE_LEN {
+        return Err(format!(
+            "rANS: длина потока {orig_len} превышает лимит {MAX_DECODE_LEN}"
+        ));
     }
     if payload.len() < 2 {
         return Err("rANS: обрыв заголовка".into());
     }
-    let order1 = payload[0] == 1;
+    let order1 = match payload[0] {
+        0 => false,
+        1 => true,
+        mode => return Err(format!("rANS: неизвестный режим {mode}")),
+    };
     let n_streams = payload[1] as usize;
-    if n_streams == 0 || n_streams > N {
-        return Err(format!("rANS: некорректное число потоков {n_streams}"));
+    if orig_len == 0 {
+        if n_streams == 0 && payload.len() == 2 {
+            return Ok(Vec::new());
+        }
+        return Err("rANS: пустой поток с не-пустым payload".into());
+    }
+    if n_streams == 0 || n_streams > N || n_streams > orig_len {
+        return Err(format!(
+            "rANS: некорректное число потоков {n_streams} для длины {orig_len}"
+        ));
     }
     let n_tables = if order1 { 16 } else { 1 };
     let mut pos = 2usize;
@@ -316,33 +331,65 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
     pos += n_tables * 512;
     let mut init_ctx = vec![0u8; n_streams];
     if order1 {
-        if pos + n_streams > payload.len() {
+        let ctx_end = pos
+            .checked_add(n_streams)
+            .ok_or_else(|| "rANS: переполнение контекстов".to_string())?;
+        if ctx_end > payload.len() {
             return Err("rANS: обрыв контекстов".into());
         }
-        init_ctx.copy_from_slice(&payload[pos..pos + n_streams]);
-        pos += n_streams;
+        init_ctx.copy_from_slice(&payload[pos..ctx_end]);
+        if init_ctx.iter().any(|&ctx| ctx >= 16) {
+            return Err("rANS: начальный контекст вне таблиц".into());
+        }
+        pos = ctx_end;
     }
-    if pos + n_streams * 8 > payload.len() {
+    let state_bytes = n_streams
+        .checked_mul(8)
+        .ok_or_else(|| "rANS: переполнение состояний".to_string())?;
+    let states_end = pos
+        .checked_add(state_bytes)
+        .ok_or_else(|| "rANS: переполнение состояний".to_string())?;
+    if states_end > payload.len() {
         return Err("rANS: обрыв состояний".into());
     }
     let mut states = Vec::with_capacity(n_streams);
     let mut lens = Vec::with_capacity(n_streams);
     for j in 0..n_streams {
-        states.push(u32::from_le_bytes(
-            payload[pos + j * 4..pos + j * 4 + 4].try_into().unwrap(),
-        ));
+        let state_start = pos + j * 4;
+        let state = u32::from_le_bytes(payload[state_start..state_start + 4].try_into().unwrap());
+        if !(L..(1 << 31)).contains(&state) {
+            return Err(format!("rANS: недопустимое начальное состояние {state}"));
+        }
+        states.push(state);
+
+        let len_start = pos + n_streams * 4 + j * 4;
         lens.push(u32::from_le_bytes(
-            payload[pos + n_streams * 4 + j * 4..pos + n_streams * 4 + j * 4 + 4]
-                .try_into()
-                .unwrap(),
+            payload[len_start..len_start + 4].try_into().unwrap(),
         ));
     }
-    pos += n_streams * 8;
-    let total_comp: usize = lens.iter().map(|&l| l as usize).sum();
-    if pos + total_comp != payload.len() {
+    pos = states_end;
+    let total_comp = lens.iter().try_fold(0usize, |sum, &len| {
+        let len = usize::try_from(len)
+            .map_err(|_| "rANS: длина подпотока не помещается в адресное пространство")?;
+        sum.checked_add(len)
+            .ok_or("rANS: переполнение длин подпотоков")
+    })?;
+    if pos.checked_add(total_comp) != Some(payload.len()) {
         return Err("rANS: длина подпотоков не сходится".into());
     }
-    // число символов подпотока j
+    let mut stream_payloads = Vec::with_capacity(n_streams);
+    let mut off = pos;
+    for &len in &lens {
+        let len = usize::try_from(len)
+            .map_err(|_| "rANS: длина подпотока не помещается в адресное пространство")?;
+        let end = off
+            .checked_add(len)
+            .filter(|&end| end <= payload.len())
+            .ok_or("rANS: длина подпотока вне payload")?;
+        stream_payloads.push(&payload[off..end]);
+        off = end;
+    }
+    // число символов подпотока j; n_streams <= orig_len гарантировано выше.
     let sub_len = |j: usize| (orig_len - j).div_ceil(n_streams);
 
     // подпотоки → декодирование (параллельно на больших объёмах)
@@ -350,18 +397,15 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
     let big = orig_len >= PARALLEL_THRESHOLD;
     std::thread::scope(|s| {
         let mut handles = Vec::new();
-        let mut off = pos;
         for j in 0..n_streams {
-            let pay = &payload[off..off + lens[j] as usize];
-            off += lens[j] as usize;
+            let pay = stream_payloads[j];
             if big {
                 let tables = &tables;
                 let st = states[j];
                 let sub_n = sub_len(j);
                 let init = init_ctx[j];
-                handles.push(s.spawn(move || {
-                    decode_substream(tables, st, pay, sub_n, init, order1)
-                }));
+                handles
+                    .push(s.spawn(move || decode_substream(tables, st, pay, sub_n, init, order1)));
             } else {
                 parts[j] = Some(decode_substream(
                     &tables,
@@ -374,17 +418,27 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
             }
         }
         for (j, h) in handles.into_iter().enumerate() {
-            parts[j] = Some(h.join().map_err(|_| "rANS: поток декодирования прерван")??);
+            parts[j] = Some(
+                h.join()
+                    .map_err(|_| "rANS: поток декодирования прерван")??,
+            );
         }
         Ok::<(), String>(())
     })?;
 
     // интерливинг: out[j + N*k] = sub_j[k]
-    let mut out = vec![0u8; orig_len];
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| "rANS: не удалось выделить память для результата")?;
+    out.resize(orig_len, 0);
     for j in 0..n_streams {
         let part = parts[j].take().ok_or("rANS: подпоток потерян")?;
         if part.len() != sub_len(j) {
-            return Err(format!("rANS: подпоток {j}: длина {} ≠ {}", part.len(), sub_len(j)));
+            return Err(format!(
+                "rANS: подпоток {j}: длина {} ≠ {}",
+                part.len(),
+                sub_len(j)
+            ));
         }
         for (k, &b) in part.iter().enumerate() {
             out[j + N * k] = b;
@@ -426,7 +480,11 @@ mod tests {
             b"abc".to_vec(),
             b"abcabcabcXXXXXabcabcabc".to_vec(),
             vec![0u8; 1 << 20],
-            (0..256u32).cycle().take(300_000).flat_map(|b| b.to_le_bytes()).collect(),
+            (0..256u32)
+                .cycle()
+                .take(300_000)
+                .flat_map(|b| b.to_le_bytes())
+                .collect(),
             synthetic_code(1 << 20),
         ];
         for order1 in [false, true] {
@@ -465,6 +523,44 @@ mod tests {
             let payload = encode(&data, order1);
             assert_eq!(decode(&payload, data.len()).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn malformed_stream_count_larger_than_output_is_rejected() {
+        let encoded = encode(&[7], false);
+        let table_end = 2 + 512;
+        let mut payload = encoded[..table_end].to_vec();
+        payload[1] = 4;
+        payload.extend_from_slice(&encoded[table_end..table_end + 4]); // stream 0 state
+        payload.extend_from_slice(&L.to_le_bytes());
+        payload.extend_from_slice(&L.to_le_bytes());
+        payload.extend_from_slice(&L.to_le_bytes());
+        payload.extend_from_slice(&encoded[table_end + 4..table_end + 8]); // stream 0 len
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&encoded[table_end + 8..]); // stream 0 bytes
+        assert!(decode(&payload, 1).is_err());
+    }
+
+    #[test]
+    fn invalid_order1_initial_context_is_rejected() {
+        let mut payload = encode(b"a", true);
+        payload[2 + 16 * 512] = 16;
+        assert!(decode(&payload, 1).is_err());
+    }
+
+    #[test]
+    fn malformed_mode_and_empty_payload_are_rejected() {
+        let mut payload = encode(b"a", false);
+        payload[0] = 2;
+        assert!(decode(&payload, 1).is_err());
+        assert!(decode(&[0, 0, 0], 0).is_err());
+    }
+
+    #[test]
+    fn impossible_output_length_is_rejected_before_allocation() {
+        assert!(decode(&[0, 1], MAX_DECODE_LEN + 1).is_err());
     }
 
     #[test]

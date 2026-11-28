@@ -328,10 +328,10 @@ L3 → 10.7 → 10.8 → 10.9.
   `capacity overflow` до проверки наличия метаданных. Проверить счётчики
   до аллокации, `block < block_count` до индексации и checked
   `offset + len <= raw.len()` до среза. Отчёт: `AUDIT_2026-11-28.md`.
-- **P2, воспроизведено на API:** `fec::decode` возвращает present-шарды
-  неправильной длины, когда потерь нет; переместить валидацию до fast path.
-  `stand` уже проверяет длины на своей границе, но контракт FEC должен быть
-  самодостаточным.
+- **P2, исправлено в рабочей копии:** `fec::decode` валидирует длину каждого
+  present-шарда до fast path без потерь; regression `malformed_dimensions_and_present_shard_lengths_are_rejected`
+  подтверждает отказ для коротких shard-ов. Standalone `rustc --test`
+  прогон `fec.rs` прошёл 11/11; Cargo/workspace пока не проверены.
 - Потеря синхронизации при повреждении префикса `clen` и FEC-защита
   метаданных — отдельные задачи после базовой валидации HYSD.
 - Замена скалярного GF(2^8) на SIMD/GF(2^16) — **только после baseline**:
@@ -510,6 +510,30 @@ P0 не закрывать.
 - **Приёмка:** seeded fuzz + property roundtrip на valid input; любой вход,
   включая пустой/обрезанный/переполненный, завершается `Ok` или `Err`, никогда
   panic/неконтролируемой аллокацией. Полный workspace test должен проходить.
+- **Реализация в рабочей копии (2026-11-28; приёмка не закрыта):**
+  `verify_file` теперь проверяет file/block/range counts до аллокаций,
+  ограничивает metadata/имена/блоки/FEC/preflate, проверяет `block < count`,
+  checked `offset + len` и фактическую границу raw до среза. FEC-хвост
+  валидируется и при отсутствии повреждений; parity в здоровом архиве
+  пропускается без загрузки. Для preflate пересобирается один файл за раз,
+  вместо глобального копирования всех диапазонов. Добавлены ограниченный
+  HYBR decode для 32-МиБ блоков, 256-seed malformed HYBR test через публичный
+  `decompress_block`, структурный HYSD corpus из 128 seeded архивов, и
+  regressions out-of-raw range, empty-only archive и split-LZ output bomb.
+- **Проверка пока ограниченная:** Cargo check/test остановился до компиляции на
+  отсутствующем offline `flate2`. Standalone `rustc` harness с production
+  `stand.rs`, `block.rs`, `lz_split.rs`, `rans.rs`, `bcj2.rs` и настоящим
+  `fec.rs` прошёл malformed/count/range seeds, plain/empty verification,
+  preflate reconstruction glue и FEC repair; `blake3`, zstd, BCJ, CDC и
+  preflate в интегрированном harness были заглушками. Отдельно под `rustc --test`
+  прошли `leb128_rejects_overflow_and_noncanonical_forms`,
+  `stored_deflate_roundtrip_without_external_compressor` и
+  `malformed_reconstruction_seed_corpus_never_panics` с passthrough-заглушкой
+  `flate2` (без настоящего inflate). Отдельно harness-ами выполнены
+  `decompress_block` corpus (256 seeds) и структурный HYSD corpus (133 seeds);
+  это не fuzzer/property framework, и интегрированный harness имел внешние
+  заглушки. Cargo regressions и полный workspace test не запускались;
+  §12.2 остаётся открытым до их выполнения.
 
 ### 12.3 — UI операции не должны исчезать (P1)
 

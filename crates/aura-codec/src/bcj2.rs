@@ -57,12 +57,7 @@ pub fn encode(data: &[u8]) -> Bcj2Streams {
     while i < n {
         let b = data[i];
         if (b == OP_CALL || b == OP_JMP) && i + 5 <= n {
-            let rel = u32::from_le_bytes([
-                data[i + 1],
-                data[i + 2],
-                data[i + 3],
-                data[i + 4],
-            ]);
+            let rel = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]);
             let abs = rel.wrapping_add((i + 5) as u32);
             out.body.push(b);
             if b == OP_CALL {
@@ -74,12 +69,7 @@ pub fn encode(data: &[u8]) -> Bcj2Streams {
             continue;
         }
         if b == 0x0F && i + 2 <= n && is_jcc(data[i + 1]) && i + 6 <= n {
-            let rel = u32::from_le_bytes([
-                data[i + 2],
-                data[i + 3],
-                data[i + 4],
-                data[i + 5],
-            ]);
+            let rel = u32::from_le_bytes([data[i + 2], data[i + 3], data[i + 4], data[i + 5]]);
             let abs = rel.wrapping_add((i + 6) as u32);
             out.body.push(b);
             out.body.push(data[i + 1]);
@@ -94,8 +84,20 @@ pub fn encode(data: &[u8]) -> Bcj2Streams {
 }
 
 /// Обратное преобразование (строго обратен `encode`).
-pub fn decode(body: &[u8], calls: &[u8], jmps: &[u8], jcc: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(orig_len);
+pub fn decode(
+    body: &[u8],
+    calls: &[u8],
+    jmps: &[u8],
+    jcc: &[u8],
+    orig_len: usize,
+) -> Result<Vec<u8>, String> {
+    const MAX_OUTPUT_LEN: usize = 1024 * 1024 * 1024;
+    if orig_len > MAX_OUTPUT_LEN {
+        return Err("BCJ2: восстановленный блок превышает лимит".into());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| "BCJ2: не удалось выделить память для блока")?;
     let mut ia = 0usize;
     let mut ib = 0usize;
     let mut ic = 0usize;
@@ -108,6 +110,9 @@ pub fn decode(body: &[u8], calls: &[u8], jmps: &[u8], jcc: &[u8], orig_len: usiz
     while i < n {
         let b = body[i];
         if (b == OP_CALL || b == OP_JMP) && opos + 5 <= orig_len {
+            if out.len().checked_add(5).is_none_or(|len| len > orig_len) {
+                return Err("BCJ2: восстановленный блок длиннее ожидаемого".into());
+            }
             // энкодер считал это ветвлением — операнд ушёл в боковой поток
             let src: &[u8] = if b == OP_CALL {
                 if ia + 4 > calls.len() {
@@ -134,6 +139,9 @@ pub fn decode(body: &[u8], calls: &[u8], jmps: &[u8], jcc: &[u8], orig_len: usiz
             continue;
         }
         if b == 0x0F && i + 2 <= n && is_jcc(body[i + 1]) && opos + 6 <= orig_len {
+            if out.len().checked_add(6).is_none_or(|len| len > orig_len) {
+                return Err("BCJ2: восстановленный блок длиннее ожидаемого".into());
+            }
             if ic + 4 > jcc.len() {
                 return Err("BCJ2: обрыв потока Jcc".into());
             }
@@ -146,6 +154,9 @@ pub fn decode(body: &[u8], calls: &[u8], jmps: &[u8], jcc: &[u8], orig_len: usiz
             i += 2;
             opos += 6;
             continue;
+        }
+        if out.len() >= orig_len {
+            return Err("BCJ2: восстановленный блок длиннее ожидаемого".into());
         }
         out.push(b);
         i += 1;
@@ -212,7 +223,11 @@ mod tests {
             vec![0x0F, 0x84, 1, 2],
             synthetic_code(4 << 20),
             // случайные байты с E8-паттернами
-            (0..256u32).cycle().take(300_000).flat_map(|b| b.to_le_bytes()).collect(),
+            (0..256u32)
+                .cycle()
+                .take(300_000)
+                .flat_map(|b| b.to_le_bytes())
+                .collect(),
         ];
         for data in &cases {
             let s = encode(data);
@@ -247,7 +262,14 @@ mod tests {
     fn corrupt_rejected() {
         let data = synthetic_code(1 << 20);
         let s = encode(&data);
-        assert!(decode(&s.body[..s.body.len() - 1], &s.calls, &s.jmps, &s.jcc, data.len()).is_err());
+        assert!(decode(
+            &s.body[..s.body.len() - 1],
+            &s.calls,
+            &s.jmps,
+            &s.jcc,
+            data.len()
+        )
+        .is_err());
         let mut c2 = s.calls.clone();
         c2.truncate(c2.len() - 4);
         assert!(decode(&s.body, &c2, &s.jmps, &s.jcc, data.len()).is_err());
