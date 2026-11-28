@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -516,7 +516,8 @@ static LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
 static WINDOW_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// GUI progress windows are indexed by their HWND; each receives its own
 /// shared state, cancellation and pause tokens.
-static GUI_WINDOWS: Mutex<HashMap<isize, Arc<Shared>>> = Mutex::new(HashMap::new());
+static GUI_WINDOWS: LazyLock<Mutex<HashMap<isize, Arc<Shared>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn hwnd_key(hwnd: HWND) -> isize {
     hwnd.0 as isize

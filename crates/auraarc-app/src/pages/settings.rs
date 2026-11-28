@@ -2,14 +2,11 @@
 
 use gpui::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled,
+    SharedString, Styled,
 };
 use gpui_component::{
-    button::Button,
-    h_flex,
-    scroll::ScrollableElement,
-    switch::Switch,
-    v_flex, Disableable, IconName, Sizable, StyledExt as _,
+    button::Button, h_flex, scroll::ScrollableElement, switch::Switch, v_flex, Disableable,
+    IconName, Sizable, StyledExt as _,
 };
 
 use crate::state::AuraApp;

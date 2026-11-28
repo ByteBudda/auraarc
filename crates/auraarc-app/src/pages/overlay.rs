@@ -1,6 +1,5 @@
 //! Оверлеи: операция в фоне и подсказка при перетаскивании файлов.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled,

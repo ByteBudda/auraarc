@@ -612,6 +612,12 @@ impl AuraApp {
         false
     }
 
+    /// Переключить страницу приложения.
+    pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        cx.notify();
+    }
+
     /// Открыть архив: список записей, метод сжатия, страница «Обзор».
     pub fn open_archive(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Не переносим пароль предыдущего архива на новый контекст.
@@ -3041,7 +3047,13 @@ impl AuraApp {
         // Сворачиваем только если прогресс остаётся доступен в отдельном окне.
         // При отказе Win32 остаётся GPUI-оверлей в главном окне.
         if has_progress_window {
-            cx.minimize_window();
+            // GPUI exposes minimize_window() on Window; schedule the update
+            // after the current AuraApp/root update to avoid re-entering it.
+            if let Some(main_window) = cx.active_window() {
+                cx.defer(move |app| {
+                    let _ = main_window.update(app, |_, window, _| window.minimize_window());
+                });
+            }
         }
 
         let task = cx.spawn(async move |_, mut cx| loop {

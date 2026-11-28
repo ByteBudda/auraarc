@@ -490,7 +490,7 @@ fn operation_percent(op: &crate::state::RunningOp) -> Option<u32> {
         // могут ещё закрываться после чтения последнего байта.
         Some((done as f64 * 100.0 / total as f64).round().min(99.0) as u32)
     } else if let Some(total) = op.entries_total.filter(|total| *total > 0) {
-        Some((op.index.min(total) * 100 / total).min(99))
+        Some((u128::from(op.index.min(total)) * 100 / u128::from(total)).min(99) as u32)
     } else {
         None
     }
