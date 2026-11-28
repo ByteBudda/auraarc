@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, AppContext as _, Context, Entity, FontWeight,
-    IntoElement, ParentElement, Render, Styled, Window, WindowControlArea,
+    div, prelude::*, px, relative, AnyElement, Context, FontWeight, IntoElement, ParentElement,
+    Render, Styled, Window, WindowControlArea,
 };
+use gpui_component::{h_flex, v_flex};
 
 use crate::cliwin::{Shared, UiState};
 use auraarc_ui::theme::{
