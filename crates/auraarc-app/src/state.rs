@@ -3024,17 +3024,8 @@ impl AuraApp {
         self.op_details_open = if has_progress_window { None } else { Some(id) };
         cx.notify();
 
-        // Сворачиваем только если прогресс остаётся доступен в отдельном окне.
-        // При ошибке открытия отдельного окна остаётся оверлей главного окна.
-        if has_progress_window {
-            // GPUI exposes minimize_window() on Window; schedule the update
-            // after the current AuraApp/root update to avoid re-entering it.
-            if let Some(main_window) = cx.active_window() {
-                cx.defer(move |app| {
-                    let _ = main_window.update(app, |_, window, _| window.minimize_window());
-                });
-            }
-        }
+        // Не сворачиваем активное окно здесь: после gui_open() активным уже
+        // может быть окно прогресса, и тогда оно исчезнет сразу после создания.
 
         let task = cx.spawn(async move |_, cx| loop {
             let mut progress: Option<ops::ProgressMsg> = None;

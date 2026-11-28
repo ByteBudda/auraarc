@@ -1054,6 +1054,32 @@ struct Meta {
 }
 static META: Mutex<Option<Meta>> = Mutex::new(None);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressCloseAction {
+    Close,
+    CancelAndKeepOpen,
+    CancelAndClose,
+}
+
+fn progress_close_action(gui: bool, done: bool) -> ProgressCloseAction {
+    if done {
+        ProgressCloseAction::Close
+    } else if gui {
+        ProgressCloseAction::CancelAndKeepOpen
+    } else {
+        ProgressCloseAction::CancelAndClose
+    }
+}
+
+/// В CLI-контексте крестик равен отмене: не оставляем worker без окна.
+fn close_cli_progress_window(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(hwnd, 7);
+        let _ = DestroyWindow(hwnd);
+        PostQuitMessage(0);
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1117,19 +1143,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if let Some(shared) = shared_for(hwnd) {
                 match hit {
                     BTN_CANCEL => {
+                        shared.request_cancel();
                         if shared.gui {
-                            shared.cancel.store(true, Ordering::SeqCst);
-                            shared.pause.store(false, Ordering::SeqCst);
-                            let mut ui = shared.ui.lock().unwrap();
-                            ui.paused = false;
-                            ui.stage = "Отмена…".to_string();
-                            drop(ui);
                             let _ = InvalidateRect(hwnd, None, false);
                         } else {
-                            shared.cancel.store(true, Ordering::SeqCst);
-                            let _ = KillTimer(hwnd, 7);
-                            let _ = DestroyWindow(hwnd);
-                            PostQuitMessage(0);
+                            close_cli_progress_window(hwnd);
                         }
                     }
                     BTN_PAUSE => {
@@ -1152,16 +1170,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_CLOSE => {
             if let Some(shared) = shared_for(hwnd) {
-                let done = shared.ui.lock().unwrap().done;
-                if shared.gui && !done {
-                    shared.cancel.store(true, Ordering::SeqCst);
-                    shared.pause.store(false, Ordering::SeqCst);
-                    let mut ui = shared.ui.lock().unwrap();
-                    ui.paused = false;
-                    ui.stage = "Отмена…".to_string();
-                    drop(ui);
-                    let _ = InvalidateRect(hwnd, None, false);
-                    return LRESULT(0);
+                match progress_close_action(shared.gui, shared.is_done()) {
+                    ProgressCloseAction::CancelAndKeepOpen => {
+                        shared.request_cancel();
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return LRESULT(0);
+                    }
+                    ProgressCloseAction::CancelAndClose => {
+                        shared.request_cancel();
+                        close_cli_progress_window(hwnd);
+                        return LRESULT(0);
+                    }
+                    ProgressCloseAction::Close => {}
                 }
             }
             let _ = DestroyWindow(hwnd);
@@ -1954,6 +1974,28 @@ pub fn prompt_password(title: &str, label: &str) -> Option<String> {
         PW_TEXT.lock().unwrap().take()
     } else {
         None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Политика закрытия окна прогресса: занятая GUI-операция просит отмену и
+// оставляет окно на месте; CLI-операция просит отмену и завершает свой loop.
+#[cfg(test)]
+mod progress_close_policy_tests {
+    use super::{progress_close_action, ProgressCloseAction};
+
+    #[test]
+    fn busy_close_cancels_without_leaving_an_invisible_worker() {
+        assert_eq!(
+            progress_close_action(true, false),
+            ProgressCloseAction::CancelAndKeepOpen
+        );
+        assert_eq!(
+            progress_close_action(false, false),
+            ProgressCloseAction::CancelAndClose
+        );
+        assert_eq!(progress_close_action(true, true), ProgressCloseAction::Close);
+        assert_eq!(progress_close_action(false, true), ProgressCloseAction::Close);
     }
 }
 

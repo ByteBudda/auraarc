@@ -11,6 +11,26 @@ use auraarc_ui::widgets::glass_panel;
 
 use crate::state::AuraApp;
 
+/// ETA опирается на общий прогресс, включая байты текущего файла.
+/// Если формат ещё не сообщил ни одного байта или общий размер неизвестен,
+/// оценку не показываем.
+fn estimate_eta_seconds(
+    bytes_total: Option<u64>,
+    estimated_done: u64,
+    elapsed_seconds: f32,
+    done: bool,
+) -> Option<f64> {
+    if done || elapsed_seconds <= 0.5 {
+        return None;
+    }
+    let total = bytes_total.filter(|total| *total > 0)?;
+    if estimated_done == 0 {
+        return None;
+    }
+    let speed = estimated_done as f64 / elapsed_seconds as f64;
+    Some(total.saturating_sub(estimated_done) as f64 / speed)
+}
+
 impl AuraApp {
     /// Оверлей ввода пароля зашифрованного архива.
     pub fn render_password_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
@@ -243,11 +263,7 @@ impl AuraApp {
         } else {
             0.0
         };
-        let eta = if has_total && speed > 0.0 {
-            Some(op.bytes_total.unwrap_or(0).saturating_sub(estimated_done) as f64 / speed)
-        } else {
-            None
-        };
+        let eta = estimate_eta_seconds(op.bytes_total, estimated_done, elapsed, op.done);
         let eta_text = eta.map(|seconds| {
             if seconds < 60.0 {
                 format!("~{:.0} с", seconds)
@@ -530,4 +546,26 @@ pub fn drop_overlay() -> AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod eta_tests {
+    use super::estimate_eta_seconds;
+
+    #[test]
+    fn one_large_file_has_eta_before_any_file_is_completed() {
+        // bytes_done файлов = 0, но текущий файл уже отчитался о 250/1000 байт.
+        assert_eq!(
+            estimate_eta_seconds(Some(1_000), 250, 10.0, false),
+            Some(30.0)
+        );
+    }
+
+    #[test]
+    fn eta_is_omitted_without_rate_or_for_completed_work() {
+        assert_eq!(estimate_eta_seconds(Some(1_000), 0, 10.0, false), None);
+        assert_eq!(estimate_eta_seconds(None, 250, 10.0, false), None);
+        assert_eq!(estimate_eta_seconds(Some(1_000), 250, 0.5, false), None);
+        assert_eq!(estimate_eta_seconds(Some(1_000), 1_000, 10.0, true), None);
+    }
 }
