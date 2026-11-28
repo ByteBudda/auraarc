@@ -32,6 +32,7 @@ impl AuraApp {
         let has_archive = self.arc_path.is_some();
         v_flex()
             .size_full()
+            .items_stretch()
             .p(px(12.0))
             .gap(px(11.0))
             // --- уровень вверх + breadcrumbs + поиск ---

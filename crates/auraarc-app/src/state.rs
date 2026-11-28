@@ -1,6 +1,6 @@
 //! Состояние приложения AuraArc и все действия пользователя.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 use auraarc_core::archives::{list_entries, ArchiveEntry, CompressMethod, CompressOptions, Format};
@@ -18,6 +18,12 @@ use crate::ops::{self, OpEvent, OpHandle};
 use crate::settings::Settings;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecentArchiveInfo {
+    pub size: Option<u64>,
+    pub needs_unlock: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -250,6 +256,10 @@ pub struct AuraApp {
     op_seq: u64,
     poll_task: Option<gpui::Task<()>>,
 
+    /// Метаданные недавних архивов загружаются в фоновом потоке.
+    pub recent_archive_info: HashMap<String, RecentArchiveInfo>,
+    recent_info_generation: u64,
+
     /// Оверлей ввода пароля (извлечение/проверка зашифрованного архива).
     pub pw: Option<PwPrompt>,
     /// Диалог конфликта файлов при извлечении (заменить/пропустить/отмена).
@@ -388,7 +398,7 @@ impl AuraApp {
         let weak_self = cx.entity().downgrade();
         cx.set_global(AppRef(weak_self));
 
-        let app_state = Self {
+        let mut app_state = Self {
             page: Page::Home,
             dropping: false,
             sort_key: SortKey::Name,
@@ -439,6 +449,8 @@ impl AuraApp {
             op_details_open: false,
             op_seq: 0,
             poll_task: None,
+            recent_archive_info: HashMap::new(),
+            recent_info_generation: 0,
             pw: None,
             last_pw: None,
             last_password: None,
@@ -501,7 +513,55 @@ impl AuraApp {
         })
         .detach();
 
+        app_state.refresh_recent_archive_info(cx);
         app_state
+    }
+
+    fn refresh_recent_archive_info(&mut self, cx: &mut Context<Self>) {
+        self.recent_info_generation = self.recent_info_generation.wrapping_add(1);
+        let generation = self.recent_info_generation;
+        let paths = self.settings.recent.clone();
+
+        if paths.is_empty() {
+            if !self.recent_archive_info.is_empty() {
+                self.recent_archive_info.clear();
+                cx.notify();
+            }
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let info = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let archive_path = std::path::Path::new(&path);
+                            let size = std::fs::metadata(archive_path)
+                                .map(|metadata| metadata.len())
+                                .ok();
+                            let needs_unlock =
+                                auraarc_core::archives::password_required(archive_path);
+                            (path, RecentArchiveInfo { size, needs_unlock })
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .await;
+
+            let Some(entity) = this.upgrade() else {
+                return;
+            };
+            let _ = cx.update(|app| {
+                entity.update(app, |this, cx| {
+                    if this.recent_info_generation == generation {
+                        this.recent_archive_info = info;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     // ------------------------------------------------------------------
@@ -558,6 +618,7 @@ impl AuraApp {
                 // архив не открылся (ошибка чтения/индекса) — битую запись
                 // не оставляем в «Недавних» (аудит: остаются навсегда)
                 self.settings.remove_recent(&path);
+                self.refresh_recent_archive_info(cx);
                 self.toast_err(format!("Не удалось открыть архив: {e}"), window, cx)
             }
         }
@@ -604,8 +665,9 @@ impl AuraApp {
         // выполняется на UI-потоке, поэтому откладываем на конец цикла
         // эффектов (defer_in идёт через update_window_erased — без lease).
         let path2 = path.clone();
-        cx.defer_in(window, move |this, _window, _cx| {
+        cx.defer_in(window, move |this, _window, cx| {
             this.settings.push_recent(&path2);
+            this.refresh_recent_archive_info(cx);
         });
         cx.notify();
     }

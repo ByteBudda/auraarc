@@ -6,10 +6,12 @@ use gpui::{
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
-    h_flex, v_flex, Icon, IconName, Sizable,
+    h_flex,
+    scroll::ScrollableElement,
+    v_flex, Icon, IconName, Sizable,
 };
 
-use crate::state::{AuraApp, Page};
+use crate::state::{AuraApp, Page, RecentArchiveInfo};
 use auraarc_ui::fmt::fmt_size;
 use auraarc_ui::theme::{
     glass, rgb_h, tint, ACCENT, ACCENT_WASH, LINE, MUTED, PANEL, SUB, TEXT, WARN,
@@ -31,7 +33,14 @@ impl AuraApp {
                 recent
                     .iter()
                     .enumerate()
-                    .map(|(index, path)| recent_row(index, path, index + 1 == recent.len())),
+                    .map(|(index, path)| {
+                        recent_row(
+                            index,
+                            path,
+                            index + 1 == recent.len(),
+                            self.recent_archive_info.get(path).copied(),
+                        )
+                    }),
             );
             glass_panel().w_full().overflow_hidden().child(rows)
         };
@@ -40,7 +49,7 @@ impl AuraApp {
             .id("page-home")
             .size_full()
             .items_center()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .p(px(20.0))
             .child(
                 v_flex()
@@ -131,22 +140,29 @@ impl AuraApp {
     }
 }
 
-fn recent_row(index: usize, path: &str, is_last: bool) -> impl IntoElement {
-    let archive_path = std::path::Path::new(path);
-    let name = archive_path
+fn recent_row(
+    index: usize,
+    path: &str,
+    is_last: bool,
+    archive_info: Option<RecentArchiveInfo>,
+) -> impl IntoElement {
+    let name = std::path::Path::new(path)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
-    let size = std::fs::metadata(archive_path)
-        .map(|metadata| fmt_size(metadata.len()))
-        .unwrap_or_else(|_| "—".to_string());
-    let needs_unlock = auraarc_core::archives::password_required(archive_path);
+    let (size, needs_unlock) = match archive_info {
+        Some(info) => (
+            info.size.map(fmt_size).unwrap_or_else(|| "—".to_string()),
+            info.needs_unlock,
+        ),
+        None => ("—".to_string(), false),
+    };
     let open_path = path.to_string();
     let action_path = open_path.clone();
-    let action_label = if needs_unlock {
-        "Разблокировать"
-    } else {
-        "Извлечь"
+    let action_label = match archive_info {
+        None => "Открыть",
+        Some(info) if info.needs_unlock => "Разблокировать",
+        Some(_) => "Извлечь",
     };
     let archive_badge = if needs_unlock {
         div()
@@ -219,13 +235,23 @@ fn recent_row(index: usize, path: &str, is_last: bool) -> impl IntoElement {
             .small()
             .ghost()
             .on_click(move |_, window, cx| {
-                recent_action(&action_path, needs_unlock, window, cx);
+                recent_action(
+                    &action_path,
+                    archive_info.map(|info| info.needs_unlock),
+                    window,
+                    cx,
+                );
             }),
     )
     .hover(|style| style.bg(glass(0.04)))
 }
 
-fn recent_action(path: &str, needs_unlock: bool, window: &mut gpui::Window, cx: &mut gpui::App) {
+fn recent_action(
+    path: &str,
+    needs_unlock: Option<bool>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
     let Some(appref) = cx.try_global::<crate::state::AppRef>() else {
         return;
     };
@@ -235,7 +261,7 @@ fn recent_action(path: &str, needs_unlock: bool, window: &mut gpui::Window, cx: 
     let path = std::path::PathBuf::from(path);
     entity.update(cx, |this, cx| {
         this.open_archive(path.clone(), window, cx);
-        if !needs_unlock && this.arc_path.as_deref() == Some(path.as_path()) {
+        if needs_unlock == Some(false) && this.arc_path.as_deref() == Some(path.as_path()) {
             this.extract_flow(None, window, cx);
         }
     });

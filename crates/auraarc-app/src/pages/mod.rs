@@ -42,8 +42,10 @@ impl Render for AuraApp {
             .child(self.render_titlebar())
             .child(
                 h_flex()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
+                    .items_stretch()
                     .overflow_hidden()
                     .child(self.render_sidebar(cx))
                     .child(
@@ -52,10 +54,19 @@ impl Render for AuraApp {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .items_stretch()
                             .when(self.page == Page::Browse, |column| {
                                 column.child(self.render_toolbar(cx))
                             })
-                            .child(div().flex_1().min_w_0().min_h_0().relative().child(content)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .relative()
+                                    .child(content),
+                            ),
                     ),
             )
             .child(self.render_status_bar(cx))
@@ -82,6 +93,11 @@ impl Render for AuraApp {
                 }
                 if let Some(appref) = cx.try_global::<AppRef>() {
                     if let Some(entity) = appref.0.upgrade() {
+                        // Обычное перемещение окна не связано с drag-out:
+                        // не создаём Entity::update на каждом движении мыши.
+                        if entity.read(cx).drag_pending.is_none() {
+                            return;
+                        }
                         entity.update(cx, |this, cx| {
                             let Some(dp) = this.drag_pending.take() else {
                                 return;

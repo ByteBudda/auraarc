@@ -8,6 +8,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
+    scroll::ScrollableElement,
     slider::{Slider, SliderValue},
     switch::Switch,
     v_flex, Disableable, Icon, IconName, Sizable, StyledExt as _,
@@ -43,7 +44,7 @@ impl AuraApp {
             .id("sources-list")
             .w_full()
             .gap(px(1.0))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .max_h(px(180.0));
         if self.sources.is_empty() {
             sources_list = sources_list.child(
@@ -154,7 +155,7 @@ impl AuraApp {
             .id("page-create")
             .size_full()
             .items_center()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .p(px(16.0))
             .child(
                 v_flex()
