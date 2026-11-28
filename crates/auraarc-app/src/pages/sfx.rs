@@ -2,12 +2,13 @@
 
 use gpui::{
     div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    Styled,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
+    scroll::ScrollableElement,
     switch::Switch,
     v_flex, Disableable, IconName, Sizable, StyledExt as _,
 };
