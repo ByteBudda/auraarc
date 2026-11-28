@@ -21,8 +21,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[cfg(unix)]
 mod unix;
@@ -239,4 +239,38 @@ fn invalid_path(message: &'static str) -> io::Error {
 pub(super) fn next_temp_name() -> OsString {
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     OsString::from(format!(".auraarc-{}-{id:016x}.tmp", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn safe_file_commit_installs_and_replaces_nested_file() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let output_dir = temp.path().join("extract");
+        let relative = Path::new("nested/a");
+        let root = SafeDir::open(&output_dir).expect("open extraction root");
+        root.create_dir_all(Path::new("nested"))
+            .expect("create nested directory");
+
+        let mut output = root.create_file(relative).expect("create first output");
+        output.write_all(b"first contents").unwrap();
+        output.commit().expect("install first output");
+        assert_eq!(
+            std::fs::read(output_dir.join(relative)).unwrap(),
+            b"first contents"
+        );
+
+        let mut output = root
+            .create_file(relative)
+            .expect("create replacement output");
+        output.write_all(b"replacement").unwrap();
+        output.commit().expect("replace existing output");
+        assert_eq!(
+            std::fs::read(output_dir.join(relative)).unwrap(),
+            b"replacement"
+        );
+    }
 }

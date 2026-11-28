@@ -1,6 +1,6 @@
 use super::next_temp_name;
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, mkdirat, open, openat, renameat, statat, unlinkat,
+    mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
 };
 use std::ffi::{OsStr, OsString};
 use std::fs::File;

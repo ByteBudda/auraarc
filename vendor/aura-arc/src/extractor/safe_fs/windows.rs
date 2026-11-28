@@ -10,17 +10,18 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::{copy_nonoverlapping, null};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    GENERIC_WRITE, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    RtlNtStatusToDosError, GENERIC_WRITE, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FileDispositionInfo, FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_ADD_FILE,
+    FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FileDispositionInfo, FileRenameInfo, SYNCHRONIZE, SetFileInformationByHandle,
+    SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -212,8 +213,13 @@ pub(super) fn rename(file: &File, parent: &File, destination_name: &OsStr) -> io
         .checked_mul(size_of::<u16>())
         .and_then(|len| u32::try_from(len).ok())
         .ok_or_else(|| invalid_path("destination name is too long"))?;
+    // SetFileInformationByHandle expects a buffer at least as large as the
+    // complete FILE_RENAME_INFO struct plus the UTF-16 filename. `size_of`
+    // includes the struct's one-element FileName field and ABI padding; using
+    // only `offset_of!(FileName) + name_bytes` is undersized on both x86 and
+    // x64 Windows and can fail with ERROR_INVALID_PARAMETER (87).
     let header_size = offset_of!(FILE_RENAME_INFO, FileName);
-    let total_size = header_size
+    let total_size = size_of::<FILE_RENAME_INFO>()
         .checked_add(name_bytes as usize)
         .ok_or_else(|| invalid_path("destination name is too long"))?;
     let word_count = total_size.div_ceil(size_of::<usize>());
