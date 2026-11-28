@@ -12,6 +12,9 @@ Rust (edition 2021) • GPUI Kit (gpui-pre 0.3.12 / gpui-component 0.10 / gpui-k
 
 Сборка: `cargo build --release --target x86_64-pc-windows-gnu -j 8`
 (кросс-сборка, линкер llvm-mingw; см. `.cargo/config.toml` и `scripts/dl_toolchain.sh`).
+Сборка ресурсов автоматически ищет `windres` в `PATH` и в
+`%USERPROFILE%\.toolchain\llvm-mingw\bin`; для другого расположения задайте
+`LLVM_MINGW` (корень llvm-mingw) или `WINDRES` (путь к исполняемому файлу).
 
 Примечания к профилю release (см. корневой `Cargo.toml`):
 - зависимости собираются с `opt-level = 1` — на машине с 4 ГБ RAM оптимизация
