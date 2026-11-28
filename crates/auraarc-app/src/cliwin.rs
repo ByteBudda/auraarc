@@ -929,7 +929,8 @@ pub fn run_with_progress(
     }
 
     startup::log("cliwin: GPUI-окно недоступно — используется Win32 fallback");
-    match work_slot.lock().unwrap().take() {
+    let work = work_slot.lock().unwrap().take();
+    match work {
         Some(work) => run_with_progress_win32(
             title,
             header,
@@ -1066,7 +1067,7 @@ fn run_with_progress_gpui(
 
         let refresh_shared = shared_in_app.clone();
         let refresh_view = view.clone();
-        let task = cx.spawn(async move |_, cx| loop {
+        let task = cx.spawn(async move |cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(200))
                 .await;

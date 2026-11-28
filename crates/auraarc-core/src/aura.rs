@@ -3000,7 +3000,6 @@ fn append_aura_dedup(
         new_flags,
     );
     {
-        use std::io::Write as _;
         let mut a = File::options()
             .append(true)
             .open(path)
@@ -3145,7 +3144,6 @@ pub fn append_aura_m(
         new_flags,
     );
     {
-        use std::io::Write as _;
         let mut a = File::options()
             .append(true)
             .open(path)
