@@ -11,6 +11,7 @@ mod dragout;
 mod fmtchooser;
 mod ops;
 mod pages;
+mod progress_window;
 mod rewrite;
 mod settings;
 mod startup;

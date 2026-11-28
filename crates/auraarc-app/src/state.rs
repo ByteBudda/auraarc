@@ -771,6 +771,7 @@ impl AuraApp {
                                                     handle.cancel.clone(),
                                                     handle.pause.clone(),
                                                     this.settings.dark_theme,
+                                                    cx,
                                                 );
                                                 let result_dir = path
                                                     .parent()
@@ -818,6 +819,7 @@ impl AuraApp {
                                                     handle.cancel.clone(),
                                                     handle.pause.clone(),
                                                     this.settings.dark_theme,
+                                                    cx,
                                                 );
                                                 let result_dir = path
                                                     .parent()
@@ -898,6 +900,7 @@ impl AuraApp {
             handle.cancel.clone(),
             handle.pause.clone(),
             self.settings.dark_theme,
+            cx,
         );
         let result_dir = path
             .parent()
@@ -1461,9 +1464,7 @@ impl AuraApp {
                     }
                     let subtitle = format!(
                         "{} → {}",
-                        path.file_name()
-                            .map(|s| s.to_string_lossy())
-                            .unwrap_or_default(),
+                        path.display(),
                         dir.display()
                     );
                     let result_dir = dir.clone();
@@ -1481,6 +1482,7 @@ impl AuraApp {
                         handle.cancel.clone(),
                         handle.pause.clone(),
                         this.settings.dark_theme,
+                        cx,
                     );
                     this.begin_op_result_w(label, handle, gw, result_dir, cx);
                 });
@@ -1505,10 +1507,7 @@ impl AuraApp {
         let flat = !self.settings.extract_full_paths;
         let subtitle = format!(
             "{} → {}",
-            p.path
-                .file_name()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default(),
+            p.path.display(),
             p.dir.display()
         );
         let handle = match (&p.selected, pw) {
@@ -1534,6 +1533,7 @@ impl AuraApp {
             handle.cancel.clone(),
             handle.pause.clone(),
             self.settings.dark_theme,
+            cx,
         );
         self.begin_op_result_w(label, handle, gw, p.dir.clone(), cx);
     }
@@ -1602,10 +1602,7 @@ impl AuraApp {
         let flat = !self.settings.extract_full_paths;
         let subtitle = format!(
             "{} → {}",
-            p.path
-                .file_name()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default(),
+            p.path.display(),
             p.dir.display()
         );
         let handle = match pw {
@@ -1622,6 +1619,7 @@ impl AuraApp {
             handle.cancel.clone(),
             handle.pause.clone(),
             self.settings.dark_theme,
+            cx,
         );
         self.begin_op_result_w(label, handle, gw, p.dir.clone(), cx);
     }
@@ -1689,10 +1687,7 @@ impl AuraApp {
         let flat = !self.settings.extract_full_paths;
         let subtitle = format!(
             "{} → {}",
-            p.path
-                .file_name()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default(),
+            p.path.display(),
             p.dir.display()
         );
         let handle = ops::run_extract_rename(p.path, p.dir.clone(), indices, pw, flat);
@@ -1704,6 +1699,7 @@ impl AuraApp {
             handle.cancel.clone(),
             handle.pause.clone(),
             self.settings.dark_theme,
+            cx,
         );
         self.begin_op_result_w(label, handle, gw, p.dir.clone(), cx);
     }
@@ -1728,6 +1724,7 @@ impl AuraApp {
             handle.cancel.clone(),
             handle.pause.clone(),
             self.settings.dark_theme,
+            cx,
         );
         self.begin_op_w("Проверка целостности…", handle, gw, cx);
     }
@@ -1909,11 +1906,7 @@ impl AuraApp {
                 "Извлечение архива",
                 format!(
                     "{} → {}",
-                    prompt
-                        .path
-                        .file_name()
-                        .map(|s| s.to_string_lossy())
-                        .unwrap_or_default(),
+                    prompt.path.display(),
                     prompt.dir.display()
                 ),
             ),
@@ -1942,6 +1935,7 @@ impl AuraApp {
             handle.cancel.clone(),
             handle.pause.clone(),
             self.settings.dark_theme,
+            cx,
         );
         match prompt.mode {
             PwMode::Extract => self.begin_op_result_w(label, handle, gw, prompt.dir.clone(), cx),
@@ -2292,6 +2286,7 @@ impl AuraApp {
                                     handle.cancel.clone(),
                                     handle.pause.clone(),
                                     this.settings.dark_theme,
+                                    cx,
                                 );
                                 let result_dir = out
                                     .parent()
@@ -2315,6 +2310,7 @@ impl AuraApp {
             handle.cancel.clone(),
             handle.pause.clone(),
             self.settings.dark_theme,
+            cx,
         );
         let result_dir = out
             .parent()
@@ -2549,6 +2545,7 @@ impl AuraApp {
                                     handle.cancel.clone(),
                                     handle.pause.clone(),
                                     this.settings.dark_theme,
+                                    cx,
                                 );
                                 let result_dir = out
                                     .parent()
@@ -2585,6 +2582,7 @@ impl AuraApp {
             handle.cancel.clone(),
             handle.pause.clone(),
             self.settings.dark_theme,
+            cx,
         );
         let result_dir = out
             .parent()
@@ -3027,7 +3025,7 @@ impl AuraApp {
         cx.notify();
 
         // Сворачиваем только если прогресс остаётся доступен в отдельном окне.
-        // При отказе Win32 остаётся GPUI-оверлей в главном окне.
+        // При ошибке открытия отдельного окна остаётся оверлей главного окна.
         if has_progress_window {
             // GPUI exposes minimize_window() on Window; schedule the update
             // after the current AuraApp/root update to avoid re-entering it.
@@ -3078,7 +3076,7 @@ impl AuraApp {
                                     operation.bytes_total = message.bytes_total;
                                     operation.entries_total = message.entries_total;
                                     if let Some(native) = &operation.window {
-                                        native.update(message);
+                                        native.update(message, cx);
                                     }
                                 }
                                 if let Some(done_result) = completed_result {
@@ -3090,7 +3088,7 @@ impl AuraApp {
                                             Err(error) => Some(error.as_str()),
                                             _ => None,
                                         };
-                                        native.finish(status);
+                                        native.finish(status, cx);
                                     }
                                 }
                             }
@@ -3165,7 +3163,7 @@ impl AuraApp {
                 .pause
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             if let Some(window) = &operation.window {
-                window.request_cancel();
+                window.request_cancel(cx);
             }
             cx.notify();
         }
@@ -3178,7 +3176,7 @@ impl AuraApp {
                 .pause
                 .store(paused, std::sync::atomic::Ordering::SeqCst);
             if let Some(window) = &operation.window {
-                window.set_paused(paused);
+                window.set_paused(paused, cx);
             }
             cx.notify();
         }
@@ -3193,11 +3191,7 @@ impl AuraApp {
 fn compress_subtitle(sources: &[PathBuf], out: &std::path::Path) -> String {
     let first = sources
         .first()
-        .map(|p| {
-            p.file_name()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default()
-        })
+        .map(|path| path.display().to_string())
         .unwrap_or_default();
     let head = if sources.len() > 1 {
         format!("{} и ещё {}", first, sources.len() - 1)

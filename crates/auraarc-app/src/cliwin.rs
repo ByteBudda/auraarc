@@ -1,13 +1,17 @@
-//! Окно прогресса для команд контекстного меню (`--compress`, `--extract`)
-//! в стиле AuraArc: тёмная тема, карточка текущего файла с градиентной
-//! полосой, статистика (обработано/скорость/прошло/осталось), кнопки
-//! «В фоновый режим», «Пауза» и «Отмена» (мгновенная, с чисткой недописанного).
+//! Статус и системные операции для прогресса архивации.
+//! Окна операций приложения отрисовывает GPUI в `progress_window.rs`;
+//! headless-команды Explorer (`--compress`, `--extract`) пока используют
+//! отдельный Win32 loop до инициализации основного GPUI-приложения.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use gpui::{
+    px, size, AppContext as _, Bounds, Context, Entity, WindowBounds, WindowDecorations,
+    WindowOptions,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -33,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use aura_arc::progress::{set_progress_handler, ProgressHandler, ProgressInfo};
 
+use crate::progress_window::ProgressView;
 use crate::startup;
 
 // Палитра (как в SFX-установщике). Раунд 54: светлая тема — цвета
@@ -142,19 +147,19 @@ const BTN_CANCEL: i32 = 101;
 
 /// Снимок для отрисовки.
 #[derive(Clone, Default)]
-struct UiState {
-    stage: String,
-    file: String,
-    bytes_done: u64,
-    bytes_total: u64,
-    file_size: Option<u64>,
-    file_bytes_done: u64,
-    file_done: bool,
-    entries_done: u64,
-    entries_total: u64,
+pub(crate) struct UiState {
+    pub(crate) stage: String,
+    pub(crate) file: String,
+    pub(crate) bytes_done: u64,
+    pub(crate) bytes_total: u64,
+    pub(crate) file_size: Option<u64>,
+    pub(crate) file_bytes_done: u64,
+    pub(crate) file_done: bool,
+    pub(crate) entries_done: u64,
+    pub(crate) entries_total: u64,
     /// Вся операция завершилась, не только текущая запись.
-    done: bool,
-    paused: bool,
+    pub(crate) done: bool,
+    pub(crate) paused: bool,
 }
 
 /// Политика очистки при отмене операции.
@@ -306,7 +311,7 @@ pub fn run_slot_cleanup(slot: &CancelSlot) {
     run_cleanup(&plan);
 }
 
-struct Shared {
+pub(crate) struct Shared {
     ui: Mutex<UiState>,
     cancel: crate::ops::CancelToken,
     pause: crate::ops::PauseToken,
@@ -330,7 +335,7 @@ struct Shared {
 
 impl Shared {
     /// Время работы без периодов паузы.
-    fn elapsed(&self) -> std::time::Duration {
+    pub(crate) fn elapsed(&self) -> std::time::Duration {
         let mut elapsed = if self.gui {
             self.started.elapsed()
         } else {
@@ -346,7 +351,7 @@ impl Shared {
         elapsed.saturating_sub(*self.paused_total.lock().unwrap())
     }
 
-    fn elapsed_secs(&self) -> u64 {
+    pub(crate) fn elapsed_secs(&self) -> u64 {
         self.elapsed().as_secs()
     }
 
@@ -393,7 +398,7 @@ impl Shared {
         )
     }
 
-    fn snapshot(&self) -> UiState {
+    pub(crate) fn snapshot(&self) -> UiState {
         self.ui.lock().unwrap().clone()
     }
 
@@ -439,7 +444,7 @@ impl Shared {
 
     /// Оценка общего объёма: завершённые файлы плюс фактически обработанная
     /// часть текущего. Остаток интерполируется лишь для форматов без offset.
-    fn estimate_bytes(&self) -> f64 {
+    pub(crate) fn estimate_bytes(&self) -> f64 {
         let snap = self.snapshot();
         if snap.done {
             return snap.bytes_done.max(snap.bytes_total) as f64;
@@ -462,7 +467,7 @@ impl Shared {
         }
     }
 
-    fn percent(&self) -> f32 {
+    pub(crate) fn percent(&self) -> f32 {
         self.percent_est() as f32
     }
 
@@ -487,7 +492,7 @@ impl Shared {
         }
     }
 
-    fn file_percent(&self) -> f32 {
+    pub(crate) fn file_percent(&self) -> f32 {
         let snap = self.snapshot();
         if snap.done || snap.file_done {
             return 100.0;
@@ -499,7 +504,7 @@ impl Shared {
         }
     }
 
-    fn can_close(&self) -> bool {
+    pub(crate) fn can_close(&self) -> bool {
         if !self.snapshot().done {
             return false;
         }
@@ -508,6 +513,32 @@ impl Shared {
             .unwrap()
             .map(|finished| finished.elapsed() >= std::time::Duration::from_secs(3))
             .unwrap_or(true)
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.snapshot().done
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.pause.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_cancelling(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.pause.store(false, Ordering::SeqCst);
+        let mut ui = self.ui.lock().unwrap();
+        ui.paused = false;
+        ui.stage = "Отмена…".to_string();
+    }
+
+    pub(crate) fn set_paused_state(&self, paused: bool) {
+        self.pause.store(paused, Ordering::SeqCst);
+        self.set_paused(paused);
+        self.ui.lock().unwrap().paused = paused;
     }
 }
 
@@ -574,36 +605,38 @@ fn cancel_soft(shared: &Shared) {
     }
 }
 
-/// Маркер GUI-окна прогресса: окно и worker принадлежат одной операции.
+/// GPUI-окно прогресса: модель и view принадлежат одной операции.
 #[derive(Clone)]
 pub struct GuiWindow {
     shared: Arc<Shared>,
+    view: Entity<ProgressView>,
 }
 
 impl GuiWindow {
-    pub fn update(&self, message: &crate::ops::ProgressMsg) {
+    pub fn update(
+        &self,
+        message: &crate::ops::ProgressMsg,
+        cx: &mut Context<crate::state::AuraApp>,
+    ) {
         self.shared.apply_message(message);
+        self.view.update(cx, |_, cx| cx.notify());
     }
 
     /// Отмена только устанавливает токен; очистку и остановку выполняет
     /// worker на ближайшем безопасном callback, не блокируя окно/UI.
-    pub fn request_cancel(&self) {
-        self.shared.cancel.store(true, Ordering::SeqCst);
-        self.shared.pause.store(false, Ordering::SeqCst);
-        let mut ui = self.shared.ui.lock().unwrap();
-        ui.paused = false;
-        ui.stage = "Отмена…".to_string();
+    pub fn request_cancel(&self, cx: &mut Context<crate::state::AuraApp>) {
+        self.shared.request_cancel();
+        self.view.update(cx, |_, cx| cx.notify());
     }
 
-    /// Синхронизировать паузу, установленную из GPUI-оверлея.
-    pub fn set_paused(&self, paused: bool) {
-        self.shared.pause.store(paused, Ordering::SeqCst);
-        self.shared.set_paused(paused);
-        self.shared.ui.lock().unwrap().paused = paused;
+    /// Синхронизировать паузу операции и обновить её представление.
+    pub fn set_paused(&self, paused: bool, cx: &mut Context<crate::state::AuraApp>) {
+        self.shared.set_paused_state(paused);
+        self.view.update(cx, |_, cx| cx.notify());
     }
 
     /// Показать результат ещё несколько секунд, затем окно закроет таймер.
-    pub fn finish(&self, err: Option<&str>) {
+    pub fn finish(&self, err: Option<&str>, cx: &mut Context<crate::state::AuraApp>) {
         let mut ui = self.shared.ui.lock().unwrap();
         ui.done = true;
         ui.file_done = true;
@@ -614,7 +647,9 @@ impl GuiWindow {
             None => "Готово".to_string(),
         };
         ui.file.clear();
+        drop(ui);
         *self.shared.finished_at.lock().unwrap() = Some(std::time::Instant::now());
+        self.view.update(cx, |_, cx| cx.notify());
     }
 }
 
@@ -689,6 +724,7 @@ pub fn gui_open(
     cancel: crate::ops::CancelToken,
     pause: crate::ops::PauseToken,
     dark: bool,
+    cx: &mut Context<crate::state::AuraApp>,
 ) -> Option<GuiWindow> {
     let shared = Shared::with_tokens(true, cancel, pause);
     *shared.cleanup.lock().unwrap() = cancel_slot;
@@ -697,26 +733,68 @@ pub fn gui_open(
         subtitle: subtitle.to_string(),
         dark,
     });
-    let title_w = pw(title);
-    let shared_for_thread = shared.clone();
-    let created = Arc::new(AtomicBool::new(false));
-    let created_for_thread = created.clone();
-    std::thread::spawn(move || window_thread(&title_w, shared_for_thread, created_for_thread));
-    // Окно обычно создаётся за несколько миллисекунд; ограниченный короткий
-    // fallback сохраняет оверлей в главном окне, если Win32 отказал.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    while std::time::Instant::now() < deadline {
-        if created.load(Ordering::SeqCst) {
-            return Some(GuiWindow { shared });
+    auraarc_ui::theme::apply_theme(dark, cx);
+
+    let view =
+        cx.new(|_| ProgressView::new(shared.clone(), header.to_string(), subtitle.to_string()));
+    let root_view = view.clone();
+    let close_view = view.clone();
+    let close_shared = shared.clone();
+    let title = title.to_string();
+    let bounds = Bounds::centered(None, size(px(520.0), px(310.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(440.0), px(260.0))),
+        is_resizable: true,
+        is_minimizable: true,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        ..WindowOptions::default()
+    };
+    let window = match cx.open_window(options, move |window, app| {
+        window.set_window_title(&title);
+        window.on_window_should_close(app, move |_, app| {
+            if close_shared.is_done() {
+                true
+            } else {
+                close_shared.request_cancel();
+                close_view.update(app, |_, cx| cx.notify());
+                false
+            }
+        });
+        root_view
+    }) {
+        Ok(window) => window,
+        Err(error) => {
+            startup::log(&format!(
+                "cliwin: не удалось открыть GPUI-окно прогресса: {error}"
+            ));
+            startup::log("cliwin: используется оверлей в главном окне");
+            return None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    if created.load(Ordering::SeqCst) {
-        Some(GuiWindow { shared })
-    } else {
-        startup::log("cliwin: окно прогресса не создалось — фолбэк на оверлей");
-        None
-    }
+    };
+
+    // Обновлять прошедшее время и закрыть окно через три секунды после итога.
+    let refresh_shared = shared.clone();
+    let refresh_view = view.clone();
+    let task = cx.spawn(async move |_, cx| loop {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(200))
+            .await;
+        let close = refresh_shared.can_close();
+        let _ = cx.update(|app| {
+            refresh_view.update(app, |_, cx| cx.notify());
+            if close {
+                let _ = window.update(app, |_, window, _| window.remove_window());
+            }
+        });
+        if close {
+            break;
+        }
+    });
+    task.detach();
+
+    Some(GuiWindow { shared, view })
 }
 
 fn ensure_class() -> bool {
@@ -1375,7 +1453,8 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
         let overall_label = if snap.entries_total > 0 {
             format!(
                 "Вся операция · {} / {} файлов",
-                snap.entries_done, snap.entries_total
+                snap.entries_done.min(snap.entries_total),
+                snap.entries_total
             )
         } else {
             "Вся операция".to_string()
@@ -1456,7 +1535,11 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
                 fmt_mb(snap.bytes_total)
             )
         } else if snap.entries_total > 0 {
-            format!("{} / {} файлов", snap.entries_done, snap.entries_total)
+            format!(
+                "{} / {} файлов",
+                snap.entries_done.min(snap.entries_total),
+                snap.entries_total
+            )
         } else {
             "—".to_string()
         };
