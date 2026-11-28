@@ -2,7 +2,7 @@ use super::next_temp_name;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::mem::{offset_of, size_of};
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
@@ -218,7 +218,6 @@ pub(super) fn rename(file: &File, parent: &File, destination_name: &OsStr) -> io
     // includes the struct's one-element FileName field and ABI padding; using
     // only `offset_of!(FileName) + name_bytes` is undersized on both x86 and
     // x64 Windows and can fail with ERROR_INVALID_PARAMETER (87).
-    let header_size = offset_of!(FILE_RENAME_INFO, FileName);
     let total_size = size_of::<FILE_RENAME_INFO>()
         .checked_add(name_bytes as usize)
         .ok_or_else(|| invalid_path("destination name is too long"))?;
