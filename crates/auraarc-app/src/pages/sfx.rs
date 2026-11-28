@@ -34,12 +34,14 @@ impl AuraApp {
                 "%TEMP%\\AuraArc",
             ]
         };
+        let stub_name = if self.plain_sfx {
+            "auraarc-sfx-lite.exe"
+        } else {
+            "auraarc-sfx.exe"
+        };
         let stub_ok = std::env::current_exe()
             .ok()
-            .and_then(|path| {
-                path.parent()
-                    .map(|dir| dir.join("auraarc-sfx.exe").is_file())
-            })
+            .and_then(|path| path.parent().map(|dir| dir.join(stub_name).is_file()))
             .unwrap_or(false);
 
         let mut source_rows = v_flex()
@@ -419,7 +421,7 @@ impl AuraApp {
                 div()
                     .text_size(px(11.0))
                     .text_color(tint(BAD, 0.9))
-                    .child("auraarc-sfx.exe не найден рядом с AuraArc.exe"),
+                    .child(format!("{stub_name} не найден рядом с AuraArc.exe")),
             );
         }
 

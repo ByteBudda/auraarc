@@ -2167,24 +2167,27 @@ impl AuraApp {
             self.toast_err("Дождитесь завершения текущей операции", window, cx);
             return;
         }
-        // Раунд 56/L1: «Обычный SFX» собирается лёгкой заглушкой
-        // auraarc-sfx-lite (только распаковка, меньше установочных данных);
-        // полный стаб — для установщика с шагами. Отсутствие лайт-стаба —
-        // мягкий фолбэк на полный (он тоже умеет «только распаковку»).
-        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        // Lite и Full используют разные исполняемые модули. Не подменяем
+        // отсутствующий Lite-stub полным: это делает режимы неразличимыми.
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.to_path_buf()));
         let Some(exe_dir) = exe_dir else {
             self.toast_err("Не удалось определить каталог программы", window, cx);
             return;
         };
-        let lite = exe_dir.join("auraarc-sfx-lite.exe");
-        let full = exe_dir.join("auraarc-sfx.exe");
-        let stub = if self.plain_sfx && lite.is_file() {
-            lite
+        let stub_name = if self.plain_sfx {
+            "auraarc-sfx-lite.exe"
         } else {
-            full
+            "auraarc-sfx.exe"
         };
+        let stub = exe_dir.join(stub_name);
         if !stub.is_file() {
-            self.toast_err("auraarc-sfx.exe должен лежать рядом с AuraArc.exe", window, cx);
+            self.toast_err(
+                format!("{stub_name} должен лежать рядом с AuraArc.exe"),
+                window,
+                cx,
+            );
             return;
         }
         let raw = self.sfx_out.read(cx).value().to_string();
