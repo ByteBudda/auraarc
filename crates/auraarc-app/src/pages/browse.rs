@@ -2,52 +2,55 @@
 
 use gpui::{
     div, prelude::FluentBuilder as _, px, uniform_list, AnyElement, Context, Div, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, StatefulInteractiveElement,
+    Styled,
 };
 use gpui_component::{
-    h_flex, input::Input, v_flex, Icon, IconName, InteractiveElementExt as _, Sizable,
-    StyledExt as _, menu::ContextMenuExt,
+    button::{Button, ButtonVariants},
+    h_flex,
+    input::Input,
+    menu::ContextMenuExt,
+    v_flex, Icon, IconName, InteractiveElementExt as _, Sizable, StyledExt as _,
 };
 
 use crate::state::{AuraApp, Filter, SortKey};
-use auraarc_ui::fmt::{fmt_date, fmt_size};
 use auraarc_core::archives::mtime_display;
-use auraarc_ui::theme::{glass, rgb_h, tint, CYAN, TEXT, TEXT_DIM, TEXT_FAINT};
+use auraarc_ui::fmt::{fmt_date, fmt_size};
+use auraarc_ui::theme::{
+    glass, rgb_h, tint, ACCENT, CYAN, LINE, MUTED, PANEL, RAISED, SUB, TEXT, TEXT_DIM, TEXT_FAINT,
+};
 use auraarc_ui::widgets::{empty_state, file_badge, glass_panel};
 
 const ROW_H: f32 = 34.0;
-const COL_SIZE: f32 = 105.0;
-const COL_PACKED: f32 = 105.0;
+const COL_SIZE: f32 = 85.0;
+const COL_PACKED: f32 = 85.0;
 const COL_RATIO: f32 = 85.0;
-const COL_DATE: f32 = 150.0;
+const COL_DATE: f32 = 112.0;
 
 impl AuraApp {
     pub fn render_browse(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_archive = self.arc_path.is_some();
         v_flex()
             .size_full()
-            .p(px(16.0))
-            .gap(px(16.0))
-            // --- навигация + крошки + поиск ---
+            .p(px(12.0))
+            .gap(px(11.0))
+            // --- уровень вверх + breadcrumbs + поиск ---
             .child(
                 h_flex()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
+                    .items_center()
                     .child(self.render_nav_buttons(cx))
                     .child(
                         glass_panel()
                             .flex_1()
                             .min_w_0()
-                            .h(px(32.0))
-                            .px(px(12.0))
+                            .h(px(29.0))
+                            .px(px(10.0))
                             .items_center()
                             .overflow_hidden()
                             .child(self.render_crumbs(cx)),
                     )
-                    .child(
-                        Input::new(&self.search)
-                            .cleanable(true)
-                            .w(px(260.0)),
-                    ),
+                    .child(Input::new(&self.search).cleanable(true).w(px(215.0))),
             )
             // --- сайдбар + таблица ---
             .child(
@@ -65,89 +68,78 @@ impl AuraApp {
                     .child(self.render_table(cx)),
             )
             .when(!has_archive, |d| {
-                d.child(
-                    overlay_note("Архив не открыт — воспользуйтесь кнопкой «Открыть»"),
-                )
+                d.child(overlay_note(
+                    "Архив не открыт — воспользуйтесь кнопкой «Открыть»",
+                ))
             })
             // клавиатура: Enter — открыть/войти, Backspace — назад,
             // Ctrl+A — выделить всё; плюс пункты контекстного меню
-            .on_action(cx.listener(|this, _: &crate::state::BrowseEnter, _win, cx| {
-                this.browse_enter(cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseEnter, _win, cx| {
+                    this.browse_enter(cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &crate::state::BrowseBack, _win, cx| {
                 this.nav_back(cx);
             }))
-            .on_action(cx.listener(|this, _: &crate::state::BrowseUpLevel, _win, cx| {
-                this.nav_up(cx);
-            }))
-            .on_action(cx.listener(|this, _: &crate::state::BrowseSelectAll, _win, cx| {
-                this.select_all_visible();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &crate::state::BrowsePreview, _win, cx| {
-                let indices: Vec<u32> = this.selected.iter().copied().collect();
-                if !indices.is_empty() {
-                    this.preview_entries(indices, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::state::BrowseExtractSel, window, cx| {
-                let indices: Vec<u32> = this.selected.iter().copied().collect();
-                if !indices.is_empty() {
-                    this.extract_flow(Some(indices), window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &crate::state::BrowseDelete, window, cx| {
-                this.delete_selected_flow(window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseUpLevel, _win, cx| {
+                    this.nav_up(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseSelectAll, _win, cx| {
+                    this.select_all_visible();
+                    cx.notify();
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowsePreview, _win, cx| {
+                    let indices: Vec<u32> = this.selected.iter().copied().collect();
+                    if !indices.is_empty() {
+                        this.preview_entries(indices, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseExtractSel, window, cx| {
+                    let indices: Vec<u32> = this.selected.iter().copied().collect();
+                    if !indices.is_empty() {
+                        this.extract_flow(Some(indices), window, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseDelete, window, cx| {
+                    this.delete_selected_flow(window, cx);
+                }),
+            )
             .into_any_element()
     }
 
-    /// Кнопки навигации: «← Назад», «↑ Вверх», «⌂ В корень».
-    fn render_nav_buttons(&self, cx: &mut Context<Self>) -> Div {
-        let can_back = self.hist_pos > 0;
+    /// Контекстная навигация по архиву: только «Вверх», disabled в корне.
+    fn render_nav_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let can_up = !self.cur_folder.is_empty();
-        let mk = |id: &'static str, label: &str, enabled: bool| {
-            div()
-                .id(id)
-                .h(px(32.0))
-                .min_w(px(32.0))
-                .px(px(8.0))
-                .rounded(px(7.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.0))
-                .cursor_pointer()
-                .map(|d| {
-                    if enabled {
-                        d.text_color(rgb_h(TEXT))
-                            .hover(|s| s.text_color(rgb_h(CYAN)).bg(tint(TEXT, 0.08)))
-                    } else {
-                        d.text_color(rgb_h(TEXT_FAINT))
-                    }
-                })
-                .child(label.to_string())
-        };
-        h_flex()
-            .gap(px(4.0))
-            .child(
-                mk("nav-back", "←", can_back)
-                    .when(can_back, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| this.nav_back(cx)))
-                    }),
-            )
-            .child(
-                mk("nav-up", "↑", can_up)
-                    .when(can_up, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| this.nav_up(cx)))
-                    }),
-            )
-            .child(
-                mk("nav-root", "⌂", can_up)
-                    .when(can_up, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| this.crumb_to(0, cx)))
-                    }),
-            )
+        let base = h_flex()
+            .id("nav-up")
+            .size(px(29.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(rgb_h(LINE))
+            .bg(rgb_h(PANEL))
+            .text_size(px(14.0))
+            .text_color(if can_up { rgb_h(SUB) } else { rgb_h(MUTED) })
+            .child("↑");
+
+        if can_up {
+            base.cursor_pointer()
+                .hover(|style| style.bg(rgb_h(RAISED)).text_color(rgb_h(ACCENT)))
+                .on_click(cx.listener(|this, _, _, cx| this.nav_up(cx)))
+        } else {
+            base
+        }
     }
 
     fn render_crumbs(&self, cx: &mut Context<Self>) -> Div {
@@ -246,13 +238,21 @@ impl AuraApp {
                 }))
                 .child(
                     Icon::new(icon)
-                        .text_color(if active { rgb_h(CYAN) } else { rgb_h(TEXT_FAINT) })
+                        .text_color(if active {
+                            rgb_h(CYAN)
+                        } else {
+                            rgb_h(TEXT_FAINT)
+                        })
                         .with_size(gpui_component::Size::Small),
                 )
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(if active { rgb_h(TEXT) } else { rgb_h(TEXT_DIM) })
                         .flex_1()
                         .child(label),
@@ -264,21 +264,24 @@ impl AuraApp {
                         .child(format!("{count}")),
                 );
             if active {
-                item = item
-                    .bg(glass(0.08))
-                    .border_color(tint(CYAN, 0.45));
+                item = item.bg(glass(0.08)).border_color(tint(CYAN, 0.45));
             } else {
                 item = item.hover(|s| s.bg(glass(0.05)));
             }
             list = list.child(item);
         }
-        glass_panel().w(px(216.0)).p(px(8.0)).child(list)
+        glass_panel()
+            .w(px(155.0))
+            .min_w(px(155.0))
+            .max_w(px(155.0))
+            .p(px(8.0))
+            .child(list)
     }
 
     fn render_table(&self, cx: &mut Context<Self>) -> Div {
         let vis = self.visible_indices();
         let count = vis.len();
-        let headers = ["Имя", "Размер", "Сжатый", "Степень", "Изменён"];
+        let headers = ["Имя", "Размер", "Сжатый", "Изменён"];
 
         let mut panel = glass_panel()
             .flex_1()
@@ -289,7 +292,11 @@ impl AuraApp {
         let mk_hdr = |cx: &mut Context<Self>, label: &'static str, key: SortKey, right: bool| {
             let active = self.sort_key == key;
             let arrow = if active {
-                if self.sort_asc { " ▲" } else { " ▼" }
+                if self.sort_asc {
+                    " ▲"
+                } else {
+                    " ▼"
+                }
             } else {
                 ""
             };
@@ -312,7 +319,11 @@ impl AuraApp {
                 })
                 .cursor_pointer()
                 .text_size(px(12.0))
-                .text_color(if active { rgb_h(CYAN) } else { rgb_h(TEXT_FAINT) })
+                .text_color(if active {
+                    rgb_h(CYAN)
+                } else {
+                    rgb_h(TEXT_FAINT)
+                })
                 .hover(|s| s.text_color(rgb_h(TEXT)))
                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                     this.toggle_sort(key);
@@ -334,15 +345,17 @@ impl AuraApp {
                 .child(mk_hdr(cx, headers[0], SortKey::Name, false))
                 .child(mk_hdr(cx, headers[1], SortKey::Size, true))
                 .child(mk_hdr(cx, headers[2], SortKey::Packed, true))
-                .child(mk_hdr(cx, headers[3], SortKey::Ratio, true))
-                .child(mk_hdr(cx, headers[4], SortKey::Date, true)),
+                .child(mk_hdr(cx, headers[3], SortKey::Date, true)),
         );
 
         if count == 0 {
             let (title, hint) = if self.arc_path.is_some() {
                 ("Пусто", "В этой папке/категории нет записей")
             } else {
-                ("Откройте архив", "Архивы открываются из тулбара или перетаскиванием")
+                (
+                    "Откройте архив",
+                    "Архивы открываются из тулбара или перетаскиванием",
+                )
             };
             panel = panel.child(empty_state(IconName::FolderClosed, title, hint));
         } else {
@@ -354,6 +367,58 @@ impl AuraApp {
                 .flex_1(),
             );
         }
+        if !self.selected.is_empty() {
+            let selected_count = self.selected.len();
+            let selected_size = fmt_size(self.selected_size());
+            panel = panel.child(
+                h_flex()
+                    .h(px(42.0))
+                    .min_h(px(42.0))
+                    .px(px(12.0))
+                    .gap(px(10.0))
+                    .items_center()
+                    .justify_between()
+                    .bg(rgb_h(SIDE))
+                    .border_t_1()
+                    .border_color(rgb_h(LINE))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb_h(SUB))
+                            .child(format!("Выбрано {selected_count} · {selected_size}")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(7.0))
+                            .items_center()
+                            .child(
+                                Button::new("selection-extract")
+                                    .label("Извлечь выбранное")
+                                    .small()
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let indices: Vec<u32> =
+                                            this.selected.iter().copied().collect();
+                                        if !indices.is_empty() {
+                                            this.extract_flow(Some(indices), window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("selection-clear")
+                                    .label("Снять выбор")
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selected.clear();
+                                        this.anchor = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
         panel
     }
 }
@@ -363,7 +428,9 @@ fn render_rows(
     range: std::ops::Range<usize>,
     cx: &mut gpui::App,
 ) -> Vec<AnyElement> {
-    let Some(app) = weak.upgrade() else { return Vec::new() };
+    let Some(app) = weak.upgrade() else {
+        return Vec::new();
+    };
     app.read_with(cx, |this, _cx| {
         let vis = this.visible_indices();
         range
@@ -379,12 +446,15 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
     };
     let selected = this.selected.contains(&entry.index);
     let name = entry.name.clone();
-    let size = if entry.is_dir { "—".to_string() } else { fmt_size(entry.size) };
-    let packed = if entry.is_dir { "—".to_string() } else { fmt_size(entry.packed) };
-    let ratio = if entry.is_dir || entry.size == 0 {
+    let size = if entry.is_dir {
         "—".to_string()
     } else {
-        format!("{:.0}%", (entry.packed as f32 / entry.size as f32) * 100.0)
+        fmt_size(entry.size)
+    };
+    let packed = if entry.is_dir {
+        "—".to_string()
+    } else {
+        fmt_size(entry.packed)
     };
     let date = mtime_display(entry.mtime_ft)
         .map(fmt_date)
@@ -489,20 +559,17 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .text_color(rgb_h(TEXT))
                 .truncate()
                 .child(name),
         )
         .child(col_cell(&size, COL_SIZE, true))
         .child(col_cell(&packed, COL_PACKED, true))
-        .child(col_cell(&ratio, COL_RATIO, true))
         .child(col_cell(&date, COL_DATE, true));
 
     if selected {
-        row = row
-            .bg(tint(CYAN, 0.10))
-            .border_color(tint(CYAN, 0.65));
+        row = row.bg(tint(CYAN, 0.10)).border_color(tint(CYAN, 0.65));
     } else {
         row = row.hover(|s| s.bg(glass(0.06)));
     }
@@ -514,13 +581,15 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
         } else {
             menu.menu("Просмотреть", Box::new(crate::state::BrowsePreview))
         };
-        menu
-            .menu("Извлечь выделенные…", Box::new(crate::state::BrowseExtractSel))
-            .separator()
-            .menu("Удалить из архива", Box::new(crate::state::BrowseDelete))
-            .separator()
-            .menu("Выделить всё", Box::new(crate::state::BrowseSelectAll))
-            .menu("Назад", Box::new(crate::state::BrowseBack))
+        menu.menu(
+            "Извлечь выделенные…",
+            Box::new(crate::state::BrowseExtractSel),
+        )
+        .separator()
+        .menu("Удалить из архива", Box::new(crate::state::BrowseDelete))
+        .separator()
+        .menu("Выделить всё", Box::new(crate::state::BrowseSelectAll))
+        .menu("Назад", Box::new(crate::state::BrowseBack))
     });
     row.into_any_element()
 }
@@ -528,7 +597,8 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
 fn col_cell(text: &str, w: f32, right: bool) -> Div {
     let mut d = div()
         .w(px(w))
-        .text_size(px(12.0))
+        .font_family("Cascadia Code")
+        .text_size(px(10.0))
         .text_color(rgb_h(TEXT_DIM))
         .whitespace_nowrap()
         .child(text.to_string());
@@ -539,13 +609,10 @@ fn col_cell(text: &str, w: f32, right: bool) -> Div {
 }
 
 fn overlay_note(text: &str) -> impl IntoElement {
-    h_flex()
-        .justify_center()
-        .py(px(6.0))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(rgb_h(TEXT_FAINT))
-                .child(text.to_string()),
-        )
+    h_flex().justify_center().py(px(6.0)).child(
+        div()
+            .text_size(px(12.0))
+            .text_color(rgb_h(TEXT_FAINT))
+            .child(text.to_string()),
+    )
 }

@@ -5,8 +5,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{
-    button::Button,
-    h_flex, switch::Switch, v_flex, Disableable, IconName, Sizable, StyledExt as _,
+    button::Button, h_flex, switch::Switch, v_flex, Disableable, IconName, Sizable, StyledExt as _,
 };
 
 use crate::state::AuraApp;
@@ -48,7 +47,7 @@ impl AuraApp {
                                         div()
                                             .text_size(px(13.0))
                                             .text_color(rgb_h(TEXT_DIM))
-                                            .child("Тёмная тема"),
+                                            .child("Тёмная тема · Material Indigo"),
                                     )
                                     .child(
                                         Switch::new("dark-theme")

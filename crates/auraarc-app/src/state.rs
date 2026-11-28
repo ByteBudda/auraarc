@@ -253,6 +253,8 @@ pub struct AuraApp {
     // Настройки и операции
     pub settings: Settings,
     pub op: Option<RunningOp>,
+    /// Показывать подробный оверлей прогресса поверх отдельного окна операции.
+    pub op_details_open: bool,
     /// Счётчик операций: луп опроса сравнивает seq, чтобы не применять
     /// события устаревшей операции к новой.
     op_seq: u64,
@@ -444,6 +446,7 @@ impl AuraApp {
             sfx_module: settings.sfx_module.clone(),
             settings,
             op: None,
+            op_details_open: false,
             op_seq: 0,
             poll_task: None,
             pw: None,
@@ -2686,6 +2689,7 @@ impl AuraApp {
         self.op_seq += 1;
         let seq = self.op_seq;
         let rx = handle.rx;
+        self.op_details_open = false;
         self.op = Some(RunningOp {
             label: label.to_string(),
             started: Instant::now(),
@@ -2760,6 +2764,7 @@ impl AuraApp {
                                                 });
                                             }
                                             this.op = None;
+                                            this.op_details_open = false;
                                         } else {
                                             still_running = true;
                                         }

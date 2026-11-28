@@ -1,8 +1,9 @@
 //! Оверлеи: операция в фоне и подсказка при перетаскивании файлов.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled,
-    StatefulInteractiveElement,
+    div, px, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 use gpui_component::{h_flex, v_flex, StyledExt as _};
 
@@ -15,10 +16,12 @@ impl AuraApp {
     /// Оверлей ввода пароля зашифрованного архива.
     pub fn render_password_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         use gpui::MouseButton;
-        use gpui_component::input::Input;
         use gpui_component::button::{Button, ButtonVariants};
+        use gpui_component::input::Input;
         use gpui_component::{Disableable as _, Sizable as _};
-        let Some(pw) = &self.pw else { return div().into_any_element() };
+        let Some(pw) = &self.pw else {
+            return div().into_any_element();
+        };
         let busy = self.pw_busy;
         let title = match pw.mode {
             crate::state::PwMode::Extract => "Архив защищён паролем",
@@ -84,11 +87,7 @@ impl AuraApp {
                             .text_color(rgb_h(TEXT_FAINT))
                             .child(note),
                     )
-                    .child(
-                        Input::new(&self.pw_entry)
-                            .mask_toggle()
-                            .disabled(busy),
-                    )
+                    .child(Input::new(&self.pw_entry).mask_toggle().disabled(busy))
                     .child(
                         h_flex()
                             .justify_end()
@@ -126,7 +125,9 @@ impl AuraApp {
     pub fn render_ow_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         use gpui_component::button::{Button, ButtonVariants};
         use gpui_component::Sizable as _;
-        let Some(ow) = &self.ow else { return div().into_any_element() };
+        let Some(ow) = &self.ow else {
+            return div().into_any_element();
+        };
         let desc = format!(
             "В каталоге\n{}\nуже есть {} из {} распаковываемых файлов.\nЗаменить их, пропустить, извлечь новые рядом с номером «(2)» или отменить?",
             ow.dir.display(),
@@ -168,22 +169,16 @@ impl AuraApp {
                             .justify_end()
                             .flex_wrap()
                             .gap(px(8.0))
-                            .child(
-                                Button::new("ow-cancel")
-                                    .label("Отмена")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ow_cancel(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("ow-skip")
-                                    .label("Пропустить")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ow_skip(cx);
-                                    })),
-                            )
+                            .child(Button::new("ow-cancel").label("Отмена").small().on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.ow_cancel(cx);
+                                }),
+                            ))
+                            .child(Button::new("ow-skip").label("Пропустить").small().on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.ow_skip(cx);
+                                }),
+                            ))
                             .child(
                                 Button::new("ow-rename")
                                     .label("Переименовать")
@@ -206,15 +201,30 @@ impl AuraApp {
             .into_any_element()
     }
 
-    /// Оверлей фоновой операции: затемнение + карточка с прогрессом.
-    /// Если у операции открыто отдельное окно прогресса (как у контекстного
-    /// меню) — оверлей не нужен.
-    pub fn render_op_overlay(&self, _cx: &mut gpui::Context<Self>) -> AnyElement {
-        if self.op.as_ref().map(|o| o.window.is_some()).unwrap_or(false) {
+    /// Оверлей подробностей операции. Для отдельного окна он открывается
+    /// по нажатию на progress в статус-баре и может быть скрыт обратно.
+    pub fn render_op_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        let separate_window = self
+            .op
+            .as_ref()
+            .map(|op| op.window.is_some())
+            .unwrap_or(false);
+        if separate_window && !self.op_details_open {
             return div().into_any_element();
         }
         use std::time::Instant;
-        let (label, started, stage, file, index, bytes_done, file_size, done, bytes_total, entries_total) = self
+        let (
+            label,
+            started,
+            stage,
+            file,
+            index,
+            bytes_done,
+            file_size,
+            done,
+            bytes_total,
+            entries_total,
+        ) = self
             .op
             .as_ref()
             .map(|op| {
@@ -267,7 +277,11 @@ impl AuraApp {
             }
         }
 
-        let speed = if elapsed > 0.5 { effective_done as f64 / elapsed as f64 } else { 0.0 };
+        let speed = if elapsed > 0.5 {
+            effective_done as f64 / elapsed as f64
+        } else {
+            0.0
+        };
         // 11.5: ETA считаем только по РЕАЛЬНО завершённым байтам — скорость
         // от интерполированного объёма фиктивна (одиночный файл: 0 завершено,
         // ETA честно «неизвестно» до первого реально завершённого файла)
@@ -372,7 +386,22 @@ impl AuraApp {
                                     .text_size(px(12.0))
                                     .text_color(rgb_h(TEXT_FAINT))
                                     .child(elapsed_text),
-                            ),
+                            )
+                            .when(separate_window, |header| {
+                                header.child(
+                                    div()
+                                        .id("op-details-hide")
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb_h(CYAN))
+                                        .hover(|style| style.text_color(rgb_h(TEXT)))
+                                        .child("Скрыть")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.op_details_open = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .child(bar)
                     .child(
@@ -388,15 +417,13 @@ impl AuraApp {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb_h(TEXT_FAINT))
-                                    .child(
-                                        if counts.is_empty() {
-                                            volume.clone()
-                                        } else if volume.is_empty() {
-                                            counts.clone()
-                                        } else {
-                                            format!("{} · {}", counts, volume)
-                                        },
-                                    )
+                                    .child(if counts.is_empty() {
+                                        volume.clone()
+                                    } else if volume.is_empty() {
+                                        counts.clone()
+                                    } else {
+                                        format!("{} · {}", counts, volume)
+                                    })
                             })),
                     ),
             )

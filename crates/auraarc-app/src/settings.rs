@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
-    /// Тёмная тема (в противном случае — светлая).
+    /// Использовать тёмную тему (по умолчанию — светлая).
     pub dark_theme: bool,
     /// Формат по умолчанию: "7z" | "zip".
     pub default_format: String,
@@ -36,7 +36,7 @@ fn default_sfx_module() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            dark_theme: true,
+            dark_theme: false,
             default_format: "7z".into(),
             default_level: 5,
             save_dir: None,

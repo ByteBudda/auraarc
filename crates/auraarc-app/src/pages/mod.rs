@@ -1,4 +1,4 @@
-//! Страницы AuraArc и общий каркас окна (шапка, тулбар, статус-бар, оверлеи).
+//! Страницы AuraArc и общий каркас окна.
 
 mod browse;
 mod create;
@@ -8,23 +8,21 @@ mod settings;
 mod sfx;
 
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, DragMoveEvent, ExternalPaths,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement,
-    Styled,
+    div, prelude::FluentBuilder as _, px, AnyElement, ClickEvent, Context, Div, DragMoveEvent,
+    ExternalPaths, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Stateful,
+    StatefulInteractiveElement, Styled,
 };
-use gpui_component::{
-    h_flex, v_flex, button::Button, button::ButtonVariants, ActiveTheme, Icon, IconName, Sizable,
-    TitleBar,
-};
+use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable, TitleBar};
 
 use crate::state::{AppRef, AuraApp, Page};
-use auraarc_ui::theme::{glass, rgb_h, tint, CYAN, TEXT, TEXT_DIM, TEXT_FAINT, VIOLET};
+use auraarc_ui::theme::{
+    glass, rgb_h, tint, ACCENT, ACCENT_HOVER, ACCENT_TEXT, ACCENT_WASH, BG, GOOD, LINE, MUTED,
+    PANEL, RAISED, SIDE, SUB, TEXT,
+};
 use auraarc_ui::widgets::{background_layer, toolbar_button};
 
 impl Render for AuraApp {
     fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
         let content: AnyElement = match self.page {
             Page::Home => self.render_home(cx),
             Page::Browse => self.render_browse(cx),
@@ -37,35 +35,47 @@ impl Render for AuraApp {
             .id("aura-root")
             .relative()
             .size_full()
-            .bg(bg)
-            .text_color(fg)
+            .bg(rgb_h(BG))
+            .text_color(rgb_h(TEXT))
             .overflow_hidden()
             .child(background_layer())
-            .child(self.render_titlebar(cx))
-            .child(self.render_toolbar(cx))
+            .child(self.render_titlebar())
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_h_0()
-                    .relative()
-                    .child(content),
+                    .overflow_hidden()
+                    .child(self.render_sidebar(cx))
+                    .child(
+                        v_flex()
+                            .id("main-content")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .when(self.page == Page::Browse, |column| {
+                                column.child(self.render_toolbar(cx))
+                            })
+                            .child(div().flex_1().min_w_0().min_h_0().relative().child(content)),
+                    ),
             )
             .child(self.render_status_bar(cx))
-            .when(self.pw.is_some(), |d| d.child(self.render_password_overlay(cx)))
+            .when(self.pw.is_some(), |d| {
+                d.child(self.render_password_overlay(cx))
+            })
             .when(self.ow.is_some(), |d| d.child(self.render_ow_overlay(cx)))
             .when(self.op.is_some(), |d| d.child(self.render_op_overlay(cx)))
             .when(self.dropping, |d| d.child(overlay::drop_overlay()))
-            // Esc закрывает открытый модальный оверлей (пароль/конфликт файлов)
-            .on_action(cx.listener(|this, _: &crate::state::OverlayCancel, _win, cx| {
-                if this.pw.is_some() {
-                    this.password_cancel(cx);
-                } else if this.ow.is_some() {
-                    this.ow_cancel(cx);
-                }
-            }))
-            // Отслеживание начала перетаскивания записи в Проводник:
-            // смещение >8px при зажатой левой кнопке запускает drag (блокирующий,
-            // как принято в Windows-приложениях)
+            // Esc закрывает открытый модальный оверлей (пароль/конфликт файлов).
+            .on_action(
+                cx.listener(|this, _: &crate::state::OverlayCancel, _win, cx| {
+                    if this.pw.is_some() {
+                        this.password_cancel(cx);
+                    } else if this.ow.is_some() {
+                        this.ow_cancel(cx);
+                    }
+                }),
+            )
+            // Отслеживание начала перетаскивания записи в Проводник.
             .on_mouse_move(move |e: &gpui::MouseMoveEvent, _window, cx| {
                 if e.pressed_button != Some(gpui::MouseButton::Left) {
                     return;
@@ -73,20 +83,17 @@ impl Render for AuraApp {
                 if let Some(appref) = cx.try_global::<AppRef>() {
                     if let Some(entity) = appref.0.upgrade() {
                         entity.update(cx, |this, cx| {
-                            let Some(dp) = this.drag_pending.take() else { return };
+                            let Some(dp) = this.drag_pending.take() else {
+                                return;
+                            };
                             let dx = (e.position.x.as_f32() - dp.start_x).abs();
                             let dy = (e.position.y.as_f32() - dp.start_y).abs();
                             if dx < 8.0 && dy < 8.0 {
-                                // ещё не сдвинулись — вернём ожидание обратно
                                 this.drag_pending = Some(dp);
                                 return;
                             }
-                            // перетаскивание подтверждено: извлекаем и отдаём OLE.
-                            // run_drag_out теперь асинхронный (через окно-посредник):
-                            // сам DoDragDrop идёт ВНЕ диспетчера gpui, иначе вложенная
-                            // прокачка сообщений модальным циклом драга роняет
-                            // приложение (RefCell/Root already borrowed). Флаг
-                            // drag_just_done гасит сторожевой таск после драга.
+                            // DoDragDrop выполняется вне диспетчера GPUI через
+                            // окно-посредник, чтобы не re-enter-ить Root.
                             this.drag_just_done = true;
                             cx.notify();
                             crate::dragout::run_drag_out(
@@ -99,7 +106,7 @@ impl Render for AuraApp {
                     }
                 }
             })
-            // Приём перетаскиваемых из Проводника файлов
+            // Приём перетаскиваемых из Проводника файлов.
             .on_drag_move(|_e: &DragMoveEvent<ExternalPaths>, _w, cx| {
                 set_dropping(cx, true);
             })
@@ -132,243 +139,447 @@ fn set_dropping(cx: &mut gpui::App, value: bool) {
 }
 
 impl AuraApp {
-    /// Шапка: логотип + название (кнопки окна рисует платформа TitleBar).
-    fn render_titlebar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        // имя страницы в шапке не дублируем — оно уже есть в page_title;
-        // здесь остаётся только имя открытого архива
-        let page_name = match self.page {
-            Page::Browse => self.arc_title.clone(),
-            _ => String::new(),
-        };
-        TitleBar::new().child(
-            h_flex()
-                .px(px(10.0))
-                .gap(px(8.0))
-                .items_center()
-                .child(logo_mark())
+    /// Titlebar показывает только бренд и открытый архив, но не название экрана.
+    fn render_titlebar(&self) -> impl IntoElement {
+        let mut title = h_flex()
+            .w_full()
+            .h(px(45.0))
+            .px(px(12.0))
+            .gap(px(10.0))
+            .items_center()
+            .child(logo_mark())
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb_h(TEXT))
+                    .child("AuraArc"),
+            );
+
+        if !self.arc_title.is_empty() {
+            title = title
+                .child(div().h(px(18.0)).w(px(1.0)).bg(rgb_h(LINE)))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb_h(TEXT))
-                        .child("AuraArc"),
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .text_color(rgb_h(SUB))
+                        .truncate()
+                        .child(self.arc_title.clone()),
+                );
+        }
+
+        div()
+            .id("app-titlebar")
+            .w_full()
+            .h(px(45.0))
+            .min_h(px(45.0))
+            .bg(rgb_h(SIDE))
+            .border_b_1()
+            .border_color(rgb_h(LINE))
+            .child(TitleBar::new().child(title))
+    }
+
+    /// Sidebar — единственная глобальная навигация приложения.
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut sidebar = v_flex()
+            .id("global-sidebar")
+            .w(px(202.0))
+            .min_w(px(202.0))
+            .max_w(px(202.0))
+            .h_full()
+            .px(px(10.0))
+            .py(px(14.0))
+            .gap(px(5.0))
+            .bg(rgb_h(SIDE))
+            .border_r_1()
+            .border_color(rgb_h(LINE))
+            .child(sidebar_section("РАБОЧЕЕ"))
+            .child(sidebar_item(
+                "sidebar-home",
+                "Главная",
+                IconName::LayoutDashboard,
+                self.page == Page::Home,
+                None,
+                cx.listener(|this, _, _, cx| this.set_page(Page::Home, cx)),
+            ))
+            .child(sidebar_item(
+                "sidebar-browse",
+                "Обзор архива",
+                IconName::FolderOpen,
+                self.page == Page::Browse,
+                Some(self.entries.len().to_string()),
+                cx.listener(|this, _, _, cx| this.set_page(Page::Browse, cx)),
+            ))
+            .child(sidebar_item(
+                "sidebar-create",
+                "Создать архив",
+                IconName::Plus,
+                self.page == Page::Create,
+                (!self.sources.is_empty()).then(|| self.sources.len().to_string()),
+                cx.listener(|this, _, _, cx| this.set_page(Page::Create, cx)),
+            ))
+            .child(sidebar_item(
+                "sidebar-sfx",
+                "SFX и установщик",
+                IconName::Star,
+                self.page == Page::Sfx,
+                None,
+                cx.listener(|this, _, _, cx| this.set_page(Page::Sfx, cx)),
+            ))
+            .child(div().mt(px(5.0)).h(px(1.0)).w_full().bg(rgb_h(LINE)))
+            .child(sidebar_section("ПРИЛОЖЕНИЕ"))
+            .child(sidebar_item(
+                "sidebar-settings",
+                "Настройки",
+                gpui_kit_assets::IconName::Settings,
+                self.page == Page::Settings,
+                None,
+                cx.listener(|this, _, _, cx| this.set_page(Page::Settings, cx)),
+            ));
+
+        sidebar = sidebar.child(div().flex_1());
+        sidebar.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(7.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(rgb_h(LINE))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb_h(ACCENT))
+                        .child("AA"),
                 )
-                .when(!page_name.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb_h(TEXT_FAINT))
-                            .child(format!("— {page_name}")),
-                    )
-                }),
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb_h(MUTED))
+                        .child("· AuraArc · Архиватор"),
+                ),
         )
     }
 
-    /// Тулбар под шапкой (набор кнопок зависит от страницы).
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
+    /// Browse toolbar: никакой глобальной навигации и действий соседних экранов.
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_archive = self.arc_path.is_some();
-        // 56 = py(5) + кнопка 46: активная кнопка больше не упирается в края
-        let mut bar = h_flex()
-            .h(px(56.0))
-            .px(px(8.0))
-            .py(px(5.0))
-            .gap(px(4.0))
-            .bg(glass(0.03))
-            .border_b_1()
-            .border_color(glass(0.08))
-            .items_stretch();
-
-        match self.page {
-            Page::Home => {
-                // тулбар Home сокращён (аудит: полностью дублировал четыре
-                // карточки главной страницы) — остаются только «Настройки»
-            }
-            Page::Browse => {
-                bar = bar
-                    .child(self.tb("tb-open", IconName::FolderOpen, "Открыть", true, cx))
-                    .child(self.tb("tb-extract", IconName::ExternalLink, "Извлечь", has_archive, cx))
-                    .child(self.tb("tb-test", IconName::Check, "Тест", has_archive, cx))
-                    .child(self.tb("tb-add", IconName::Plus, "Добавить", has_archive, cx))
-            }
-            Page::Create | Page::Sfx => {
-                bar = bar
-                    .child(self.home_btn(cx))
-                    .child(self.tb("tb-add", IconName::Plus, "Добавить", true, cx))
-                    .child(self.tb("tb-clear", IconName::Delete, "Очистить", !self.sources.is_empty(), cx))
-            }
-            Page::Settings => {
-                bar = bar.child(
-                    Button::new("btn-back")
-                        .ghost()
-                        .icon(IconName::ArrowLeft)
-                        .label("Назад")
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let target = if this.arc_path.is_some() { Page::Browse } else { Page::Home };
-                            this.set_page(target, cx)
-                        })),
-                )
-            }
-        }
-
-        // Настройки доступны с любой страницы
-        bar = bar.child(div().flex_1()).child(
-            self.tb("tb-settings", gpui_kit_assets::IconName::Settings, "Настройки", true, cx),
-        );
-        bar
-    }
-
-    /// Кнопка «← На главную» для Create/SFX (стиль — как кнопки навигации Обзора;
-    /// прежняя «Назад» совпадала по названию с навигацией истории Обзора).
-    fn home_btn(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("nav-home")
-            .h(px(32.0))
-            .min_w(px(32.0))
-            .px(px(8.0))
-            .rounded(px(7.0))
-            .flex()
+        h_flex()
+            .id("browse-toolbar")
+            .w_full()
+            .h(px(42.0))
+            .min_h(px(42.0))
+            .px(px(10.0))
+            .gap(px(7.0))
             .items_center()
-            .justify_center()
-            .text_size(px(13.0))
-            .cursor_pointer()
-            .text_color(rgb_h(TEXT))
-            .hover(|s| s.text_color(rgb_h(CYAN)).bg(tint(TEXT, 0.08)))
-            .child("← На главную")
-            .on_click(cx.listener(|this, _, _, cx| this.set_page(Page::Home, cx)))
+            .bg(rgb_h(SIDE))
+            .border_b_1()
+            .border_color(rgb_h(LINE))
+            .child(self.browse_toolbar_button(
+                "browse-open",
+                IconName::FolderOpen,
+                "Открыть другой",
+                true,
+                false,
+                cx,
+            ))
+            .child(self.browse_toolbar_button(
+                "browse-extract-all",
+                IconName::ExternalLink,
+                "Извлечь всё",
+                has_archive,
+                true,
+                cx,
+            ))
+            .child(self.browse_toolbar_button(
+                "browse-test",
+                IconName::Check,
+                "Тест",
+                has_archive,
+                false,
+                cx,
+            ))
+            .child(self.browse_toolbar_button(
+                "browse-add",
+                IconName::Plus,
+                "Добавить",
+                has_archive,
+                false,
+                cx,
+            ))
     }
 
-    fn tb(
+    fn browse_toolbar_button(
         &self,
         id: &'static str,
         icon: impl Into<Icon>,
         label: &'static str,
         enabled: bool,
+        primary: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let page = self.page;
-        let active = match (id, page) {
-            ("tb-sfx", Page::Sfx) => true,
-            ("tb-create", Page::Create) => true,
-            ("tb-settings", Page::Settings) => true,
-            _ => false,
-        };
-        toolbar_button(id, icon, label, enabled, active, cx.listener(move |this, _, window, cx| {
-            match id {
-                "tb-open" => this.open_archive_flow(window, cx),
-                "tb-create" => this.set_page(Page::Create, cx),
-                "tb-sfx" => this.set_page(Page::Sfx, cx),
-                "tb-extract" => {
-                    // выделены записи — извлекаем только их
-                    let sel: Vec<u32> = this.selected.iter().copied().collect();
-                    if sel.is_empty() {
-                        this.extract_flow(None, window, cx);
-                    } else {
-                        this.extract_flow(Some(sel), window, cx);
-                    }
-                }
-                "tb-test" => this.test_flow(window, cx),
-                // «Копировать» удалён (аудит): дубль «Извлечь» при выделении
-                "tb-add" => {
-                    // в обзоре архива «Добавить» работает с самим архивом
-                    if this.page == Page::Browse && this.arc_path.is_some() {
-                        this.add_to_archive_flow(window, cx);
-                    } else {
-                        this.add_files_flow(window, cx);
-                    }
-                }
-                "tb-clear" => this.clear_sources(cx),
-                "tb-settings" => this.set_page(Page::Settings, cx),
+        toolbar_button(
+            id,
+            icon,
+            label,
+            enabled,
+            primary,
+            cx.listener(move |this, _, window, cx| match id {
+                "browse-open" => this.open_archive_flow(window, cx),
+                "browse-extract-all" => this.extract_flow(None, window, cx),
+                "browse-test" => this.test_flow(window, cx),
+                "browse-add" => this.add_to_archive_flow(window, cx),
                 _ => {}
-            }
-        }))
+            }),
+        )
     }
 
-    /// Статус-бар: сводка по текущей странице.
-    fn render_status_bar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let left: String;
-        let right: String;
-        match self.page {
+    /// Контекст текущего экрана; справа — активная операция и версия.
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let context = match self.page {
+            Page::Home => "Готово · перетащите архив или файлы".to_string(),
             Page::Browse => {
-                let vis = self.visible_indices().len();
-                left = if self.selected.is_empty() {
-                    format!("{} объектов", vis)
+                if self.arc_path.is_none() {
+                    "Архив не открыт".to_string()
+                } else if self.selected.is_empty() {
+                    format!("{} объектов", self.visible_indices().len())
                 } else {
                     format!(
-                        "Выбрано: {} ({})",
+                        "Выбрано {} · {}",
                         self.selected.len(),
                         auraarc_ui::fmt::fmt_size(self.selected_size())
                     )
-                };
-                let method = if self.arc_method.is_empty() {
-                    "—".to_string()
+                }
+            }
+            Page::Create => format!("{} источников · {}", self.sources.len(), self.fmt.ext()),
+            Page::Sfx => format!(
+                "SFX · {} источников · {}",
+                self.sources.len(),
+                if self.plain_sfx {
+                    "только распаковка"
                 } else {
-                    self.arc_method.clone()
-                };
-                right = format!("{} • {:.0}%", method, self.total_ratio());
-            }
-            Page::Create => {
-                left = format!("Источников: {}", self.sources.len());
-                right = format!("{} • уровень {}", self.fmt.method_name(), self.level_value);
-            }
-            Page::Sfx => {
-                left = format!("Источников: {}", self.sources.len());
-                right = "сборка самораспаковывающегося установщика".into();
-            }
-            Page::Settings => {
-                left = "Настройки сохраняются автоматически".into();
-                right = format!("v{}", crate::state::APP_VERSION);
-            }
-            Page::Home => {
-                left = "Перетащите архив или файлы в окно".into();
-                right = format!("v{}", crate::state::APP_VERSION);
-            }
-        }
-        h_flex()
-            .h(px(30.0))
-            .px(px(12.0))
-            .justify_between()
+                    "установщик"
+                }
+            ),
+            Page::Settings => "Настройки".to_string(),
+        };
+
+        let mut bar = h_flex()
+            .id("statusbar")
+            .w_full()
+            .h(px(27.0))
+            .min_h(px(27.0))
+            .px(px(10.0))
+            .gap(px(8.0))
             .items_center()
-            .bg(glass(0.03))
+            .bg(rgb_h(SIDE))
             .border_t_1()
-            .border_color(glass(0.08))
+            .border_color(rgb_h(LINE))
+            .child(div().size(px(7.0)).rounded_full().bg(rgb_h(GOOD)))
             .child(
                 div()
-                    .text_size(px(12.0))
-                    .text_color(rgb_h(TEXT_DIM))
-                    .child(left),
+                    .min_w_0()
+                    .text_size(px(10.5))
+                    .text_color(rgb_h(SUB))
+                    .truncate()
+                    .child(context),
             )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb_h(TEXT_FAINT))
-                    .child(right),
-            )
+            .child(div().flex_1());
+
+        if let Some(op) = &self.op {
+            let percent = operation_percent(op);
+            let stage = if op.stage.is_empty() {
+                op.label.clone()
+            } else {
+                op.stage.clone()
+            };
+            let progress_text = percent
+                .map(|value| format!("{stage} · {value}%"))
+                .unwrap_or(stage);
+            let fill_width = percent.map(|value| value as f32 * 0.58).unwrap_or(10.0);
+            bar = bar.child(
+                h_flex()
+                    .id("status-operation-progress")
+                    .h(px(21.0))
+                    .px(px(7.0))
+                    .gap(px(7.0))
+                    .items_center()
+                    .rounded(px(5.0))
+                    .bg(rgb_h(PANEL))
+                    .border_1()
+                    .border_color(rgb_h(LINE))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb_h(RAISED)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.op_details_open = true;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .max_w(px(190.0))
+                            .text_size(px(10.0))
+                            .text_color(rgb_h(SUB))
+                            .truncate()
+                            .child(progress_text),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(58.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(rgb_h(LINE))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .top(px(0.0))
+                                    .h_full()
+                                    .w(px(fill_width))
+                                    .rounded_full()
+                                    .bg(rgb_h(ACCENT)),
+                            ),
+                    ),
+            );
+        }
+
+        bar.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb_h(MUTED))
+                .child(format!("v{}", crate::state::APP_VERSION)),
+        )
     }
 }
 
-/// Логотип: два перекрывающихся круга (циан + фиолет), как в референсе.
-pub fn logo_mark() -> Div {
+fn operation_percent(op: &crate::state::RunningOp) -> Option<u32> {
+    if let Some(total) = op.bytes_total.filter(|total| *total > 0) {
+        let partial = if op.done {
+            0
+        } else {
+            op.file_size.unwrap_or(0)
+        };
+        let done = op.bytes_done.saturating_add(partial).min(total);
+        Some((done as f64 * 100.0 / total as f64).round() as u32)
+    } else if let Some(total) = op.entries_total.filter(|total| *total > 0) {
+        Some((op.index.min(total) * 100 / total) as u32)
+    } else {
+        None
+    }
+}
+
+fn sidebar_section(label: &'static str) -> Div {
     div()
-        .relative()
-        .size(px(22.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb_h(MUTED))
+        .child(label)
+}
+
+fn sidebar_item(
+    id: &'static str,
+    label: &'static str,
+    icon: impl Into<Icon>,
+    selected: bool,
+    pill: Option<String>,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let mut item = h_flex()
+        .id(id)
+        .w_full()
+        .h(px(34.0))
+        .px(px(8.0))
+        .gap(px(9.0))
+        .items_center()
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(glass(0.0))
+        .cursor_pointer()
+        .on_click(on_click)
         .child(
-            div()
-                .absolute()
-                .left(px(1.0))
-                .top(px(4.0))
-                .size(px(14.0))
-                .rounded_full()
-                .bg(tint(CYAN, 0.95)),
+            Icon::new(icon)
+                .with_size(gpui_component::Size::Small)
+                .text_color(if selected {
+                    rgb_h(ACCENT)
+                } else {
+                    rgb_h(MUTED)
+                }),
         )
         .child(
             div()
-                .absolute()
-                .left(px(7.0))
-                .top(px(2.0))
-                .size(px(12.0))
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.0))
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { rgb_h(TEXT) } else { rgb_h(SUB) })
+                .truncate()
+                .child(label),
+        );
+
+    if let Some(count) = pill {
+        item = item.child(
+            div()
+                .min_w(px(22.0))
+                .h(px(19.0))
+                .px(px(5.0))
                 .rounded_full()
-                .bg(tint(VIOLET, 0.85)),
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if selected {
+                    tint(ACCENT, 0.16)
+                } else {
+                    rgb_h(PANEL)
+                })
+                .text_size(px(10.0))
+                .text_color(if selected {
+                    rgb_h(ACCENT)
+                } else {
+                    rgb_h(MUTED)
+                })
+                .child(count),
+        );
+    }
+
+    if selected {
+        item.bg(rgb_h(ACCENT_WASH)).border_color(tint(ACCENT, 0.18))
+    } else {
+        item.hover(|style| style.bg(tint(TEXT, 0.045)))
+            .active(|style| style.bg(tint(TEXT, 0.075)))
+    }
+}
+
+/// Двухцветный badge бренда в titlebar.
+fn logo_mark() -> Div {
+    div()
+        .relative()
+        .size(px(23.0))
+        .rounded(px(6.0))
+        .overflow_hidden()
+        .bg(gpui::linear_gradient(
+            135.0,
+            gpui::linear_color_stop(rgb_h(ACCENT), 0.0),
+            gpui::linear_color_stop(rgb_h(ACCENT_HOVER), 1.0),
+        ))
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb_h(ACCENT_TEXT))
+                .child("A"),
         )
 }
