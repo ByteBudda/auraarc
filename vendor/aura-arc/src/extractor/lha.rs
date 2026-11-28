@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use chrono::DateTime;
 use delharc::{LhaDecodeReader, LhaHeader};
 
-use crate::extractor::{Entries, Entry, SafeDir, ToteExtractor, safe_relative};
+use crate::extractor::{safe_relative, Entries, Entry, SafeDir, ToteExtractor};
 use crate::{Error, Result};
 
 /// LHA/LZH format extractor implementation.
@@ -74,7 +74,7 @@ fn write_data_impl(reader: &mut LhaDecodeReader<File>, root: &SafeDir) -> Result
         let mut output = root.create_file(&relative).map_err(Error::IO)?;
         {
             let mut progress_reader = crate::progress::ProgressReader::new(
-                reader,
+                &mut *reader,
                 display.clone(),
                 "Извлечение",
                 Some(size),
