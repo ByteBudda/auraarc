@@ -3,10 +3,9 @@
 //! headless-команды Explorer (`--compress`, `--extract`) пока используют
 //! отдельный Win32 loop до инициализации основного GPUI-приложения.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use gpui::{
     px, size, AppContext as _, Bounds, Context, Entity, WindowBounds, WindowDecorations,
@@ -327,7 +326,6 @@ pub(crate) struct Shared {
     cleanup: std::sync::Mutex<CancelSlot>,
     cleaning: AtomicBool,
     gui: bool,
-    gui_meta: Mutex<Option<Meta>>,
     hover: std::sync::atomic::AtomicI32,
     last_wh: Mutex<(i32, i32)>,
     finished_at: Mutex<Option<std::time::Instant>>,
@@ -383,7 +381,6 @@ impl Shared {
             cleanup: std::sync::Mutex::new(new_cancel_slot()),
             cleaning: AtomicBool::new(false),
             gui,
-            gui_meta: Mutex::new(None),
             hover: std::sync::atomic::AtomicI32::new(0),
             last_wh: Mutex::new((0, 0)),
             finished_at: Mutex::new(None),
@@ -544,38 +541,17 @@ impl Shared {
 
 static SHARED: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 static LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
-/// GUI progress windows are indexed by their HWND; each receives its own
-/// shared state, cancellation and pause tokens.
-static GUI_WINDOWS: LazyLock<Mutex<HashMap<isize, Arc<Shared>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn hwnd_key(hwnd: HWND) -> isize {
-    hwnd.0 as isize
-}
-
-fn register_gui_window(hwnd: HWND, shared: Arc<Shared>) {
-    GUI_WINDOWS.lock().unwrap().insert(hwnd_key(hwnd), shared);
-}
-
-fn unregister_gui_window(hwnd: HWND) {
-    GUI_WINDOWS.lock().unwrap().remove(&hwnd_key(hwnd));
-}
-
-fn shared_for(hwnd: HWND) -> Option<Arc<Shared>> {
-    GUI_WINDOWS
-        .lock()
-        .unwrap()
-        .get(&hwnd_key(hwnd))
-        .cloned()
-        .or_else(get_shared)
-}
-
 fn set_shared(shared: Arc<Shared>) {
     *SHARED.lock().unwrap() = Some(shared);
 }
 
 fn get_shared() -> Option<Arc<Shared>> {
     SHARED.lock().unwrap().clone()
+}
+
+/// The Win32 CLI loop owns at most one operation per process.
+fn shared_for(_hwnd: HWND) -> Option<Arc<Shared>> {
+    get_shared()
 }
 
 /// Завести Live (таймер «Прошло») для CLI-операции, если ещё не заведён.
@@ -586,22 +562,6 @@ fn set_live() {
             start: std::time::Instant::now(),
             bytes: Mutex::new(0),
         }));
-    }
-}
-
-/// Мягкая отмена для CLI-window worker: очищает частичные файлы без exit.
-fn cancel_soft(shared: &Shared) {
-    loop {
-        if shared
-            .cleaning
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            run_slot_cleanup(&shared.cleanup.lock().unwrap().clone());
-            shared.cleaning.store(false, Ordering::SeqCst);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -728,11 +688,6 @@ pub fn gui_open(
 ) -> Option<GuiWindow> {
     let shared = Shared::with_tokens(true, cancel, pause);
     *shared.cleanup.lock().unwrap() = cancel_slot;
-    *shared.gui_meta.lock().unwrap() = Some(Meta {
-        header: header.to_string(),
-        subtitle: subtitle.to_string(),
-        dark,
-    });
     auraarc_ui::theme::apply_theme(dark, cx);
 
     let view =
@@ -862,69 +817,6 @@ fn create_window_for(title_w: &[u16]) -> HWND {
             None,
         )
         .unwrap_or_default()
-    }
-}
-
-/// Поток GUI-окна прогресса: создать окно, качать сообщения до закрытия.
-/// Работа (job) идёт в потоке ops — этот поток её не ждёт.
-fn window_thread(
-    title_w: &[u16],
-    shared: Arc<Shared>,
-    created: Arc<std::sync::atomic::AtomicBool>,
-) {
-    if !ensure_class() {
-        startup::log("cliwin: RegisterClassW не удался — работа без окна");
-        return;
-    }
-    let hwnd = create_window_for(title_w);
-    if hwnd.is_invalid() {
-        startup::log("cliwin: CreateWindowExW не удался — работа без окна");
-        return;
-    }
-    register_gui_window(hwnd, shared.clone());
-    unsafe {
-        let dark: u32 = shared
-            .gui_meta
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|meta| meta.dark as u32)
-            .or_else(|| META.lock().unwrap().as_ref().map(|meta| meta.dark as u32))
-            .unwrap_or(1);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const u32 as *const core::ffi::c_void,
-            4,
-        );
-        let pref: u32 = 2; // DWMWCP_ROUND
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const u32 as *const core::ffi::c_void,
-            4,
-        );
-        SetTimer(hwnd, 7, 100, None);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-    }
-    // окно живо — говорим gui_open, что фолбэк на оверлей не нужен
-    created.store(true, std::sync::atomic::Ordering::SeqCst);
-    // Цикл сообщений до закрытия окна
-    unsafe {
-        loop {
-            let mut msg = std::mem::zeroed();
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                break;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-    // В GUI worker сам прерывает операцию на callback и выполняет чистку;
-    // CLI оставляет прежний страховочный путь.
-    if !shared.gui && shared.cancel.load(Ordering::SeqCst) {
-        cancel_soft(&shared);
     }
 }
 
@@ -1107,7 +999,6 @@ pub fn run_with_progress(
     *META.lock().unwrap() = Some(Meta {
         header: header.to_string(),
         subtitle: subtitle.to_string(),
-        dark: dark != 0,
     });
 
     // Цикл сообщений до закрытия окна
@@ -1160,8 +1051,6 @@ pub fn run_with_progress(
 struct Meta {
     header: String,
     subtitle: String,
-    /// Тема заголовка окна: true — тёмная (по settings.dark_theme).
-    dark: bool,
 }
 static META: Mutex<Option<Meta>> = Mutex::new(None);
 
@@ -1279,7 +1168,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_DESTROY => {
-            unregister_gui_window(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1328,12 +1216,7 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
         let Some(shared) = shared_for(hwnd) else {
             return;
         };
-        let meta = shared
-            .gui_meta
-            .lock()
-            .unwrap()
-            .clone()
-            .or_else(|| META.lock().unwrap().clone());
+        let meta = META.lock().unwrap().clone();
         let Some(meta) = meta else { return };
         let snap = shared.snapshot();
         let overall_percent = shared.percent();
