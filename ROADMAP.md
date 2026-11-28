@@ -146,14 +146,22 @@
 - Приёмка: e2e — зашифрованный payload ставится только с паролем; неверный
   ключ ×3 → отмена; /KEY в silent; старые установщики без ключей работают.
 
-### 10.2 — Свои иконки (P1, раунд 57)
+### 10.2 — Свои иконки (P1, раунд 57) ✅
 - Иконка exe: при сборке SFX приложение копирует стаб и вставляет .ico
   через UpdateResourceW (RT_GROUP_ICON/RT_ICON) — без внешних утилит.
-- Иконка окон: иконка вшита в конфиг (base64 PNG → HICON через
+- Иконка окон: иконка вшита в конфиг (base64 PNG/ICO → HICON через
   CreateIconFromResourceEx), WM_SETICON в installer_ui; ярлыки берут
-  %TARGET%\файл + icon index (create_shortcut уже умеет IShellLink).
+  %TARGET%\файл + icon index (IShellLinkW::SetIconLocation).
 - Приёмка: установщик в Проводнике с выбранной иконкой; окна и ярлыки —
   той же иконкой.
+- ✅ Сделано (раунд 57): парсер .ico + сборка GRPICONDIR в core::sfx;
+  embed.rs (auraarc_sfx) — UpdateResourceW в КОПИЮ заглушки ДО
+  конкатенации (UpdateResourceW затирает оверлей PE — в готовый
+  установщик вставлять нельзя); Icon= в конфиге (base64 PNG/ICO),
+  HICON кешируется и ставится на все окна (карточки, ввод, прогресс)
+  в installer_ui; Shortcut — 5-е поле (путь[,индекс]),
+  SetIconLocation; страница SFX: поле «Иконка (.ico)» + разбор/ошибки.
+  E2E icon_probe.exe: RT_GROUP_ICON на месте, трейлер цел, установка 0.
 
 ### 10.3 — Компоненты и разные пути извлечения (P0, раунды 57–58)
 - Пакеты в одном SFX: секции payload v3 — base + optional пакеты

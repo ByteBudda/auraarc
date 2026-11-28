@@ -64,6 +64,7 @@ fn main() {
             name: "sfx-probe".into(),
             target: "%TARGET%\\файл1.txt".into(),
             args: String::new(),
+            icon: String::new(),
         }],
         finish_message: if ui_mode { "Установка завершена!".into() } else { String::new() },
         auto_start: true,
@@ -74,6 +75,7 @@ fn main() {
         progress: false,
         module,
         image: image_b64,
+        icon: String::new(),
         readme: readme_text,
         license: license_text,
     };

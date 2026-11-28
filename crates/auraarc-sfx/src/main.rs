@@ -126,6 +126,8 @@ fn run() -> i32 {
 
     // 4. Конфигурация
     let setup = config::parse(&cfg_text);
+    // раунд 57: иконка окон установщика из конфига (base64 PNG/ICO)
+    installer_ui::set_window_icon_bytes(&setup.icon_bytes);
     if setup.silent {
         silent = true;
     }
@@ -381,7 +383,12 @@ fn run() -> i32 {
     }
 
     // 9. Ярлыки
-    for (loc, name, tgt, args) in &setup.shortcuts {
+    for (loc, name, tgt, args, sc_icon) in setup
+        .shortcuts
+        .iter()
+        .map(|s| (s.loc.clone(), s.name.clone(), s.target.clone(), s.args.clone(), s.icon.clone()))
+        .collect::<Vec<_>>()
+    {
         let dir = match loc.as_str() {
             "desktop" => installer_ui::expand_env("%USERPROFILE%\\Desktop"),
             "startmenu" => installer_ui::expand_env("%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs"),
@@ -390,9 +397,11 @@ fn run() -> i32 {
         // %TARGET% — путь установки (ExpandEnvironmentStrings его не знает):
         // заменяем до раскрытия переменных окружения, как для RunProgram
         let replace_target = |s: &str| s.replace("%TARGET%", &target.to_string_lossy());
-        let tgt = installer_ui::expand_env(&replace_target(tgt));
-        let args = installer_ui::expand_env(&replace_target(args));
-        if let Err(e) = installer_ui::create_shortcut(&dir, name, &tgt, &args) {
+        let tgt = installer_ui::expand_env(&replace_target(&tgt));
+        let args = installer_ui::expand_env(&replace_target(&args));
+        // раунд 57: иконка ярлыка (%TARGET%\файл + индекс)
+        let sc_icon = installer_ui::expand_env(&replace_target(&sc_icon));
+        if let Err(e) = installer_ui::create_shortcut(&dir, &name, &tgt, &args, &sc_icon) {
             if !silent {
                 installer_ui::error_box(&setup.title, &format!("Не удалось создать ярлык «{name}»:\n{e}"));
             }

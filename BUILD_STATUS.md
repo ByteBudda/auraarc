@@ -1654,3 +1654,25 @@ raw — для будущего встраивания в stand.
 - ROADMAP: L1 ✅; этап 11 — ядро кодека (11.1–11.5, по внешнему ревью).
 
 Итог: core 61/61, codec 39+6, ui 32, app 6/6, 0 warnings, bin/ обновлён.
+
+## Раунд 57 (2026-11-28)
+
+### Свои иконки SFX (ROADMAP 10.2)
+- Иконка exe: парсинг .ico (core::sfx::parse_ico/build_group_icon) +
+  UpdateResourceW (RT_ICON по картинкам, RT_GROUP_ICON GRPICONDIR) в
+  auraarc_sfx::embed. ВАЖНО: вставка только в копию заглушки ДО
+  конкатенации payload — UpdateResourceW затирает оверлей PE (трейлер
+  обнулялся, установщик «висел» на error box — найдено e2e, исправлено).
+- Иконка окон: SfxConfig.icon (Icon=, base64 PNG/ICO) → HICON через
+  CreateIconFromResourceEx (PNG как есть, .ico → первая RT_ICON),
+  WM_SETICON на карточки/ввод/прогресс; lite — тот же общий модуль.
+- Ярлыки: Shortcut 5-е поле «путь[,индекс]» → SetIconLocation; пусто = как
+  раньше. Приложение: ярлык = %TARGET%\<основной exe из RunProgram>.
+- Страница SFX: поле «Иконка (.ico)» + Обзор; негодный .ico → сборка без
+  иконки + предупреждение (не падение).
+- E2E: examples/icon_probe.rs — синтетический .ico 32x32 32bpp → вставка →
+  RT_GROUP_ICON читается → установщик /S код 0, трейлер цел, ярлык с
+  иконкой на рабочем столе.
+
+Итог: core 64/64, codec 39+6, ui 32, app 6/6, 0 warnings, bin/ обновлён
+(стабы: полный 10.14 МиБ, lite 10.09 МиБ).

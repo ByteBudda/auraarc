@@ -466,6 +466,7 @@ version = "0.3.0"
 dependencies = [
  "aura-arc",
  "auraarc-core",
+ "auraarc-sfx",
  "auraarc-ui",
  "base64 0.22.1",
  "gpui-component",

@@ -263,6 +263,27 @@ impl AuraApp {
                                     })),
                             ),
                     )
+                    // раунд 57 (10.2): своя иконка установщика
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(LABEL_W))
+                                    .text_size(px(13.0))
+                                    .text_color(rgb_h(TEXT_DIM))
+                                    .child("Иконка (.ico):".to_string()),
+                            )
+                            .child(Input::new(&self.sfx_ico).flex_1().cleanable(true))
+                            .child(
+                                Button::new("browse-sfx-ico")
+                                    .label("Обзор…")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_sfx_ico_flow(window, cx)
+                                    })),
+                            ),
+                    )
                     // README и лицензия действуют только в полном SFX
                     .when(!self.plain_sfx, |panel| {
                         panel
@@ -294,7 +315,7 @@ impl AuraApp {
                             )
                     })
                     .child(auraarc_ui::widgets::hint(
-                        "Картинка — фон карточек установщика; README показывается после установки и имеет приоритет над «Сообщением в конце»; лицензия — «Принимаю/Отмена» перед установкой",
+                        "Картинка — фон карточек установщика; иконка (.ico) встраивается в exe установщика, ставится на его окна и ярлыки (при ярлыках берётся основной exe из «Запустить после установки»); README показывается после установки и имеет приоритет над «Сообщением в конце»; лицензия — «Принимаю/Отмена» перед установкой",
                     )),
             )
             // вывод + сборка

@@ -338,12 +338,20 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
 }
 
 /// Сборка SFX-установщика: архив в памяти + заглушка + конфиг + трейлер.
+/// Раунд 57 (10.2): `ico` — байты выбранного .ico; непустой → иконка
+/// вставляется в КОПИЮ ЗАГЛУШКИ через UpdateResourceW (RT_GROUP_ICON/
+/// RT_ICON) ещё ДО конкатенации: UpdateResourceW переписывает PE и
+/// затирает данные за последней секцией (оверлей с payload и трейлером
+/// был бы уничтожен — поэтому в готовый установщик вставлять нельзя).
+/// Ошибка вставки НЕ срывает сборку: установщик остаётся со стандартной
+/// иконкой, а предупреждение уходит в журнал и в итоговый статус.
 pub fn run_build_sfx(
     files: Vec<PathBuf>,
     stub_path: PathBuf,
     out_path: PathBuf,
     opts: CompressOptions,
     cfg: SfxConfig,
+    ico: Vec<u8>,
 ) -> OpHandle {
     spawn_job(move |tx, slot| {
         let res = run_tracked(&slot, || (|| -> Result<String, String> {
@@ -366,10 +374,37 @@ pub fn run_build_sfx(
             let stub = std::fs::read(&stub_path).map_err(|e| {
                 format!("Не удалось прочитать заглушку {}: {e}", stub_path.display())
             })?;
+            // Раунд 57: своя иконка exe (UpdateResourceW) — в копию заглушки
+            // ДО сборки (см. док-комментарий run_build_sfx). Негодный .ico —
+            // не ошибка сборки: ставим без иконки, честное предупреждение.
+            let mut note = String::new();
+            let stub = if ico.is_empty() {
+                stub
+            } else {
+                let tmp_stub = std::env::temp_dir()
+                    .join(format!("AuraArcSfxStub_{}.exe", std::process::id()));
+                let embedded = (|| -> Result<Vec<u8>, String> {
+                    std::fs::write(&tmp_stub, &stub)
+                        .map_err(|e| format!("{}: {e}", tmp_stub.display()))?;
+                    auraarc_sfx::embed::embed_icon_in_exe(&tmp_stub, &ico)?;
+                    std::fs::read(&tmp_stub)
+                        .map_err(|e| format!("{}: {e}", tmp_stub.display()))
+                })();
+                let _ = std::fs::remove_file(&tmp_stub);
+                match embedded {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = format!("иконка не вставлена ({e})");
+                        let _ = crate::startup::log(&format!("SFX-иконка: {msg}"));
+                        note = format!(" ({msg})");
+                        stub
+                    }
+                }
+            };
             let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None);
             std::fs::write(&out_path, &installer)
                 .map_err(|e| format!("Не удалось записать {}: {e}", out_path.display()))?;
-            Ok(format!("Установщик собран: {}", out_path.display()))
+            Ok(format!("Установщик собран: {}{note}", out_path.display()))
         })());
         let _ = tx.send(OpEvent::Done(res));
     })

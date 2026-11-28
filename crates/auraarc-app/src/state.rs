@@ -232,6 +232,8 @@ pub struct AuraApp {
     pub sfx_fin: Entity<InputState>,
     pub sfx_out: Entity<InputState>,
     pub sfx_image: Entity<InputState>,
+    /// Раунд 57 (10.2): иконка установщика (.ico) — exe, окна и ярлыки.
+    pub sfx_ico: Entity<InputState>,
     pub sfx_readme: Entity<InputState>,
     pub sfx_license: Entity<InputState>,
     /// Раунд 56: пароль payload (шифрование .aura) и лицензионные ключи.
@@ -385,6 +387,7 @@ impl AuraApp {
             InputState::new(window, cx).placeholder(format!("{}\\Installer.exe", def))
         });
         let sfx_image = cx.new(|cx| InputState::new(window, cx).placeholder("PNG или JPG для фона карточек"));
+        let sfx_ico = cx.new(|cx| InputState::new(window, cx).placeholder("app.ico — иконка exe, окон и ярлыков установщика"));
         let sfx_readme = cx.new(|cx| InputState::new(window, cx).placeholder("README.txt — показывается после установки"));
         let sfx_license = cx.new(|cx| InputState::new(window, cx).placeholder("LICENSE.txt — «Принимаю/Отмена» перед установкой"));
         let sfx_pw = cx.new(|cx| InputState::new(window, cx).placeholder("Пароль payload (опционально)"));
@@ -426,6 +429,7 @@ impl AuraApp {
             sfx_fin,
             sfx_out,
             sfx_image,
+            sfx_ico,
             sfx_readme,
             sfx_license,
             sfx_pw,
@@ -1864,6 +1868,30 @@ impl AuraApp {
         .detach();
     }
 
+    /// Раунд 57: диалог выбора .ico (кнопка «Обзор…» у поля «Иконка (.ico)»).
+    pub fn browse_sfx_ico_flow(&self, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::open_file_dialog_filtered(
+            "Иконка установщика",
+            &[("Иконки", "*.ico"), ("Все файлы", "*.*")],
+        );
+        cx.spawn_in(window, async move |_, mut cx| {
+            match dialog::await_dialog(rx, &mut cx).await {
+                Ok(Some(path)) => {
+                    with_app(&mut cx, |app_entity, window, app| {
+                        app_entity.update(app, |this, cx| {
+                            let text = path.to_string_lossy().to_string();
+                            this.sfx_ico.update(cx, |s, cx| s.set_value(text, window, cx));
+                            cx.notify();
+                        });
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(&mut cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
     /// Диалог сохранения установщика (кнопка «Обзор…» на странице SFX).
     pub fn browse_sfx_out_flow(&self, window: &Window, cx: &Context<Self>) {
         let rx = dialog::save_dialog("Собрать установщик как", "Installer", "exe");
@@ -2131,6 +2159,41 @@ impl AuraApp {
         let fin = self.sfx_fin.read(cx).value().to_string();
         // оформление установщика: фоновая картинка, README, лицензия
         let decor = self.sfx_decor(cx);
+        // раунд 57 (10.2): иконка установщика (.ico) — base64 уходит в
+        // конфиг (окна и ярлыки), байты — в exe через UpdateResourceW.
+        use base64::Engine as _;
+        // Негодный .ico — не блокирует сборку (предупреждение в журнале).
+        let ico_path = self.sfx_ico.read(cx).value().to_string();
+        let (ico_b64, ico_bytes) = if ico_path.trim().is_empty() {
+            (String::new(), Vec::new())
+        } else {
+            match std::fs::read(std::path::Path::new(ico_path.trim())) {
+                Ok(bytes) => {
+                    if auraarc_core::sfx::parse_ico(&bytes).is_none() {
+                        let msg = format!("SFX-иконка {ico_path}: не является корректным .ico — установщик будет собран без своей иконки");
+                        let _ = crate::startup::log(&msg);
+                        self.toast_err("Файл иконки не является корректным .ico — сборка пойдёт без иконки", window, cx);
+                        (String::new(), Vec::new())
+                    } else {
+                        (
+                            base64::engine::general_purpose::STANDARD.encode(&bytes),
+                            bytes,
+                        )
+                    }
+                }
+                Err(e) => {
+                    let _ = crate::startup::log(&format!("SFX-иконка {ico_path}: {e}"));
+                    self.toast_err(format!("Иконка не прочитана: {e} — сборка пойдёт без иконки"), window, cx);
+                    (String::new(), Vec::new())
+                }
+            }
+        };
+        // иконка ярлыков: %TARGET%\<основной exe из RunProgram>
+        let shortcut_icon = if ico_b64.is_empty() || run.is_empty() {
+            String::new()
+        } else {
+            format!("%TARGET%\\{}", run.split_whitespace().next().unwrap_or(&run))
+        };
 
         let cfg = auraarc_core::sfx::SfxConfig {
             title: title.clone(),
@@ -2147,6 +2210,7 @@ impl AuraApp {
                         name: title.clone(),
                         target: "%TARGET%\\".to_string() + &run,
                         args: String::new(),
+                        icon: shortcut_icon.clone(),
                     });
                 }
                 if self.sc_startmenu && !run.is_empty() {
@@ -2155,6 +2219,7 @@ impl AuraApp {
                         name: title.clone(),
                         target: "%TARGET%\\".to_string() + &run,
                         args: String::new(),
+                        icon: shortcut_icon.clone(),
                     });
                 }
                 v
@@ -2171,6 +2236,7 @@ impl AuraApp {
             // полупрозрачная заливка фоновой картинки будет той же темы
             light: !self.settings.dark_theme,
             image: decor.0.clone(),
+            icon: ico_b64.clone(),
             readme: decor.1.clone(),
             license: decor.2.clone(),
             password_hint: self.sfx_pw_hint(cx),
@@ -2208,6 +2274,7 @@ impl AuraApp {
                 module: self.sfx_module.clone(),
                 light: !self.settings.dark_theme,
                 image: decor.0.clone(),
+                icon: ico_b64.clone(),
                 readme: String::new(),
                 license: String::new(),
                 password_hint: self.sfx_pw_hint(cx),
@@ -2223,12 +2290,14 @@ impl AuraApp {
             let opts2 = opts.clone();
             let stub2 = stub.clone();
             let cfg2 = cfg.clone();
+            let ico2 = ico_bytes.clone();
             window.open_alert_dialog(cx, move |alert, _window, _cx| {
                 let out = out2.clone();
                 let sources = sources2.clone();
                 let opts = opts2.clone();
                 let stub = stub2.clone();
                 let cfg = cfg2.clone();
+                let ico = ico2.clone();
                 alert
                     .title("Файл уже существует")
                     .description(format!("Перезаписать:\n{}", out.display()))
@@ -2240,8 +2309,14 @@ impl AuraApp {
                                 if this.busy_notify(cx) {
                                     return;
                                 }
-                                let handle =
-                                    ops::run_build_sfx(sources.clone(), stub.clone(), out.clone(), opts.clone(), cfg.clone());
+                                let handle = ops::run_build_sfx(
+                                    sources.clone(),
+                                    stub.clone(),
+                                    out.clone(),
+                                    opts.clone(),
+                                    cfg.clone(),
+                                    ico.clone(),
+                                );
                                 this.begin_op("Сборка установщика…", handle, cx);
                             });
                         }
@@ -2250,7 +2325,7 @@ impl AuraApp {
             });
             return;
         }
-        let handle = ops::run_build_sfx(self.sources.clone(), stub, out.clone(), opts, cfg);
+        let handle = ops::run_build_sfx(self.sources.clone(), stub, out.clone(), opts, cfg, ico_bytes);
         self.begin_op("Сборка установщика…", handle, cx);
     }
 

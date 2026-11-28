@@ -269,7 +269,9 @@ fn register_dialog_class_in_hkcu() -> bool {
 }
 
 /// Создать ярлык (.lnk) через IShellLinkW + IPersistFile.
-pub fn create_shortcut(dir: &str, name: &str, target: &str, args: &str) -> Result<(), String> {
+/// Раунд 57: `icon` — «путь[,индекс]» (SetIconLocation); пусто — иконка
+/// берётся от target как раньше.
+pub fn create_shortcut(dir: &str, name: &str, target: &str, args: &str, icon: &str) -> Result<(), String> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&CLSID_SHELL_LINK, None, CLSCTX_ALL)
             .map_err(|e| format!("IShellLinkW: {e}"))?;
@@ -277,6 +279,21 @@ pub fn create_shortcut(dir: &str, name: &str, target: &str, args: &str) -> Resul
             .map_err(|e| format!("SetPath: {e}"))?;
         if !args.is_empty() {
             let _ = link.SetArguments(PCWSTR::from_raw(wide(args).as_ptr()));
+        }
+        // раунд 57: своя иконка ярлыка. Формат поля: "путь" или
+        // "путь,индекс" — только числовое продолжение после последней
+        // запятой считаем индексом (в пути запятая легальна).
+        if !icon.is_empty() {
+            let (ipath, idx) = match icon.rsplit_once(',') {
+                Some((p, sfx)) if !p.is_empty() && sfx.trim().parse::<i32>().is_ok() => {
+                    (p.to_string(), sfx.trim().parse::<i32>().unwrap_or(0))
+                }
+                _ => (icon.to_string(), 0),
+            };
+            let _ = link.SetIconLocation(
+                PCWSTR::from_raw(wide(&ipath).as_ptr()),
+                idx,
+            );
         }
         // рабочая папка = каталог программы: приложения, ищущие ресурсы/
         // DLL рядом с exe, падают без этого
@@ -366,6 +383,64 @@ pub fn run_program_verb(dir: &str, program: &str, wait: bool, verb: Option<&str>
 /// Запуск программы (опционально с ожиданием завершения).
 pub fn run_program(dir: &str, program: &str, wait: bool) -> Result<(), String> {
     run_program_verb(dir, program, wait, None)
+}
+
+// ---------------------------------------------------------------------------
+// Раунд 57 (10.2): иконка окон установщика из конфига (base64 PNG/ICO).
+// HICON создаётся один раз на процесс и раздаётся всем окнам через
+// WM_SETICON (ICON_SMALL/ICON_BIG).
+// ---------------------------------------------------------------------------
+
+/// Байты иконки из конфига (PNG или .ico; пусто — системная иконка).
+static WIN_ICON_BYTES: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+/// Кешированный HICON (isize — HICON не Send, но создание только в
+/// потоках, создающих окна; хэндл годен для любого HWND процесса).
+static WIN_ICON_HICON: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
+
+/// Задать байты иконки окон (вызывается стабом после разбора конфига).
+pub fn set_window_icon_bytes(bytes: &[u8]) {
+    *WIN_ICON_BYTES.lock().unwrap() = bytes.to_vec();
+}
+
+/// HICON из байтов конфига: PNG — как есть (CreateIconFromResourceEx
+/// понимает PNG с Vista), .ico — первая картинка каталога (данные RT_ICON).
+unsafe fn window_hicon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, HICON, LR_DEFAULTCOLOR};
+    if let Some(h) = *WIN_ICON_HICON.lock().unwrap() {
+        return Some(HICON(h as *mut core::ffi::c_void));
+    }
+    let bytes = WIN_ICON_BYTES.lock().unwrap().clone();
+    if bytes.is_empty() {
+        return None;
+    }
+    let is_png = bytes.len() >= 4 && bytes[0..4] == [0x89, 0x50, 0x4E, 0x47];
+    let data = if is_png {
+        bytes
+    } else {
+        auraarc_core::sfx::ico_first_image(&bytes)?
+    };
+    // dwVer 0x00030000 — формат ресурсов; размер 0 — натуральный размер картинки
+    let hicon = CreateIconFromResourceEx(
+        &data,
+        true,
+        0x0003_0000,
+        0,
+        0,
+        LR_DEFAULTCOLOR,
+    )
+    .ok()?;
+    *WIN_ICON_HICON.lock().unwrap() = Some(hicon.0 as isize);
+    Some(hicon)
+}
+
+/// WM_SETICON (маленькая + большая) окну установщика; без иконки в конфиге —
+/// ничего не делает (окна остаются со стандартной иконкой процесса).
+unsafe fn apply_window_icon(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, WM_SETICON};
+    if let Some(h) = window_hicon() {
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(h.0 as isize));
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(h.0 as isize));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -522,6 +597,8 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             None,
         )
         .expect("progress window");
+        // раунд 57: иконка окон установщика (WM_SETICON из конфига)
+        apply_window_icon(hwnd);
 
         // кнопка «Отмена» внизу справа: прерывает распаковку (аудит 15:
         // окно без «Отмена» — тупик при зависании)
@@ -1673,6 +1750,8 @@ fn card_dialog(
             );
             panic!("card window: {e}; LE={:?}; w={w} h={h} dpi={dpi}", le);
         });
+        // раунд 57: иконка окон установщика (WM_SETICON из конфига)
+        apply_window_icon(hwnd);
 
         // состояние сразу: любые сообщения до SetWindowLongPtrW не должны видеть null
         // SFX-04: Per-Monitor DPI — окно создаётся по системному DPI, затем
@@ -2049,6 +2128,8 @@ pub fn input_card(title: &str, prompt: &str, password: bool, light: bool) -> Opt
         if hwnd.is_invalid() {
             return None;
         }
+        // раунд 57: иконка окон установщика (WM_SETICON из конфига)
+        apply_window_icon(hwnd);
         // поле ввода (тематизируется в WM_CTLCOLOREDIT)
         let edit_style = WINDOW_STYLE(
             WS_CHILD.0

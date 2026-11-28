@@ -14,7 +14,8 @@ pub struct SfxSetup {
     pub install_path: String,
     pub run_programs: Vec<String>,
     pub run_wait: bool,
-    pub shortcuts: Vec<(String, String, String, String)>, // loc, name, target, args
+    // Раунд 57:ShortcutSpec с полем icon (раньше — кортеж loc/name/target/args)
+    pub shortcuts: Vec<sfx::ShortcutSpec>,
     pub finish_message: String,
     pub auto_start: bool,
     pub silent: bool,
@@ -29,6 +30,9 @@ pub struct SfxSetup {
     pub light: bool,
     /// Фоновая картинка карточки (BMP, 32bpp, декодировано из base64).
     pub image_bmp: Vec<u8>,
+    /// Раунд 57: иконка окон установщика (байты PNG или .ico, декодировано
+    /// из base64; пусто — системная иконка).
+    pub icon_bytes: Vec<u8>,
     /// Текст README (показывается после установки).
     pub readme: String,
     /// Текст лицензии (карточка перед установкой).
@@ -49,6 +53,14 @@ impl From<sfx::SfxConfig> for SfxSetup {
                 .decode(c.image.trim())
                 .unwrap_or_default()
         };
+        // раунд 57: иконка окон (base64 PNG/ICO → байты)
+        let icon_bytes = if c.icon.is_empty() {
+            Vec::new()
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(c.icon.trim())
+                .unwrap_or_default()
+        };
         Self {
             title: c.title,
             begin_prompt: c.begin_prompt,
@@ -56,11 +68,7 @@ impl From<sfx::SfxConfig> for SfxSetup {
             install_path: c.install_path,
             run_programs: c.run_programs,
             run_wait: c.run_wait,
-            shortcuts: c
-                .shortcuts
-                .into_iter()
-                .map(|s| (s.loc, s.name, s.target, s.args))
-                .collect(),
+            shortcuts: c.shortcuts,
             finish_message: c.finish_message,
             auto_start: c.auto_start,
             silent: c.silent,
@@ -71,6 +79,7 @@ impl From<sfx::SfxConfig> for SfxSetup {
             module: c.module,
             light: c.light,
             image_bmp,
+            icon_bytes,
             readme: c.readme,
             license: c.license,
             password_hint: c.password_hint,

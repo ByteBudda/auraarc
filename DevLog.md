@@ -244,3 +244,65 @@ bin/ обновлён.
   для одиночного файла в полёте ETA честно скрыт вместо «~0 с».
 
 ROADMAP: этап 11 (11.1–11.5) внесён по внешнему ревью ядра.
+
+## Раунд 57 — свои иконки SFX (10.2 из ROADMAP)
+
+**1. Ядро (auraarc-core/src/sfx.rs)**
+- Парсер .ico: `parse_ico` — каталог ICONDIR (reserved=0, type=1, count;
+  записи width/height/colors/planes/bitcount/bytes/offset, каждая картинка
+  целиком внутри файла) → Vec<IcoEntry>; невалидный → None (установщик
+  собирается без иконки + предупреждение, не падение).
+- `build_group_icon(entries, first_id)` — GRPICONDIR (offsets → ID) для
+  RT_GROUP_ICON; `ico_first_image` — первая RT_ICON (BMP с заголовком или
+  PNG) для HICON в окнах.
+- SfxConfig.icon: «Icon=» в сериализации/парсинге (base64 PNG/ICO).
+- ShortcutSpec.icon: 5-е поле Shortcut «путь[,индекс]» — пишется только
+  когда задано (обратная совместимость со старыми конфигами из 4 полей);
+  парсинг опционального 5-го поля.
+- Тесты: shortcut_icon_roundtrip (5-е поле + старый формат),
+  ico_parse_and_group, ico_rejects_garbage (type=2, выход за границы,
+  count=0).
+
+**2. Стаб (auraarc-sfx, lib: embed.rs)**
+- `embed_icon_in_exe(exe, ico)`: LoadLibraryExW(AS_DATAFILE) →
+  EnumResourceNamesW/EnumResourceLanguagesW (RT_GROUP_ICON, RT_ICON) →
+  BeginUpdateResourceW → удалить старые RT_ICON → добавить новые (ID с 1,
+  язык группы) → RT_GROUP_ICON на место существующей группы (или ID 1 у
+  лайт-стаба без .rc) → EndUpdateResourceW. Ошибка любого шага —
+  EndUpdateResourceW(fdiscard) откат.
+- КРИТИЧНО: UpdateResourceW переписывает PE и затирает оверлей — в
+  ГОТОВЫЙ установщик (payload+трейлер за секциями) вставлять НЕЛЬЗЯ:
+  трейлер обнуляется, установщик «висит» на error box. Поэтому иконка
+  вставляется в КОПИЮ ЗАГЛУШКИ ещё до конкатенации (ops.rs и icon_probe
+  так и делают; в probe добавлен assert на целостность трейлера).
+- `has_group_icon(exe)` — обратное чтение для e2e-проверки.
+
+**3. Окна установщика (installer_ui.rs)**
+- `set_window_icon_bytes` вызывается обоими стабами после разбора конфига
+  (lite тоже — общий модуль). HICON из байтов: PNG — как есть в
+  CreateIconFromResourceEx, .ico — первая RT_ICON; HICON кешируется один
+  на процесс.
+- WM_SETICON (ICON_SMALL+ICON_BIG) в card_dialog, input_card и
+  create_progress_window — все окна установщика с иконкой из конфига.
+
+**4. Ярлыки**
+- create_shortcut(+icon): SetIconLocation(путь, индекс); индекс
+  отделяется по последней запятой, если после неё только цифры.
+- main.rs: %TARGET% раскрывается и в иконке ярлыка.
+
+**5. Приложение (страница SFX + ops.rs)**
+- Поле «Иконка (.ico)» с «Обзор…» (фильтр *.ico); при сборке: файл читается,
+  валидируется parse_ico (негодный → тост + журнал, сборка без иконки),
+  base64 → cfg.icon (окна), байты → копия заглушки → embed_icon_in_exe →
+  build_installer; ярлыки получают icon = %TARGET%\<основной exe из
+  RunProgram>. run_build_sfx(+ico).
+- Зависимость auraarc-sfx добавлена в auraarc-app (embed).
+
+**6. E2E (examples/icon_probe.rs)**
+- Программная генерация тестового .ico (32x32 32bpp BMP), вставка в стаб,
+  обратное чтение RT_GROUP_ICON, Icon= roundtrip, сборка установщика,
+  assert целостности трейлера, тихая установка: код 0, файл извлечён,
+  ярлык с иконкой создан (проверен в Проводнике).
+
+Итог: core 64/64, codec 39/39, ui 32/32, app 6/6, 0 warnings; стабы
+10.14 МиБ (полный) / 10.09 МиБ (lite) — +~20 КиБ от кода иконок; bin/ обновлён.

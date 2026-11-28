@@ -108,6 +108,8 @@ fn run() -> i32 {
     }
 
     let setup = config::parse(&cfg_text);
+    // раунд 57: иконка окон установщика из конфига (base64 PNG/ICO)
+    installer_ui::set_window_icon_bytes(&setup.icon_bytes);
     if setup.silent {
         silent = true;
     }

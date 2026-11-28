@@ -67,6 +67,7 @@ fn main() {
             name: "Проба SFX".into(),
             target: "%TARGET%\\Тест.txt".into(),
             args: String::new(),
+            icon: String::new(),
         }],
         finish_message: "Установка успешно завершена!".into(),
         auto_start: true,
@@ -77,6 +78,7 @@ fn main() {
         progress: false,
         module: "glass".into(),
         image: String::new(),
+        icon: String::new(),
         readme: "Спасибо, что используете AuraArc!".into(),
         license: String::new(),
         // раунд 56: пароль payload + лицензионный ключ

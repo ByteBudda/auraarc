@@ -5,4 +5,6 @@
 
 pub mod common;
 pub mod config;
+// Раунд 57 (10.2): вставка .ico в exe установщика через UpdateResourceW
+pub mod embed;
 pub mod installer_ui;

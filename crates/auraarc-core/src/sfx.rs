@@ -34,6 +34,9 @@ pub struct ShortcutSpec {
     pub name: String,
     pub target: String,
     pub args: String,
+    /// Раунд 57: иконка ярлыка — "путь[,индекс]" (переменные окружения
+    /// и %TARGET% поддерживаются; "" — иконка берётся от target).
+    pub icon: String,
 }
 
 /// Модель конфигурации установщика AuraArc.
@@ -58,6 +61,9 @@ pub struct SfxConfig {
     /// при сборке (по settings.dark_theme); старые конфиги — как модуль.
     pub light: bool,
     pub image: String,               // фоновая картинка карточки: base64 BMP ("" — нет)
+    /// Раунд 57: иконка окон установщика — base64 PNG или ICO ("" — нет).
+    /// Стаб делает HICON через CreateIconFromResourceEx → WM_SETICON.
+    pub icon: String,
     pub readme: String,              // README-текст ("" — нет)
     pub license: String,             // текст лицензии ("" — нет)
     /// Раунд 56: пароль payload (подсказка/подпись диалога; "" — без пароля,
@@ -88,6 +94,7 @@ impl Default for SfxConfig {
             module: "glass".into(),
             light: false,
             image: String::new(),
+            icon: String::new(),
             readme: String::new(),
             license: String::new(),
             password_hint: String::new(),
@@ -132,13 +139,19 @@ impl SfxConfig {
         for sc in &self.shortcuts {
             // каждое поле экранируется отдельно: запятые внутри поля
             // превращаются в \, и не ломают разбор loc,name,target,args
-            let v = format!(
+            // Раунд 57: пятое поле (иконка ярлыка) — только если задано,
+            // старые конфиги/стабы остаются совместимы
+            let mut v = format!(
                 "{},{},{},{}",
                 escape(&sc.loc),
                 escape(&sc.name),
                 escape(&sc.target),
                 escape(&sc.args)
             );
+            if !sc.icon.is_empty() {
+                v.push(',');
+                v.push_str(&escape(&sc.icon));
+            }
             s.push_str(&format!("Shortcut=\"{v}\"\r\n"));
         }
         add_line(&mut s, "FinishMessage", &self.finish_message);
@@ -167,6 +180,9 @@ impl SfxConfig {
         add_line(&mut s, "Light", if self.light { "1" } else { "0" });
         if !self.image.is_empty() {
             add_line(&mut s, "Image", &self.image);
+        }
+        if !self.icon.is_empty() {
+            add_line(&mut s, "Icon", &self.icon);
         }
         if !self.readme.is_empty() {
             add_line(&mut s, "Readme", &self.readme);
@@ -208,6 +224,7 @@ impl SfxConfig {
             progress: false,
             module: String::new(),
             image: String::new(),
+            icon: String::new(),
             readme: String::new(),
             license: String::new(),
             password_hint: String::new(),
@@ -251,6 +268,9 @@ impl SfxConfig {
                             name: un(&fields[1]),
                             target: un(&fields[2]),
                             args: fields.get(3).map(|p| unescape(p.trim())).unwrap_or_default(),
+                            // раунд 57: 5-е поле — иконка ярлыка (опционально;
+                            // старые конфиги из 4 полей — пустая иконка)
+                            icon: fields.get(4).map(|p| unescape(p.trim())).unwrap_or_default(),
                         });
                     }
                 }
@@ -268,6 +288,8 @@ impl SfxConfig {
                     light_seen = true;
                 }
                 "Image" => s.image = value,
+                // раунд 57: иконка окон установщика (base64 PNG/ICO)
+                "Icon" => s.icon = value,
                 "Readme" => s.readme = value,
                 "License" => s.license = value,
                 "PasswordHint" => s.password_hint = value,
@@ -379,7 +401,34 @@ mod tests {
             name: name.into(),
             target: target.into(),
             args: args.into(),
+            icon: String::new(),
         }
+    }
+
+    /// Раунд 57: синтетический .ico с двумя 32bpp-BMP картинками 16x16 и
+    /// 32x32 (данные — просто заполненные буферы, парсер их не валидирует).
+    fn sample_ico() -> Vec<u8> {
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&2u16.to_le_bytes());
+        let img1 = vec![0u8; 100];
+        let img2 = vec![7u8; 200];
+        // запись 1: 16x16, 0 цветов, planes=1, bitcount=32
+        ico.extend_from_slice(&[16, 16, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(img1.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes()); // 6 + 2*16
+        // запись 2: 32x32
+        ico.extend_from_slice(&[32, 32, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(img2.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&(22 + img1.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&img1);
+        ico.extend_from_slice(&img2);
+        ico
     }
 
     #[test]
@@ -416,6 +465,7 @@ mod tests {
             progress: false,
             module: "classic".into(),
             image: String::new(),
+            icon: "iVBORw0KGgo=".into(),
             readme: String::new(),
             license: String::new(),
             password_hint: String::new(),
@@ -459,6 +509,73 @@ mod tests {
         // пустой Title не сериализуется → парсер подставляет дефолт заглушки
         let rt = SfxConfig::parse(&c.serialize());
         assert_eq!(rt.title, "AuraArc");
+    }
+
+    #[test]
+    fn shortcut_icon_roundtrip() {
+        // раунд 57: 5-е поле Shortcut (иконка) сериализуется и парсится;
+        // пустая иконка — старый формат из 4 полей
+        let c = SfxConfig {
+            icon: "aGVsbG8=".into(),
+            shortcuts: vec![ShortcutSpec {
+                loc: "desktop".into(),
+                name: "Приложение".into(),
+                target: "%TARGET%\\app.exe".into(),
+                args: "--run".into(),
+                icon: "%TARGET%\\app.exe,0".into(),
+            }],
+            ..Default::default()
+        };
+        let rt = SfxConfig::parse(&c.serialize());
+        assert_eq!(rt.icon, c.icon);
+        assert_eq!(rt.shortcuts.len(), 1);
+        assert_eq!(rt.shortcuts[0].icon, "%TARGET%\\app.exe,0");
+        // 4 поля (без иконки) — обратная совместимость. Обратные слэши в
+        // конфиге удвоены (escape/unescape), иначе unescape их съедает.
+        let old = "Shortcut=\"desktop,имя,C:\\\\x\\\\y.exe,\"\r\n".to_string();
+        let p = SfxConfig::parse(&old);
+        assert_eq!(p.shortcuts.len(), 1);
+        assert_eq!(p.shortcuts[0].icon, "");
+        assert_eq!(p.shortcuts[0].target, "C:\\x\\y.exe");
+    }
+
+    #[test]
+    fn ico_parse_and_group() {
+        // раунд 57: разбор каталога ICO + сборка GRPICONDIR
+        let ico = sample_ico();
+        let entries = parse_ico(&ico).expect("валидный ico");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].width, 16);
+        assert_eq!(entries[0].height, 16);
+        assert_eq!(entries[0].bit_count, 32);
+        assert_eq!(entries[0].planes, 1);
+        assert_eq!(entries[1].data.len(), 200);
+        // group: заголовок + записи по 14 байт, ID с 1
+        let g = build_group_icon(&entries, 1);
+        assert_eq!(g.len(), 6 + 2 * 14);
+        assert_eq!(u16::from_le_bytes([g[4], g[5]]), 2);
+        let id1 = u16::from_le_bytes([g[6 + 12], g[6 + 13]]);
+        assert_eq!(id1, 1);
+        // первая картинка — данные записи 1
+        assert_eq!(ico_first_image(&ico), Some(entries[0].data.clone()));
+    }
+
+    #[test]
+    fn ico_rejects_garbage() {
+        assert!(parse_ico(&[]).is_none());
+        assert!(parse_ico(&[0, 0]).is_none());
+        // type=2 (курсор) — не иконка
+        let mut bad = sample_ico();
+        bad[3] = 2;
+        assert!(parse_ico(&bad).is_none());
+        // запись уходит за границы файла
+        let mut bad = sample_ico();
+        bad[6 + 11] = 0x01; // старший байт dwBytes записи 1 → 16 МиБ
+        assert!(parse_ico(&bad).is_none());
+        // count = 0
+        let mut bad = sample_ico();
+        bad[4] = 0; // младший байт count
+        assert!(parse_ico(&bad).is_none());
     }
 
     #[test]
@@ -530,6 +647,102 @@ impl Trailer {
             crc32: rd32(60)?,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Раунд 57: разбор .ico (ICO-каталог) и сборка RT_GROUP_ICON.
+//
+// ICO-файл = каталог ICONDIR + одна или несколько картинок RT_ICON
+// (BMP с BITMAPINFOHEADER или PNG). Для UpdateResourceW каждую картинку
+// добавляем как RT_ICON (данные как есть), а каталог пересобираем в
+// GRPICONDIR (та же структура, но вместо offset — ID ресурса).
+// ---------------------------------------------------------------------------
+
+/// Одна картинка внутри .ico (кандидат в RT_ICON).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IcoEntry {
+    /// Ширина в пикселях (256 кодируется в каталоге как 0).
+    pub width: u32,
+    /// Высота в пикселях.
+    pub height: u32,
+    /// Число цветов палитры (0 для 32bpp).
+    pub colors: u16,
+    pub planes: u16,
+    pub bit_count: u16,
+    /// Байты картинки как есть (BMP с заголовком или PNG) —
+    /// пишутся в RT_ICON без изменений.
+    pub data: Vec<u8>,
+}
+
+/// Разобрать ICO-каталог: reserved=0, type=1, count; записи по 16 байт
+/// (width, height, colors, reserved, planes, bitcount, bytes, offset).
+/// Возвращает None при любой невалидности (пустой файл, неверный тип,
+/// выход записи за границы файла) — вызывающий собирает установщик
+/// без иконки и пишет предупреждение.
+pub fn parse_ico(ico: &[u8]) -> Option<Vec<IcoEntry>> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let rd16 = |o: usize| u16::from_le_bytes([ico[o], ico[o + 1]]);
+    let rd32 = |o: usize| u32::from_le_bytes([ico[o], ico[o + 1], ico[o + 2], ico[o + 3]]);
+    if rd16(0) != 0 || rd16(2) != 1 {
+        // reserved != 0 или type != 1 (это не иконка, например CUR)
+        return None;
+    }
+    let count = rd16(4) as usize;
+    if count == 0 || 6 + count * 16 > ico.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let e = 6 + i * 16;
+        let width = if ico[e] == 0 { 256 } else { ico[e] as u32 };
+        let height = if ico[e + 1] == 0 { 256 } else { ico[e + 1] as u32 };
+        let colors = ico[e + 2] as u16;
+        let planes = rd16(e + 4);
+        let bit_count = rd16(e + 6);
+        let bytes = rd32(e + 8) as usize;
+        let offset = rd32(e + 12) as usize;
+        // картинка обязана целиком лежать внутри файла
+        if bytes == 0 || offset.checked_add(bytes)? > ico.len() {
+            return None;
+        }
+        out.push(IcoEntry {
+            width,
+            height,
+            colors,
+            planes,
+            bit_count,
+            data: ico[offset..offset + bytes].to_vec(),
+        });
+    }
+    Some(out)
+}
+
+/// Собрать GRPICONDIR (RT_GROUP_ICON): тот же каталог ICONDIR, но вместо
+/// offset — ID ресурса RT_ICON (нумерация с first_id).
+pub fn build_group_icon(entries: &[IcoEntry], first_id: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + entries.len() * 14);
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (icon)
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (i, e) in entries.iter().enumerate() {
+        out.push((e.width % 256) as u8); // 256 → 0, как требует каталог
+        out.push((e.height % 256) as u8);
+        out.push((e.colors.min(255)) as u8);
+        out.push(0); // reserved
+        out.extend_from_slice(&e.planes.to_le_bytes());
+        out.extend_from_slice(&e.bit_count.to_le_bytes());
+        out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(first_id + i as u16).to_le_bytes());
+    }
+    out
+}
+
+/// Первая картинка из .ico (данные RT_ICON как есть: BMP с заголовком
+/// или PNG) — для HICON в окнах установщика через CreateIconFromResourceEx.
+pub fn ico_first_image(ico: &[u8]) -> Option<Vec<u8>> {
+    parse_ico(ico).map(|v| v.into_iter().next().map(|e| e.data)).flatten()
 }
 
 // ---------------------------------------------------------------------------
