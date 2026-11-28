@@ -440,31 +440,45 @@ brotli-эксперименты, ProjFS) снимаются с приорите�
 ### 12.1 — Изоляция извлечения от symlink/junction (P0)
 
 Harness с точными функциями `safe_rel` воспроизвёл запись через заранее
-созданную symlink вне корня. В рабочей копии добавлен промежуточный слой
-`SafeDir`/`SafeFile`: он проверяет существующие компоненты через
-`symlink_metadata` (в Windows — также бит `FILE_ATTRIBUTE_REPARSE_POINT`),
-создаёт файл во временном sibling-файле и переносит извлечение `.aura`,
-внешних форматов и selected/dedup/flat-copy путей на эти helpers. Добавлены
-регрессионные тесты для pre-existing directory/file symlinks в `.aura`, ZIP и
-vendor extractor.
+созданную symlink вне корня. В рабочей копии `SafeDir`/`SafeFile` переведены на
+handle-relative backend: Unix проходит компоненты по `rustix::fs::openat` с
+`O_NOFOLLOW | O_DIRECTORY`, создаёт временный файл через `openat(O_EXCL)` и
+устанавливает его через `renameat`; Windows использует `NtCreateFile` с
+`OBJECT_ATTRIBUTES.RootDirectory` и `FILE_OPEN_REPARSE_POINT`, удерживает
+directory handles без `FILE_SHARE_DELETE` и переименовывает результат через
+`SetFileInformationByHandle(FileRenameInfo)`. Reparse-point root leaf тоже
+открывается относительно parent handle; dangling root symlink не должен
+создавать свою цель. На этот единый helper направлены `.aura`, vendor
+extractors, external ZIP и selected/dedup/flat-copy flows. Добавлены тесты для
+pre-existing links в `.aura`/ZIP/vendor, root link и успешной установки файла.
+Для target без поддерживаемого backend сборка намеренно завершается ошибкой,
+а не переходит на небезопасный path-based fallback.
 
-**P0 остаётся открытым:** helpers всё ещё path-based (`symlink_metadata`,
-`create_dir`, `NamedTempFile::new_in`, `persist`); конкурентная замена каталога
-между проверкой и операцией оставляет TOCTOU. Добавленные integration-тесты не
-запускались: `cargo test -p auraarc-core --offline --no-run` блокируется
-отсутствующим в offline index `flate2`. Добавлен Windows-only helper, который
-создаёт настоящий junction через `cmd.exe /C mklink /J`, однако Windows runtime
-не запускался; финальный file-symlink case может пропуститься, если нет нужной
-привилегии.
+**Приёмка P0 пока не подтверждена:** `cargo check -p aura-arc --offline
+--no-default-features` остановился до компиляции на отсутствующем в offline
+index пакете `flate2`. Отдельный Linux syscall-shim harness прошёл проверки
+root symlink, dangling root symlink, вложенной directory symlink, final-file
+symlink, sentinel preservation и обычного commit; он не заменяет компиляцию с
+реальным `rustix` и интеграционные тесты приложения. Windows target/runtime в
+этом окружении отсутствуют, поэтому `NtCreateFile`/junction код не проверен
+компилятором или запуском. Тесты full/selected/dedup/flat для `.aura` и
+external ZIP уже есть, но остаются незапущенными. До успешных Unix + Windows
+build/runtime проверок P0 не закрывать.
 
-- Перевести обход компонентов и создание/rename на handle-relative операции,
-  запрещающие переход через symlink/reparse point на каждом компоненте; не
-  полагаться на path-check перед записью или одну проверку `canonicalize`.
-- Одинаковая политика для `.aura`, внешних форматов и выборочного извлечения.
+- Root path задаётся вызывающей стороной: nearest existing prefix разрешается
+  по caller-selected path semantics и закрепляется handle; missing suffix вместе
+  с финальным root component создаются через этот handle, а reparse point
+  отвергается. Архивные компоненты после создания SafeDir не разрешаются как
+  ambient paths.
+- Учесть при security review, что Unix directory descriptor фиксирует inode,
+  но сам по себе не запрещает привилегированному конкурентному процессу
+  переместить уже открытый каталог; проверка нужна против component/symlink
+  substitution, но не против произвольного namespace mutation владельцем
+  каталога.
 - **Приёмка:** Unix symlink + Windows junction/reparse, файл/каталог,
-  полный/выборочный extract и враждебный archive entry; ни одна операция
-  не создаёт/перезаписывает путь за пределами destination root. Запустить
-  интеграционные тесты на Unix и Windows.
+  полный/выборочный/dedup/flat extract и враждебный archive entry; никакие
+  bytes не записываются за пределами destination root и внешний sentinel не
+  меняется. Запустить интеграционные тесты и Windows build/runtime.
 
 ### 12.2 — Декодирование недоверенных HYBR/HYSD без panic (P1)
 

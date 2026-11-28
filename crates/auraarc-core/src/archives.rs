@@ -1224,8 +1224,9 @@ fn prepare_targets(files: &[PathBuf]) -> Result<Stage> {
 
 /// Copy a staged file into a `SafeDir`-checked destination. A temporary sibling
 /// plus atomic replacement means an existing final symlink/hard link is never
-/// opened and modified; parent-path race resistance depends on the SafeDir
-/// backend and is not guaranteed by its current path-based implementation.
+/// opened and modified. Destination components are resolved relative to held
+/// directory handles (Unix `openat` with `O_NOFOLLOW`; Windows `NtCreateFile`
+/// with `FILE_OPEN_REPARSE_POINT`), rather than rechecked as ambient paths.
 fn copy_file_into_safe(src: &Path, root: &SafeDir, relative: &Path) -> std::io::Result<u64> {
     let metadata = std::fs::symlink_metadata(src)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {

@@ -1,0 +1,242 @@
+//! Handle-relative extraction output helpers.
+//!
+//! Once the caller-selected root is anchored, every archive-relative
+//! component is opened relative to an already-open parent directory. Unix uses
+//! `O_NOFOLLOW | O_DIRECTORY`; Windows uses `FILE_OPEN_REPARSE_POINT` and
+//! directory handles without `FILE_SHARE_DELETE` so they cannot be renamed
+//! while in use. Output files are written to a temporary sibling and installed
+//! with a handle-relative rename.
+
+#[cfg(any(
+    not(any(unix, windows)),
+    target_os = "espidf",
+    target_os = "horizon",
+    target_os = "vita"
+))]
+compile_error!("secure extraction requires a supported Unix or Windows handle-relative backend");
+
+#[cfg(windows)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub struct SafeDir {
+    root: Arc<File>,
+}
+
+impl SafeDir {
+    /// Open an extraction root. The caller-selected path establishes the
+    /// trust boundary, but a symlink/reparse point at its final component is
+    /// rejected without following it or creating its target.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let absolute = std::path::absolute(path)?;
+
+        let root = if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+            // The caller selects the destination root path. Resolve its
+            // nearest existing parent once, then create every missing parent
+            // and the final root component through held directory handles.
+            let (anchor_path, mut components) = existing_directory_ancestor(parent)?;
+            components.push(name.to_os_string());
+            let anchor = platform::open_root(&anchor_path)?;
+            platform::open_parent(&anchor, &components)?
+        } else {
+            platform::open_root(&absolute)?
+        };
+        Ok(Self {
+            root: Arc::new(root),
+        })
+    }
+
+    /// Create a directory and its parents relative to the extraction root.
+    pub fn create_dir_all(&self, relative: &Path) -> io::Result<()> {
+        let components = relative_components(relative)?;
+
+        platform::create_dir_all(&self.root, &components)
+    }
+
+    /// Return true if the final entry exists. Parent directories are created
+    /// first; the final entry is inspected without following links.
+    pub fn entry_exists(&self, relative: &Path) -> io::Result<bool> {
+        let components = relative_components(relative)?;
+        let Some((name, parents)) = components.split_last() else {
+            return Err(invalid_path("empty extraction path"));
+        };
+
+        let parent = platform::open_parent(&self.root, parents)?;
+        platform::entry_exists(&parent, name)
+    }
+
+    /// Create a transactional output file relative to the extraction root.
+    /// Call `commit` only after all bytes and metadata have been written.
+    pub fn create_file(&self, relative: &Path) -> io::Result<SafeFile> {
+        let components = relative_components(relative)?;
+        let Some((name, parents)) = components.split_last() else {
+            return Err(invalid_path("empty extraction path"));
+        };
+
+        let parent = platform::open_parent(&self.root, parents)?;
+        platform::ensure_regular_or_absent(&parent, name)?;
+        #[cfg(unix)]
+        let (temp_name, file) = platform::create_temp_file(&parent)?;
+        #[cfg(windows)]
+        let (_temp_name, file) = platform::create_temp_file(&parent)?;
+        Ok(SafeFile {
+            file,
+            parent,
+            #[cfg(unix)]
+            temp_name,
+            destination_name: name.clone(),
+            committed: false,
+        })
+    }
+}
+
+/// A temporary output file that replaces its target only after a successful
+/// write. Dropping it without committing removes the temporary sibling.
+pub struct SafeFile {
+    file: File,
+    parent: File,
+    #[cfg(unix)]
+    temp_name: OsString,
+    destination_name: OsString,
+    committed: bool,
+}
+
+impl SafeFile {
+    /// Set the modified time on the temporary file before committing it.
+    pub fn set_modified(&self, time: std::time::SystemTime) -> io::Result<()> {
+        self.file.set_modified(time)
+    }
+
+    /// Atomically install this file at its destination, revalidating the final
+    /// entry without following it. Parent resolution stays handle-relative.
+    pub fn commit(mut self) -> io::Result<()> {
+        self.file.flush()?;
+        platform::ensure_regular_or_absent(&self.parent, &self.destination_name)?;
+        #[cfg(unix)]
+        platform::rename(
+            &self.file,
+            &self.parent,
+            &self.temp_name,
+            &self.destination_name,
+        )?;
+        #[cfg(windows)]
+        platform::rename(&self.file, &self.parent, &self.destination_name)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Write for SafeFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for SafeFile {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        #[cfg(unix)]
+        platform::cleanup(&self.parent, &self.temp_name);
+        #[cfg(windows)]
+        platform::cleanup(&self.file);
+    }
+}
+
+fn relative_components(path: &Path) -> io::Result<Vec<OsString>> {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                if unsafe_windows_component(name) {
+                    return Err(invalid_path("reserved or ambiguous Windows path component"));
+                }
+                components.push(name.to_os_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid_path("path is not relative to extraction root"));
+            }
+        }
+    }
+    Ok(components)
+}
+
+#[cfg(windows)]
+fn unsafe_windows_component(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if name.contains(':') || name.ends_with('.') || name.ends_with(' ') {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(&name).to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+/// Resolve the caller-selected root's nearest existing directory and return
+/// missing suffix components in creation order. Metadata/canonicalize here are
+/// only used to establish the trusted root location; all creation after that
+/// happens relative to an opened directory handle.
+fn existing_directory_ancestor(path: &Path) -> io::Result<(PathBuf, Vec<OsString>)> {
+    let mut current = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => {
+                let canonical = std::fs::canonicalize(&current)?;
+                missing.reverse();
+                return Ok((canonical, missing));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+
+        let Some(name) = current.file_name() else {
+            return Err(invalid_path("no existing directory above extraction root"));
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return Err(invalid_path("no existing directory above extraction root"));
+        };
+        if parent == current {
+            return Err(invalid_path("no existing directory above extraction root"));
+        }
+        current = parent.to_path_buf();
+    }
+}
+
+fn invalid_path(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+pub(super) fn next_temp_name() -> OsString {
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    OsString::from(format!(".auraarc-{}-{id:016x}.tmp", std::process::id()))
+}

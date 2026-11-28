@@ -6,7 +6,8 @@
 #    файлы), reparse-точки (junction/симлинки) не разворачиваются,
 #    глубина ограничена 64;
 #  - крейт cpio (kpea, unix-only) заменён заглушками;
-#  - патчи zip-slip (safe_dest), OleInitialize/балансировка — см. src.
+#  - handle-relative SafeDir/SafeFile для защиты от symlink/reparse extraction paths;
+#  - OleInitialize/балансировка — см. src.
 [package]
 name = "aura-arc"
 version = "0.9.0-aura.1"
@@ -109,3 +110,17 @@ default-features = false
 [dependencies.zstd]
 version = "0.13.3"
 optional = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+]
