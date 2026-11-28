@@ -1,0 +1,43 @@
+name: Archive extraction security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/auraarc-core/src/**'
+      - 'vendor/aura-arc/**'
+      - '.github/workflows/archive-extraction-security.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extraction-security:
+    name: ${{ matrix.os }} extraction regressions
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.88.0
+          components: rustfmt
+          build-warnings: warn
+
+      - name: Test handle-relative vendor extractor
+        run: cargo test --locked -p aura-arc --lib -- --nocapture
+
+      - name: Test .aura full, selected, dedup, and flat extraction
+        run: cargo test --locked -p auraarc-core --lib preexisting_link_cannot_escape_aura_full_selected_dedup_or_flat -- --nocapture
+
+      - name: Test external ZIP full, selected, dedup, and flat extraction
+        run: cargo test --locked -p auraarc-core --lib external_zip_full_selected_dedup_and_flat_reject_preexisting_links -- --nocapture

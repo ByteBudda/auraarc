@@ -446,24 +446,33 @@ handle-relative backend: Unix проходит компоненты по `rustix
 устанавливает его через `renameat`; Windows использует `NtCreateFile` с
 `OBJECT_ATTRIBUTES.RootDirectory` и `FILE_OPEN_REPARSE_POINT`, удерживает
 directory handles без `FILE_SHARE_DELETE` и переименовывает результат через
-`SetFileInformationByHandle(FileRenameInfo)`. Reparse-point root leaf тоже
-открывается относительно parent handle; dangling root symlink не должен
-создавать свою цель. На этот единый helper направлены `.aura`, vendor
+`SetFileInformationByHandle(FileRenameInfo)`. При обходе caller-selected anchor
+volume root и промежуточные каталоги открываются только с правом traversal/read
+attributes, чтобы не требовать write ACL на `C:\` и каталогах выше назначения;
+final anchor получает права создания, с read-only fallback для уже существующей
+папки под read-only parent. Reparse-point root leaf тоже открывается относительно
+parent handle; dangling root symlink не должен создавать свою цель. На этот
+единый helper направлены `.aura`, vendor
 extractors, external ZIP и selected/dedup/flat-copy flows. Добавлены тесты для
 pre-existing links в `.aura`/ZIP/vendor, root link и успешной установки файла.
 Для target без поддерживаемого backend сборка намеренно завершается ошибкой,
 а не переходит на небезопасный path-based fallback.
 
-**Приёмка P0 пока не подтверждена:** `cargo check -p aura-arc --offline
---no-default-features` остановился до компиляции на отсутствующем в offline
-index пакете `flate2`. Отдельный Linux syscall-shim harness прошёл проверки
-root symlink, dangling root symlink, вложенной directory symlink, final-file
-symlink, sentinel preservation и обычного commit; он не заменяет компиляцию с
-реальным `rustix` и интеграционные тесты приложения. Windows target/runtime в
-этом окружении отсутствуют, поэтому `NtCreateFile`/junction код не проверен
-компилятором или запуском. Тесты full/selected/dedup/flat для `.aura` и
-external ZIP уже есть, но остаются незапущенными. До успешных Unix + Windows
-build/runtime проверок P0 не закрывать.
+**Приёмка P0 пока не подтверждена:** локальный `cargo test --locked -p aura-arc
+--no-default-features --no-run` не дошёл до компиляции: crates.io index недоступен
+из этой среды, а offline-попытка ранее останавливалась на отсутствующем пакете
+`flate2`. Отдельный Linux syscall-shim harness прошёл проверки root symlink,
+dangling root symlink, вложенной directory symlink, final-file symlink, sentinel
+preservation и обычного commit; он не заменяет компиляцию с реальным `rustix` и
+интеграционные тесты приложения. При статической проверке точных bindings
+`windows-sys 0.61.2` найдены и исправлены два `bool`-поля, которым передавались
+целые литералы (`FILE_RENAME_INFO.ReplaceIfExists` и
+`FILE_DISPOSITION_INFO.DeleteFile`); это исправляет явную compile-time ошибку,
+но не является Windows build verification. Добавлен
+`.github/workflows/archive-extraction-security.yml`: на Ubuntu и Windows он
+должен запускать vendor tests и `.aura`/external ZIP full/selected/dedup/flat
+регрессии. Workflow ещё не выполнялся. До успешных Unix + Windows build/runtime
+проверок P0 не закрывать.
 
 - Root path задаётся вызывающей стороной: nearest existing prefix разрешается
   по caller-selected path semantics и закрепляется handle; missing suffix вместе

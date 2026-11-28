@@ -30,6 +30,7 @@ const DIR_ACCESS: u32 = FILE_LIST_DIRECTORY
     | FILE_TRAVERSE
     | FILE_READ_ATTRIBUTES
     | SYNCHRONIZE;
+const DIR_TRAVERSE_ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const DIR_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 const DIR_OPTIONS: u32 =
     FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
@@ -44,23 +45,59 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
     let Some(Component::RootDir) = components.next() else {
         return Err(invalid_path("root anchor path is not absolute"));
     };
+    let remaining = components.collect::<Vec<_>>();
+    let last_normal = remaining
+        .iter()
+        .rposition(|component| matches!(component, Component::Normal(_)));
+
     let mut root_path = PathBuf::from(prefix.as_os_str());
     root_path.push("\\");
-    let mut current = open_directory_path(&root_path)?;
+    let root_access = if last_normal.is_some() {
+        DIR_TRAVERSE_ACCESS
+    } else {
+        DIR_ACCESS
+    };
+    let mut current = open_directory_path(&root_path, root_access)?;
     verify_directory(&current)?;
 
-    for component in components {
+    for (index, component) in remaining.into_iter().enumerate() {
         match component {
             Component::Normal(name) => {
-                let child = open_relative(
+                let is_last_normal = Some(index) == last_normal;
+                let desired_access = if is_last_normal {
+                    DIR_ACCESS
+                } else {
+                    DIR_TRAVERSE_ACCESS
+                };
+                let child = match open_relative(
                     &current,
                     name,
-                    DIR_ACCESS,
+                    desired_access,
                     DIR_SHARE,
                     FILE_OPEN,
                     DIR_OPTIONS,
                     FILE_ATTRIBUTE_DIRECTORY,
-                )?;
+                ) {
+                    Ok(child) => child,
+                    // Existing ancestors need only traversal rights. Prefer a
+                    // writable final ancestor for creating a missing root, but
+                    // still allow an already-existing writable root beneath a
+                    // parent that is intentionally read-only.
+                    Err(error)
+                        if is_last_normal && error.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        open_relative(
+                            &current,
+                            name,
+                            DIR_TRAVERSE_ACCESS,
+                            DIR_SHARE,
+                            FILE_OPEN,
+                            DIR_OPTIONS,
+                            FILE_ATTRIBUTE_DIRECTORY,
+                        )?
+                    }
+                    Err(error) => return Err(error),
+                };
                 verify_directory(&child)?;
                 current = child;
             }
@@ -73,11 +110,11 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
     Ok(current)
 }
 
-fn open_directory_path(path: &Path) -> io::Result<File> {
+fn open_directory_path(path: &Path, access: u32) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .share_mode(DIR_SHARE)
-        .access_mode(DIR_ACCESS)
+        .access_mode(access)
         .custom_flags(
             windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS
                 | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
@@ -187,7 +224,7 @@ pub(super) fn rename(file: &File, parent: &File, destination_name: &OsStr) -> io
     // header plus the complete UTF-16 filename. `parent` stays open during the
     // call and the name contains exactly one validated path component.
     unsafe {
-        (*rename_info).Anonymous.ReplaceIfExists = 1;
+        (*rename_info).Anonymous.ReplaceIfExists = true;
         (*rename_info).RootDirectory = parent.as_raw_handle() as HANDLE;
         (*rename_info).FileNameLength = name_bytes;
         copy_nonoverlapping(
@@ -213,7 +250,7 @@ pub(super) fn rename(file: &File, parent: &File, destination_name: &OsStr) -> io
 }
 
 pub(super) fn cleanup(file: &File) {
-    let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     let _ = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle() as HANDLE,
