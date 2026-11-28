@@ -3034,7 +3034,7 @@ impl AuraApp {
                 done: false,
                 bytes_total: None,
                 entries_total: None,
-                cancel,
+                cancel: cancel.clone(),
                 pause,
                 result_folder,
                 reload_on_success,
@@ -3056,7 +3056,7 @@ impl AuraApp {
             }
         }
 
-        let task = cx.spawn(async move |_, mut cx| loop {
+        let task = cx.spawn(async move |_, cx| loop {
             let mut progress: Option<ops::ProgressMsg> = None;
             let mut result: Option<std::result::Result<String, String>> = None;
             loop {
