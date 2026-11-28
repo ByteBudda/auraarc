@@ -25,7 +25,6 @@ use auraarc_ui::widgets::{empty_state, file_badge, glass_panel};
 const ROW_H: f32 = 34.0;
 const COL_SIZE: f32 = 85.0;
 const COL_PACKED: f32 = 85.0;
-const COL_RATIO: f32 = 85.0;
 const COL_DATE: f32 = 112.0;
 
 impl AuraApp {
@@ -313,7 +312,6 @@ impl AuraApp {
                             SortKey::Name => 0.0,
                             SortKey::Size => COL_SIZE,
                             SortKey::Packed => COL_PACKED,
-                            SortKey::Ratio => COL_RATIO,
                             SortKey::Date => COL_DATE,
                         }))
                     }

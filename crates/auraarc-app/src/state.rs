@@ -43,7 +43,6 @@ pub enum SortKey {
     Name,
     Size,
     Packed,
-    Ratio,
     Date,
 }
 
@@ -59,15 +58,6 @@ gpui::actions!(
     auraarc,
     [BrowseEnter, BrowseBack, BrowseUpLevel, BrowseSelectAll, BrowsePreview, BrowseExtractSel, BrowseDelete, OverlayCancel]
 );
-
-/// Доля сжатия записи (для сортировки по колонке «Степень»).
-fn ratio_of(e: &ArchiveEntry) -> f32 {
-    if e.is_dir || e.size == 0 {
-        0.0
-    } else {
-        (e.packed as f32 / e.size as f32) * 100.0
-    }
-}
 
 /// Уникальный временный каталог для превью файлов из архива.
 fn preview_dir() -> PathBuf {
@@ -803,7 +793,6 @@ impl AuraApp {
                     .cmp(&b.path.to_lowercase()),
                 SortKey::Size => a.size.cmp(&b.size),
                 SortKey::Packed => a.packed.cmp(&b.packed),
-                SortKey::Ratio => ratio_of(a).partial_cmp(&ratio_of(b)).unwrap_or(std::cmp::Ordering::Equal),
                 SortKey::Date => a.mtime_ft.cmp(&b.mtime_ft),
             };
             if asc {
@@ -1077,16 +1066,6 @@ impl AuraApp {
             .filter(|e| self.selected.contains(&e.index))
             .map(|e| e.size)
             .sum()
-    }
-
-    pub fn total_ratio(&self) -> f32 {
-        let total: u64 = self.entries.iter().map(|e| e.size).sum();
-        let packed: u64 = self.entries.iter().map(|e| e.packed).sum();
-        if total == 0 {
-            0.0
-        } else {
-            (packed as f32 / total as f32) * 100.0
-        }
     }
 
     // ------------------------------------------------------------------
