@@ -2,7 +2,7 @@ use super::next_temp_name;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
@@ -10,18 +10,18 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::{copy_nonoverlapping, null};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    NtCreateFile, NtSetInformationFile, FILE_RENAME_INFORMATION, FileRenameInformation,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, GENERIC_WRITE, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileDispositionInfo, FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_ADD_FILE,
+    FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ADD_FILE,
     FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    SYNCHRONIZE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -213,21 +213,20 @@ pub(super) fn rename(file: &File, parent: &File, destination_name: &OsStr) -> io
         .checked_mul(size_of::<u16>())
         .and_then(|len| u32::try_from(len).ok())
         .ok_or_else(|| invalid_path("destination name is too long"))?;
-    // SetFileInformationByHandle expects a buffer at least as large as the
-    // complete FILE_RENAME_INFO struct plus the UTF-16 filename. `size_of`
-    // includes the struct's one-element FileName field and ABI padding; using
-    // only `offset_of!(FileName) + name_bytes` is undersized on both x86 and
-    // x64 Windows and can fail with ERROR_INVALID_PARAMETER (87).
-    let total_size = size_of::<FILE_RENAME_INFO>()
+    let header_size = offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let total_size = header_size
         .checked_add(name_bytes as usize)
         .ok_or_else(|| invalid_path("destination name is too long"))?;
-    let word_count = total_size.div_ceil(size_of::<usize>());
+    // Keep the allocation large enough for the fixed Rust struct too; the NT
+    // API receives the exact variable-length header + filename byte count.
+    let allocation_size = total_size.max(size_of::<FILE_RENAME_INFORMATION>());
+    let word_count = allocation_size.div_ceil(size_of::<usize>());
     let mut buffer = vec![0usize; word_count];
-    let rename_info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let rename_info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
 
-    // SAFETY: `buffer` is word-aligned and sized for the FILE_RENAME_INFO
-    // header plus the complete UTF-16 filename. `parent` stays open during the
-    // call and the name contains exactly one validated path component.
+    // SAFETY: `buffer` is word-aligned and large enough for the fixed header
+    // and complete UTF-16 filename. `parent` is an open directory handle, and
+    // the validated destination name contains exactly one path component.
     unsafe {
         (*rename_info).Anonymous.ReplaceIfExists = true;
         (*rename_info).RootDirectory = parent.as_raw_handle() as HANDLE;
@@ -239,16 +238,22 @@ pub(super) fn rename(file: &File, parent: &File, destination_name: &OsStr) -> io
         );
     }
 
-    let ok = unsafe {
-        SetFileInformationByHandle(
+    // The Win32 SetFileInformationByHandle wrapper rejects a non-NULL
+    // RootDirectory on some Windows systems with ERROR_INVALID_PARAMETER (87).
+    // NtSetInformationFile accepts the native handle-relative rename form; its
+    // FileRenameInformation class is 10 (not the Win32 wrapper's value 3).
+    let mut io_status = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtSetInformationFile(
             file.as_raw_handle() as HANDLE,
-            FileRenameInfo,
+            &mut io_status,
             rename_info.cast(),
             u32::try_from(total_size).map_err(|_| invalid_path("rename buffer is too large"))?,
+            FileRenameInformation,
         )
     };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
+    if status < 0 {
+        Err(status_to_io_error(status))
     } else {
         Ok(())
     }

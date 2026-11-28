@@ -273,4 +273,27 @@ mod tests {
             b"replacement"
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_file_commit_handles_manifest_ufs_filename() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let output_dir = temp.path().join("extract");
+        let relative = Path::new("Manifest_UFSFiles_Win64.txt");
+        let root = SafeDir::open(&output_dir).expect("open extraction root");
+
+        let mut output = root.create_file(relative).expect("create manifest");
+        output.write_all(b"first manifest").unwrap();
+        output.commit().expect("install manifest");
+
+        let mut output = root
+            .create_file(relative)
+            .expect("create replacement manifest");
+        output.write_all(b"replacement manifest").unwrap();
+        output.commit().expect("replace manifest");
+        assert_eq!(
+            std::fs::read(output_dir.join(relative)).unwrap(),
+            b"replacement manifest"
+        );
+    }
 }
