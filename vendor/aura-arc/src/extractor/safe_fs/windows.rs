@@ -253,7 +253,10 @@ pub(super) fn rename(file: &File, parent: &File, destination_name: &OsStr) -> io
         )
     };
     if status < 0 {
-        Err(status_to_io_error(status))
+        Err(status_to_io_error(
+            status,
+            "NtSetInformationFile(FileRenameInformation)",
+        ))
     } else {
         Ok(())
     }
@@ -329,7 +332,7 @@ fn open_relative(
         )
     };
     if status < 0 {
-        return Err(status_to_io_error(status));
+        return Err(status_to_io_error(status, "NtCreateFile"));
     }
     if handle.is_null() {
         return Err(io::Error::new(
@@ -350,9 +353,9 @@ fn encode_component(component: &OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn status_to_io_error(status: NTSTATUS) -> io::Error {
+fn status_to_io_error(status: NTSTATUS, operation: &'static str) -> io::Error {
     let code = unsafe { RtlNtStatusToDosError(status) };
-    io::Error::from_raw_os_error(code as i32)
+    super::with_io_context(io::Error::from_raw_os_error(code as i32), operation)
 }
 
 fn invalid_target() -> io::Error {

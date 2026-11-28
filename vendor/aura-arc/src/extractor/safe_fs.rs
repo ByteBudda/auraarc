@@ -36,6 +36,35 @@ use windows as platform;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug)]
+struct IoContext {
+    operation: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for IoContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.operation, self.source)
+    }
+}
+
+impl std::error::Error for IoContext {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn with_io_context(error: io::Error, operation: impl Into<String>) -> io::Error {
+    let kind = error.kind();
+    io::Error::new(
+        kind,
+        IoContext {
+            operation: operation.into(),
+            source: error,
+        },
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct SafeDir {
     root: Arc<File>,
@@ -46,18 +75,45 @@ impl SafeDir {
     /// trust boundary, but a symlink/reparse point at its final component is
     /// rejected without following it or creating its target.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let absolute = std::path::absolute(path)?;
+        let absolute = std::path::absolute(path).map_err(|error| {
+            with_io_context(
+                error,
+                format!("resolve extraction root {}", path.display()),
+            )
+        })?;
 
         let root = if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
             // The caller selects the destination root path. Resolve its
             // nearest existing parent once, then create every missing parent
             // and the final root component through held directory handles.
-            let (anchor_path, mut components) = existing_directory_ancestor(parent)?;
+            let (anchor_path, mut components) = existing_directory_ancestor(parent).map_err(
+                |error| {
+                    with_io_context(
+                        error,
+                        format!("find parent for extraction root {}", absolute.display()),
+                    )
+                },
+            )?;
             components.push(name.to_os_string());
-            let anchor = platform::open_root(&anchor_path)?;
-            platform::open_parent(&anchor, &components)?
+            let anchor = platform::open_root(&anchor_path).map_err(|error| {
+                with_io_context(
+                    error,
+                    format!("open extraction anchor {}", anchor_path.display()),
+                )
+            })?;
+            platform::open_parent(&anchor, &components).map_err(|error| {
+                with_io_context(
+                    error,
+                    format!("open extraction root {}", absolute.display()),
+                )
+            })?
         } else {
-            platform::open_root(&absolute)?
+            platform::open_root(&absolute).map_err(|error| {
+                with_io_context(
+                    error,
+                    format!("open extraction root {}", absolute.display()),
+                )
+            })?
         };
         Ok(Self {
             root: Arc::new(root),
@@ -68,7 +124,12 @@ impl SafeDir {
     pub fn create_dir_all(&self, relative: &Path) -> io::Result<()> {
         let components = relative_components(relative)?;
 
-        platform::create_dir_all(&self.root, &components)
+        platform::create_dir_all(&self.root, &components).map_err(|error| {
+            with_io_context(
+                error,
+                format!("create extraction directory {}", relative.display()),
+            )
+        })
     }
 
     /// Return true if the final entry exists. Parent directories are created
@@ -79,8 +140,18 @@ impl SafeDir {
             return Err(invalid_path("empty extraction path"));
         };
 
-        let parent = platform::open_parent(&self.root, parents)?;
-        platform::entry_exists(&parent, name)
+        let parent = platform::open_parent(&self.root, parents).map_err(|error| {
+            with_io_context(
+                error,
+                format!("open parent for archive entry {}", relative.display()),
+            )
+        })?;
+        platform::entry_exists(&parent, name).map_err(|error| {
+            with_io_context(
+                error,
+                format!("check archive entry {}", relative.display()),
+            )
+        })
     }
 
     /// Create a transactional output file relative to the extraction root.
@@ -91,12 +162,32 @@ impl SafeDir {
             return Err(invalid_path("empty extraction path"));
         };
 
-        let parent = platform::open_parent(&self.root, parents)?;
-        platform::ensure_regular_or_absent(&parent, name)?;
+        let parent = platform::open_parent(&self.root, parents).map_err(|error| {
+            with_io_context(
+                error,
+                format!("open parent for archive entry {}", relative.display()),
+            )
+        })?;
+        platform::ensure_regular_or_absent(&parent, name).map_err(|error| {
+            with_io_context(
+                error,
+                format!("validate extraction target {}", relative.display()),
+            )
+        })?;
         #[cfg(unix)]
-        let (temp_name, file) = platform::create_temp_file(&parent)?;
+        let (temp_name, file) = platform::create_temp_file(&parent).map_err(|error| {
+            with_io_context(
+                error,
+                format!("create temporary output for {}", relative.display()),
+            )
+        })?;
         #[cfg(windows)]
-        let (_temp_name, file) = platform::create_temp_file(&parent)?;
+        let (_temp_name, file) = platform::create_temp_file(&parent).map_err(|error| {
+            with_io_context(
+                error,
+                format!("create temporary output for {}", relative.display()),
+            )
+        })?;
         Ok(SafeFile {
             file,
             parent,
@@ -128,17 +219,29 @@ impl SafeFile {
     /// Atomically install this file at its destination, revalidating the final
     /// entry without following it. Parent resolution stays handle-relative.
     pub fn commit(mut self) -> io::Result<()> {
-        self.file.flush()?;
-        platform::ensure_regular_or_absent(&self.parent, &self.destination_name)?;
+        let destination = self.destination_name.to_string_lossy().into_owned();
+        self.file.flush().map_err(|error| {
+            with_io_context(error, format!("flush temporary output for {destination}"))
+        })?;
+        platform::ensure_regular_or_absent(&self.parent, &self.destination_name).map_err(
+            |error| {
+                with_io_context(error, format!("validate extraction target {destination}"))
+            },
+        )?;
         #[cfg(unix)]
         platform::rename(
             &self.file,
             &self.parent,
             &self.temp_name,
             &self.destination_name,
-        )?;
+        )
+        .map_err(|error| {
+            with_io_context(error, format!("install extraction output {destination}"))
+        })?;
         #[cfg(windows)]
-        platform::rename(&self.file, &self.parent, &self.destination_name)?;
+        platform::rename(&self.file, &self.parent, &self.destination_name).map_err(|error| {
+            with_io_context(error, format!("install extraction output {destination}"))
+        })?;
         self.committed = true;
         Ok(())
     }
