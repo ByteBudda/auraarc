@@ -1,16 +1,18 @@
 //! Статус и системные операции для прогресса архивации.
-//! Окна операций приложения отрисовывает GPUI в `progress_window.rs`;
-//! headless-команды Explorer (`--compress`, `--extract`) пока используют
-//! отдельный Win32 loop до инициализации основного GPUI-приложения.
+//! Окна операций приложения и контекстного меню используют GPUI-view из
+//! `progress_window.rs`; старое Win32-окно оставлено только как fallback.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    px, size, AppContext as _, Bounds, Context, Entity, WindowBounds, WindowDecorations,
+    px, size, App, AppContext as _, Bounds, Context, Entity, WindowBounds, WindowDecorations,
     WindowOptions,
 };
+use gpui_component::init as init_ui;
+use gpui_kit_assets::AllAssets;
+use gpui_platform::application;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -532,6 +534,12 @@ impl Shared {
         ui.stage = "Отмена…".to_string();
     }
 
+    pub(crate) fn mark_hidden(&self) {
+        if !self.gui {
+            self.hidden.store(true, Ordering::SeqCst);
+        }
+    }
+
     pub(crate) fn set_paused_state(&self, paused: bool) {
         self.pause.store(paused, Ordering::SeqCst);
         self.set_paused(paused);
@@ -895,11 +903,222 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
     set_progress_handler(Some(handler));
 }
 
-/// Запустить работу `work` с окном прогресса.
-/// `header` — крупный заголовок («Распаковка архива»), `subtitle` —
-/// строка «файл → путь», `title` — текст в заголовке окна.
-/// `out_for_cancel` — файлы/папки, удаляемые при отмене (частичные).
+/// Запустить контекстную операцию с тем же GPUI-окном прогресса, что и GUI.
+/// Если GPUI не может открыть окно, используем старое Win32-окно как fallback.
 pub fn run_with_progress(
+    title: &str,
+    header: &str,
+    subtitle: &str,
+    bytes_total: u64,
+    entries_total: u64,
+    cleanup: CancelCleanup,
+    work: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> i32 {
+    let work: Box<dyn FnOnce() -> Result<(), String> + Send + 'static> = Box::new(work);
+    let work_slot = Arc::new(Mutex::new(Some(work)));
+    if let Some(code) = run_with_progress_gpui(
+        title,
+        header,
+        subtitle,
+        bytes_total,
+        entries_total,
+        cleanup.clone(),
+        work_slot.clone(),
+    ) {
+        return code;
+    }
+
+    startup::log("cliwin: GPUI-окно недоступно — используется Win32 fallback");
+    match work_slot.lock().unwrap().take() {
+        Some(work) => run_with_progress_win32(
+            title,
+            header,
+            subtitle,
+            bytes_total,
+            entries_total,
+            cleanup,
+            work,
+        ),
+        None => {
+            startup::fatal("AuraArc", "не удалось запустить окно операции");
+            1
+        }
+    }
+}
+
+fn run_with_progress_gpui(
+    title: &str,
+    header: &str,
+    subtitle: &str,
+    bytes_total: u64,
+    entries_total: u64,
+    cleanup: CancelCleanup,
+    work_slot: Arc<Mutex<Option<Box<dyn FnOnce() -> Result<(), String> + Send>>>>,
+) -> Option<i32> {
+    if let Err(error) = startup::preflight() {
+        startup::log("cliwin: предпусковая проверка GPUI не пройдена; используем Win32 fallback");
+        startup::log(&error);
+        return None;
+    }
+
+    let shared = Shared::new(false);
+    let plan = match &cleanup {
+        CancelCleanup::Dest { dir, .. } => CancelCleanup::Dest {
+            dir: dir.clone(),
+            keep: Arc::new(snapshot_dest(dir)),
+        },
+        other => other.clone(),
+    };
+    let slot = shared.cleanup.lock().unwrap().clone();
+    *slot.lock().unwrap() = plan;
+    shared.ui.lock().unwrap().stage = "Подготовка…".to_string();
+
+    let dark = crate::settings::Settings::load().dark_theme;
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_in_app = opened.clone();
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let shared_in_app = shared.clone();
+    let work_in_app = work_slot.clone();
+    let title = title.to_string();
+    let header = header.to_string();
+    let subtitle = subtitle.to_string();
+
+    application().with_assets(AllAssets).run(move |cx: &mut App| {
+        init_ui(cx);
+        auraarc_ui::theme::apply_theme(dark, cx);
+
+        let bounds = Bounds::centered(None, size(px(520.0), px(310.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(440.0), px(260.0))),
+            is_resizable: true,
+            is_minimizable: true,
+            titlebar: None,
+            window_decorations: Some(WindowDecorations::Client),
+            ..WindowOptions::default()
+        };
+        let view_shared = shared_in_app.clone();
+        let view_header = header.clone();
+        let view_subtitle = subtitle.clone();
+        let view = cx.new(move |_| ProgressView::new(view_shared, view_header, view_subtitle));
+        let root_view = view.clone();
+        let close_shared = shared_in_app.clone();
+        let window_title = title;
+        let window = match cx.open_window(options, move |window, app| {
+            window.set_window_title(&window_title);
+            window.on_window_should_close(app, move |_, _| {
+                match progress_close_action(false, close_shared.is_done()) {
+                    ProgressCloseAction::Close => true,
+                    ProgressCloseAction::CancelAndKeepOpen => {
+                        close_shared.request_cancel();
+                        false
+                    }
+                    ProgressCloseAction::CancelAndClose => {
+                        close_shared.request_cancel();
+                        true
+                    }
+                }
+            });
+            root_view
+        }) {
+            Ok(window) => window,
+            Err(error) => {
+                startup::log(&format!(
+                    "cliwin: не удалось открыть GPUI-окно контекстной операции: {error}"
+                ));
+                return;
+            }
+        };
+        opened_in_app.store(true, Ordering::SeqCst);
+
+        let work = work_in_app
+            .lock()
+            .unwrap()
+            .take()
+            .expect("CLI operation work is consumed once");
+        let worker_shared = shared_in_app.clone();
+        let worker = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                attach_progress_handler(&worker_shared, bytes_total, entries_total);
+                work()
+            }))
+            .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
+
+            let mut ui = worker_shared.ui.lock().unwrap();
+            ui.done = true;
+            ui.file_done = true;
+            match &result {
+                Ok(()) => ui.stage = "Готово".to_string(),
+                Err(_) if worker_shared.cancel.load(Ordering::SeqCst) => {
+                    ui.stage = "Отменено".to_string();
+                    ui.file.clear();
+                }
+                Err(error) => {
+                    ui.stage = format!("Ошибка: {error}");
+                    ui.file.clear();
+                }
+            }
+            drop(ui);
+            *worker_shared.finished_at.lock().unwrap() = Some(std::time::Instant::now());
+            let _ = result_tx.send(result);
+        });
+        drop(worker);
+
+        let refresh_shared = shared_in_app.clone();
+        let refresh_view = view.clone();
+        let task = cx.spawn(async move |_, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            let close = refresh_shared.can_close();
+            let _ = cx.update(|app| {
+                refresh_view.update(app, |_, cx| cx.notify());
+                if close {
+                    let _ = window.update(app, |_, window, _| window.remove_window());
+                }
+            });
+            if close {
+                break;
+            }
+        });
+        task.detach();
+    });
+
+    if !opened.load(Ordering::SeqCst) {
+        return None;
+    }
+    if shared.cancel.load(Ordering::SeqCst) {
+        // X в контекстной операции закрывает окно сразу, затем очищаем
+        // частичные результаты и завершаем процесс кодом отмены.
+        cancel_exit(&shared);
+    }
+    let result = result_rx
+        .recv()
+        .unwrap_or_else(|_| Err("поток операции завершился аварийно".into()));
+    if shared.hidden.load(Ordering::SeqCst) && result.is_ok() {
+        let body = pw("Операция успешно завершена");
+        let title = pw("AuraArc");
+        unsafe {
+            MessageBoxW(
+                HWND::default(),
+                PCWSTR::from_raw(body.as_ptr()),
+                PCWSTR::from_raw(title.as_ptr()),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+    match result {
+        Ok(()) => Some(0),
+        Err(error) => {
+            startup::log(&format!("операция не удалась: {error}"));
+            startup::fatal("AuraArc", &error);
+            Some(1)
+        }
+    }
+}
+
+/// Legacy Win32-окно используется только если GPUI не смогло открыть окно.
+fn run_with_progress_win32(
     title: &str,
     header: &str,
     subtitle: &str,

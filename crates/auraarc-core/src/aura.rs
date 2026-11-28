@@ -52,6 +52,172 @@ const MAX_INFLIGHT_EXTRACT: usize = 16;
 /// может держать несколько буферов по ~32 МиБ, поэтому не раздуваем reorder queue.
 const MAX_EXTRACT_WINDOW: usize = 4;
 
+/// Opt-in timing counters for one .aura pack operation (`AURA_PROFILE=1`).
+/// Worker timings are accumulated across threads and can exceed wall time.
+struct PackProfile {
+    started: std::time::Instant,
+    mode: &'static str,
+    chunks: std::sync::atomic::AtomicU64,
+    raw_chunks: std::sync::atomic::AtomicU64,
+    fast_bypass_chunks: std::sync::atomic::AtomicU64,
+    input_bytes: std::sync::atomic::AtomicU64,
+    encoded_bytes: std::sync::atomic::AtomicU64,
+    hash_ns: std::sync::atomic::AtomicU64,
+    probe_ns: std::sync::atomic::AtomicU64,
+    encode_ns: std::sync::atomic::AtomicU64,
+    source_read_ns: std::sync::atomic::AtomicU64,
+    fec_ns: std::sync::atomic::AtomicU64,
+    write_ns: std::sync::atomic::AtomicU64,
+    sync_all_ns: std::sync::atomic::AtomicU64,
+}
+
+impl PackProfile {
+    fn maybe_enable(mode: &'static str) -> Option<std::sync::Arc<Self>> {
+        let enabled = std::env::var("AURA_PROFILE")
+            .map(|value| {
+                !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+            })
+            .unwrap_or(false);
+        enabled.then(|| {
+            std::sync::Arc::new(Self {
+                started: std::time::Instant::now(),
+                mode,
+                chunks: Default::default(),
+                raw_chunks: Default::default(),
+                fast_bypass_chunks: Default::default(),
+                input_bytes: Default::default(),
+                encoded_bytes: Default::default(),
+                hash_ns: Default::default(),
+                probe_ns: Default::default(),
+                encode_ns: Default::default(),
+                source_read_ns: Default::default(),
+                fec_ns: Default::default(),
+                write_ns: Default::default(),
+                sync_all_ns: Default::default(),
+            })
+        })
+    }
+
+    fn record_chunk(&self, input_len: u64, encoded_len: u64, raw: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.chunks.fetch_add(1, Relaxed);
+        self.input_bytes.fetch_add(input_len, Relaxed);
+        self.encoded_bytes.fetch_add(encoded_len, Relaxed);
+        if raw {
+            self.raw_chunks.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn report(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Relaxed);
+        let input_bytes = load(&self.input_bytes);
+        let encoded_bytes = load(&self.encoded_bytes);
+        let ratio = if input_bytes > 0 {
+            format!("{:.1}%", encoded_bytes as f64 * 100.0 / input_bytes as f64)
+        } else {
+            "n/a".into()
+        };
+        let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        let line = format!(
+            "[AURA_PROFILE] mode={} chunks={} raw={} fast_bypass={} codec_input={} codec_output={} bytes ({}) | worker-sum ms: hash={:.1} probe={:.1} encode={:.1} | source_read={:.1} ms | writer ms: fec_encode={:.1} write_all={:.1} | sync_all={:.1} ms | wall={:.1} ms",
+            self.mode,
+            load(&self.chunks),
+            load(&self.raw_chunks),
+            load(&self.fast_bypass_chunks),
+            input_bytes,
+            encoded_bytes,
+            ratio,
+            ms(load(&self.hash_ns)),
+            ms(load(&self.probe_ns)),
+            ms(load(&self.encode_ns)),
+            ms(load(&self.source_read_ns)),
+            ms(load(&self.fec_ns)),
+            ms(load(&self.write_ns)),
+            ms(load(&self.sync_all_ns)),
+            self.started.elapsed().as_secs_f64() * 1000.0,
+        );
+        // The GUI build has no console: persist results by default, with an
+        // optional explicit path for easy separation of benchmark runs.
+        let path = std::env::var_os("AURA_PROFILE_LOG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("auraarc-profile.log"));
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(log, "{line}");
+        } else {
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        }
+    }
+}
+
+fn elapsed_ns(started: std::time::Instant) -> u64 {
+    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+fn profiled_write_all<W: std::io::Write + ?Sized>(
+    writer: &mut W,
+    bytes: &[u8],
+    profile: Option<&PackProfile>,
+) -> std::io::Result<()> {
+    if let Some(profile) = profile {
+        let started = std::time::Instant::now();
+        let result = writer.write_all(bytes);
+        profile.write_ns.fetch_add(
+            elapsed_ns(started),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
+    } else {
+        writer.write_all(bytes)
+    }
+}
+
+fn profiled_read_exact<R: std::io::Read + ?Sized>(
+    reader: &mut R,
+    bytes: &mut [u8],
+    profile: Option<&PackProfile>,
+) -> std::io::Result<()> {
+    if let Some(profile) = profile {
+        let started = std::time::Instant::now();
+        let result = reader.read_exact(bytes);
+        profile.source_read_ns.fetch_add(
+            elapsed_ns(started),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
+    } else {
+        reader.read_exact(bytes)
+    }
+}
+
+fn profiled_sync_all(file: &File, profile: Option<&PackProfile>) -> std::io::Result<()> {
+    if let Some(profile) = profile {
+        let started = std::time::Instant::now();
+        let result = file.sync_all();
+        profile.sync_all_ns.fetch_add(
+            elapsed_ns(started),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
+    } else {
+        file.sync_all()
+    }
+}
+
+fn profiled_fec_encode(data: &[u8], profile: Option<&PackProfile>) -> Result<Vec<u8>, String> {
+    if let Some(profile) = profile {
+        let started = std::time::Instant::now();
+        let result = fec_encode_chunk(data);
+        profile.fec_ns.fetch_add(
+            elapsed_ns(started),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
+    } else {
+        fec_encode_chunk(data)
+    }
+}
+
 // ---------------------------------------------------------------------
 // Индекс
 // ---------------------------------------------------------------------
@@ -923,25 +1089,67 @@ fn compress_chunk_plain(data: &[u8], cfg: &CodecCfg) -> Result<(Vec<u8>, u8), St
 fn compress_chunk_owned(
     data: Vec<u8>,
     cfg: &CodecCfg,
+    profile: Option<&PackProfile>,
 ) -> Result<(Vec<u8>, u8, bool, [u8; 32]), String> {
+    let hash_started = profile.map(|_| std::time::Instant::now());
     let chunk_hash = *blake3::hash(&data).as_bytes();
+    if let (Some(profile), Some(started)) = (profile, hash_started) {
+        profile.hash_ns.fetch_add(
+            elapsed_ns(started),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     if cfg.zstd.is_none() {
         return Ok((data, CODEC_ZSTD, true, chunk_hash));
     }
     if cfg.method == CompressMethod::Hybr {
         if let Some(level) = cfg.hybr_level {
-            if let Some(packed) = aura_codec::block::compress_block_hybr_if_smaller_with_hash(
-                &data,
-                level,
-                &chunk_hash,
-            )? {
+            let packed = if let Some(profile) = profile {
+                let mut timing = aura_codec::block::HybrBlockTiming::default();
+                let result = aura_codec::block::compress_block_hybr_if_smaller_with_hash_profiled(
+                    &data,
+                    level,
+                    &chunk_hash,
+                    &mut timing,
+                );
+                profile.probe_ns.fetch_add(
+                    timing.probe_ns,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                profile.encode_ns.fetch_add(
+                    timing.encode_ns,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                if timing.fast_bypassed {
+                    profile.fast_bypass_chunks.fetch_add(
+                        1,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                result?
+            } else {
+                aura_codec::block::compress_block_hybr_if_smaller_with_hash(
+                    &data,
+                    level,
+                    &chunk_hash,
+                )?
+            };
+            if let Some(packed) = packed {
                 return Ok((packed, CODEC_HYBR, false, chunk_hash));
             }
         }
         return Ok((data, CODEC_ZSTD, true, chunk_hash));
     }
 
-    let (packed, codec) = compress_chunk_codec(&data, cfg)?;
+    let encode_started = profile.map(|_| std::time::Instant::now());
+    let result = compress_chunk_codec(&data, cfg);
+    if let (Some(profile), Some(started)) = (profile, encode_started) {
+        profile.encode_ns.fetch_add(
+            elapsed_ns(started),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let (packed, codec) = result?;
     if packed.len() == data.len() {
         Ok((data, codec, true, chunk_hash))
     } else {
@@ -1579,6 +1787,7 @@ struct DedupPacked {
     has_raw: bool,
     has_fec: bool,
     end_pos: u64,
+    profile: Option<std::sync::Arc<PackProfile>>,
 }
 /// Конвейер дедуп-упаковки (S12: гибрид dedup + solid): файлы нарезаются
 /// FastCDC на сегменты (512 КиБ … 4 МиБ, границы — по содержимому),
@@ -1601,6 +1810,7 @@ fn pack_dedup(
 ) -> Result<DedupPacked, String> {
     /// Цель объёма пака (несжатые байты) — как solid-чанк.
     const PACK_TARGET: usize = CHUNK_TARGET;
+    let profile = PackProfile::maybe_enable("dedup");
     let mut files_out: Vec<AuraFileRef> = Vec::with_capacity(entries.len());
     let dedup = std::sync::Arc::new(std::sync::Mutex::new(dedup));
 
@@ -1625,6 +1835,7 @@ fn pack_dedup(
             let has_fec = has_fec.clone();
             let sink_path = sink_path.to_path_buf();
             let trailer_copy = trailer_copy;
+            let profile = profile.clone();
             s.spawn(move || -> Result<u64, String> {
                 let mut wf = File::options()
                     .write(true)
@@ -1652,7 +1863,7 @@ fn pack_dedup(
                                 // декодер трактует как «без FEC»)
                                 let blob =
                                     if fec && fec_pays(info.orig_len as u64, comp.len() as u64) {
-                                        Some(fec_encode_chunk(&comp)?)
+                                        Some(profiled_fec_encode(&comp, profile.as_deref())?)
                                     } else {
                                         None
                                     };
@@ -1660,10 +1871,12 @@ fn pack_dedup(
                                     has_fec.store(true, std::sync::atomic::Ordering::SeqCst);
                                     info.fec_offset = pos + comp.len() as u64;
                                 }
-                                wf.write_all(&comp).map_err(|e| e.to_string())?;
+                                profiled_write_all(&mut wf, &comp, profile.as_deref())
+                                    .map_err(|e| e.to_string())?;
                                 pos += comp.len() as u64;
                                 if let Some(b) = blob {
-                                    wf.write_all(&b).map_err(|e| e.to_string())?;
+                                    profiled_write_all(&mut wf, &b, profile.as_deref())
+                                        .map_err(|e| e.to_string())?;
                                     pos += b.len() as u64;
                                 }
                                 let mut g = infos.lock().unwrap();
@@ -1679,7 +1892,8 @@ fn pack_dedup(
                                     if written % 32 == 0
                                         || pos.saturating_sub(last_copy) >= 64 * 1024 * 1024
                                     {
-                                        wf.write_all(tr).map_err(|e| e.to_string())?;
+                                        profiled_write_all(&mut wf, tr, profile.as_deref())
+                                            .map_err(|e| e.to_string())?;
                                         pos += TRAILER_SIZE as u64;
                                         last_copy = pos;
                                     }
@@ -1706,6 +1920,7 @@ fn pack_dedup(
             let failed = failed.clone();
             let has_raw = has_raw.clone();
             let crypto = crypto.clone();
+            let profile = profile.clone();
             s.spawn(move || loop {
                 let job = job_rx.lock().unwrap().recv();
                 let Ok((id, data)) = job else { break };
@@ -1713,13 +1928,17 @@ fn pack_dedup(
                     continue;
                 }
                 let orig_len = data.len() as u32;
-                let (comp, codec, raw, hash) = match compress_chunk_owned(data, &codec_cfg) {
-                    Ok(result) => result,
-                    Err(er) => {
-                        let _ = res_tx.send(Err(er));
-                        break;
-                    }
-                };
+                let (comp, codec, raw, hash) =
+                    match compress_chunk_owned(data, &codec_cfg, profile.as_deref()) {
+                        Ok(result) => result,
+                        Err(er) => {
+                            let _ = res_tx.send(Err(er));
+                            break;
+                        }
+                    };
+                if let Some(profile) = profile.as_ref() {
+                    profile.record_chunk(orig_len as u64, comp.len() as u64, raw);
+                }
                 if raw {
                     has_raw.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -1826,7 +2045,17 @@ fn pack_dedup(
             loop {
                 if !eof && buf.len() < CDC_MAX {
                     let mut tmp = [0u8; 256 * 1024];
-                    let n = rdr.read(&mut tmp).map_err(|e| e.to_string())?;
+                    let read_started = profile.as_ref().map(|_| std::time::Instant::now());
+                    let read_result = rdr.read(&mut tmp);
+                    if let (Some(profile), Some(started)) =
+                        (profile.as_ref(), read_started)
+                    {
+                        profile.source_read_ns.fetch_add(
+                            elapsed_ns(started),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    let n = read_result.map_err(|e| e.to_string())?;
                     if n == 0 {
                         eof = true;
                     } else {
@@ -1852,7 +2081,14 @@ fn pack_dedup(
                     break;
                 }
                 let chunk: Vec<u8> = buf.drain(..cut).collect();
+                let hash_started = profile.as_ref().map(|_| std::time::Instant::now());
                 let h = *blake3::hash(&chunk).as_bytes();
+                if let (Some(profile), Some(started)) = (profile.as_ref(), hash_started) {
+                    profile.hash_ns.fetch_add(
+                        elapsed_ns(started),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 // дубликат → ссылка на уже сохранённое место (байт не пишется);
                 // новый сегмент → в текущий пак, место фиксируется сразу
                 // (одинаковые сегменты внутри одного пака тоже дедуплицируются)
@@ -1917,6 +2153,7 @@ fn pack_dedup(
         has_raw: has_raw.load(std::sync::atomic::Ordering::SeqCst),
         has_fec: has_fec.load(std::sync::atomic::Ordering::SeqCst),
         end_pos,
+        profile,
     })
 }
 
@@ -2040,7 +2277,8 @@ fn compress_aura_dedup_impl(
         .open(&guard.0)
         .map_err(|e| format!("{}: {e}", guard.0.display()))?;
     let footer_offset = packed.end_pos;
-    out_f.write_all(&footer).map_err(|e| e.to_string())?;
+    profiled_write_all(&mut out_f, &footer, packed.profile.as_deref())
+        .map_err(|e| e.to_string())?;
     let footer_hash = blake3::hash(&footer);
     let trailer = build_trailer(
         footer.len() as u64,
@@ -2049,8 +2287,9 @@ fn compress_aura_dedup_impl(
         footer_hash.as_bytes(),
         flags,
     );
-    out_f.write_all(&trailer).map_err(|e| e.to_string())?;
-    out_f.sync_all().map_err(|e| e.to_string())?;
+    profiled_write_all(&mut out_f, &trailer, packed.profile.as_deref())
+        .map_err(|e| e.to_string())?;
+    profiled_sync_all(&out_f, packed.profile.as_deref()).map_err(|e| e.to_string())?;
     drop(out_f);
     let renamed = std::fs::rename(&guard.0, out)
         .map_err(|e| format!("{} → {}: {e}", tmp.display(), out.display()));
@@ -2058,6 +2297,9 @@ fn compress_aura_dedup_impl(
         std::mem::forget(guard);
     }
     renamed?;
+    if let Some(profile) = packed.profile.as_ref() {
+        profile.report();
+    }
     report_progress(
         &out.file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -2078,6 +2320,7 @@ struct PackedOut {
     has_raw: bool,
     has_fec: bool,
     end_pos: u64,
+    profile: Option<std::sync::Arc<PackProfile>>,
 }
 
 /// CORE-01: конвейер упаковки. Читающий поток нарезает чанки и раздаёт их
@@ -2095,6 +2338,7 @@ fn pack_entries(
     sink_start: u64,
     trailer_copy: Option<[u8; TRAILER_SIZE]>,
 ) -> Result<PackedOut, String> {
+    let profile = PackProfile::maybe_enable("solid");
     let mut files_out: Vec<AuraFileRef> = Vec::with_capacity(entries.len());
     let mut buf: Vec<u8> = Vec::with_capacity(CHUNK_TARGET + 64 * 1024);
     let mut buf_offset: u64 = 0;
@@ -2120,6 +2364,7 @@ fn pack_entries(
             let has_fec = has_fec.clone();
             let sink_path = sink_path.to_path_buf();
             let trailer_copy = trailer_copy;
+            let profile = profile.clone();
             s.spawn(move || -> Result<u64, String> {
                 let mut wf = File::options()
                     .write(true)
@@ -2147,7 +2392,7 @@ fn pack_entries(
                                 // выигрыше сжатия (см. fec_pays)
                                 let blob =
                                     if fec && fec_pays(info.orig_len as u64, comp.len() as u64) {
-                                        Some(fec_encode_chunk(&comp)?)
+                                        Some(profiled_fec_encode(&comp, profile.as_deref())?)
                                     } else {
                                         None
                                     };
@@ -2155,10 +2400,12 @@ fn pack_entries(
                                     has_fec.store(true, std::sync::atomic::Ordering::SeqCst);
                                     info.fec_offset = pos + comp.len() as u64;
                                 }
-                                wf.write_all(&comp).map_err(|e| e.to_string())?;
+                                profiled_write_all(&mut wf, &comp, profile.as_deref())
+                                    .map_err(|e| e.to_string())?;
                                 pos += comp.len() as u64;
                                 if let Some(b) = blob {
-                                    wf.write_all(&b).map_err(|e| e.to_string())?;
+                                    profiled_write_all(&mut wf, &b, profile.as_deref())
+                                        .map_err(|e| e.to_string())?;
                                     pos += b.len() as u64;
                                 }
                                 let mut g = infos.lock().unwrap();
@@ -2180,7 +2427,8 @@ fn pack_entries(
                                     if written % 32 == 0
                                         || pos.saturating_sub(last_copy) >= 64 * 1024 * 1024
                                     {
-                                        wf.write_all(tr).map_err(|e| e.to_string())?;
+                                        profiled_write_all(&mut wf, tr, profile.as_deref())
+                                            .map_err(|e| e.to_string())?;
                                         pos += TRAILER_SIZE as u64;
                                         last_copy = pos;
                                     }
@@ -2207,6 +2455,7 @@ fn pack_entries(
             let failed = failed.clone();
             let has_raw = has_raw.clone();
             let crypto = crypto.clone();
+            let profile = profile.clone();
             s.spawn(move || {
                 loop {
                     let job = job_rx.lock().unwrap().recv();
@@ -2215,13 +2464,17 @@ fn pack_entries(
                         continue;
                     }
                     let orig_len = data.len() as u32;
-                    let (comp, codec, raw, hash) = match compress_chunk_owned(data, &codec_cfg) {
-                        Ok(result) => result,
-                        Err(er) => {
-                            let _ = res_tx.send(Err(er));
-                            break;
-                        }
-                    };
+                    let (comp, codec, raw, hash) =
+                        match compress_chunk_owned(data, &codec_cfg, profile.as_deref()) {
+                            Ok(result) => result,
+                            Err(er) => {
+                                let _ = res_tx.send(Err(er));
+                                break;
+                            }
+                        };
+                    if let Some(profile) = profile.as_ref() {
+                        profile.record_chunk(orig_len as u64, comp.len() as u64, raw);
+                    }
                     if raw {
                         has_raw.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -2346,11 +2599,9 @@ fn pack_entries(
                 let start = buf.len();
                 buf.resize(start + want, 0);
                 match mem.as_mut() {
-                    Some(cur) => cur
-                        .read_exact(&mut buf[start..])
+                    Some(cur) => profiled_read_exact(cur, &mut buf[start..], profile.as_deref())
                         .map_err(|e| e.to_string())?,
-                    None => src
-                        .read_exact(&mut buf[start..])
+                    None => profiled_read_exact(&mut src, &mut buf[start..], profile.as_deref())
                         .map_err(|e| e.to_string())?,
                 }
                 done += want as u64;
@@ -2423,6 +2674,7 @@ fn pack_entries(
         has_raw: has_raw.load(std::sync::atomic::Ordering::SeqCst),
         has_fec: has_fec.load(std::sync::atomic::Ordering::SeqCst),
         end_pos,
+        profile,
     })
 }
 
@@ -2525,7 +2777,8 @@ fn compress_aura_pw_m(
         .open(&guard.0)
         .map_err(|e| format!("{}: {e}", guard.0.display()))?;
     let footer_offset = packed.end_pos;
-    out_f.write_all(&footer).map_err(|e| e.to_string())?;
+    profiled_write_all(&mut out_f, &footer, packed.profile.as_deref())
+        .map_err(|e| e.to_string())?;
     let footer_hash = blake3::hash(&footer);
     let trailer = build_trailer(
         footer.len() as u64,
@@ -2534,8 +2787,9 @@ fn compress_aura_pw_m(
         footer_hash.as_bytes(),
         flags,
     );
-    out_f.write_all(&trailer).map_err(|e| e.to_string())?;
-    out_f.sync_all().map_err(|e| e.to_string())?;
+    profiled_write_all(&mut out_f, &trailer, packed.profile.as_deref())
+        .map_err(|e| e.to_string())?;
+    profiled_sync_all(&out_f, packed.profile.as_deref()).map_err(|e| e.to_string())?;
     drop(out_f);
     // успех — атомарно подменяем целевой файл; guard гасим до rename
     let renamed = std::fs::rename(&guard.0, out)
@@ -2544,6 +2798,9 @@ fn compress_aura_pw_m(
         std::mem::forget(guard);
     }
     renamed?;
+    if let Some(profile) = packed.profile.as_ref() {
+        profile.report();
+    }
     report_progress(
         &out.file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -2748,9 +3005,14 @@ fn append_aura_dedup(
             .append(true)
             .open(path)
             .map_err(|e| e.to_string())?;
-        a.write_all(&footer).map_err(|e| e.to_string())?;
-        a.write_all(&trailer).map_err(|e| e.to_string())?;
-        a.sync_all().map_err(|e| e.to_string())?;
+        profiled_write_all(&mut a, &footer, packed.profile.as_deref())
+            .map_err(|e| e.to_string())?;
+        profiled_write_all(&mut a, &trailer, packed.profile.as_deref())
+            .map_err(|e| e.to_string())?;
+        profiled_sync_all(&a, packed.profile.as_deref()).map_err(|e| e.to_string())?;
+    }
+    if let Some(profile) = packed.profile.as_ref() {
+        profile.report();
     }
     report_progress(
         &path
@@ -2888,9 +3150,14 @@ pub fn append_aura_m(
             .append(true)
             .open(path)
             .map_err(|e| e.to_string())?;
-        a.write_all(&footer).map_err(|e| e.to_string())?;
-        a.write_all(&trailer).map_err(|e| e.to_string())?;
-        a.sync_all().map_err(|e| e.to_string())?;
+        profiled_write_all(&mut a, &footer, packed.profile.as_deref())
+            .map_err(|e| e.to_string())?;
+        profiled_write_all(&mut a, &trailer, packed.profile.as_deref())
+            .map_err(|e| e.to_string())?;
+        profiled_sync_all(&a, packed.profile.as_deref()).map_err(|e| e.to_string())?;
+    }
+    if let Some(profile) = packed.profile.as_ref() {
+        profile.report();
     }
     report_progress(
         &path
@@ -4726,7 +4993,7 @@ mod v3_codec_tests {
         // HYBR-чанк: сжатие, распаковка через decode_chunk_comp, BLAKE3
         let data: Vec<u8> = (0..256 * 1024).map(|i| ((i / 37) % 256) as u8).collect();
         let cfg = codec_cfg_for(12, CompressMethod::Hybr);
-        let (comp, codec, raw, hash) = compress_chunk_owned(data.clone(), &cfg).unwrap();
+        let (comp, codec, raw, hash) = compress_chunk_owned(data.clone(), &cfg, None).unwrap();
         assert!(!raw);
         assert_eq!(hash, *blake3::hash(&data).as_bytes());
         assert_eq!(
@@ -4793,8 +5060,12 @@ mod v3_codec_tests {
             .collect();
         let expected = data.clone();
         let input_ptr = data.as_ptr();
-        let (comp, codec, raw, hash) =
-            compress_chunk_owned(data, &codec_cfg_for(9, CompressMethod::Hybr)).unwrap();
+        let (comp, codec, raw, hash) = compress_chunk_owned(
+            data,
+            &codec_cfg_for(9, CompressMethod::Hybr),
+            None,
+        )
+        .unwrap();
         assert_eq!(hash, *blake3::hash(&expected).as_bytes());
         assert!(raw, "несжимаемый блок должен храниться RAW");
         assert_eq!(codec_of(codec), CODEC_ZSTD);

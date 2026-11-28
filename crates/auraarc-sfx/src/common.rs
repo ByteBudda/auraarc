@@ -149,9 +149,32 @@ pub fn extract_with_progress(
     // раунд 56: пароль payload (зашифрованный установщик)
     password: Option<&str>,
 ) -> Result<(), String> {
+    extract_with_progress_ui(
+        temp_arc,
+        target,
+        silent,
+        setup,
+        password,
+        &setup.extract_title,
+        &setup.title,
+    )
+}
+
+/// Распаковка с прогрессом и заданными заголовком/начальной подписью окна.
+/// Обычный SFX использует значения из конфига; Lite может показать терминологию
+/// распаковки, не меняя конфигурацию пакета.
+pub fn extract_with_progress_ui(
+    temp_arc: &std::path::Path,
+    target: &std::path::Path,
+    silent: bool,
+    setup: &SfxSetup,
+    password: Option<&str>,
+    window_title: &str,
+    initial_label: &str,
+) -> Result<(), String> {
     if !silent && setup.progress {
         let (hwnd, _prog) =
-            installer_ui::create_progress_window(&setup.extract_title, &setup.title, setup.light);
+            installer_ui::create_progress_window(window_title, initial_label, setup.light);
         let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
         PROGRESS_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let target2 = target.to_path_buf();

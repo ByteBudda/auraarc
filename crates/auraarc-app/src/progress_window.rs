@@ -313,7 +313,10 @@ impl ProgressView {
             .hover(|style| style.bg(rgb_h(SIDE)))
             .text_size(px(11.0))
             .text_color(rgb_h(SUB))
-            .on_click(cx.listener(|_, _, window, _| window.minimize_window()))
+            .on_click(cx.listener(|this, _, window, _| {
+                this.shared.mark_hidden();
+                window.minimize_window();
+            }))
             .child("В фон");
 
         let pause_button = if done || cancelling {

@@ -481,6 +481,38 @@ pub fn compress_block_hybr_if_smaller_with_hash(
     compress_block_hybr_if_smaller_after_probe(data, level, src_hash)
 }
 
+/// Per-block timings for an opt-in diagnostic call. Times are elapsed wall
+/// time on the calling worker; the caller can sum them across workers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HybrBlockTiming {
+    pub probe_ns: u64,
+    pub encode_ns: u64,
+    pub fast_bypassed: bool,
+}
+
+/// Profiled variant of `compress_block_hybr_if_smaller_with_hash`. It has
+/// identical output semantics and is intended for diagnostic runs only.
+pub fn compress_block_hybr_if_smaller_with_hash_profiled(
+    data: &[u8],
+    level: u32,
+    src_hash: &[u8; 32],
+    timing: &mut HybrBlockTiming,
+) -> Result<Option<Vec<u8>>, String> {
+    let started = std::time::Instant::now();
+    let bypass = should_bypass_compression(data);
+    timing.probe_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    timing.fast_bypassed = bypass;
+    if bypass {
+        timing.encode_ns = 0;
+        return Ok(None);
+    }
+
+    let started = std::time::Instant::now();
+    let result = compress_block_hybr_if_smaller_after_probe(data, level, src_hash);
+    timing.encode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    result
+}
+
 fn compress_block_hybr_if_smaller_after_probe(
     data: &[u8],
     level: u32,
@@ -953,6 +985,17 @@ mod tests {
         let noise = synthetic_noise(1 << 20);
         assert!(should_bypass_compression(&noise));
         assert!(compress_block_hybr_if_smaller(&noise, 9).unwrap().is_none());
+        let hash = blake3(&noise);
+        let mut timing = HybrBlockTiming::default();
+        assert!(compress_block_hybr_if_smaller_with_hash_profiled(
+            &noise,
+            9,
+            &hash,
+            &mut timing,
+        )
+        .unwrap()
+        .is_none());
+        assert!(timing.fast_bypassed);
 
         let packed = compress_block_hybr(&noise, 9).unwrap();
         assert_eq!(packed[5], TRANSFORM_NONE);
