@@ -15,6 +15,8 @@ Rust (edition 2021) • GPUI Kit (gpui-pre 0.3.12 / gpui-component 0.10 / gpui-k
 Сборка ресурсов автоматически ищет `windres` в `PATH` и в
 `%USERPROFILE%\.toolchain\llvm-mingw\bin`; для другого расположения задайте
 `LLVM_MINGW` (корень llvm-mingw) или `WINDRES` (путь к исполняемому файлу).
+Для MSVC ресурсы выводятся в формате `.res`, чтобы объединяться с manifest
+GPUI; для GNU используется COFF-объект `.o`.
 
 Примечания к профилю release (см. корневой `Cargo.toml`):
 - зависимости собираются с `opt-level = 1` — на машине с 4 ГБ RAM оптимизация

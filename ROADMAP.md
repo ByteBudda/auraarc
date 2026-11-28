@@ -366,22 +366,21 @@ brotli-эксперименты, ProjFS) снимаются с приорите�
 
 ### 12.0 — Срочные пользовательские регрессии: EXE, HYBR progress и распаковка (P0/P1)
 
-Пункты раздела сообщены пользователем 2026-11-28; пока не воспроизведены в
-этом окружении. Разобрать их **первыми** до обычных P1 оптимизаций/benchmark.
+Пункты раздела сообщены пользователем 2026-11-28; runtime-проверки остаются
+не завершены. Разобрать их **первыми** до обычных P1 оптимизаций/benchmark.
 
-- **P0 — Windows build/icon [PATCHED; WINDOWS BUILD PENDING]:** пользователь
-  подтвердил, что строка `cargo:rustc-link-arg-bins` в
-  `crates/auraarc-app/build.rs` ломает сборку с duplicate resources. Заменил её
-  на target-specific `cargo:rustc-link-arg-bin=AuraArc=...`, чтобы объект
-  `auraarc_res.o` подключался только к основному EXE. `cargo metadata --no-deps`
-  подтверждает, что бинарная цель называется `AuraArc`; standalone build-script
-  smoke test с fake `windres` создал объект и выдал именно новый directive.
-  Это проверяет выбор цели/вывод build script, но **не линковку и не исправление
-  duplicate resources**. `app.rc` и `assets/auraarc.ico` оставлены. В окружении
-  нет Windows Rust target/`windres`; для приёмки нужен чистый Windows GNU Release
-  build и просмотр ресурсов свежего PE. **Приёмка:** линковка без duplicate
-  resources; в PE есть ожидаемые RT_ICON/RT_GROUP_ICON и значок виден у
-  `AuraArc.exe`.
+- **P0 — Windows build/icon [PATCHED; WINDOWS BUILD PENDING]:** прежняя замена
+  `rustc-link-arg-bins` на аргумент только для `AuraArc` не устранила MSVC
+  LNK1241. Полный linker log показал сочетание ресурса manifest GPUI
+  (`gpui.lib`) и COFF-объекта приложения `auraarc_res.o`, созданного через
+  `windres -O coff`. Теперь для target env `msvc` app- и SFX-build scripts
+  запрашивают у windres формат `.res`; для GNU по-прежнему используется COFF
+  `.o`. Это позволяет MSVC объединять ресурсы в формате `.res` вместо смешения
+  resource object с ресурсом GPUI. Проверки helper прошли 2/2, fake-windres smoke
+  подтвердил оба набора аргументов и link directive. Реальная Windows-линковка
+  и PE пока не проверены; нужен чистый MSVC Release build и просмотр ресурсов
+  свежего PE. **Приёмка:** нет LNK1241, в PE есть RT_ICON/RT_GROUP_ICON и версия,
+  значок отображается у `AuraArc.exe`.
 - **P1 — циклический процент HYBR UI [PATCH + LOGIC TESTS DONE; RUNTIME PENDING]:**
   уточнение пользователя — на UE5 `.ucas` процент падает, затем плавно
   возвращается примерно по 1% и снова падает; ранее указанные 6700/3707 MB

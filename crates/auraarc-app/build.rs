@@ -1,5 +1,4 @@
-//! Сборка ресурсов Windows (иконка + версия) через windres из llvm-mingw.
-//! Кросс-компиляция из Linux для target x86_64-pc-windows-gnu.
+//! Сборка ресурсов Windows (иконка + версия) через windres.
 #[path = "../build_support/windres.rs"]
 mod windres;
 
@@ -20,17 +19,19 @@ fn main() {
     );
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let obj = out_dir.join("auraarc_res.o");
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let (format, extension) = windres::output_format_and_extension(&target_env);
+    let resource = out_dir.join(format!("auraarc_res.{extension}"));
     let status = Command::new(&windres)
         .arg("-O")
-        .arg("coff")
+        .arg(format)
         .arg("app.rc")
-        .arg(&obj)
+        .arg(&resource)
         .status()
         .expect("не удалось запустить windres");
     assert!(status.success(), "windres вернул ошибку при сборке app.rc");
 
-    // Attach the resource object only to the main GUI executable, not any
-    // additional binary targets built with `--all-targets`.
-    println!("cargo:rustc-link-arg-bin=AuraArc={}", obj.display());
+    // Attach resources only to the main GUI executable, not any additional
+    // binary targets built with `--all-targets`.
+    println!("cargo:rustc-link-arg-bin=AuraArc={}", resource.display());
 }
