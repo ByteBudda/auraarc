@@ -1,6 +1,5 @@
 //! Страница «SFX-установщик»: конфигурация и сборка установщика.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled,
@@ -45,7 +44,7 @@ impl AuraApp {
         let mut source_rows = v_flex()
             .w_full()
             .gap(px(1.0))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .max_h(px(170.0));
         if self.sources.is_empty() {
             source_rows = source_rows.child(
@@ -438,7 +437,7 @@ impl AuraApp {
             .id("page-sfx")
             .size_full()
             .items_center()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .p(px(16.0))
             .gap(px(14.0))
             .child(

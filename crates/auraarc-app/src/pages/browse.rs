@@ -17,7 +17,8 @@ use crate::state::{AuraApp, Filter, SortKey};
 use auraarc_core::archives::mtime_display;
 use auraarc_ui::fmt::{fmt_date, fmt_size};
 use auraarc_ui::theme::{
-    glass, rgb_h, tint, ACCENT, CYAN, LINE, MUTED, PANEL, RAISED, SUB, TEXT, TEXT_DIM, TEXT_FAINT,
+    glass, rgb_h, tint, ACCENT, CYAN, LINE, MUTED, PANEL, RAISED, SIDE, SUB, TEXT, TEXT_DIM,
+    TEXT_FAINT,
 };
 use auraarc_ui::widgets::{empty_state, file_badge, glass_panel};
 
@@ -64,7 +65,7 @@ impl AuraApp {
                     // а таблица — на всю высоту (h_full у панели)
                     .items_start()
                     .gap(px(10.0))
-                    .child(self.render_sidebar(cx))
+                    .child(self.render_filter_sidebar(cx))
                     .child(self.render_table(cx)),
             )
             .when(!has_archive, |d| {
@@ -200,7 +201,7 @@ impl AuraApp {
         row
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_filter_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let items: [(Filter, IconName, &'static str); 5] = [
             (Filter::All, IconName::LayoutDashboard, "Все файлы"),
             (Filter::Dirs, IconName::FolderClosed, "Папки"),

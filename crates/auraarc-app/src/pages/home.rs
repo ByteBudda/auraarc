@@ -1,8 +1,8 @@
 //! Главная: drop-hero и список недавних архивов.
 
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},

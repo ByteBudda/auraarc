@@ -1,8 +1,8 @@
 //! Страница «Создать архив»: источники, формат, сжатие, путь и пароль.
 
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, px, AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -16,9 +16,7 @@ use gpui_component::{
 use crate::state::AuraApp;
 use auraarc_core::aura::CompressMethod;
 use auraarc_ui::fmt::{fmt_size, level_name};
-use auraarc_ui::theme::{
-    glass, rgb_h, tint, ACCENT, BAD, LINE, MUTED, PANEL, SIDE, SUB, TEXT, TEXT_DIM,
-};
+use auraarc_ui::theme::{glass, rgb_h, tint, ACCENT, BAD, LINE, MUTED, SIDE, SUB, TEXT_DIM};
 use auraarc_ui::widgets::{glass_panel, page_title, section_title, seg_button};
 
 /// Человекочитаемый размер тома: «512 МиБ» / «1,25 ГиБ».
