@@ -571,6 +571,191 @@ fn opt_len_extra(len: usize, extra_avg: u32) -> i64 {
     (v / 127 + usize::from(v > 0)) as i64 * extra_avg as i64
 }
 
+/// Для длинных совпадений цена длины постоянна внутри каждой полосы —
+/// одна range-min запись заменяет до 257 обычных релаксаций.
+const OPT_LEN_DIRECT_LIMIT: usize = MIN_MATCH + 15;
+const OPT_LEN_RANGES: [(usize, usize); 3] = [
+    (MIN_MATCH, MIN_MATCH + 15),
+    (MIN_MATCH + 16, MIN_MATCH + 141),
+    (MIN_MATCH + 142, MIN_MATCH + OPT_LEN_WINDOW),
+];
+// Кольцо больше максимальной длины совпадения: слот source/band не
+// переиспользуется, пока прежний интервал активен.
+const OPT_RANGE_SLOT_RING: usize = MIN_MATCH + OPT_LEN_WINDOW + 1;
+// Период больше максимального срока жизни expiry-события.
+const OPT_RANGE_EXPIRY_RING: usize = OPT_RANGE_SLOT_RING + 1;
+const OPT_RANGE_HEAP_REBUILD_LIMIT: usize = 1024;
+
+type OptRangeHeap =
+    std::collections::BinaryHeap<std::cmp::Reverse<(i64, usize, usize, u64)>>;
+
+#[derive(Clone, Copy)]
+struct PendingOptRange {
+    start: usize,
+    end: usize,
+    source: usize,
+    cost: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActiveOptRange {
+    generation: u64,
+    source: usize,
+    cost: i64,
+    active: bool,
+}
+
+fn schedule_opt_ranges(
+    pending: &mut [Vec<Option<PendingOptRange>>; 3],
+    source: usize,
+    match_len: usize,
+    base_cost: i64,
+    extra_avg: u32,
+) {
+    for (band, (min_len, max_len)) in OPT_LEN_RANGES.iter().copied().enumerate() {
+        if match_len < min_len {
+            continue;
+        }
+        let start = source + min_len;
+        let end = source + match_len.min(max_len);
+        let ring = &mut pending[band];
+        let slot = start % ring.len();
+        debug_assert!(ring[slot].is_none());
+        ring[slot] = Some(PendingOptRange {
+            start,
+            end,
+            source,
+            cost: base_cost + opt_len_extra(min_len, extra_avg),
+        });
+    }
+}
+
+fn relax_opt_lengths(
+    cost: &mut [i64],
+    choice: &mut [u32],
+    pending: &mut [Vec<Option<PendingOptRange>>; 3],
+    source: usize,
+    match_len: usize,
+    base_cost: i64,
+    extra_avg: u32,
+) {
+    if match_len <= OPT_LEN_DIRECT_LIMIT {
+        for len in MIN_MATCH..=match_len {
+            let to = source + len;
+            let candidate_cost = base_cost + opt_len_extra(len, extra_avg);
+            if candidate_cost < cost[to] {
+                cost[to] = candidate_cost;
+                choice[to] = len as u32;
+            }
+        }
+    } else {
+        schedule_opt_ranges(pending, source, match_len, base_cost, extra_avg);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_opt_range_updates(
+    position: usize,
+    cost: &mut [i64],
+    choice: &mut [u32],
+    pending: &mut [Vec<Option<PendingOptRange>>; 3],
+    expirations: &mut [Vec<(usize, u64)>],
+    active: &mut [ActiveOptRange],
+    heap: &mut OptRangeHeap,
+    generation: &mut u64,
+) {
+    let expiry_bucket = position % expirations.len();
+    if heap.is_empty()
+        && expirations[expiry_bucket].is_empty()
+        && pending
+            .iter()
+            .all(|ring| ring[position % ring.len()].is_none())
+    {
+        return;
+    }
+    for &(slot, candidate_generation) in &expirations[expiry_bucket] {
+        let state = &mut active[slot];
+        if state.active && state.generation == candidate_generation {
+            state.active = false;
+        }
+    }
+    expirations[expiry_bucket].clear();
+
+    for (band, (min_len, _)) in OPT_LEN_RANGES.iter().copied().enumerate() {
+        let ring = &mut pending[band];
+        let slot_in_ring = position % ring.len();
+        let Some(candidate) = ring[slot_in_ring].take() else {
+            continue;
+        };
+        debug_assert_eq!(candidate.start, position);
+
+        let slot = (candidate.source % OPT_RANGE_SLOT_RING) * OPT_LEN_RANGES.len() + band;
+        debug_assert!(!active[slot].active);
+        *generation = (*generation).wrapping_add(1);
+        active[slot] = ActiveOptRange {
+            generation: *generation,
+            source: candidate.source,
+            cost: candidate.cost,
+            active: true,
+        };
+        heap.push(std::cmp::Reverse((
+            candidate.cost,
+            candidate.source,
+            slot,
+            *generation,
+        )));
+
+        let expires_at = candidate.end + 1;
+        let expiry_slot = expires_at % expirations.len();
+        expirations[expiry_slot].push((slot, *generation));
+        debug_assert!(position >= candidate.source + min_len);
+    }
+
+    // Lazy expiration keeps the common update O(log active_ranges). Bound
+    // stale heap entries so a long-lived cheap range cannot grow it with n.
+    if heap.len() > OPT_RANGE_HEAP_REBUILD_LIMIT {
+        heap.clear();
+        for (slot, state) in active.iter().enumerate() {
+            if state.active {
+                heap.push(std::cmp::Reverse((
+                    state.cost,
+                    state.source,
+                    slot,
+                    state.generation,
+                )));
+            }
+        }
+    }
+    let best = loop {
+        let Some(std::cmp::Reverse((range_cost, source, slot, candidate_generation))) =
+            heap.peek().copied()
+        else {
+            break None;
+        };
+        let state = active[slot];
+        if state.active && state.generation == candidate_generation {
+            break Some((range_cost, source));
+        }
+        heap.pop();
+    };
+
+    if let Some((range_cost, source)) = best {
+        // При равной цене прежний strict-relaxation сохраняет самый ранний
+        // match-source; match также выигрывает tie у ребра-literal.
+        let old_source = if choice[position] == 0 {
+            position.saturating_sub(1)
+        } else {
+            position.saturating_sub(choice[position] as usize)
+        };
+        if range_cost < cost[position]
+            || (range_cost == cost[position] && source < old_source)
+        {
+            cost[position] = range_cost;
+            choice[position] = position.saturating_sub(source) as u32;
+        }
+    }
+}
+
 /// Цены символов (1/64 бита) из real-гистограммы потока (Laplace +0.5).
 fn price_table(hist: &[u32; 256]) -> [u32; 256] {
     let total: u64 = hist.iter().map(|&c| c as u64).sum();
@@ -706,7 +891,31 @@ fn dp_parse(
         let mut cand_off = vec![0u32; m];
         let mut cand_len = vec![0u16; m];
         cost[0] = 0;
-        for i in 0..m {
+        let mut pending_ranges: [Vec<Option<PendingOptRange>>; 3] = [
+            vec![None; OPT_LEN_RANGES[0].0 + 1],
+            vec![None; OPT_LEN_RANGES[1].0 + 1],
+            vec![None; OPT_LEN_RANGES[2].0 + 1],
+        ];
+        let mut range_expirations: Vec<Vec<(usize, u64)>> =
+            (0..OPT_RANGE_EXPIRY_RING).map(|_| Vec::new()).collect();
+        let mut active_ranges =
+            vec![ActiveOptRange::default(); OPT_RANGE_SLOT_RING * OPT_LEN_RANGES.len()];
+        let mut range_heap = OptRangeHeap::with_capacity(OPT_RANGE_HEAP_REBUILD_LIMIT);
+        let mut range_generation = 0u64;
+        for i in 0..=m {
+            apply_opt_range_updates(
+                i,
+                &mut cost,
+                &mut choice,
+                &mut pending_ranges,
+                &mut range_expirations,
+                &mut active_ranges,
+                &mut range_heap,
+                &mut range_generation,
+            );
+            if i == m {
+                break;
+            }
             let gi = seg_pos + i;
             ldm_probe.maybe_reduce_depth(gi, &mut ldm_depth);
             let c = cost[i];
@@ -769,16 +978,18 @@ fn dp_parse(
                     let slot = (usize::BITS - v.leading_zeros()) as usize;
                     let raw = if slot > 1 { (slot - 1) as i64 * 64 } else { 0 };
                     let base = c + tok_avg as i64 + slot_p[slot.min(255)] as i64 + raw;
-                    // короткие длины (окно 256) целиком + максимальная
+                    // Короткие совпадения дешевле релаксировать напрямую;
+                    // длинные группируются по трём постоянным ценам длины.
                     let lim = len.min(MIN_MATCH + OPT_LEN_WINDOW);
-                    for l in MIN_MATCH..=lim {
-                        let to = i + l;
-                        let nc = base + opt_len_extra(l, ex_avg);
-                        if nc < cost[to] {
-                            cost[to] = nc;
-                            choice[to] = l as u32;
-                        }
-                    }
+                    relax_opt_lengths(
+                        &mut cost,
+                        &mut choice,
+                        &mut pending_ranges,
+                        i,
+                        len,
+                        base,
+                        ex_avg,
+                    );
                     if len > lim {
                         let nc = base + opt_len_extra(len, ex_avg);
                         if nc < cost[i + len] {
@@ -1444,6 +1655,103 @@ mod opt_price_tests {
         };
         let raw = s.offset_bits.len();
         l1 + o0(&s.tokens) + o0(&s.offset_slots) + o0(&s.extra_lens) + raw
+    }
+
+    #[test]
+    fn range_relaxer_matches_naive_length_relaxations() {
+        const N: usize = 2048;
+        const INF: i64 = i64::MAX / 4;
+        let mut cost = vec![INF; N + 1];
+        let mut reference_cost = vec![INF; N + 1];
+        let mut choice = vec![0u32; N + 1];
+        let mut reference_choice = vec![0u32; N + 1];
+        cost[0] = 0;
+        reference_cost[0] = 0;
+
+        let mut pending = [
+            vec![None; OPT_LEN_RANGES[0].0 + 1],
+            vec![None; OPT_LEN_RANGES[1].0 + 1],
+            vec![None; OPT_LEN_RANGES[2].0 + 1],
+        ];
+        let mut expirations: Vec<Vec<(usize, u64)>> =
+            (0..OPT_RANGE_EXPIRY_RING).map(|_| Vec::new()).collect();
+        let mut active =
+            vec![ActiveOptRange::default(); OPT_RANGE_SLOT_RING * OPT_LEN_RANGES.len()];
+        let mut heap = OptRangeHeap::with_capacity(OPT_RANGE_HEAP_REBUILD_LIMIT);
+        let mut generation = 0u64;
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+
+        for i in 0..=N {
+            apply_opt_range_updates(
+                i,
+                &mut cost,
+                &mut choice,
+                &mut pending,
+                &mut expirations,
+                &mut active,
+                &mut heap,
+                &mut generation,
+            );
+            assert_eq!(cost[i], reference_cost[i], "cost at {i}");
+            assert_eq!(choice[i], reference_choice[i], "choice at {i}");
+            if i == N {
+                break;
+            }
+
+            let literal_cost = (next() % 8) as i64;
+            if cost[i] + literal_cost < cost[i + 1] {
+                cost[i + 1] = cost[i] + literal_cost;
+                choice[i + 1] = 0;
+            }
+            if reference_cost[i] + literal_cost < reference_cost[i + 1] {
+                reference_cost[i + 1] = reference_cost[i] + literal_cost;
+                reference_choice[i + 1] = 0;
+            }
+
+            let match_len = (next() % 301).min(N - i);
+            if match_len < MIN_MATCH {
+                continue;
+            }
+            let base = cost[i] + (next() % 8) as i64;
+            let extra_avg = (next() % 8) as u32;
+            relax_opt_lengths(
+                &mut cost,
+                &mut choice,
+                &mut pending,
+                i,
+                match_len,
+                base,
+                extra_avg,
+            );
+
+            let lim = match_len.min(MIN_MATCH + OPT_LEN_WINDOW);
+            for len in MIN_MATCH..=lim {
+                let to = i + len;
+                let candidate_cost = base + opt_len_extra(len, extra_avg);
+                if candidate_cost < reference_cost[to] {
+                    reference_cost[to] = candidate_cost;
+                    reference_choice[to] = len as u32;
+                }
+            }
+            if match_len > lim {
+                let candidate_cost = base + opt_len_extra(match_len, extra_avg);
+                let to = i + match_len;
+                if candidate_cost < cost[to] {
+                    cost[to] = candidate_cost;
+                    choice[to] = match_len as u32;
+                }
+                if candidate_cost < reference_cost[to] {
+                    reference_cost[to] = candidate_cost;
+                    reference_choice[to] = match_len as u32;
+                }
+            }
+        }
     }
 
     #[test]
