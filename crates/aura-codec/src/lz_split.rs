@@ -264,6 +264,9 @@ pub(crate) struct LzSplitTiming {
     pub(crate) prices_ns: u64,
     pub(crate) dp_ns: u64,
     pub(crate) score_ns: u64,
+    pub(crate) dp_trials: u64,
+    pub(crate) dp_wins: u64,
+    pub(crate) dp_saved_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -901,6 +904,15 @@ fn split_optimal(
     let g_cost = coded_total(&greedy);
     let d_cost = coded_total(&dp);
     add_lz_split_phase_time(timing, score_started, LzSplitPhase::Score);
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.dp_trials = timing.dp_trials.saturating_add(1);
+        if d_cost < g_cost {
+            timing.dp_wins = timing.dp_wins.saturating_add(1);
+            timing.dp_saved_bytes = timing
+                .dp_saved_bytes
+                .saturating_add(g_cost.saturating_sub(d_cost));
+        }
+    }
     if std::env::var_os("AURA_OPT_DEBUG").is_some() {
         eprintln!(
             "opt: greedy={} (tok={} lit={}) dp={} (tok={} lit={})",
@@ -1872,6 +1884,8 @@ mod opt_price_tests {
         assert!(timing.prices_ns > 0);
         assert!(timing.dp_ns > 0);
         assert!(timing.score_ns > 0);
+        assert_eq!(timing.dp_trials, 1);
+        assert!(timing.dp_wins <= timing.dp_trials);
     }
 
     #[test]

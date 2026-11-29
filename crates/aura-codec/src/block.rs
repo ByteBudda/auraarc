@@ -471,6 +471,13 @@ fn split_ws(
             timing.split_prices_ns = timing.split_prices_ns.saturating_add(split_timing.prices_ns);
             timing.split_dp_ns = timing.split_dp_ns.saturating_add(split_timing.dp_ns);
             timing.split_score_ns = timing.split_score_ns.saturating_add(split_timing.score_ns);
+            timing.split_dp_trials = timing
+                .split_dp_trials
+                .saturating_add(split_timing.dp_trials);
+            timing.split_dp_wins = timing.split_dp_wins.saturating_add(split_timing.dp_wins);
+            timing.split_dp_saved_bytes = timing
+                .split_dp_saved_bytes
+                .saturating_add(split_timing.dp_saved_bytes);
             streams
         } else {
             crate::lz_split::split_into(data, hybr_level, &mut ws)
@@ -610,6 +617,9 @@ pub struct HybrBlockTiming {
     pub split_prices_ns: u64,
     pub split_dp_ns: u64,
     pub split_score_ns: u64,
+    pub split_dp_trials: u64,
+    pub split_dp_wins: u64,
+    pub split_dp_saved_bytes: u64,
     pub rans_pack_ns: u64,
     pub container_ns: u64,
     pub fast_bypassed: bool,

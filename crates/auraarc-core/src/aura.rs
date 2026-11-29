@@ -76,6 +76,9 @@ struct PackProfile {
     split_prices_ns: std::sync::atomic::AtomicU64,
     split_dp_ns: std::sync::atomic::AtomicU64,
     split_score_ns: std::sync::atomic::AtomicU64,
+    split_dp_trials: std::sync::atomic::AtomicU64,
+    split_dp_wins: std::sync::atomic::AtomicU64,
+    split_dp_saved_bytes: std::sync::atomic::AtomicU64,
     rans_pack_ns: std::sync::atomic::AtomicU64,
     container_ns: std::sync::atomic::AtomicU64,
     source_read_ns: std::sync::atomic::AtomicU64,
@@ -114,6 +117,9 @@ impl PackProfile {
                 split_prices_ns: Default::default(),
                 split_dp_ns: Default::default(),
                 split_score_ns: Default::default(),
+                split_dp_trials: Default::default(),
+                split_dp_wins: Default::default(),
+                split_dp_saved_bytes: Default::default(),
                 rans_pack_ns: Default::default(),
                 container_ns: Default::default(),
                 source_read_ns: Default::default(),
@@ -149,7 +155,7 @@ impl PackProfile {
             .hybr_level
             .map_or_else(|| "n/a".to_string(), |level| level.to_string());
         let line = format!(
-            "[AURA_PROFILE] mode={} hybr_level={} chunks={} raw={} fast_bypass={} format_bypass={} codec_input={} codec_output={} bytes ({}) | worker-sum ms: hash={:.1} probe={:.1} encode={:.1} fallback={:.1} bcj2_probe={:.1} bcj2_transform={:.1} delta_transform={:.1} split_lz={:.1} split_greedy={:.1} split_prices={:.1} split_dp={:.1} split_score={:.1} rans_pack={:.1} container={:.1} | source_read={:.1} ms | writer ms: fec_encode={:.1} write_all={:.1} | sync_all={:.1} ms | wall={:.1} ms",
+            "[AURA_PROFILE] mode={} hybr_level={} chunks={} raw={} fast_bypass={} format_bypass={} codec_input={} codec_output={} bytes ({}) | worker-sum ms: hash={:.1} probe={:.1} encode={:.1} fallback={:.1} bcj2_probe={:.1} bcj2_transform={:.1} delta_transform={:.1} split_lz={:.1} split_greedy={:.1} split_prices={:.1} split_dp={:.1} split_score={:.1} split_dp_trials={} split_dp_wins={} split_dp_saved_bytes={} rans_pack={:.1} container={:.1} | source_read={:.1} ms | writer ms: fec_encode={:.1} write_all={:.1} | sync_all={:.1} ms | wall={:.1} ms",
             self.mode,
             hybr_level,
             load(&self.chunks),
@@ -171,6 +177,9 @@ impl PackProfile {
             ms(load(&self.split_prices_ns)),
             ms(load(&self.split_dp_ns)),
             ms(load(&self.split_score_ns)),
+            load(&self.split_dp_trials),
+            load(&self.split_dp_wins),
+            load(&self.split_dp_saved_bytes),
             ms(load(&self.rans_pack_ns)),
             ms(load(&self.container_ns)),
             ms(load(&self.source_read_ns)),
@@ -1177,6 +1186,18 @@ fn compress_chunk_owned(
                 ] {
                     counter.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
                 }
+                profile.split_dp_trials.fetch_add(
+                    timing.split_dp_trials,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                profile.split_dp_wins.fetch_add(
+                    timing.split_dp_wins,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                profile.split_dp_saved_bytes.fetch_add(
+                    timing.split_dp_saved_bytes,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 if timing.fast_bypassed {
                     profile.fast_bypass_chunks.fetch_add(
                         1,
