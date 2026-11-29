@@ -32,16 +32,30 @@ use crate::extract_order::{ExtractChunkPermit, OrderedExtractChunks};
 pub const MAGIC: &[u8; 8] = b"AURAARC1";
 /// Магия бинарного индекса (футера).
 const MAGIC_INDEX: &[u8; 8] = b"AURAFIDX";
-/// Версия формата.
-const VERSION: u32 = 3;
-/// v2: этапы 4–6 (append-only, FEC, дедуп) — читается, но не пишется.
+/// Current footer/trailer version; v4 stores per-chunk nonce counters.
+const VERSION: u32 = 4;
+/// v3 adds codec metadata; v2 adds append offsets, FEC and dedup metadata.
+const VERSION_V3: u32 = 3;
 const VERSION_V2: u32 = 2;
-/// Версия футера, читаемая старым кодом до этапа 4 (без явных смещений чанков).
+/// Footer version before explicit chunk offsets.
 const VERSION_V1: u32 = 1;
 /// Размер трейлера (магия 8 + ver 4 + flags 4 + offsets 3×8 + hash 32 + total 8 = 96... выравниваем до 96).
 const TRAILER_SIZE: usize = 96;
 /// Целевой объём solid-чанка (оригинальные байты).
 const CHUNK_TARGET: usize = 32 * 1024 * 1024;
+/// XChaCha20-Poly1305 tag appended to each encrypted compressed chunk.
+const AEAD_TAG_BYTES: u64 = 16;
+/// Parser budgets for untrusted .aura footers and their in-memory indexes.
+const MAX_AURA_FOOTER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_AURA_FILES: usize = 100_000;
+/// Bound buffered DirEntry values across all active DFS frames.
+const MAX_AURA_PENDING_DIR_ENTRIES: usize = 100_000;
+const MAX_AURA_CHUNKS: usize = 500_000;
+const MAX_AURA_REFS: usize = 1_000_000;
+const MAX_AURA_NAME_BYTES: usize = 16 * 1024 * 1024;
+/// Bound recovery scanning and aggregate footer bytes retried after a broken tail.
+const MAX_BACKSCAN_CANDIDATES: usize = 128;
+const MAX_BACKSCAN_FOOTER_BYTES: usize = 256 * 1024 * 1024;
 /// Максимум чанков/паков, сжатых одновременно (ограничение памяти;
 /// ~100 МиБ на воркер: сырой чанк + трансформ + сжатое).
 const MAX_INFLIGHT: usize = 12;
@@ -306,6 +320,8 @@ pub struct AuraChunkInfo {
     pub fec_offset: u64,
     /// Кодек сжатия (v3): CODEC_ZSTD / CODEC_LZMA2; 0 для v1/v2.
     pub codec: u8,
+    /// v4 nonce counter; None means legacy chunk-index derivation (v1-v3).
+    pub nonce_index: Option<u64>,
 }
 
 /// Открытый индекс .aura-архива.
@@ -369,8 +385,89 @@ fn read_u64(b: &[u8], p: &mut usize) -> u64 {
     v
 }
 
-fn build_footer(files: &[AuraFileRef], chunks: &[AuraChunkInfo]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(1024 + files.len() * 64 + chunks.len() * 48);
+fn total_original_size(files: &[AuraFileRef]) -> Result<u64, String> {
+    files
+        .iter()
+        .filter(|file| !file.is_dir)
+        .try_fold(0u64, |total, file| {
+            total
+                .checked_add(file.size)
+                .ok_or_else(|| "Размер файлов .aura переполнен".to_string())
+        })
+}
+
+fn build_footer(files: &[AuraFileRef], chunks: &[AuraChunkInfo]) -> Result<Vec<u8>, String> {
+    if files.len() > MAX_AURA_FILES || chunks.len() > MAX_AURA_CHUNKS {
+        return Err("Индекс .aura превышает лимит записей".into());
+    }
+    let total_orig = total_original_size(files)?;
+
+    let mut footer_len = 32usize; // header + chunk_count + total_orig
+    let mut name_bytes = 0usize;
+    let mut ref_count = 0usize;
+    for file in files {
+        if file.is_dir && (file.size != 0 || file.precomp_png || !file.refs.is_empty()) {
+            return Err("Некорректная запись каталога в индексе .aura".into());
+        }
+        if file.precomp_png && (file.size == 0 || file.size > crate::png::PRECOMP_MAX) {
+            return Err("Некорректный размер precomp-PNG в индексе .aura".into());
+        }
+        let name_len = file.name.len();
+        if name_len == 0 || name_len > u16::MAX as usize {
+            return Err("Имя записи .aura превышает форматный лимит".into());
+        }
+        name_bytes = name_bytes
+            .checked_add(name_len)
+            .filter(|&len| len <= MAX_AURA_NAME_BYTES)
+            .ok_or("Имена записей .aura превышают лимит")?;
+        ref_count = ref_count
+            .checked_add(file.refs.len())
+            .filter(|&count| count <= MAX_AURA_REFS)
+            .ok_or("Ссылки индекса .aura превышают лимит")?;
+        let refs_bytes = file
+            .refs
+            .len()
+            .checked_mul(16)
+            .ok_or("Размер ссылок индекса .aura переполнен")?;
+        let mut referenced_len = 0u64;
+        for reference in &file.refs {
+            let chunk = chunks
+                .get(reference.chunk as usize)
+                .ok_or("Ссылка файла .aura указывает за таблицу чанков")?;
+            if reference.len == 0
+                || reference
+                    .offset
+                    .checked_add(u64::from(reference.len))
+                    .is_none_or(|end| end > u64::from(chunk.orig_len))
+            {
+                return Err("Ссылка файла .aura выходит за границы чанка".into());
+            }
+            referenced_len = referenced_len
+                .checked_add(u64::from(reference.len))
+                .ok_or("Размер ссылок файла .aura переполнен")?;
+        }
+        if !file.precomp_png && referenced_len != file.size {
+            return Err("Размер файла .aura не совпадает с суммой ссылок".into());
+        }
+        footer_len = footer_len
+            .checked_add(23)
+            .and_then(|len| len.checked_add(name_len))
+            .and_then(|len| len.checked_add(refs_bytes))
+            .filter(|&len| len <= MAX_AURA_FOOTER_BYTES)
+            .ok_or("Футер .aura превышает лимит")?;
+    }
+    let chunk_bytes = chunks
+        .len()
+        .checked_mul(69)
+        .ok_or("Размер таблицы чанков .aura переполнен")?;
+    footer_len = footer_len
+        .checked_add(chunk_bytes)
+        .filter(|&len| len <= MAX_AURA_FOOTER_BYTES)
+        .ok_or("Футер .aura превышает лимит")?;
+
+    let mut f = Vec::new();
+    f.try_reserve_exact(footer_len)
+        .map_err(|_| "Не удалось выделить футер .aura")?;
     f.extend_from_slice(MAGIC_INDEX);
     put_u32(&mut f, VERSION);
     put_u64(&mut f, files.len() as u64);
@@ -393,27 +490,22 @@ fn build_footer(files: &[AuraFileRef], chunks: &[AuraChunkInfo]) -> Vec<u8> {
         }
     }
     put_u32(&mut f, chunks.len() as u32);
-    for c in chunks {
+    for (chunk_index, c) in chunks.iter().enumerate() {
         put_u64(&mut f, c.comp_len);
         put_u32(&mut f, c.orig_len);
         f.extend_from_slice(&c.hash);
-        // v2: явное смещение чанка в файле (этап 4: append-only — чанки
-        // могут лежать не подряд из-за резервных копий футера)
+        // v2: explicit chunk and FEC offsets.
         put_u64(&mut f, c.offset);
-        // v2: смещение FEC-блока чанка (этап 5); 0 — нет
         put_u64(&mut f, c.fec_offset);
-        // v3: кодек чанка (zstd/lzma2)
+        // v3: codec; v4: per-chunk nonce counter (legacy chunks use index).
         put_u8(&mut f, c.codec);
+        put_u64(&mut f, c.nonce_index.unwrap_or(chunk_index as u64));
     }
-    put_u64(
-        &mut f,
-        files
-            .iter()
-            .filter(|x| !x.is_dir)
-            .map(|x| x.size)
-            .sum::<u64>(),
-    );
-    f
+    put_u64(&mut f, total_orig);
+    if f.len() != footer_len {
+        return Err("Внутренняя ошибка размера футера .aura".into());
+    }
+    Ok(f)
 }
 
 fn put_u8(v: &mut Vec<u8>, x: u8) {
@@ -427,7 +519,10 @@ fn build_trailer(
     total_orig: u64,
     footer_hash: &[u8; 32],
     flags: u32,
-) -> [u8; 96] {
+) -> Result<[u8; 96], String> {
+    let data_end = footer_offset
+        .checked_add(footer_len)
+        .ok_or("Размер .aura переполнен при записи трейлера")?;
     let mut t = [0u8; TRAILER_SIZE];
     t[..8].copy_from_slice(MAGIC);
     t[8..12].copy_from_slice(&VERSION.to_le_bytes());
@@ -436,8 +531,8 @@ fn build_trailer(
     t[24..32].copy_from_slice(&footer_len.to_le_bytes());
     t[32..40].copy_from_slice(&total_orig.to_le_bytes());
     t[40..72].copy_from_slice(footer_hash);
-    t[72..80].copy_from_slice(&(footer_offset + footer_len).to_le_bytes()); // data_end
-    t
+    t[72..80].copy_from_slice(&data_end.to_le_bytes()); // data_end
+    Ok(t)
 }
 
 /// Прочитать трейлер из хвоста файла. None — это не .aura.
@@ -452,9 +547,8 @@ pub fn read_trailer(bytes: &[u8]) -> Option<(u64, u64, u64, [u8; 32], u32)> {
         return None;
     }
     let ver = u32::from_le_bytes(t[8..12].try_into().ok()?);
-    if ver != VERSION && ver != VERSION_V2 && ver != VERSION_V1 {
-        // старый клиент не умеет читать будущие форматы (v3+
-        // зашифрованные/FEC-архивы) — честно отдаём «не .aura»
+    if ver != VERSION && ver != VERSION_V3 && ver != VERSION_V2 && ver != VERSION_V1 {
+        // Неизвестные будущие версии не интерпретируем.
         return None;
     }
     let flags = u32::from_le_bytes(t[12..16].try_into().ok()?);
@@ -465,6 +559,10 @@ pub fn read_trailer(bytes: &[u8]) -> Option<(u64, u64, u64, [u8; 32], u32)> {
     }
     let footer_offset = u64::from_le_bytes(t[16..24].try_into().ok()?);
     let footer_len = u64::from_le_bytes(t[24..32].try_into().ok()?);
+    let data_end = u64::from_le_bytes(t[72..80].try_into().ok()?);
+    if footer_offset.checked_add(footer_len)? != data_end {
+        return None;
+    }
     let total_orig = u64::from_le_bytes(t[32..40].try_into().ok()?);
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&t[40..72]);
@@ -486,8 +584,8 @@ pub fn read_trailer_file(path: &Path) -> Option<(u64, u64, u64, [u8; 32], u32)> 
 
 /// Открыть индекс .aura. O(1): трейлер + футер, без сканирования данных.
 /// Возвращает также (footer_offset, footer_len) ПРИНЯТОГО трейлера
-/// (из хвоста файла или из backscan): append по ним обрезает хвост,
-/// оставшийся от оборванного добавления, и только потом пишет новые чанки.
+/// (из хвоста файла или из backscan): append копирует этот footer/trailer
+/// перед новыми данными и сохраняет crash-tail для уникальности nonce.
 pub fn open_index(path: &Path) -> Result<(AuraIndex, u64, u64), String> {
     // многотомник: трейлер/футер — в конце ПОСЛЕДНЕГО тома
     let arc_path = crate::volumes::resolve_archive_file(path)?;
@@ -527,10 +625,19 @@ fn open_index_trailer(
     let mut r = crate::volumes::AuraReader::open(path)?;
     let file_len = r.total_len()?;
     let footer_end = footer_offset.checked_add(footer_len);
-    if footer_end.is_none_or(|end| end > file_len) || footer_len == 0 {
-        return Err("Повреждённый индекс .aura (выходит за файл)".into());
+    if footer_end.is_none_or(|end| end > file_len)
+        || footer_len == 0
+        || footer_len > MAX_AURA_FOOTER_BYTES as u64
+    {
+        return Err("Повреждённый индекс .aura (выходит за файл или превышает лимит)".into());
     }
-    let mut footer = vec![0u8; footer_len as usize];
+    let footer_len = usize::try_from(footer_len)
+        .map_err(|_| "Повреждённый индекс .aura (размер футера вне адресного пространства)")?;
+    let mut footer = Vec::new();
+    footer
+        .try_reserve_exact(footer_len)
+        .map_err(|_| "Не удалось выделить футер .aura")?;
+    footer.resize(footer_len, 0);
     r.read_at(footer_offset, &mut footer)?;
     // целостность футера: BLAKE3 из трейлера — иначе порча футера даёт
     // мусорные счётчики вместо честной ошибки
@@ -558,72 +665,133 @@ fn open_index_trailer(
 /// хвосту (обрыв мог случиться на произвольной длине чанка); валидность
 /// кандидата подтверждается hash-ем футера.
 fn open_index_backscan(path: &Path) -> Result<(AuraIndex, u64, u64), String> {
-    const TAIL_MAX: u64 = 256 * 1024 * 1024;
+    const TAIL_MAX: u64 = 128 * 1024 * 1024;
+    const SCAN_BYTES: usize = 1024 * 1024;
     let file_len = std::fs::metadata(path)
         .map(|m| m.len())
         .map_err(|e| e.to_string())?;
-    if (file_len as usize) < TRAILER_SIZE {
+    if file_len < TRAILER_SIZE as u64 {
         return Err("Не найден трейлер .aura".into());
     }
-    let tail_len = TAIL_MAX.min(file_len);
+
+    // Читаем хвост окнами, а не единой 128-МиБ аллокацией. Проверяются только
+    // границы полных трейлеров; 95 байт следующего окна нужны для стыка.
+    let tail_start = file_len.saturating_sub(TAIL_MAX);
+    let last_start = file_len - TRAILER_SIZE as u64;
+    let max_scan_len = SCAN_BYTES + TRAILER_SIZE - 1;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(max_scan_len)
+        .map_err(|_| "Не удалось выделить буфер обратного сканирования .aura")?;
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     use std::io::{Read, Seek, SeekFrom};
-    f.seek(SeekFrom::Start(file_len - tail_len))
-        .map_err(|e| e.to_string())?;
-    let mut tail = vec![0u8; tail_len as usize];
-    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
-    // кандидаты: каждое вхождение магии трейлера; порядок — от конца
-    let mut candidates: Vec<usize> = Vec::new();
-    let n = tail.len();
-    let mut i = 0usize;
-    while i + TRAILER_SIZE <= n {
-        if let Some(pos) = tail[i..].windows(MAGIC.len()).position(|w| w == MAGIC) {
-            i += pos;
-            if i + TRAILER_SIZE <= n {
-                candidates.push(i);
+    let mut candidate_end = last_start + 1;
+    let mut attempts = 0usize;
+    let mut footer_budget = MAX_BACKSCAN_FOOTER_BYTES as u64;
+
+    while candidate_end > tail_start {
+        let candidate_start = candidate_end
+            .saturating_sub(SCAN_BYTES as u64)
+            .max(tail_start);
+        let candidate_count = usize::try_from(candidate_end - candidate_start)
+            .map_err(|_| "Размер окна обратного сканирования вне адресного пространства")?;
+        let read_end = (candidate_end - 1)
+            .checked_add(TRAILER_SIZE as u64)
+            .ok_or("Граница обратного сканирования переполнена")?;
+        let read_len = usize::try_from(read_end - candidate_start)
+            .map_err(|_| "Размер окна обратного сканирования вне адресного пространства")?;
+        buffer.resize(read_len, 0);
+        f.seek(SeekFrom::Start(candidate_start))
+            .map_err(|e| e.to_string())?;
+        f.read_exact(&mut buffer).map_err(|e| e.to_string())?;
+
+        for local in (0..candidate_count).rev() {
+            if &buffer[local..local + MAGIC.len()] != MAGIC {
+                continue;
             }
-            i += 1;
-        } else {
-            break;
+            let t = &buffer[local..local + TRAILER_SIZE];
+            let Some((fo, fl, tot, hash, flags)) = read_trailer(t) else {
+                continue;
+            };
+            let trailer_pos = candidate_start + local as u64;
+            let footer_end = fo.checked_add(fl);
+            if fl < 20
+                || fl > MAX_AURA_FOOTER_BYTES as u64
+                || footer_end.is_none_or(|end| end > trailer_pos)
+                || fl > footer_budget
+            {
+                continue;
+            }
+            if attempts >= MAX_BACKSCAN_CANDIDATES {
+                return Err("Превышен лимит кандидатов трейлера .aura".into());
+            }
+            attempts += 1;
+            footer_budget -= fl;
+            if let Ok(idx) = open_index_trailer(path, (fo, fl, tot, hash, flags)) {
+                // (fo, fl) — принятый трейлер; append сохранит tail и
+                // запишет этот индекс новой резервной копией.
+                return Ok((idx, fo, fl));
+            }
         }
-    }
-    for &c in candidates.iter().rev() {
-        let t = &tail[c..c + TRAILER_SIZE];
-        let ver = u32::from_le_bytes(t[8..12].try_into().unwrap());
-        if ver != VERSION && ver != VERSION_V2 && ver != VERSION_V1 {
-            continue;
-        }
-        let flags = u32::from_le_bytes(t[12..16].try_into().unwrap());
-        if flags & !(FLAG_HAS_RAW_CHUNKS | FLAG_ENCRYPTED | FLAG_HAS_FEC | FLAG_HAS_DEDUP) != 0 {
-            continue;
-        }
-        let fo = u64::from_le_bytes(t[16..24].try_into().unwrap());
-        let fl = u64::from_le_bytes(t[24..32].try_into().unwrap());
-        let tot = u64::from_le_bytes(t[32..40].try_into().unwrap());
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&t[40..72]);
-        if fl == 0 || fo.checked_add(fl).is_none_or(|end| end > file_len) {
-            continue;
-        }
-        if let Ok(idx) = open_index_trailer(path, (fo, fl, tot, hash, flags)) {
-            // (fo, fl) — принятый трейлер: append обрежет по нему хвост
-            return Ok((idx, fo, fl));
-        }
+        candidate_end = candidate_start;
     }
     Err("Не найден трейлер .aura".into())
 }
 
+fn decode_index_name(bytes: &[u8]) -> Result<String, String> {
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        let mut name = String::new();
+        name.try_reserve_exact(valid.len())
+            .map_err(|_| "Не удалось выделить имя файла .aura")?;
+        name.push_str(valid);
+        return Ok(name);
+    }
+    let max_len = bytes
+        .len()
+        .checked_mul(3)
+        .ok_or("Имя записи .aura переполнено")?;
+    let mut name = String::new();
+    name.try_reserve_exact(max_len)
+        .map_err(|_| "Не удалось выделить имя файла .aura")?;
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                name.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid_len = error.valid_up_to();
+                let valid = std::str::from_utf8(&remaining[..valid_len])
+                    .map_err(|_| "Повреждённое UTF-8-имя .aura")?;
+                name.push_str(valid);
+                if let Some(invalid_len) = error.error_len() {
+                    name.push('\u{fffd}');
+                    remaining = &remaining[valid_len + invalid_len.max(1)..];
+                } else {
+                    name.push('\u{fffd}');
+                    break;
+                }
+            }
+        }
+    }
+    Ok(name)
+}
+
 fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex, String> {
     let mut p = 0usize;
+    if footer.len() > MAX_AURA_FOOTER_BYTES {
+        return Err("Футер .aura превышает лимит".into());
+    }
     if footer.len() < 20 || &footer[..8] != MAGIC_INDEX {
         return Err("Повреждённый индекс .aura".into());
     }
     p += 8;
     // --- чтение с контролем границ: read_* паникуют на обрезанном футере,
-    // поэтому любые счётчики клампятся, а срезы проверяются заранее
+    // поэтому любые счётчики проверяются до выделения, срезы — до чтения.
     macro_rules! need {
         ($n:expr) => {
-            if p + $n > footer.len() {
+            if p.checked_add($n).is_none_or(|end| end > footer.len()) {
                 return Err("Повреждённый индекс .aura".into());
             }
         };
@@ -631,35 +799,79 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
     need!(4);
     let ver = read_u32(footer, &mut p);
     // v1 (до этапа 4) читаем: у него нет явных смещений/FEC в записях чанков
-    if ver != VERSION && ver != VERSION_V2 && ver != VERSION_V1 {
+    if ver != VERSION && ver != VERSION_V3 && ver != VERSION_V2 && ver != VERSION_V1 {
         return Err(format!("Неподдерживаемая версия .aura: {ver}"));
     }
     need!(8);
-    let file_count = read_u64(footer, &mut p) as usize;
-    // клампим счётчики по размеру футера — иначе crafted-файл даёт
-    // capacity overflow/OOM (with_capacity от фантастических чисел)
-    let file_count = file_count.min(footer.len() / 13);
-    let mut files = Vec::with_capacity(file_count);
+    let file_count_u64 = read_u64(footer, &mut p);
+    let file_count = usize::try_from(file_count_u64)
+        .map_err(|_| "Число файлов .aura вне адресного пространства")?;
+    if file_count > MAX_AURA_FILES || file_count > footer.len() / 23 {
+        return Err("Число файлов .aura превышает лимит".into());
+    }
+    let mut files = Vec::new();
+    files
+        .try_reserve_exact(file_count)
+        .map_err(|_| "Не удалось выделить индекс файлов .aura")?;
+    let mut name_bytes_total = 0usize;
+    let mut ref_count_total = 0usize;
     for _ in 0..file_count {
         need!(2);
         let nlen = read_u16(footer, &mut p) as usize;
         need!(nlen + 8 + 1 + 8 + 4);
-        let name = String::from_utf8_lossy(&footer[p..p + nlen]).into_owned();
+        name_bytes_total = name_bytes_total
+            .checked_add(nlen)
+            .filter(|&len| len <= MAX_AURA_NAME_BYTES)
+            .ok_or("Имена файлов .aura превышают лимит")?;
+        let name = decode_index_name(&footer[p..p + nlen])?;
+        if name.is_empty() {
+            return Err("Повреждённый индекс .aura (пустое имя)".into());
+        }
         p += nlen;
         let mtime = read_u64(footer, &mut p);
-        let flags = read_u8(footer, &mut p);
-        let is_dir = flags & 1 != 0;
-        let precomp_png = flags & 2 != 0;
+        let entry_flags = read_u8(footer, &mut p);
+        if entry_flags & !0b11 != 0 {
+            return Err("Повреждённый индекс .aura (флаги записи)".into());
+        }
+        let is_dir = entry_flags & 1 != 0;
+        let precomp_png = entry_flags & 2 != 0;
         let size = read_u64(footer, &mut p);
-        let rcount = read_u32(footer, &mut p) as usize;
-        let rcount = rcount.min(footer.len() / 14);
-        let mut refs = Vec::with_capacity(rcount);
+        if precomp_png && (is_dir || size == 0 || size > crate::png::PRECOMP_MAX) {
+            return Err("Повреждённый индекс .aura (precomp-PNG размер)".into());
+        }
+        let rcount = usize::try_from(read_u32(footer, &mut p))
+            .map_err(|_| "Число ссылок .aura вне адресного пространства")?;
+        if is_dir && (size != 0 || rcount != 0) {
+            return Err("Повреждённый индекс .aura (данные каталога)".into());
+        }
+        ref_count_total = ref_count_total
+            .checked_add(rcount)
+            .filter(|&count| count <= MAX_AURA_REFS)
+            .ok_or("Число ссылок .aura превышает лимит")?;
+        let refs_bytes = rcount
+            .checked_mul(16)
+            .ok_or("Размер ссылок .aura переполнен")?;
+        need!(refs_bytes);
+        let mut refs = Vec::new();
+        refs.try_reserve_exact(rcount)
+            .map_err(|_| "Не удалось выделить ссылки .aura")?;
         for _ in 0..rcount {
-            need!(4 + 8 + 4);
             let chunk = read_u32(footer, &mut p);
             let offset = read_u64(footer, &mut p);
             let len = read_u32(footer, &mut p);
+            if len == 0 {
+                return Err("Повреждённый индекс .aura (пустая ссылка)".into());
+            }
             refs.push(ChunkRef { chunk, offset, len });
+        }
+        if !precomp_png {
+            let referenced_len = refs
+                .iter()
+                .try_fold(0u64, |total, reference| total.checked_add(u64::from(reference.len)))
+                .ok_or("Размер ссылок файла .aura переполнен")?;
+            if referenced_len != size {
+                return Err("Повреждённый индекс .aura (размер файла и ссылки)".into());
+            }
         }
         files.push(AuraFileRef {
             name,
@@ -671,11 +883,40 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         });
     }
     need!(4);
-    let chunk_count = read_u32(footer, &mut p) as usize;
-    let chunk_count = chunk_count.min(footer.len() / 52);
-    let mut chunks = Vec::with_capacity(chunk_count);
-    let mut chunk_offsets: Vec<u64> = Vec::with_capacity(chunk_count);
+    let chunk_count = usize::try_from(read_u32(footer, &mut p))
+        .map_err(|_| "Число чанков .aura вне адресного пространства")?;
+    if chunk_count > MAX_AURA_CHUNKS {
+        return Err("Число чанков .aura превышает лимит".into());
+    }
     let has_explicit_offsets = ver >= VERSION_V2;
+    let chunk_record_bytes = if ver >= VERSION {
+        69
+    } else if ver >= VERSION_V3 {
+        61
+    } else if has_explicit_offsets {
+        60
+    } else {
+        44
+    };
+    if chunk_count > footer.len().saturating_sub(p) / chunk_record_bytes {
+        return Err("Число чанков .aura превышает размер футера".into());
+    }
+    let mut chunks = Vec::new();
+    chunks
+        .try_reserve_exact(chunk_count)
+        .map_err(|_| "Не удалось выделить индекс чанков .aura")?;
+    let mut chunk_offsets: Vec<u64> = Vec::new();
+    if has_explicit_offsets {
+        chunk_offsets
+            .try_reserve_exact(chunk_count)
+            .map_err(|_| "Не удалось выделить смещения чанков .aura")?;
+    }
+    let mut nonce_indices = Vec::new();
+    if ver >= VERSION && flags & FLAG_ENCRYPTED != 0 {
+        nonce_indices
+            .try_reserve_exact(chunk_count)
+            .map_err(|_| "Не удалось выделить таблицу nonce .aura")?;
+    }
     for _ in 0..chunk_count {
         need!(8 + 4 + 32);
         let comp_len = read_u64(footer, &mut p);
@@ -689,19 +930,50 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         } else {
             0
         };
-        chunk_offsets.push(offset);
+        if has_explicit_offsets {
+            chunk_offsets.push(offset);
+        }
         let fec_offset = if has_explicit_offsets {
             need!(8);
             read_u64(footer, &mut p)
         } else {
             0
         };
-        let codec = if ver >= VERSION {
+        let codec = if ver >= VERSION_V3 {
             need!(1);
             read_u8(footer, &mut p)
         } else {
             CODEC_ZSTD
         };
+        let nonce_index = if ver >= VERSION {
+            need!(8);
+            let nonce_index = read_u64(footer, &mut p);
+            if flags & FLAG_ENCRYPTED != 0 {
+                nonce_indices.push(nonce_index);
+            }
+            Some(nonce_index)
+        } else {
+            None
+        };
+        let max_orig_len = (if flags & FLAG_HAS_DEDUP != 0 {
+            MAX_DEDUP_CHUNK
+        } else {
+            CHUNK_TARGET
+        }) as u64;
+        let max_comp_len = (orig_len as u64)
+            .checked_add(if flags & FLAG_ENCRYPTED != 0 {
+                AEAD_TAG_BYTES
+            } else {
+                0
+            })
+            .ok_or("Повреждённый индекс .aura (размер чанка)")?;
+        if orig_len == 0
+            || orig_len as u64 > max_orig_len
+            || comp_len == 0
+            || comp_len > max_comp_len
+        {
+            return Err("Повреждённый индекс .aura (размер чанка)".into());
+        }
         chunks.push(AuraChunkInfo {
             comp_len,
             orig_len,
@@ -709,7 +981,17 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
             offset,
             fec_offset,
             codec,
+            nonce_index,
         });
+    }
+    nonce_indices.sort_unstable();
+    if nonce_indices.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("Повреждённый индекс .aura (повтор nonce)".into());
+    }
+    need!(8);
+    let footer_total_orig = read_u64(footer, &mut p);
+    if footer_total_orig != total_orig || p != footer.len() {
+        return Err("Повреждённый индекс .aura (длина/общий размер футера)".into());
     }
     // --- валидация ссылок: ChunkRef не должен выходить за чанк (иначе
     // извлечение паникует на срезах или тихо пишет чужие байты);
@@ -746,7 +1028,7 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         .iter()
         .filter(|f| !f.is_dir)
         .try_fold(0u64, |acc, f| acc.checked_add(f.size));
-    if total_orig != 0 && sum != Some(total_orig) {
+    if sum != Some(total_orig) {
         return Err("Повреждённый индекс .aura (размеры)".into());
     }
     Ok(AuraIndex {
@@ -937,10 +1219,20 @@ fn lzma2_compress(data: &[u8], dict_size: u32) -> Option<Vec<u8>> {
 fn lzma2_decompress(comp: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
     use lzma_rust2::Lzma2Reader;
     use std::io::Read as _;
-    // словарь декодера — только предел выделения; реальный размер в потоке
-    let mut r = Lzma2Reader::new(std::io::Cursor::new(comp), 64 * 1024 * 1024, None);
-    let mut out = Vec::with_capacity(orig_len);
-    r.read_to_end(&mut out).map_err(|e| format!("lzma2: {e}"))?;
+    // словарь декодера — только предел выделения; размер выдачи ограничен
+    // ожидаемым orig_len, чтобы crafted LZMA2-поток не раздувал память.
+    let r = Lzma2Reader::new(std::io::Cursor::new(comp), 64 * 1024 * 1024, None);
+    let cap = orig_len
+        .checked_add(1)
+        .ok_or("lzma2: размер вывода переполнен")?;
+    let cap = u64::try_from(cap).map_err(|_| "lzma2: размер вывода вне формата")?;
+    let mut limited = r.take(cap);
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| "lzma2: не удалось выделить выходной буфер")?;
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| format!("lzma2: {e}"))?;
     Ok(out)
 }
 
@@ -1262,6 +1554,8 @@ const CDC_MIN: usize = 512 * 1024;
 const CDC_AVG_LOG: u32 = 20; // 1 МиБ
 /// Максимальный CDC-чанк.
 const CDC_MAX: usize = 4 * 1024 * 1024;
+/// Дедуп-пак может превысить цель ровно на один максимальный CDC-сегмент.
+const MAX_DEDUP_CHUNK: usize = CHUNK_TARGET + CDC_MAX;
 /// Маска границы: 20 младших битов → средний чанк ≈ 1 МиБ.
 const CDC_MASK: u64 = (1u64 << CDC_AVG_LOG) - 1;
 
@@ -1517,6 +1811,27 @@ fn fec_recover_comp(
 /// параметы Argon2id + соль + базовый nonce. Чанки начинаются после него.
 pub const CRYPTO_HDR_SIZE: u64 = 64;
 const CRYPTO_MAGIC: &[u8; 8] = b"AURACR01";
+/// KDF limits: memory ceiling 256 MiB and aggregate work ceiling 1 GiB-pass.
+const AURA_ARGON2_MAX_MEMORY_KIB: u32 = 256 * 1024;
+const AURA_ARGON2_MAX_TIME_COST: u32 = 16;
+const AURA_ARGON2_MAX_PARALLELISM: u32 = 4;
+const AURA_ARGON2_MAX_WORK_KIB_PASSES: u64 = 1024 * 1024;
+
+fn argon2_costs_within_budget(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> bool {
+    if m_cost_kib == 0
+        || t_cost == 0
+        || p_cost == 0
+        || m_cost_kib > AURA_ARGON2_MAX_MEMORY_KIB
+        || t_cost > AURA_ARGON2_MAX_TIME_COST
+        || p_cost > AURA_ARGON2_MAX_PARALLELISM
+        || u64::from(m_cost_kib) < 8 * u64::from(p_cost)
+    {
+        return false;
+    }
+    u64::from(m_cost_kib)
+        .checked_mul(u64::from(t_cost))
+        .is_some_and(|work| work <= AURA_ARGON2_MAX_WORK_KIB_PASSES)
+}
 
 /// Производный ключ в zeroize-обёртке: зануляется при уничтожении.
 type AuraKey = zeroize::Zeroizing<[u8; 32]>;
@@ -1572,8 +1887,7 @@ impl CryptoParams {
         let m_cost_kib = u32::from_le_bytes(b[12..16].try_into().ok()?);
         let t_cost = u32::from_le_bytes(b[16..20].try_into().ok()?);
         let p_cost = u32::from_le_bytes(b[20..24].try_into().ok()?);
-        // crafted-заголовок иначе заставит Argon2 затребовать до 1 ТиБ памяти
-        if m_cost_kib > 1024 * 1024 || t_cost > 64 || p_cost > 8 {
+        if !argon2_costs_within_budget(m_cost_kib, t_cost, p_cost) {
             return None;
         }
         Some(Self {
@@ -1681,9 +1995,30 @@ fn entry_meta(path: &Path) -> Result<(std::fs::Metadata, bool), String> {
     Ok((m, is_link))
 }
 
+fn push_aura_input(
+    entries: &mut Vec<(String, bool, PathBuf, Option<u64>)>,
+    name_bytes_total: &mut usize,
+    entry: (String, bool, PathBuf, Option<u64>),
+) -> Result<(), String> {
+    if entries.len() >= MAX_AURA_FILES || entry.0.len() > u16::MAX as usize {
+        return Err("Число записей или длина имени превышает лимит .aura".into());
+    }
+    let next_name_bytes = name_bytes_total
+        .checked_add(entry.0.len())
+        .filter(|&len| len <= MAX_AURA_NAME_BYTES)
+        .ok_or("Имена записей .aura превышают лимит")?;
+    entries
+        .try_reserve(1)
+        .map_err(|_| "Не удалось расширить список записей .aura")?;
+    entries.push(entry);
+    *name_bytes_total = next_name_bytes;
+    Ok(())
+}
+
 /// Собрать список записей (файлы и каталоги, пути через '/').
 fn collect_entries(files: &[PathBuf]) -> Result<Vec<(String, bool, PathBuf, Option<u64>)>, String> {
     let mut out = Vec::new();
+    let mut name_bytes_total = 0usize;
     let mut push_path = |rel: String, path: PathBuf| -> Result<(), String> {
         let (meta, is_link) = entry_meta(&path)?;
         if is_link {
@@ -1697,15 +2032,23 @@ fn collect_entries(files: &[PathBuf]) -> Result<Vec<(String, bool, PathBuf, Opti
             return Ok(());
         }
         if meta.is_dir() {
-            out.push((
-                format!("{rel}/"),
-                true,
-                path.clone(),
-                Some(filetime_now_or_meta(&meta)),
-            ));
-            walk_dir(&path, &rel, &mut out)?;
+            push_aura_input(
+                &mut out,
+                &mut name_bytes_total,
+                (
+                    format!("{rel}/"),
+                    true,
+                    path.clone(),
+                    Some(filetime_now_or_meta(&meta)),
+                ),
+            )?;
+            walk_dir(&path, &rel, &mut out, &mut name_bytes_total)?;
         } else {
-            out.push((rel, false, path, Some(filetime_now_or_meta(&meta))));
+            push_aura_input(
+                &mut out,
+                &mut name_bytes_total,
+                (rel, false, path, Some(filetime_now_or_meta(&meta))),
+            )?;
         }
         Ok(())
     };
@@ -1735,20 +2078,96 @@ fn collect_entries(files: &[PathBuf]) -> Result<Vec<(String, bool, PathBuf, Opti
     Ok(out)
 }
 
+fn collect_dir_entries<T>(
+    dir: &Path,
+    entries: impl Iterator<Item = std::io::Result<T>>,
+    max_entries: usize,
+) -> Result<Vec<T>, String> {
+    let max_entries = max_entries.min(MAX_AURA_FILES);
+    let mut collected = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        if collected.len() >= max_entries {
+            return Err(format!(
+                "{}: число записей превышает лимит .aura",
+                dir.display()
+            ));
+        }
+        collected
+            .try_reserve(1)
+            .map_err(|_| format!("{}: не удалось выделить список записей", dir.display()))?;
+        collected.push(entry);
+    }
+    Ok(collected)
+}
+
+fn remaining_dir_entry_budget(
+    mut pending_entries: impl Iterator<Item = usize>,
+) -> Result<usize, String> {
+    let pending = pending_entries
+        .try_fold(0usize, |total, count| total.checked_add(count))
+        .filter(|&count| count <= MAX_AURA_PENDING_DIR_ENTRIES)
+        .ok_or("Обход каталогов .aura превышает бюджет ожидающих записей")?;
+    Ok(MAX_AURA_PENDING_DIR_ENTRIES - pending)
+}
+
+struct DirWalkFrame {
+    rel_prefix: String,
+    entries: std::vec::IntoIter<std::fs::DirEntry>,
+}
+
+fn dir_walk_frame(
+    dir: &Path,
+    rel_prefix: String,
+    max_entries: usize,
+) -> Result<DirWalkFrame, String> {
+    let mut entries = collect_dir_entries(
+        dir,
+        std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?,
+        max_entries,
+    )?;
+    entries.sort_by_key(|entry| entry.file_name());
+    Ok(DirWalkFrame {
+        rel_prefix,
+        entries: entries.into_iter(),
+    })
+}
+
 fn walk_dir(
     dir: &Path,
     rel_prefix: &str,
     out: &mut Vec<(String, bool, PathBuf, Option<u64>)>,
+    name_bytes_total: &mut usize,
 ) -> Result<(), String> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let rel = format!("{rel_prefix}/{name}");
-        let path = e.path();
+    // Explicit DFS avoids overflowing the process stack for a deeply nested
+    // (but otherwise valid) source tree. Entries remain sorted and are visited
+    // in the same pre-order as the former recursive walk.
+    let mut stack = Vec::new();
+    stack
+        .try_reserve(1)
+        .map_err(|_| "Не удалось выделить стек обхода каталога .aura")?;
+    let initial_budget = remaining_dir_entry_budget(std::iter::empty())?;
+    stack.push(dir_walk_frame(
+        dir,
+        rel_prefix.to_owned(),
+        initial_budget,
+    )?);
+
+    loop {
+        let next = match stack.last_mut() {
+            Some(frame) => frame
+                .entries
+                .next()
+                .map(|entry| (frame.rel_prefix.clone(), entry)),
+            None => break,
+        };
+        let Some((prefix, entry)) = next else {
+            stack.pop();
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{prefix}/{name}");
+        let path = entry.path();
         let (meta, is_link) = entry_meta(&path)?;
         if is_link {
             eprintln!(
@@ -1758,18 +2177,86 @@ fn walk_dir(
             continue;
         }
         if meta.is_dir() {
-            out.push((
-                format!("{rel}/"),
-                true,
-                path.clone(),
-                Some(filetime_now_or_meta(&meta)),
-            ));
-            walk_dir(&path, &rel, out)?;
+            push_aura_input(
+                out,
+                name_bytes_total,
+                (
+                    format!("{rel}/"),
+                    true,
+                    path.clone(),
+                    Some(filetime_now_or_meta(&meta)),
+                ),
+            )?;
+            let pending_budget =
+                remaining_dir_entry_budget(stack.iter().map(|frame| frame.entries.len()))?;
+            let frame = dir_walk_frame(&path, rel, pending_budget)?;
+            stack
+                .try_reserve(1)
+                .map_err(|_| "Не удалось расширить стек обхода каталога .aura")?;
+            stack.push(frame);
         } else {
-            out.push((rel, false, path, Some(filetime_now_or_meta(&meta))));
+            push_aura_input(
+                out,
+                name_bytes_total,
+                (rel, false, path, Some(filetime_now_or_meta(&meta))),
+            )?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod walk_dir_tests {
+    use super::{
+        collect_dir_entries, remaining_dir_entry_budget, MAX_AURA_FILES,
+        MAX_AURA_PENDING_DIR_ENTRIES,
+    };
+    use std::io::{Error, ErrorKind};
+    use std::path::Path;
+
+    #[test]
+    fn read_dir_entry_errors_are_propagated() {
+        let entries = [
+            Ok(1u8),
+            Err(Error::new(ErrorKind::PermissionDenied, "injected read error")),
+            Ok(2u8),
+        ];
+        let error = collect_dir_entries(Path::new("fixture"), entries.into_iter(), MAX_AURA_FILES)
+            .unwrap_err();
+        assert!(error.contains("fixture"));
+        assert!(error.contains("injected read error"));
+    }
+
+    #[test]
+    fn read_dir_entry_collection_has_a_hard_cap() {
+        let entries = std::iter::repeat_with(|| Ok::<(), Error>(())).take(MAX_AURA_FILES + 1);
+        let error = collect_dir_entries(Path::new("large fixture"), entries, MAX_AURA_FILES)
+            .unwrap_err();
+        assert!(error.contains("превышает лимит"));
+    }
+
+    #[test]
+    fn read_dir_entry_collection_obeys_remaining_budget() {
+        let entries = std::iter::repeat_with(|| Ok::<(), Error>(())).take(3);
+        let error = collect_dir_entries(Path::new("nested fixture"), entries, 2).unwrap_err();
+        assert!(error.contains("превышает лимит"));
+    }
+
+    #[test]
+    fn pending_directory_entries_share_one_global_budget() {
+        assert_eq!(
+            remaining_dir_entry_budget([2, 3].into_iter()).unwrap(),
+            MAX_AURA_PENDING_DIR_ENTRIES - 5
+        );
+        assert_eq!(
+            remaining_dir_entry_budget([MAX_AURA_PENDING_DIR_ENTRIES].into_iter()).unwrap(),
+            0
+        );
+        assert!(
+            remaining_dir_entry_budget([MAX_AURA_PENDING_DIR_ENTRIES, 1].into_iter()).is_err()
+        );
+        assert!(remaining_dir_entry_budget([usize::MAX, 1].into_iter()).is_err());
+    }
 }
 
 /// Ключ группировки по типу: расширение в нижнем регистре (без точки).
@@ -1792,9 +2279,12 @@ fn precomp_source(path: &Path, size: u64) -> Option<(Vec<u8>, u64)> {
     if !ext_ok {
         return None;
     }
-    let mut bytes = Vec::with_capacity(size.min(64 * 1024 * 1024) as usize);
-    let mut f = File::open(path).ok()?;
-    f.read_to_end(&mut bytes).ok()?;
+    let capacity = usize::try_from(size).ok()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).ok()?;
+    let f = File::open(path).ok()?;
+    let mut limited = f.take(size.checked_add(1)?);
+    limited.read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 != size || !crate::png::png_candidate(size, Some(&bytes)) {
         return None;
     }
@@ -1886,6 +2376,7 @@ fn pack_dedup(
     codec_cfg: CodecCfg,
     crypto: Option<(AuraKey, [u8; 24])>,
     base_chunk: usize,
+    nonce_start_index: u64,
     fec: bool,
     dedup: std::collections::HashMap<[u8; 32], (usize, u64, u32)>,
     sink_path: &Path,
@@ -1979,7 +2470,7 @@ fn pack_dedup(
                                 // трейлера каждые 32 чанка (не реже 64 МиБ)
                                 if let Some(tr) = &trailer_copy {
                                     if written % 32 == 0
-                                        || pos.saturating_sub(last_copy) >= 64 * 1024 * 1024
+                                        || pos.saturating_sub(last_copy) >= 16 * 1024 * 1024
                                     {
                                         profiled_write_all(&mut wf, tr, profile.as_deref())
                                             .map_err(|e| e.to_string())?;
@@ -2038,11 +2529,21 @@ fn pack_dedup(
                     offset: 0,
                     fec_offset: 0,
                     codec,
+                    nonce_index: None,
                 };
                 let comp = if let Some((key, base)) = crypto.as_ref() {
+                    let Some(nonce_index) = id
+                        .checked_sub(base_chunk)
+                        .and_then(|seq| u64::try_from(seq).ok())
+                        .and_then(|seq| nonce_start_index.checked_add(seq))
+                    else {
+                        let _ = res_tx.send(Err("Счётчик nonce .aura переполнен".into()));
+                        break;
+                    };
+                    info.nonce_index = Some(nonce_index);
                     match aead_seal(
                         key,
-                        &chunk_nonce(base, id as u64),
+                        &chunk_nonce(base, nonce_index),
                         info.hash.as_slice(),
                         &comp,
                     ) {
@@ -2081,6 +2582,7 @@ fn pack_dedup(
                     offset: 0,
                     fec_offset: 0,
                     codec: 0,
+                    nonce_index: None,
                 });
                 base_chunk + g.len() - 1
             };
@@ -2336,6 +2838,7 @@ fn compress_aura_dedup_impl(
         codec_cfg,
         crypto_ctx,
         0,
+        0,
         true,
         Default::default(),
         &tmp,
@@ -2353,14 +2856,9 @@ fn compress_aura_dedup_impl(
         } else {
             0
         };
-    let total_orig: u64 = packed
-        .files
-        .iter()
-        .filter(|f| !f.is_dir)
-        .map(|f| f.size)
-        .sum();
+    let total_orig = total_original_size(&packed.files)?;
 
-    let footer = build_footer(&packed.files, &packed.chunks);
+    let footer = build_footer(&packed.files, &packed.chunks)?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
@@ -2375,7 +2873,7 @@ fn compress_aura_dedup_impl(
         total_orig,
         footer_hash.as_bytes(),
         flags,
-    );
+    )?;
     profiled_write_all(&mut out_f, &trailer, packed.profile.as_deref())
         .map_err(|e| e.to_string())?;
     profiled_sync_all(&out_f, packed.profile.as_deref()).map_err(|e| e.to_string())?;
@@ -2422,6 +2920,7 @@ fn pack_entries(
     codec_cfg: CodecCfg,
     crypto: Option<(AuraKey, [u8; 24])>,
     base_chunk: usize,
+    nonce_start_index: u64,
     fec: bool,
     sink_path: &Path,
     sink_start: u64,
@@ -2515,11 +3014,10 @@ fn pack_entries(
                                 // хвосте и open_index_backscan находит его
                                 // (стриминговый скан всего файла не нужен)
                                 if let Some(tr) = &trailer_copy {
-                                    // не реже 64 МиБ: TAIL_MAX обратного
-                                    // скана — 256 МиБ, а чанк бывает 32 МиБ,
-                                    // поэтому одних «каждых 32 чанков» мало
+                                    // Copy well before the 128-MiB backscan cap; one
+                                    // max-sized chunk may overshoot this interval.
                                     if written % 32 == 0
-                                        || pos.saturating_sub(last_copy) >= 64 * 1024 * 1024
+                                        || pos.saturating_sub(last_copy) >= 16 * 1024 * 1024
                                     {
                                         profiled_write_all(&mut wf, tr, profile.as_deref())
                                             .map_err(|e| e.to_string())?;
@@ -2579,14 +3077,22 @@ fn pack_entries(
                         offset: 0,
                         fec_offset: 0,
                         codec,
+                        nonce_index: None,
                     };
-                    // этап 3: шифрование чанка (AAD = BLAKE3-хеш чанка);
-                    // nonce-счётчик — глобальный индекс чанка (этап 4:
-                    // append продолжает нумерацию, коллизий нет)
+                    // v4 stores an append-unique counter per chunk; v1-v3
+                    // remain readable with their legacy global chunk indices.
                     let comp = if let Some((key, base)) = crypto.as_ref() {
+                        let Some(nonce_index) = u64::try_from(seq)
+                            .ok()
+                            .and_then(|seq| nonce_start_index.checked_add(seq))
+                        else {
+                            let _ = res_tx.send(Err("Счётчик nonce .aura переполнен".into()));
+                            break;
+                        };
+                        info.nonce_index = Some(nonce_index);
                         match aead_seal(
                             key,
-                            &chunk_nonce(base, (base_chunk + seq) as u64),
+                            &chunk_nonce(base, nonce_index),
                             info.hash.as_slice(),
                             &comp,
                         ) {
@@ -2674,6 +3180,7 @@ fn pack_entries(
                             offset: 0,
                             fec_offset: 0,
                             codec: 0,
+                            nonce_index: None,
                         });
                         g.len() - 1
                     };
@@ -2737,6 +3244,7 @@ fn pack_entries(
                     offset: 0,
                     fec_offset: 0,
                     codec: 0,
+                    nonce_index: None,
                 });
                 g.len() - 1
             };
@@ -2847,7 +3355,7 @@ fn compress_aura_pw_m(
     let guard = TmpGuard(tmp.clone());
 
     let packed = pack_entries(
-        &entries, codec_cfg, crypto_ctx, 0, true, &tmp, header_len, None,
+        &entries, codec_cfg, crypto_ctx, 0, 0, true, &tmp, header_len, None,
     )?;
 
     // раунд 53: флаг FEC — только при наличии FEC-чанков
@@ -2858,14 +3366,9 @@ fn compress_aura_pw_m(
         } else {
             0
         };
-    let total_orig: u64 = packed
-        .files
-        .iter()
-        .filter(|f| !f.is_dir)
-        .map(|f| f.size)
-        .sum();
+    let total_orig = total_original_size(&packed.files)?;
 
-    let footer = build_footer(&packed.files, &packed.chunks);
+    let footer = build_footer(&packed.files, &packed.chunks)?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
@@ -2880,7 +3383,7 @@ fn compress_aura_pw_m(
         total_orig,
         footer_hash.as_bytes(),
         flags,
-    );
+    )?;
     profiled_write_all(&mut out_f, &trailer, packed.profile.as_deref())
         .map_err(|e| e.to_string())?;
     profiled_sync_all(&out_f, packed.profile.as_deref()).map_err(|e| e.to_string())?;
@@ -2922,13 +3425,10 @@ fn compress_aura_pw_m(
 /// Обрыв на любом шаге: последний трейлер бит → open_index находит
 /// резервный трейлер обратным сканом и видит архив до добавления.
 /// Дубликаты имён: новая запись заменяет старую.
-/// Подготовить архив к append: обрезать хвост после ПРИНЯТОГО трейлера
-/// и дописать резервную копию текущего футера+трейлера.
-///
-/// Обрезка обязательна: чанки, оставшиеся от оборванного добавления,
-/// зашифрованы nonce(base, id); повторный append снова занял бы те же id
-/// и повторил nonce (XChaCha20 nonce не должен повторяться). Возвращает
-/// (длина после обрезки, трейлер для периодических копий, начало данных).
+/// Подготовить архив к append: сохранить хвост (он может содержать данные
+/// оборванного append), дописать резервную копию принятого футера/трейлера и
+/// fsync до появления новых зашифрованных чанков. Смещение EOF монотонно
+/// растёт между попытками и участвует в выделении v4 nonce counters.
 fn prepare_append(
     path: &Path,
     index: &AuraIndex,
@@ -2937,8 +3437,6 @@ fn prepare_append(
     let file_len = std::fs::metadata(path)
         .map(|m| m.len())
         .map_err(|e| e.to_string())?;
-    // принятый трейлер может быть найден backscan'ом в середине файла:
-    // его футер лежит по fo, а трейлер — сразу за футером
     let keep = fo
         .checked_add(fl)
         .and_then(|v| v.checked_add(TRAILER_SIZE as u64))
@@ -2946,17 +3444,34 @@ fn prepare_append(
     if keep > file_len {
         return Err("Повреждённый индекс .aura (трейлер вне файла)".into());
     }
-    // 0) обрезаем хвост, оставшийся от оборванного append (см. выше)
+    let chunk_count = u64::try_from(index.chunks.len())
+        .map_err(|_| "Число чанков .aura вне адресного пространства")?;
+    let nonce_start_index = file_len
+        .checked_add(chunk_count)
+        .ok_or("Счётчик nonce .aura переполнен")?;
+    let sink_start = file_len
+        .checked_add(fl)
+        .and_then(|end| end.checked_add(TRAILER_SIZE as u64))
+        .ok_or("Позиция новых данных .aura переполнена")?;
+    let footer_len = usize::try_from(fl)
+        .map_err(|_| "Размер футера .aura вне адресного пространства")?;
+    let mut footer = Vec::new();
+    footer
+        .try_reserve_exact(footer_len)
+        .map_err(|_| "Не удалось выделить резервную копию футера .aura")?;
+    footer.resize(footer_len, 0);
+
     let mut f = File::options()
         .read(true)
         .write(true)
         .open(path)
         .map_err(|e| e.to_string())?;
-    f.set_len(keep).map_err(|e| e.to_string())?;
-    // футер уже валиден (индекс прочитан) — перечитываем для хеша копии
-    use std::io::{Seek, Write as _};
+    use std::io::{Read as _, Seek, Write as _};
+    if f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())? != file_len {
+        return Err("Архив .aura изменился во время append".into());
+    }
+    // The accepted footer may be behind an interrupted append tail.
     f.seek(SeekFrom::Start(fo)).map_err(|e| e.to_string())?;
-    let mut footer = vec![0u8; fl as usize];
     f.read_exact(&mut footer).map_err(|e| e.to_string())?;
     let trailer = build_trailer(
         fl,
@@ -2964,15 +3479,16 @@ fn prepare_append(
         index.total_orig,
         blake3::hash(&footer).as_bytes(),
         index.flags,
-    );
-    // 1) резервная копия футера+трейлера (fsync) — при обрыве на любом
-    //    шаге архив читается в состоянии ДО добавления
-    f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    )?;
+    if f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())? != file_len {
+        return Err("Архив .aura изменился во время append".into());
+    }
+    // Keep all bytes after a recovered footer. Truncating an interrupted
+    // encrypted append could make the next attempt reuse its nonce range.
     f.write_all(&footer).map_err(|e| e.to_string())?;
     f.write_all(&trailer).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
-    let sink_start = keep + fl + TRAILER_SIZE as u64;
-    Ok((keep, trailer, sink_start))
+    Ok((nonce_start_index, trailer, sink_start))
 }
 
 // Этап 6: append для дедуп-архива (в отдельном файле для читабельности)
@@ -3006,8 +3522,9 @@ fn append_aura_dedup(
     let codec_cfg = codec_cfg_for(level, method);
     let fec = index.flags & FLAG_HAS_FEC != 0;
 
-    // 0-1) обрезка хвоста оборванного добавления + резервная копия
-    let (_keep, old_trailer, sink_start) = prepare_append(path, &index, (fo, fl))?;
+    // 0-1) сохранить crash-tail, добавить резервную копию и fsync
+    let (nonce_start_index, old_trailer, sink_start) =
+        prepare_append(path, &index, (fo, fl))?;
 
     // 2) дедуп-карта исходного архива (S12): чанки теперь solid-паки —
     //    читаем каждый пак, распаковываем и повторно нарезаем CDC (границы
@@ -3051,6 +3568,7 @@ fn append_aura_dedup(
         codec_cfg,
         crypto,
         index.chunks.len(),
+        nonce_start_index,
         fec,
         dedup,
         path,
@@ -3069,11 +3587,7 @@ fn append_aura_dedup(
     let mut merged_chunks = index.chunks.clone();
     merged_chunks.extend(packed.chunks);
     merged_files.extend(packed.files);
-    let total_orig: u64 = merged_files
-        .iter()
-        .filter(|f| !f.is_dir)
-        .map(|f| f.size)
-        .sum();
+    let total_orig = total_original_size(&merged_files)?;
     // FLAG_ENCRYPTED обязателен: без него зашифрованный дедуп-архив после
     // append навсегда терял признак шифрования и не читался
     let new_flags = index.flags
@@ -3083,7 +3597,7 @@ fn append_aura_dedup(
         } else {
             0
         };
-    let footer = build_footer(&merged_files, &merged_chunks);
+    let footer = build_footer(&merged_files, &merged_chunks)?;
     let footer_hash = blake3::hash(&footer);
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
@@ -3092,7 +3606,7 @@ fn append_aura_dedup(
         total_orig,
         footer_hash.as_bytes(),
         new_flags,
-    );
+    )?;
     {
         let mut a = File::options()
             .append(true)
@@ -3161,8 +3675,9 @@ pub fn append_aura_m(
     }
     let codec_cfg = codec_cfg_for(level, method);
 
-    // 0-1) обрезка хвоста + резервная копия текущего футера/трейлера
-    let (_keep, old_trailer, sink_start) = prepare_append(path, &index, (fo, fl))?;
+    // 0-1) сохранить crash-tail, добавить резервную копию и fsync
+    let (nonce_start_index, old_trailer, sink_start) =
+        prepare_append(path, &index, (fo, fl))?;
 
     // 2) новые чанки — в конец файла, после резервных копий
     // FEC-блоки есть только если они есть у исходного архива (этап 5):
@@ -3174,6 +3689,7 @@ pub fn append_aura_m(
         codec_cfg,
         crypto,
         index.chunks.len(),
+        nonce_start_index,
         fec,
         path,
         sink_start,
@@ -3206,11 +3722,7 @@ pub fn append_aura_m(
     }
     merged_chunks.extend(packed.chunks);
     merged_files.extend(packed.files);
-    let total_orig: u64 = merged_files
-        .iter()
-        .filter(|f| !f.is_dir)
-        .map(|f| f.size)
-        .sum();
+    let total_orig = total_original_size(&merged_files)?;
     let new_flags = {
         let enc = if index.crypto.is_some() {
             FLAG_ENCRYPTED
@@ -3227,7 +3739,7 @@ pub fn append_aura_m(
             }
             | enc
     };
-    let footer = build_footer(&merged_files, &merged_chunks);
+    let footer = build_footer(&merged_files, &merged_chunks)?;
     let footer_hash = blake3::hash(&footer);
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
@@ -3236,7 +3748,7 @@ pub fn append_aura_m(
         total_orig,
         footer_hash.as_bytes(),
         new_flags,
-    );
+    )?;
     {
         let mut a = File::options()
             .append(true)
@@ -3340,7 +3852,7 @@ fn read_chunk_fh(
         let comp: zeroize::Zeroizing<Vec<u8>> = match crypto {
             Some((key, base)) => zeroize::Zeroizing::new(aead_open(
                 key,
-                &chunk_nonce(base, ci as u64),
+                &chunk_nonce(base, chunk.nonce_index.unwrap_or(ci as u64)),
                 chunk.hash.as_slice(),
                 raw,
             )?),
@@ -3373,6 +3885,35 @@ fn read_chunk_fh(
     }
 }
 
+fn append_blob_limited(blob: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), String> {
+    let new_len = blob
+        .len()
+        .checked_add(bytes.len())
+        .filter(|&len| len <= limit)
+        .ok_or("precomp-PNG: blob превышает лимит")?;
+    blob.try_reserve_exact(new_len - blob.len())
+        .map_err(|_| "precomp-PNG: не удалось выделить память")?;
+    blob.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn append_precomp_blob(blob: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    append_blob_limited(blob, bytes, crate::png::PRECOMP_BLOB_MAX)
+}
+
+fn restore_precomp_png(blob: &[u8], expected_size: u64) -> Result<Vec<u8>, String> {
+    if expected_size > crate::png::PRECOMP_MAX {
+        return Err("Повреждённый precomp-PNG (исходный размер превышает лимит)".into());
+    }
+    let output_limit = usize::try_from(expected_size)
+        .map_err(|_| "Повреждённый precomp-PNG (размер вне адресного пространства)")?;
+    let png = crate::png::png_restore_limited(blob, output_limit)?;
+    if png.len() as u64 != expected_size {
+        return Err("Повреждённый precomp-PNG (размер не совпал с индексом)".into());
+    }
+    Ok(png)
+}
+
 /// Декомпрессия чанка + проверка размера и BLAKE3 (этап 5: выделено,
 /// чтобы можно было вызвать повторно после FEC-восстановления).
 fn decode_chunk_comp(chunk: &AuraChunkInfo, ci: usize, comp: &[u8]) -> Result<Vec<u8>, String> {
@@ -3383,8 +3924,10 @@ fn decode_chunk_comp(chunk: &AuraChunkInfo, ci: usize, comp: &[u8]) -> Result<Ve
         let packed = chunk.codec;
         let decoded = match codec_of(packed) {
             CODEC_LZMA2 => lzma2_decompress(comp, chunk.orig_len as usize)?,
-            CODEC_HYBR => aura_codec::block::decompress_block(comp)?,
-            _ => zstd::bulk::decompress(comp, CHUNK_TARGET + 64 * 1024)
+            CODEC_HYBR => {
+                aura_codec::block::decompress_block_limited(comp, chunk.orig_len as usize)?
+            }
+            _ => zstd::bulk::decompress(comp, chunk.orig_len as usize)
                 .map_err(|e| format!("zstd: {e}"))?,
         };
         // S3/S3-2: обратный фильтр (кодек отдаёт отфильтрованные данные)
@@ -3535,11 +4078,7 @@ pub fn extract_aura(
             }
             // этап 7: precomp-PNG — собираем блоб, затем восстанавливаем PNG
             let precomp = f.precomp_png;
-            let mut blob: Vec<u8> = if precomp {
-                Vec::with_capacity(f.size.min(64 * 1024 * 1024) as usize)
-            } else {
-                Vec::new()
-            };
+            let mut blob = Vec::new();
             let mut out_f: Option<OutFile> = if precomp {
                 None
             } else {
@@ -3562,7 +4101,7 @@ pub fn extract_aura(
                     ));
                 }
                 if precomp {
-                    blob.extend_from_slice(&data[lo..hi]);
+                    append_precomp_blob(&mut blob, &data[lo..hi])?;
                 } else {
                     out_f
                         .as_mut()
@@ -3573,7 +4112,8 @@ pub fn extract_aura(
             }
             if precomp {
                 // этап 7: восстановить PNG из precomp-блоба
-                let png = crate::png::png_restore(&blob).map_err(|e| format!("{}: {e}", f.name))?;
+                let png = restore_precomp_png(&blob, f.size)
+                    .map_err(|e| format!("{}: {e}", f.name))?;
                 let mut of = new_out_file(&root, &f.name, f.mtime_ft)?;
                 of.write_all(&png).map_err(|e| format!("{}: {e}", f.name))?;
                 of.finish().map_err(|e| format!("{}: {e}", f.name))?;
@@ -3628,11 +4168,7 @@ fn extract_aura_dedup(
         }
         // этап 7: precomp-PNG — собираем блоб, затем восстанавливаем PNG
         let precomp = f.precomp_png;
-        let mut blob: Vec<u8> = if precomp {
-            Vec::with_capacity(f.size.min(64 * 1024 * 1024) as usize)
-        } else {
-            Vec::new()
-        };
+        let mut blob = Vec::new();
         let mut out_f: Option<OutFile> = if precomp {
             None
         } else {
@@ -3666,7 +4202,7 @@ fn extract_aura_dedup(
                 ));
             }
             if precomp {
-                blob.extend_from_slice(&data[lo..hi]);
+                append_precomp_blob(&mut blob, &data[lo..hi])?;
             } else {
                 out_f
                     .as_mut()
@@ -3676,7 +4212,8 @@ fn extract_aura_dedup(
             }
         }
         if precomp {
-            let png = crate::png::png_restore(&blob).map_err(|e| format!("{}: {e}", f.name))?;
+            let png = restore_precomp_png(&blob, f.size)
+                .map_err(|e| format!("{}: {e}", f.name))?;
             let mut of = new_out_file(root, &f.name, f.mtime_ft)?;
             of.write_all(&png).map_err(|e| format!("{}: {e}", f.name))?;
             of.finish().map_err(|e| format!("{}: {e}", f.name))?;
@@ -3784,11 +4321,7 @@ pub fn extract_selected_aura(
         }
         // этап 7: precomp-PNG — собираем блоб, затем восстанавливаем PNG
         let precomp = f.precomp_png;
-        let mut blob: Vec<u8> = if precomp {
-            Vec::with_capacity(f.size.min(64 * 1024 * 1024) as usize)
-        } else {
-            Vec::new()
-        };
+        let mut blob = Vec::new();
         let mut out_f: Option<OutFile> = if precomp {
             None
         } else {
@@ -3824,7 +4357,7 @@ pub fn extract_selected_aura(
                 ));
             }
             if precomp {
-                blob.extend_from_slice(&d[lo..hi]);
+                append_precomp_blob(&mut blob, &d[lo..hi])?;
             } else {
                 out_f
                     .as_mut()
@@ -3834,7 +4367,8 @@ pub fn extract_selected_aura(
             }
         }
         if precomp {
-            let png = crate::png::png_restore(&blob).map_err(|e| format!("{}: {e}", f.name))?;
+            let png = restore_precomp_png(&blob, f.size)
+                .map_err(|e| format!("{}: {e}", f.name))?;
             let mut of = new_out_file(&root, &f.name, f.mtime_ft)?;
             of.write_all(&png).map_err(|e| format!("{}: {e}", f.name))?;
             of.finish().map_err(|e| format!("{}: {e}", f.name))?;
@@ -3954,6 +4488,7 @@ mod tests {
             },
             None,
             0,
+            0,
             false,
             &tmp,
             0,
@@ -3997,6 +4532,7 @@ mod tests {
         t[24..32].copy_from_slice(&(footer.len() as u64).to_le_bytes());
         t[32..40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         t[40..72].copy_from_slice(blake3::hash(&footer).as_bytes());
+        t[72..80].copy_from_slice(&(footer_offset + footer.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&t);
         let arc = d.join("v1.aura");
         std::fs::write(&arc, &bytes).unwrap();
@@ -4084,13 +4620,14 @@ mod hostile_tests {
 
     /// Собрать .aura с произвольным (злонамеренным) футером поверх
     /// нормального архива.
-    fn repack_with_footer(orig: &Path, footer: Vec<u8>) -> PathBuf {
+    fn repack_with_footer(orig: &Path, footer: Vec<u8>, total_orig: u64) -> PathBuf {
         let bytes = std::fs::read(orig).unwrap();
         let (foff, _flen, _tot, _h, _fl) = read_trailer(&bytes).unwrap();
         let mut out: Vec<u8> = bytes[..foff as usize].to_vec();
         out.extend_from_slice(&footer);
         let fh = blake3::hash(&footer);
-        let trailer = build_trailer(footer.len() as u64, foff, 0, fh.as_bytes(), 0);
+        let trailer = build_trailer(footer.len() as u64, foff, total_orig, fh.as_bytes(), 0)
+            .expect("valid test trailer");
         out.extend_from_slice(&trailer);
         let p = orig.parent().unwrap().join("hostile.aura");
         std::fs::write(&p, &out).unwrap();
@@ -4112,7 +4649,7 @@ mod hostile_tests {
         f.extend_from_slice(MAGIC_INDEX);
         f.extend_from_slice(&VERSION.to_le_bytes());
         f.extend_from_slice(&u64::MAX.to_le_bytes()); // file_count
-        let hostile = repack_with_footer(&arc, f);
+        let hostile = repack_with_footer(&arc, f, 0);
         assert!(
             open_index(&hostile).is_err(),
             "должна быть ошибка, не паника"
@@ -4124,11 +4661,211 @@ mod hostile_tests {
         f2.extend_from_slice(&VERSION.to_le_bytes());
         f2.extend_from_slice(&10u64.to_le_bytes());
         f2.extend_from_slice(&[0u8; 5]); // запись файла обрезана
-        let hostile2 = repack_with_footer(&arc, f2);
+        let hostile2 = repack_with_footer(&arc, f2, 0);
         assert!(open_index(&hostile2).is_err());
 
         // 3. файлы не тронуты
         assert!(arc.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn index_name_decoder_keeps_lossy_utf8_compatibility() {
+        assert_eq!(decode_index_name(b"a\xffb").unwrap(), "a\u{fffd}b");
+        assert_eq!(decode_index_name(&[0xe2, 0x82]).unwrap(), "\u{fffd}");
+    }
+
+    #[test]
+    fn bounded_footer_builder_roundtrips_through_index_parser() {
+        let file = AuraFileRef {
+            name: "empty.txt".into(),
+            is_dir: false,
+            precomp_png: false,
+            size: 0,
+            mtime_ft: None,
+            refs: Vec::new(),
+        };
+        let footer = build_footer(&[file], &[]).expect("bounded footer");
+        let index = parse_footer(&footer, 0, 0).expect("index parser");
+        assert_eq!(index.files.len(), 1);
+        assert_eq!(index.files[0].name, "empty.txt");
+        assert!(index.chunks.is_empty());
+    }
+
+    #[test]
+    fn footer_total_and_exact_length_are_validated() {
+        let file = AuraFileRef {
+            name: "empty.txt".into(),
+            is_dir: false,
+            precomp_png: false,
+            size: 0,
+            mtime_ft: None,
+            refs: Vec::new(),
+        };
+        let footer = build_footer(&[file], &[]).unwrap();
+        assert!(parse_footer(&footer, 0, 0).is_ok());
+        assert!(parse_footer(&footer, 1, 0).is_err());
+
+        let mut trailing = footer.clone();
+        trailing.push(0);
+        assert!(parse_footer(&trailing, 0, 0).is_err());
+
+        let mut trailer = build_trailer(
+            footer.len() as u64,
+            0,
+            0,
+            blake3::hash(&footer).as_bytes(),
+            0,
+        )
+        .unwrap();
+        assert!(read_trailer(&trailer).is_some());
+        trailer[72] ^= 1;
+        assert!(read_trailer(&trailer).is_none());
+    }
+
+    #[test]
+    fn index_record_counts_are_rejected_before_reserving_vectors() {
+        let mut excessive_files = Vec::new();
+        excessive_files.extend_from_slice(MAGIC_INDEX);
+        excessive_files.extend_from_slice(&VERSION.to_le_bytes());
+        excessive_files.extend_from_slice(&((MAX_AURA_FILES as u64) + 1).to_le_bytes());
+        assert!(parse_footer(&excessive_files, 0, 0).is_err());
+
+        let mut excessive_chunks = Vec::new();
+        excessive_chunks.extend_from_slice(MAGIC_INDEX);
+        excessive_chunks.extend_from_slice(&VERSION.to_le_bytes());
+        excessive_chunks.extend_from_slice(&0u64.to_le_bytes());
+        excessive_chunks.extend_from_slice(&((MAX_AURA_CHUNKS as u32) + 1).to_le_bytes());
+        assert!(parse_footer(&excessive_chunks, 0, 0).is_err());
+
+        let mut excessive_refs = Vec::new();
+        excessive_refs.extend_from_slice(MAGIC_INDEX);
+        excessive_refs.extend_from_slice(&VERSION.to_le_bytes());
+        excessive_refs.extend_from_slice(&1u64.to_le_bytes());
+        excessive_refs.extend_from_slice(&0u16.to_le_bytes()); // empty filename
+        excessive_refs.extend_from_slice(&0u64.to_le_bytes()); // mtime
+        excessive_refs.push(0); // flags
+        excessive_refs.extend_from_slice(&0u64.to_le_bytes()); // size
+        excessive_refs.extend_from_slice(&((MAX_AURA_REFS as u32) + 1).to_le_bytes());
+        assert!(parse_footer(&excessive_refs, 0, 0).is_err());
+    }
+
+    #[test]
+    fn v3_footer_keeps_legacy_chunk_nonce_derivation() {
+        let mut footer = Vec::new();
+        footer.extend_from_slice(MAGIC_INDEX);
+        footer.extend_from_slice(&VERSION_V3.to_le_bytes());
+        footer.extend_from_slice(&0u64.to_le_bytes()); // no files
+        footer.extend_from_slice(&1u32.to_le_bytes()); // one chunk
+        footer.extend_from_slice(&17u64.to_le_bytes()); // encrypted length
+        footer.extend_from_slice(&1u32.to_le_bytes()); // original length
+        footer.extend_from_slice(&[0u8; 32]);
+        footer.extend_from_slice(&0u64.to_le_bytes()); // chunk offset
+        footer.extend_from_slice(&0u64.to_le_bytes()); // FEC offset
+        footer.push(CODEC_ZSTD);
+        footer.extend_from_slice(&0u64.to_le_bytes()); // total original size
+        let index = parse_footer(&footer, 0, FLAG_ENCRYPTED).unwrap();
+        assert_eq!(index.chunks.len(), 1);
+        assert_eq!(index.chunks[0].nonce_index, None);
+    }
+
+    #[test]
+    fn encrypted_v4_footer_rejects_duplicate_nonce_counters() {
+        let mut footer = Vec::new();
+        footer.extend_from_slice(MAGIC_INDEX);
+        footer.extend_from_slice(&VERSION.to_le_bytes());
+        footer.extend_from_slice(&0u64.to_le_bytes()); // no files
+        footer.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            footer.extend_from_slice(&17u64.to_le_bytes()); // ciphertext length
+            footer.extend_from_slice(&1u32.to_le_bytes()); // original length
+            footer.extend_from_slice(&[0u8; 32]);
+            footer.extend_from_slice(&0u64.to_le_bytes()); // chunk offset
+            footer.extend_from_slice(&0u64.to_le_bytes()); // FEC offset
+            footer.push(CODEC_ZSTD);
+            footer.extend_from_slice(&7u64.to_le_bytes()); // duplicate nonce index
+        }
+        footer.extend_from_slice(&0u64.to_le_bytes()); // total original size
+        assert!(parse_footer(&footer, 0, FLAG_ENCRYPTED).is_err());
+    }
+
+    #[test]
+    fn valid_dedup_and_encrypted_chunk_limits_are_preserved() {
+        fn footer_with_chunk(comp_len: u64, orig_len: u32) -> Vec<u8> {
+            let mut footer = Vec::new();
+            footer.extend_from_slice(MAGIC_INDEX);
+            footer.extend_from_slice(&VERSION.to_le_bytes());
+            footer.extend_from_slice(&0u64.to_le_bytes()); // no file records
+            footer.extend_from_slice(&1u32.to_le_bytes()); // one chunk
+            footer.extend_from_slice(&comp_len.to_le_bytes());
+            footer.extend_from_slice(&orig_len.to_le_bytes());
+            footer.extend_from_slice(&[0u8; 32]);
+            footer.extend_from_slice(&0u64.to_le_bytes()); // chunk offset
+            footer.extend_from_slice(&0u64.to_le_bytes()); // FEC offset
+            footer.push(CODEC_ZSTD);
+            footer.extend_from_slice(&0u64.to_le_bytes()); // nonce index
+            footer.extend_from_slice(&0u64.to_le_bytes()); // total original size
+            footer
+        }
+
+        let dedup_orig = MAX_DEDUP_CHUNK as u32;
+        let dedup_footer = footer_with_chunk(MAX_DEDUP_CHUNK as u64, dedup_orig);
+        assert!(parse_footer(&dedup_footer, 0, FLAG_HAS_DEDUP).is_ok());
+        assert!(parse_footer(&dedup_footer, 0, 0).is_err());
+
+        let encrypted_footer = footer_with_chunk(
+            MAX_DEDUP_CHUNK as u64 + AEAD_TAG_BYTES,
+            dedup_orig,
+        );
+        assert!(parse_footer(
+            &encrypted_footer,
+            0,
+            FLAG_HAS_DEDUP | FLAG_ENCRYPTED,
+        )
+        .is_ok());
+        assert!(parse_footer(&encrypted_footer, 0, FLAG_HAS_DEDUP).is_err());
+        assert!(parse_footer(
+            &footer_with_chunk(MAX_DEDUP_CHUNK as u64 + 1, dedup_orig),
+            0,
+            FLAG_HAS_DEDUP,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn chunk_lengths_are_bounded_before_decode_allocations() {
+        let d = std::env::temp_dir().join(format!("aura_chunk_bounds_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("small.bin"), b"valid source").unwrap();
+        let arc = d.join("good.aura");
+        compress_aura(&[src], &arc, 4).unwrap();
+
+        let malicious_footer = |comp_len: u64, orig_len: u32| {
+            let mut footer = Vec::new();
+            footer.extend_from_slice(MAGIC_INDEX);
+            footer.extend_from_slice(&VERSION.to_le_bytes());
+            footer.extend_from_slice(&0u64.to_le_bytes()); // no file records
+            footer.extend_from_slice(&1u32.to_le_bytes()); // one hostile chunk
+            footer.extend_from_slice(&comp_len.to_le_bytes());
+            footer.extend_from_slice(&orig_len.to_le_bytes());
+            footer.extend_from_slice(&[0u8; 32]);
+            footer.extend_from_slice(&0u64.to_le_bytes()); // chunk offset
+            footer.extend_from_slice(&0u64.to_le_bytes()); // FEC offset
+            footer.push(CODEC_ZSTD);
+            footer.extend_from_slice(&0u64.to_le_bytes()); // nonce index
+            footer.extend_from_slice(&0u64.to_le_bytes()); // total original size
+            footer
+        };
+        for (comp_len, orig_len) in [
+            (64, (CHUNK_TARGET + 1) as u32),
+            (CHUNK_TARGET as u64 + 1, CHUNK_TARGET as u32),
+            (0, 1),
+        ] {
+            let hostile = repack_with_footer(&arc, malicious_footer(comp_len, orig_len), 0);
+            assert!(open_index(&hostile).is_err(), "accepted {comp_len}/{orig_len}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -4158,13 +4895,15 @@ mod hostile_tests {
         f.extend_from_slice(&0u64.to_le_bytes()); // offset 0
         f.extend_from_slice(&6u32.to_le_bytes()); // len 6
         f.extend_from_slice(&1u32.to_le_bytes()); // 1 чанк
-        f.extend_from_slice(&64u64.to_le_bytes()); // comp_len
+        f.extend_from_slice(&6u64.to_le_bytes()); // comp_len
         f.extend_from_slice(&6u32.to_le_bytes()); // orig_len
         f.extend_from_slice(&[0u8; 32]); // хеш (проверка чанка отвалится)
         f.extend_from_slice(&0u64.to_le_bytes()); // offset чанка (v2)
         f.extend_from_slice(&0u64.to_le_bytes()); // fec_offset чанка (v2)
         f.push(0); // codec (v3: zstd)
-        let hostile = repack_with_footer(&arc, f);
+        f.extend_from_slice(&0u64.to_le_bytes()); // v4 nonce index
+        f.extend_from_slice(&6u64.to_le_bytes()); // footer total size
+        let hostile = repack_with_footer(&arc, f, 6);
         let (index, _, _) = open_index(&hostile).expect("футер валиден");
         let out = d.join("out");
         std::fs::create_dir_all(&out).unwrap();
@@ -4334,6 +5073,38 @@ mod crypto_tests {
     use super::*;
 
     #[test]
+    fn argon2_header_is_rejected_outside_memory_and_work_budgets() {
+        let header = |m_cost_kib, t_cost, p_cost| {
+            CryptoParams {
+                salt: [0; 16],
+                nonce_base: [0; 24],
+                m_cost_kib,
+                t_cost,
+                p_cost,
+            }
+            .to_bytes()
+        };
+
+        assert!(CryptoParams::parse(&header(19_456, 2, 1)).is_some());
+        assert!(CryptoParams::parse(&header(AURA_ARGON2_MAX_MEMORY_KIB, 4, 4)).is_some());
+        for (m_cost_kib, t_cost, p_cost) in [
+            (AURA_ARGON2_MAX_MEMORY_KIB + 1, 1, 1),
+            (AURA_ARGON2_MAX_MEMORY_KIB, 5, 1),
+            (64, AURA_ARGON2_MAX_TIME_COST + 1, 1),
+            (40, 1, AURA_ARGON2_MAX_PARALLELISM + 1),
+            (31, 1, 4),
+            (0, 1, 1),
+            (19_456, 0, 1),
+            (19_456, 2, 0),
+        ] {
+            assert!(
+                CryptoParams::parse(&header(m_cost_kib, t_cost, p_cost)).is_none(),
+                "accepted KDF parameters: m={m_cost_kib}, t={t_cost}, p={p_cost}"
+            );
+        }
+    }
+
+    #[test]
     fn encrypted_roundtrip_and_wrong_password() {
         let d = std::env::temp_dir().join(format!("aura_enc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -4413,6 +5184,48 @@ mod crypto_tests {
 mod append_tests {
     use super::*;
 
+    fn rewrite_v4_encrypted_archive_as_v3(path: &Path) {
+        let bytes = std::fs::read(path).unwrap();
+        let (footer_offset, footer_len, total_orig, _, flags) = read_trailer(&bytes).unwrap();
+        let footer_start = usize::try_from(footer_offset).unwrap();
+        let footer_end = footer_start + usize::try_from(footer_len).unwrap();
+        let footer = &bytes[footer_start..footer_end];
+        let mut cursor = 12usize; // magic + version
+        let file_count = read_u64(footer, &mut cursor) as usize;
+        for _ in 0..file_count {
+            let name_len = read_u16(footer, &mut cursor) as usize;
+            cursor += name_len + 8 + 1 + 8;
+            let refs = read_u32(footer, &mut cursor) as usize;
+            cursor += refs * 16;
+        }
+        let chunk_count = read_u32(footer, &mut cursor) as usize;
+        let record_start = cursor;
+        assert_eq!(record_start + chunk_count * 69 + 8, footer.len());
+
+        let mut v3_footer = footer[..record_start].to_vec();
+        v3_footer[8..12].copy_from_slice(&VERSION_V3.to_le_bytes());
+        for chunk in 0..chunk_count {
+            let start = record_start + chunk * 69;
+            v3_footer.extend_from_slice(&footer[start..start + 61]);
+        }
+        v3_footer.extend_from_slice(&footer[footer.len() - 8..]);
+        let hash = blake3::hash(&v3_footer);
+        let mut trailer = build_trailer(
+            v3_footer.len() as u64,
+            footer_offset,
+            total_orig,
+            hash.as_bytes(),
+            flags,
+        )
+        .unwrap();
+        trailer[8..12].copy_from_slice(&VERSION_V3.to_le_bytes());
+
+        let mut output = bytes[..footer_start].to_vec();
+        output.extend_from_slice(&v3_footer);
+        output.extend_from_slice(&trailer);
+        std::fs::write(path, output).unwrap();
+    }
+
     #[test]
     fn append_roundtrip_and_list() {
         let d = std::env::temp_dir().join(format!("aura_app_{}", std::process::id()));
@@ -4490,6 +5303,257 @@ mod append_tests {
         verify_aura(&arc, &index, Some("пароль")).expect("целостность зашифрованного append");
         // флаг шифрования сохранён
         assert!(index.flags & FLAG_ENCRYPTED != 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v3_encrypted_archive_reads_and_upgrades_on_append() {
+        let d = std::env::temp_dir().join(format!("aura_v3_upgrade_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let original = d.join("old.txt");
+        let appended = d.join("new.txt");
+        std::fs::write(&original, b"legacy encrypted archive".repeat(2048)).unwrap();
+        std::fs::write(&appended, b"new encrypted payload".repeat(2048)).unwrap();
+        let arc = d.join("legacy-v3.aura");
+        compress_aura_pw(&[original.clone()], &arc, 5, Some("pw")).unwrap();
+        rewrite_v4_encrypted_archive_as_v3(&arc);
+
+        let (legacy, _, _) = open_index(&arc).expect("legacy v3 index");
+        assert_eq!(legacy.chunks[0].nonce_index, None);
+        extract_aura(&arc, &d.join("legacy-out"), &legacy, Some("pw")).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("legacy-out/old.txt")).unwrap(),
+            b"legacy encrypted archive".repeat(2048)
+        );
+
+        append_aura(&arc, &[appended.clone()], 5, Some("pw")).unwrap();
+        let (upgraded, _, _) = open_index(&arc).expect("v4 index after append");
+        assert_eq!(upgraded.chunks[0].nonce_index, Some(0));
+        assert!(upgraded.chunks.last().unwrap().nonce_index.unwrap() > 0);
+        verify_aura(&arc, &upgraded, Some("pw")).unwrap();
+        extract_aura(&arc, &d.join("upgraded-out"), &upgraded, Some("pw")).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("upgraded-out/new.txt")).unwrap(),
+            b"new encrypted payload".repeat(2048)
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn encrypted_append_retry_uses_a_fresh_nonce_range() {
+        let d = std::env::temp_dir().join(format!("aura_nonce_retry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let original = d.join("original.bin");
+        let next = d.join("next.bin");
+        std::fs::write(&original, b"original secret".repeat(4096)).unwrap();
+        std::fs::write(&next, b"new secret".repeat(4096)).unwrap();
+        let arc = d.join("nonce-retry.aura");
+        compress_aura_pw(&[original], &arc, 5, Some("pw")).unwrap();
+
+        let (index, footer_offset, footer_len) = open_index(&arc).unwrap();
+        let old_len = std::fs::metadata(&arc).unwrap().len();
+        let (failed_nonce_start, _, sink_start) =
+            prepare_append(&arc, &index, (footer_offset, footer_len)).unwrap();
+        assert_eq!(
+            failed_nonce_start,
+            old_len + index.chunks.len() as u64,
+            "nonce range is based on the pre-append EOF"
+        );
+
+        // Model an append that encrypted/wrote a chunk and then died before
+        // publishing its footer. Its nonce is not present in the old index.
+        let params = index.crypto.as_ref().expect("encrypted archive");
+        let key = derive_key("pw", params).unwrap();
+        let failed_hash = blake3::hash(b"failed append payload");
+        let failed_cipher = aead_seal(
+            &key,
+            &chunk_nonce(&params.nonce_base, failed_nonce_start),
+            failed_hash.as_bytes(),
+            b"failed append payload",
+        )
+        .unwrap();
+        use std::io::{Seek as _, Write as _};
+        let mut file = File::options().append(true).open(&arc).unwrap();
+        assert_eq!(file.seek(SeekFrom::End(0)).unwrap(), sink_start);
+        file.write_all(&failed_cipher).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let (recovered, _, _) = open_index(&arc).expect("old index recovered after interrupted append");
+        assert_eq!(recovered.chunks.len(), index.chunks.len());
+        append_aura(&arc, &[next.clone()], 5, Some("pw")).unwrap();
+
+        let (retried, _, _) = open_index(&arc).unwrap();
+        let retried_nonce = retried
+            .chunks
+            .last()
+            .and_then(|chunk| chunk.nonce_index)
+            .expect("v4 stores nonce counters");
+        assert!(retried_nonce > failed_nonce_start);
+        let nonce_ids: Vec<_> = retried
+            .chunks
+            .iter()
+            .map(|chunk| chunk.nonce_index.unwrap())
+            .collect();
+        let mut unique = nonce_ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), nonce_ids.len());
+
+        verify_aura(&arc, &retried, Some("pw")).unwrap();
+        extract_aura(&arc, &d.join("out"), &retried, Some("pw")).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("out/next.bin")).unwrap(),
+            b"new secret".repeat(4096)
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn append_recovers_after_backup_footer_and_trailer_write_boundaries() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let d = std::env::temp_dir().join(format!(
+            "aura_append_boundaries_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let original = d.join("original.txt");
+        let next = d.join("next.txt");
+        std::fs::write(&original, b"original payload".repeat(2048)).unwrap();
+        std::fs::write(&next, b"appended payload".repeat(2048)).unwrap();
+        let base = d.join("base.aura");
+        compress_aura(&[original], &base, 4).unwrap();
+
+        let (base_index, footer_offset, footer_len) = open_index(&base).unwrap();
+        let mut reader = File::open(&base).unwrap();
+        reader.seek(SeekFrom::Start(footer_offset)).unwrap();
+        let mut footer = vec![0u8; usize::try_from(footer_len).unwrap()];
+        reader.read_exact(&mut footer).unwrap();
+        let mut trailer = [0u8; TRAILER_SIZE];
+        reader.read_exact(&mut trailer).unwrap();
+        drop(reader);
+
+        let boundaries = [
+            ("partial-footer", footer.len() / 2, 0usize),
+            ("footer-written", footer.len(), 0),
+            ("partial-trailer", footer.len(), TRAILER_SIZE / 2),
+            ("backup-complete", footer.len(), TRAILER_SIZE),
+        ];
+        for (case_id, (label, footer_bytes, trailer_bytes)) in
+            boundaries.into_iter().enumerate()
+        {
+            let arc = d.join(format!("{case_id}-{label}.aura"));
+            std::fs::copy(&base, &arc).unwrap();
+            {
+                use std::io::Write as _;
+                let mut file = File::options().append(true).open(&arc).unwrap();
+                file.write_all(&footer[..footer_bytes]).unwrap();
+                file.write_all(&trailer[..trailer_bytes]).unwrap();
+                // Persist this exact interrupted-write checkpoint before
+                // reopening, as if the process had crashed here.
+                file.sync_all().unwrap();
+            }
+
+            let (recovered, _, _) = open_index(&arc)
+                .unwrap_or_else(|error| panic!("{label}: failed to recover: {error}"));
+            assert_eq!(recovered.files.len(), base_index.files.len(), "{label}");
+            assert_eq!(recovered.chunks.len(), base_index.chunks.len(), "{label}");
+            assert!(
+                recovered.files.iter().any(|file| file.name == "original.txt"),
+                "{label}: original entry missing"
+            );
+
+            append_aura(&arc, &[next.clone()], 4, None)
+                .unwrap_or_else(|error| panic!("{label}: retry append failed: {error}"));
+            let (retried, _, _) = open_index(&arc)
+                .unwrap_or_else(|error| panic!("{label}: retried index failed: {error}"));
+            assert!(
+                retried.files.iter().any(|file| file.name == "next.txt"),
+                "{label}"
+            );
+            verify_aura(&arc, &retried, None)
+                .unwrap_or_else(|error| panic!("{label}: retry verification failed: {error}"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn encrypted_append_recovers_from_uncommitted_footer_boundaries() {
+        let d = std::env::temp_dir().join(format!(
+            "aura_append_commit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let original = d.join("original.txt");
+        let failed_append = d.join("failed.txt");
+        let retry = d.join("retry.txt");
+        std::fs::write(&original, b"original encrypted payload".repeat(1024)).unwrap();
+        std::fs::write(&failed_append, b"uncommitted append payload".repeat(1024)).unwrap();
+        std::fs::write(&retry, b"retry append payload".repeat(1024)).unwrap();
+        let committed = d.join("committed.aura");
+        compress_aura_pw(&[original.clone()], &committed, 5, Some("pw")).unwrap();
+        let (before, _, _) = open_index(&committed).unwrap();
+        append_aura(&committed, &[failed_append], 5, Some("pw")).unwrap();
+
+        let (first_append, footer_offset, footer_len) = open_index(&committed).unwrap();
+        assert_eq!(first_append.files.len(), before.files.len() + 1);
+        let failed_nonce = first_append
+            .chunks
+            .last()
+            .and_then(|chunk| chunk.nonce_index)
+            .expect("the interrupted append used a v4 nonce");
+        let footer_end = footer_offset.checked_add(footer_len).unwrap();
+        let committed_len = std::fs::metadata(&committed).unwrap().len();
+        assert_eq!(committed_len, footer_end + TRAILER_SIZE as u64);
+
+        let boundaries = [
+            ("partial-footer", footer_offset + footer_len / 2),
+            ("full-footer", footer_end),
+            ("partial-trailer", footer_end + (TRAILER_SIZE / 2) as u64),
+        ];
+        for (case_id, (label, cut_at)) in boundaries.into_iter().enumerate() {
+            let arc = d.join(format!("{case_id}-{label}.aura"));
+            std::fs::copy(&committed, &arc).unwrap();
+            let file = File::options().write(true).open(&arc).unwrap();
+            file.set_len(cut_at).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+
+            let (recovered, _, _) = open_index(&arc)
+                .unwrap_or_else(|error| panic!("{label}: failed to recover: {error}"));
+            assert_eq!(recovered.files.len(), before.files.len(), "{label}");
+            assert!(recovered.files.iter().any(|entry| entry.name == "original.txt"));
+            assert!(
+                !recovered.files.iter().any(|entry| entry.name == "failed.txt"),
+                "{label}: uncommitted file became visible"
+            );
+
+            append_aura(&arc, &[retry.clone()], 5, Some("pw"))
+                .unwrap_or_else(|error| panic!("{label}: retry failed: {error}"));
+            let (retried, _, _) = open_index(&arc)
+                .unwrap_or_else(|error| panic!("{label}: index after retry failed: {error}"));
+            assert!(
+                retried.files.iter().any(|entry| entry.name == "retry.txt"),
+                "{label}"
+            );
+            assert!(
+                !retried.files.iter().any(|entry| entry.name == "failed.txt"),
+                "{label}: orphaned append was published"
+            );
+            let retry_nonce = retried
+                .chunks
+                .last()
+                .and_then(|chunk| chunk.nonce_index)
+                .expect("retry chunk has a v4 nonce");
+            assert!(retry_nonce > failed_nonce, "{label}: nonce range was reused");
+            verify_aura(&arc, &retried, Some("pw"))
+                .unwrap_or_else(|error| panic!("{label}: verification failed: {error}"));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -4922,6 +5986,14 @@ mod precomp_png_tests {
     }
 
     #[test]
+    fn precomp_blob_accumulation_is_bounded_and_fallible() {
+        let mut blob = Vec::new();
+        append_blob_limited(&mut blob, b"abc", 5).unwrap();
+        assert!(append_blob_limited(&mut blob, b"def", 5).is_err());
+        assert_eq!(blob, b"abc");
+    }
+
+    #[test]
     fn png_precomp_transform_roundtrip() {
         // unit-тест преобразования: блоб → восстановление → тот же PNG
         let raw = scanlines(256, 128);
@@ -4933,8 +6005,9 @@ mod precomp_png_tests {
             blob.len(),
             png.len()
         );
-        let back = crate::png::png_restore(&blob).expect("restore");
+        let back = restore_precomp_png(&blob, png.len() as u64).expect("restore");
         assert_eq!(back, png, "байт-в-байт");
+        assert!(restore_precomp_png(&blob, back.len() as u64 + 1).is_err());
     }
 
     #[test]
@@ -5101,6 +6174,7 @@ mod v3_codec_tests {
             offset: 0,
             fec_offset: 0,
             codec,
+            nonce_index: None,
         };
         let back = decode_chunk_comp(&info, 0, &comp).unwrap();
         assert_eq!(back, data);
@@ -5127,6 +6201,7 @@ mod v3_codec_tests {
             offset: 0,
             fec_offset: 0,
             codec,
+            nonce_index: None,
         };
         assert_eq!(decode_chunk_comp(&info, 0, &comp).unwrap(), data);
     }
@@ -5199,6 +6274,22 @@ mod v3_codec_tests {
     }
 
     #[test]
+    fn lzma2_decode_rejects_output_larger_than_indexed_chunk() {
+        let plain = vec![b'A'; 256 * 1024];
+        let comp = lzma2_compress(&plain, 1024 * 1024).expect("LZMA2 fixture");
+        let hostile = AuraChunkInfo {
+            comp_len: comp.len() as u64,
+            orig_len: 1,
+            hash: [0; 32],
+            offset: 0,
+            fec_offset: 0,
+            codec: CODEC_LZMA2,
+            nonce_index: None,
+        };
+        assert!(decode_chunk_comp(&hostile, 0, &comp).is_err());
+    }
+
+    #[test]
     fn lzma2_codec_direct_roundtrip() {
         let data: Vec<u8> = (0..256 * 1024).map(|i| ((i / 37) % 256) as u8).collect();
         let (comp, codec) = compress_chunk_codec(
@@ -5219,6 +6310,7 @@ mod v3_codec_tests {
             offset: 0,
             fec_offset: 0,
             codec,
+            nonce_index: None,
         };
         let back = decode_chunk_comp(&info, 0, &comp).unwrap();
         assert_eq!(back, data, "кодек {codec}");
@@ -5361,6 +6453,7 @@ mod bcj_tests {
             offset: 0,
             fec_offset: 0,
             codec: packed,
+            nonce_index: None,
         };
         let back = decode_chunk_comp(&info, 0, &comp).unwrap();
         assert_eq!(back, data, "BCJ roundtrip бит-в-бит");
@@ -5401,6 +6494,7 @@ mod bcj_tests {
             offset: 0,
             fec_offset: 0,
             codec: packed,
+            nonce_index: None,
         };
         assert_eq!(decode_chunk_comp(&info, 0, &comp).unwrap(), text);
     }
@@ -5508,6 +6602,7 @@ mod delta_tests {
             offset: 0,
             fec_offset: 0,
             codec: packed,
+            nonce_index: None,
         };
         assert_eq!(decode_chunk_comp(&info, 0, &filt).unwrap(), pcm);
     }

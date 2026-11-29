@@ -24,7 +24,7 @@ pub const CODEC_RAW: u8 = 0;
 pub const CODEC_ZSTD: u8 = 1;
 /// rANS Order-0 (этап 03) — payload от rans::encode.
 pub const CODEC_RANS_O0: u8 = 2;
-/// rANS Order-1 (этап 03, 16 контекстов) — payload от rans::encode.
+/// rANS Order-1 — payload от rans::encode (legacy 16-context и новый 64-context).
 pub const CODEC_RANS_O1: u8 = 3;
 
 pub const TRANSFORM_NONE: u8 = 0;
@@ -36,6 +36,8 @@ pub const TRANSFORM_DELTA4: u8 = 5;
 /// BCJ2-Split (этап 04): 8 потоков = 5 Split-LZ тела + 3 боковых адреса
 /// (calls/jmps/jcc). Декодер: тело → join, боковые → reassemble.
 pub const TRANSFORM_BCJ2: u8 = 6;
+/// BCJ2 plus RIP-relative x86-64 LEA/MOV operands: an extra 9th stream.
+pub const TRANSFORM_BCJ2_RIP: u8 = 7;
 
 /// Подсказка сканера о преобладающем формате данных в solid-блоке.
 ///
@@ -135,7 +137,7 @@ fn code_like(data: &[u8]) -> bool {
         i += step;
     }
     let scanned = data.len() / step;
-    count * 200 >= scanned
+    count * 200 >= scanned || crate::bcj2::has_rip_relative_signal(data)
 }
 
 fn entropy_from_histogram(hist: &[u64; 256], sample_len: usize) -> f64 {
@@ -287,14 +289,14 @@ fn probe_has_delta_signal(sample: &[u8], raw_entropy: f64) -> bool {
 /// 64 КиБ реальное, а не только формальное число E8/E9 совпадений. В
 /// пробе тело быстро кодируется zstd-1, адреса — rANS O0/RAW (как в HYBR).
 fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
-    let split = crate::bcj2::encode(sample);
+    let split = crate::bcj2::encode_with_rip(sample);
     if split.is_trivial() {
         return false;
     }
     let Ok(body) = zstd::bulk::compress(&split.body, 1) else {
         return false;
     };
-    let side_len = [&split.calls, &split.jmps, &split.jcc]
+    let side_len = [&split.calls, &split.jmps, &split.jcc, &split.rip]
         .into_iter()
         .map(|stream| {
             if stream.is_empty() {
@@ -304,7 +306,8 @@ fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
             }
         })
         .sum::<usize>();
-    let probe_container_overhead = 8 + 8 * 17 + 32;
+    let stream_count = if split.rip.is_empty() { 8 } else { 9 };
+    let probe_container_overhead = 8 + stream_count * 17 + 32;
     body.len() + side_len + probe_container_overhead
         < (sample.len() as f64 * RAW_PROBE_ZSTD_RATIO) as usize
 }
@@ -631,6 +634,14 @@ fn pack_streams(
             continue;
         }
         let order1 = matches!(kind, StreamKind::Order1);
+        // Avoid building frequency tables when the fixed rANS header cannot
+        // possibly be smaller than the input (including the legacy model used
+        // for short Order-1 streams).
+        if !crate::rans::can_compress(p.len(), order1) {
+            descs.push((CODEC_RAW, p.len() as u64, p.len() as u64));
+            payloads.push(p);
+            continue;
+        }
         let rans_payload = crate::rans::encode(&p, order1);
         if rans_payload.len() < p.len() {
             descs.push((
@@ -898,14 +909,14 @@ fn compress_block_hybr_unchecked(
     add_hybr_stage_time(&mut timing, bcj2_probe_started, HybrStage::Bcj2Probe);
     if has_bcj2_signal {
         let bcj2_started = timing.as_ref().map(|_| std::time::Instant::now());
-        let b = crate::bcj2::encode(data);
+        let b = crate::bcj2::encode_with_rip(data);
         add_hybr_stage_time(&mut timing, bcj2_started, HybrStage::Bcj2Transform);
         if !b.is_trivial() {
             let split_started = timing.as_ref().map(|_| std::time::Instant::now());
             let s = split_ws(&b.body, hybr_level, timing.as_deref_mut());
             add_hybr_stage_time(&mut timing, split_started, HybrStage::SplitLz);
             if !s.is_empty() {
-                let entries = [
+                let mut entries = vec![
                     (s.literals, StreamKind::Order1),
                     (s.tokens, StreamKind::Order0),
                     (s.offset_slots, StreamKind::Order0),
@@ -915,12 +926,18 @@ fn compress_block_hybr_unchecked(
                     (b.jmps, StreamKind::Order0),
                     (b.jcc, StreamKind::Order0),
                 ];
+                let transform = if b.rip.is_empty() {
+                    TRANSFORM_BCJ2
+                } else {
+                    entries.push((b.rip, StreamKind::Order0));
+                    TRANSFORM_BCJ2_RIP
+                };
                 let rans_started = timing.as_ref().map(|_| std::time::Instant::now());
                 let (descs, payloads, total) = pack_streams(entries);
                 add_hybr_stage_time(&mut timing, rans_started, HybrStage::RansPack);
                 if encoded_container_len(descs.len(), total) < fallback_len {
                     let container_started = timing.as_ref().map(|_| std::time::Instant::now());
-                    let packed = write_container(TRANSFORM_BCJ2, &descs, &payloads, src_hash);
+                    let packed = write_container(transform, &descs, &payloads, src_hash);
                     add_hybr_stage_time(&mut timing, container_started, HybrStage::Container);
                     return Ok(packed);
                 }
@@ -962,9 +979,9 @@ pub fn decompress_block(buf: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Распаковать блок с ограничением на размер восстановленного результата.
-/// Дополнительный бюджет нужен для контейнеров, чей формат задаёт меньший
-/// допустимый объём блока, чем общий лимит публичного декодера.
-pub(crate) fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+/// `max_output` дополнительно ограничивается внутренним cap HYBR; используйте
+/// этот вариант, когда ожидаемый размер известен из внешнего контейнера.
+pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
     let max_output = max_output.min(DECOMP_CAP);
     if buf.len() < 8 || buf[..4] != MAGIC {
         return Err("HYBR: неверная сигнатура".into());
@@ -981,7 +998,13 @@ pub(crate) fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<
     if transform == TRANSFORM_BCJ2 && cnt != 8 {
         return Err(format!("HYBR: BCJ2 требует 8 потоков, получено {cnt}"));
     }
-    if transform != TRANSFORM_BCJ2 && cnt != 1 && cnt != 5 {
+    if transform == TRANSFORM_BCJ2_RIP && cnt != 9 {
+        return Err(format!("HYBR: BCJ2-RIP требует 9 потоков, получено {cnt}"));
+    }
+    if !matches!(transform, TRANSFORM_BCJ2 | TRANSFORM_BCJ2_RIP)
+        && cnt != 1
+        && cnt != 5
+    {
         return Err(format!(
             "HYBR: неподдерживаемая комбинация transform={transform}, streams={cnt}"
         ));
@@ -1004,6 +1027,9 @@ pub(crate) fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<
             .ok_or("HYBR: лимит потоков переполнен")?,
         8 => max_output
             .checked_mul(3)
+            .ok_or("HYBR: лимит потоков переполнен")?,
+        9 => max_output
+            .checked_mul(4)
             .ok_or("HYBR: лимит потоков переполнен")?,
         _ => return Err("HYBR: неподдерживаемое число потоков".into()),
     };
@@ -1077,9 +1103,10 @@ pub(crate) fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<
         return Err("HYBR: лишние данные после потоков".into());
     }
 
-    if transform == TRANSFORM_BCJ2 {
+    if matches!(transform, TRANSFORM_BCJ2 | TRANSFORM_BCJ2_RIP) {
+        let side_end = if transform == TRANSFORM_BCJ2_RIP { 9 } else { 8 };
         // Валидность боковых потоков (операнды abs32 — кратно 4).
-        for k in 5..8 {
+        for k in 5..side_end {
             if streams[k].len() % 4 != 0 {
                 return Err(format!("HYBR: BCJ2 боковой поток {k} не кратен 4"));
             }
@@ -1093,7 +1120,7 @@ pub(crate) fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<
             offset_bits_count: 0,
         };
         let body = crate::lz_split::join_auto_limited(&s, max_output)?;
-        let side_len = streams[5..8].iter().try_fold(0usize, |sum, side| {
+        let side_len = streams[5..side_end].iter().try_fold(0usize, |sum, side| {
             sum.checked_add(side.len())
                 .ok_or("HYBR: длина боковых потоков переполнена")
         })?;
@@ -1102,7 +1129,18 @@ pub(crate) fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<
             .checked_add(side_len)
             .filter(|&len| len <= max_output)
             .ok_or("HYBR: восстановленный BCJ2-блок превышает лимит")?;
-        let out = crate::bcj2::decode(&body, &streams[5], &streams[6], &streams[7], orig)?;
+        let out = if transform == TRANSFORM_BCJ2_RIP {
+            crate::bcj2::decode_with_rip(
+                &body,
+                &streams[5],
+                &streams[6],
+                &streams[7],
+                &streams[8],
+                orig,
+            )?
+        } else {
+            crate::bcj2::decode(&body, &streams[5], &streams[6], &streams[7], orig)?
+        };
         verify_v2(buf, version, &out)?;
         return Ok(out);
     }
@@ -1206,8 +1244,10 @@ mod tests {
         let block = v1_block(TRANSFORM_NONE, &[(CODEC_RANS_O0, 1, &too_many_streams)]);
         assert!(decompress_block(&block).is_err());
 
-        let mut invalid_context = crate::rans::encode(b"a", true);
-        invalid_context[2 + 16 * 512] = 16;
+        let data = vec![b'a'; 33_000];
+        let mut invalid_context = crate::rans::encode(&data, true);
+        invalid_context[2 + crate::rans::ORDER1_CONTEXT_COUNT * 512] =
+            crate::rans::ORDER1_CONTEXT_COUNT as u8;
         let block = v1_block(TRANSFORM_NONE, &[(CODEC_RANS_O1, 1, &invalid_context)]);
         assert!(decompress_block(&block).is_err());
 
@@ -1243,6 +1283,8 @@ mod tests {
             let transform = (next() % 8) as u8;
             let stream_count = if transform == TRANSFORM_BCJ2 {
                 8
+            } else if transform == TRANSFORM_BCJ2_RIP {
+                9
             } else if next() & 1 == 0 {
                 1
             } else {
@@ -1326,6 +1368,73 @@ mod tests {
         assert_eq!(descs[0].0, CODEC_RAW);
         assert_eq!(payloads[0], incompressible);
         assert_eq!(total, incompressible.len() as u64);
+    }
+
+    #[test]
+    fn small_order1_streams_skip_unprofitable_64_context_tables() {
+        let small = vec![0u8; 8 * 1024];
+        let (descs, payloads, _) = pack_streams([(small.clone(), StreamKind::Order1)]);
+        assert_eq!(descs[0].0, CODEC_RAW);
+        assert_eq!(payloads[0], small);
+
+        let large = vec![0u8; 100_000];
+        let (descs, payloads, _) = pack_streams([(large.clone(), StreamKind::Order1)]);
+        assert_eq!(descs[0].0, CODEC_RANS_O1);
+        assert_eq!(payloads[0][0], 2);
+        assert_eq!(crate::rans::decode(&payloads[0], large.len()).unwrap(), large);
+    }
+
+    #[test]
+    fn bcj2_rip_nine_stream_container_roundtrips_and_validates_count() {
+        let mut data = Vec::new();
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        for _ in 0..1024 {
+            let next = data.len() + 7;
+            let disp = 0x1234u32.wrapping_sub(next as u32);
+            data.extend_from_slice(&[0x48, 0x8D, 0x05]);
+            data.extend_from_slice(&disp.to_le_bytes());
+            for _ in 0..9 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                data.push(((seed >> 32) as u8) & 0x3F);
+            }
+        }
+        let split = crate::bcj2::encode_with_rip(&data);
+        assert_eq!(split.rip.len(), 1024 * 4);
+        assert!(crate::bcj2::has_rip_relative_signal(&data));
+
+        let entries = [
+            (split.body, StreamKind::Order1),
+            (Vec::new(), StreamKind::Order0),
+            (Vec::new(), StreamKind::Order0),
+            (Vec::new(), StreamKind::Order0),
+            (Vec::new(), StreamKind::Order0),
+            (split.calls, StreamKind::Order0),
+            (split.jmps, StreamKind::Order0),
+            (split.jcc, StreamKind::Order0),
+            (split.rip, StreamKind::Order0),
+        ];
+        let (descs, payloads, _) = pack_streams(entries);
+        let packed = write_container(TRANSFORM_BCJ2_RIP, &descs, &payloads, &blake3(&data));
+        assert_eq!(decompress_block(&packed).unwrap(), data);
+
+        let mut timing = HybrBlockTiming::default();
+        let selected = compress_block_hybr_if_smaller_with_hash_profiled(
+            &data,
+            9,
+            &blake3(&data),
+            &mut timing,
+        )
+        .unwrap();
+        assert!(timing.bcj2_transform_ns > 0, "RIP signal should reach BCJ2");
+        if let Some(selected) = selected {
+            assert_eq!(decompress_block(&selected).unwrap(), data);
+        }
+
+        let mut bad_count = packed;
+        bad_count[6..8].copy_from_slice(&8u16.to_le_bytes());
+        assert!(decompress_block(&bad_count).is_err());
     }
 
     #[test]

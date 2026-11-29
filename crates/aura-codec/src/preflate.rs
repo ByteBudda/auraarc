@@ -40,33 +40,50 @@ impl<'a> BitReader<'a> {
 
 impl BitSource for BitReader<'_> {
     fn next_bit(&mut self) -> Result<u32, String> {
-        let byte = self.pos >> 3;
-        if byte >= self.data.len() {
-            return Err("deflate: обрыв потока".into());
-        }
-        let b = (self.data[byte] >> (self.pos & 7)) & 1;
-        self.pos += 1;
-        Ok(b as u32)
+        self.next_bits(1)
     }
     fn next_bits(&mut self, n: u32) -> Result<u32, String> {
-        let mut v = 0u32;
-        for i in 0..n {
-            v |= self.next_bit()? << i;
+        if n > 32 {
+            return Err("deflate: слишком длинное поле битов".into());
         }
-        Ok(v)
+        let total_bits = self
+            .data
+            .len()
+            .checked_mul(8)
+            .ok_or("deflate: длина потока переполнена")?;
+        let end = self
+            .pos
+            .checked_add(n as usize)
+            .filter(|&end| end <= total_bits)
+            .ok_or("deflate: обрыв потока")?;
+        let value = self.peek_bits(n)?;
+        self.pos = end;
+        Ok(value)
     }
     fn peek_bits(&mut self, n: u32) -> Result<u32, String> {
-        let mut v = 0u32;
-        for i in 0..n {
-            let byte = (self.pos + i as usize) >> 3;
-            let b = if byte < self.data.len() {
-                (self.data[byte] >> ((self.pos + i as usize) & 7)) & 1
-            } else {
-                0
-            };
-            v |= (b as u32) << i;
+        if n > 32 {
+            return Err("deflate: слишком длинное поле битов".into());
         }
-        Ok(v)
+        if n == 0 {
+            return Ok(0);
+        }
+        // Собираем максимум пять соседних байтов в 64-битное окно. Нули за
+        // концом ввода сохраняют старую peek-семантику; следующий skip/next
+        // всё равно проверит, что реальные биты присутствуют.
+        let byte_pos = self.pos >> 3;
+        let bit_offset = (self.pos & 7) as u32;
+        let needed = ((bit_offset + n + 7) / 8) as usize;
+        let available = self.data.len().saturating_sub(byte_pos).min(needed);
+        let mut word = 0u64;
+        for index in 0..available {
+            word |= (self.data[byte_pos + index] as u64) << (index * 8);
+        }
+        let mask = if n == 32 {
+            u32::MAX as u64
+        } else {
+            (1u64 << n) - 1
+        };
+        Ok(((word >> bit_offset) & mask) as u32)
     }
     fn skip(&mut self, n: u32) -> Result<(), String> {
         let total_bits = self
@@ -140,12 +157,15 @@ impl BitWriter {
         }
         Ok(())
     }
-    /// Код Хаффмана: старший бит кода — первым (RFC 1951).
+    /// Код Хаффмана: старший бит кода — первым (RFC 1951). Разворачиваем
+    /// порядок один раз и записываем целое поле в аккумулятор вместо цикла
+    /// с отдельным вызовом `bits` на каждый разряд.
     fn code(&mut self, code: u16, len: u8) -> Result<(), String> {
-        for i in (0..len).rev() {
-            self.bits(((code >> i) & 1) as u32, 1)?;
+        let mut reversed = 0u32;
+        for bit in 0..len {
+            reversed = (reversed << 1) | ((code >> bit) & 1) as u32;
         }
-        Ok(())
+        self.bits(reversed, len as u32)
     }
     fn finish(mut self, pad: (u8, u8)) -> Result<Vec<u8>, String> {
         for i in 0..pad.0 {
@@ -786,10 +806,7 @@ pub fn split(deflate: &[u8]) -> Result<Split, String> {
                         .map_err(|_| "preflate: не удалось выделить память для stored-блока")?;
                 }
                 raw.extend_from_slice(&deflate[byte_pos..byte_end]);
-                r.pos = r
-                    .pos
-                    .checked_add(l1 * 8)
-                    .ok_or("deflate: позиция stored-блока переполнена")?;
+                r.skip((l1 as u32) * 8)?;
                 (Vec::new(), l1 as u64)
             }
             1 => {
@@ -1486,13 +1503,17 @@ struct ZipEntry {
     flags: u16,
     method: u16,
     crc: u32,
-    comp: u32,
-    uncomp: u32,
-    local_off: u32,
+    comp: u64,
+    uncomp: u64,
+    local_off: u64,
 }
 
 const CD_SIG: u32 = 0x0201_4b50;
 const EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EXTRA_ID: u16 = 0x0001;
+const MAX_ZIP_ENTRIES: usize = 1_000_000;
 
 fn u16le(d: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(d[o..o + 2].try_into().unwrap())
@@ -1502,8 +1523,16 @@ fn u32le(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(d[o..o + 4].try_into().unwrap())
 }
 
+fn u64le_checked(data: &[u8], offset: usize) -> Result<u64, String> {
+    let end = offset
+        .checked_add(8)
+        .ok_or("zip: смещение u64 переполнено")?;
+    let bytes = data.get(offset..end).ok_or("zip: обрыв поля u64")?;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
 /// Найти EOCD (последние 64 КиБ + комментарий) и разобрать центральный
-/// каталог. Zip64 не поддерживается (jar/apk/docx в него не попадают).
+/// каталог, включая ZIP64 locator и 64-битные размеры/смещения.
 fn zip_entries(file: &[u8]) -> Result<Vec<ZipEntry>, String> {
     if file.len() < 22 || file.len() > MAX_PREFLATE_JOURNAL {
         return Err("zip: неверный размер файла".into());
@@ -1511,28 +1540,121 @@ fn zip_entries(file: &[u8]) -> Result<Vec<ZipEntry>, String> {
     let search = file.len().saturating_sub(22 + 0xFFFF);
     let eocd = file[search..]
         .windows(4)
-        .rposition(|w| u32le(w, 0) == EOCD_SIG)
-        .map(|p| search + p)
+        .enumerate()
+        .filter_map(|(relative, signature)| {
+            if u32le(signature, 0) != EOCD_SIG {
+                return None;
+            }
+            let offset = search + relative;
+            let base_end = offset.checked_add(22)?;
+            if base_end > file.len() {
+                return None;
+            }
+            let full_end = base_end.checked_add(u16le(file, offset + 20) as usize)?;
+            (full_end == file.len()).then_some(offset)
+        })
+        .last()
         .ok_or("zip: EOCD не найден")?;
     let eocd_end = eocd
         .checked_add(22)
         .filter(|&end| end <= file.len())
         .ok_or("zip: обрыв EOCD")?;
-    let total = u16le(file, eocd + 10) as usize;
-    let cd_off = usize::try_from(u32le(file, eocd + 16))
+    let disk_number = u16le(file, eocd + 4);
+    let cd_disk = u16le(file, eocd + 6);
+    let entries_on_disk16 = u16le(file, eocd + 8);
+    let total_entries16 = u16le(file, eocd + 10);
+    let cd_size32 = u32le(file, eocd + 12);
+    let cd_offset32 = u32le(file, eocd + 16);
+    if disk_number != 0 || cd_disk != 0 {
+        return Err("zip: многотомный ZIP не поддерживается".into());
+    }
+
+    let locator_offset = eocd.checked_sub(20).filter(|&offset| {
+        u32le(&file[offset..offset + 4], 0) == ZIP64_LOCATOR_SIG
+    });
+    let (total_entries, cd_size_u64, cd_offset_u64, cd_limit) =
+        if let Some(locator) = locator_offset {
+            let locator_disk = u32le(file, locator + 4);
+            let record_offset = usize::try_from(u64le_checked(file, locator + 8)?)
+                .map_err(|_| "zip: смещение ZIP64 EOCD вне адресного пространства")?;
+            let disk_count = u32le(file, locator + 16);
+            if locator_disk != 0 || disk_count != 1 || record_offset >= locator {
+                return Err("zip: некорректный ZIP64 locator".into());
+            }
+            let record_prefix_end = record_offset
+                .checked_add(12)
+                .filter(|&end| end <= locator)
+                .ok_or("zip: обрыв ZIP64 EOCD".to_string())?;
+            if u32le(file, record_offset) != ZIP64_EOCD_SIG {
+                return Err("zip: неверная сигнатура ZIP64 EOCD".into());
+            }
+            let record_size = usize::try_from(u64le_checked(file, record_offset + 4)?)
+                .map_err(|_| "zip: размер ZIP64 EOCD вне адресного пространства")?;
+            if record_size < 44 {
+                return Err("zip: короткая запись ZIP64 EOCD".into());
+            }
+            let record_end = record_prefix_end
+                .checked_add(record_size)
+                .filter(|&end| end <= locator)
+                .ok_or("zip: ZIP64 EOCD за locator".to_string())?;
+            let fixed_end = record_offset
+                .checked_add(56)
+                .filter(|&end| end <= record_end)
+                .ok_or("zip: обрыв полей ZIP64 EOCD".to_string())?;
+            let disk64 = u32le(file, record_offset + 16);
+            let cd_disk64 = u32le(file, record_offset + 20);
+            let entries_on_disk64 = u64le_checked(file, record_offset + 24)?;
+            let total_entries64 = u64le_checked(file, record_offset + 32)?;
+            let cd_size64 = u64le_checked(file, record_offset + 40)?;
+            let cd_offset64 = u64le_checked(file, record_offset + 48)?;
+            if fixed_end > record_end
+                || disk64 != 0
+                || cd_disk64 != 0
+                || entries_on_disk64 != total_entries64
+                || (entries_on_disk16 != u16::MAX
+                    && entries_on_disk16 as u64 != entries_on_disk64)
+                || (total_entries16 != u16::MAX
+                    && total_entries16 as u64 != total_entries64)
+                || (cd_size32 != u32::MAX && cd_size32 as u64 != cd_size64)
+                || (cd_offset32 != u32::MAX && cd_offset32 as u64 != cd_offset64)
+            {
+                return Err("zip: противоречивые поля ZIP64 EOCD".into());
+            }
+            (total_entries64, cd_size64, cd_offset64, record_offset)
+        } else {
+            if entries_on_disk16 != total_entries16
+                || entries_on_disk16 == u16::MAX
+                || total_entries16 == u16::MAX
+                || cd_size32 == u32::MAX
+                || cd_offset32 == u32::MAX
+            {
+                return Err("zip: ZIP64 locator отсутствует или ZIP64 не поддержан".into());
+            }
+            (
+                total_entries16 as u64,
+                cd_size32 as u64,
+                cd_offset32 as u64,
+                eocd,
+            )
+        };
+    let comment_len = u16le(file, eocd + 20) as usize;
+    if eocd_end.checked_add(comment_len) != Some(file.len()) {
+        return Err("zip: некорректная длина комментария EOCD".into());
+    }
+    let total = usize::try_from(total_entries)
+        .map_err(|_| "zip: число записей вне адресного пространства")?;
+    let cd_off = usize::try_from(cd_offset_u64)
         .map_err(|_| "zip: смещение каталога вне адресного пространства")?;
-    let cd_size = usize::try_from(u32le(file, eocd + 12))
+    let cd_size = usize::try_from(cd_size_u64)
         .map_err(|_| "zip: размер каталога вне адресного пространства")?;
-    if total == 0xFFFF || cd_off == u32::MAX as usize || cd_size == u32::MAX as usize {
-        return Err("zip: zip64 не поддерживается".into());
+    if total > MAX_ZIP_ENTRIES || total > cd_size / 46 {
+        return Err("zip: число записей превышает размер каталога или лимит".into());
     }
     let cd_end = cd_off
         .checked_add(cd_size)
-        .filter(|&end| end <= eocd)
-        .ok_or("zip: центральный каталог за EOCD")?;
-    if cd_end > eocd_end {
-        return Err("zip: некорректное положение центрального каталога".into());
-    }
+        .filter(|&end| end <= cd_limit)
+        .ok_or("zip: центральный каталог за EOCD".to_string())?;
+
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(total)
@@ -1549,20 +1671,93 @@ fn zip_entries(file: &[u8]) -> Result<Vec<ZipEntry>, String> {
         let flags = u16le(file, p + 8);
         let method = u16le(file, p + 10);
         let crc = u32le(file, p + 16);
-        let comp = u32le(file, p + 20);
-        let uncomp = u32le(file, p + 24);
+        let comp32 = u32le(file, p + 20);
+        let uncomp32 = u32le(file, p + 24);
         let nlen = u16le(file, p + 28) as usize;
         let elen = u16le(file, p + 30) as usize;
         let clen = u16le(file, p + 32) as usize;
-        let local_off = u32le(file, p + 42);
+        let disk_start16 = u16le(file, p + 34);
+        let local_off32 = u32le(file, p + 42);
         let variable_len = nlen
             .checked_add(elen)
             .and_then(|len| len.checked_add(clen))
             .ok_or("zip: длина записи каталога переполнена")?;
-        p = header_end
+        let record_end = header_end
             .checked_add(variable_len)
             .filter(|&end| end <= cd_end)
             .ok_or("zip: обрыв имени/поля центрального каталога")?;
+        let extra_start = header_end
+            .checked_add(nlen)
+            .ok_or("zip: смещение extra-поля переполнено")?;
+        let extra_end = extra_start
+            .checked_add(elen)
+            .ok_or("zip: длина extra-поля переполнена")?;
+
+        let mut comp = comp32 as u64;
+        let mut uncomp = uncomp32 as u64;
+        let mut local_off = local_off32 as u64;
+        let needs_zip64 = comp32 == u32::MAX
+            || uncomp32 == u32::MAX
+            || local_off32 == u32::MAX
+            || disk_start16 == u16::MAX;
+        if disk_start16 != 0 && disk_start16 != u16::MAX {
+            return Err("zip: запись относится к другому тому".into());
+        }
+        if needs_zip64 {
+            let mut extra_pos = extra_start;
+            let mut zip64_extra = None;
+            while extra_pos < extra_end {
+                let field_header_end = extra_pos
+                    .checked_add(4)
+                    .filter(|&end| end <= extra_end)
+                    .ok_or("zip: обрыв заголовка extra-поля".to_string())?;
+                let field_id = u16le(file, extra_pos);
+                let field_len = u16le(file, extra_pos + 2) as usize;
+                let field_end = field_header_end
+                    .checked_add(field_len)
+                    .filter(|&end| end <= extra_end)
+                    .ok_or("zip: обрыв данных extra-поля".to_string())?;
+                if field_id == ZIP64_EXTRA_ID {
+                    zip64_extra = Some((field_header_end, field_end));
+                    break;
+                }
+                extra_pos = field_end;
+            }
+            let (mut value_pos, value_end) =
+                zip64_extra.ok_or("zip: обязательное ZIP64 extra-поле отсутствует")?;
+            let mut read_zip64_u64 = |label: &str| -> Result<u64, String> {
+                let next = value_pos
+                    .checked_add(8)
+                    .filter(|&end| end <= value_end)
+                    .ok_or_else(|| format!("zip: обрыв ZIP64 {label}"))?;
+                let value = u64le_checked(file, value_pos)?;
+                value_pos = next;
+                Ok(value)
+            };
+            if uncomp32 == u32::MAX {
+                uncomp = read_zip64_u64("uncompressed size")?;
+            }
+            if comp32 == u32::MAX {
+                comp = read_zip64_u64("compressed size")?;
+            }
+            if local_off32 == u32::MAX {
+                local_off = read_zip64_u64("local header offset")?;
+            }
+            if disk_start16 == u16::MAX {
+                let disk_end = value_pos
+                    .checked_add(4)
+                    .filter(|&end| end <= value_end)
+                    .ok_or("zip: обрыв ZIP64 disk number".to_string())?;
+                if u32le(file, value_pos) != 0 {
+                    return Err("zip: запись относится к другому тому".into());
+                }
+                value_pos = disk_end;
+            }
+            if value_pos != value_end {
+                return Err("zip: некорректная длина ZIP64 extra-поля".into());
+            }
+        }
+        p = record_end;
         entries.push(ZipEntry {
             flags,
             method,
@@ -1837,6 +2032,45 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
+    fn bit_reader_accumulator_matches_lsb_reference_at_all_offsets() {
+        let data = [0x96, 0x3A, 0xC5, 0x7F, 0x02];
+        let total_bits = data.len() * 8;
+        for start in 0..=total_bits {
+            for width in 0..=32u32 {
+                let mut expected = 0u32;
+                for bit in 0..width as usize {
+                    let pos = start + bit;
+                    if pos < total_bits {
+                        expected |= (((data[pos >> 3] >> (pos & 7)) & 1) as u32) << bit;
+                    }
+                }
+
+                let mut peek = BitReader::new(&data);
+                peek.skip(start as u32).unwrap();
+                assert_eq!(peek.peek_bits(width).unwrap(), expected, "start={start}, width={width}");
+                assert_eq!(peek.consumed(), start);
+
+                let mut next = BitReader::new(&data);
+                next.skip(start as u32).unwrap();
+                if start + width as usize <= total_bits {
+                    assert_eq!(next.next_bits(width).unwrap(), expected);
+                    assert_eq!(next.consumed(), start + width as usize);
+                } else {
+                    assert!(next.next_bits(width).is_err());
+                    assert_eq!(next.consumed(), start);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huffman_code_writes_one_reversed_field() {
+        let mut writer = BitWriter::new(8);
+        writer.code(0b110, 3).unwrap();
+        assert_eq!(writer.finish((0, 0)).unwrap(), [0b0000_0011]);
+    }
+
+    #[test]
     fn leb128_rejects_overflow_and_noncanonical_forms() {
         let mut pos = 0;
         assert!(get_varint(
@@ -1932,6 +2166,7 @@ mod tests {
             assert!(catch_unwind(AssertUnwindSafe(|| recombine(raw, &bytes))).is_ok());
             assert!(catch_unwind(AssertUnwindSafe(|| png_recombine(raw, &bytes))).is_ok());
             assert!(catch_unwind(AssertUnwindSafe(|| zip_recombine(raw, &bytes))).is_ok());
+            assert!(catch_unwind(AssertUnwindSafe(|| zip_entries(&bytes))).is_ok());
         }
     }
 
@@ -2131,6 +2366,178 @@ mod tests {
         file.extend_from_slice(&cd_off.to_le_bytes());
         file.extend_from_slice(&0u16.to_le_bytes()); // comment len
         file
+    }
+
+    fn zip64_extra_sizes(uncompressed: u64, compressed: u64) -> Vec<u8> {
+        let mut extra = Vec::with_capacity(20);
+        extra.extend_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+        extra.extend_from_slice(&16u16.to_le_bytes());
+        extra.extend_from_slice(&uncompressed.to_le_bytes());
+        extra.extend_from_slice(&compressed.to_le_bytes());
+        extra
+    }
+
+    fn zip64_extra_with_offset(uncompressed: u64, compressed: u64, local_offset: u64) -> Vec<u8> {
+        let mut extra = Vec::with_capacity(28);
+        extra.extend_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+        extra.extend_from_slice(&24u16.to_le_bytes());
+        extra.extend_from_slice(&uncompressed.to_le_bytes());
+        extra.extend_from_slice(&compressed.to_le_bytes());
+        extra.extend_from_slice(&local_offset.to_le_bytes());
+        extra
+    }
+
+    fn make_zip64() -> (Vec<u8>, Vec<u8>) {
+        let plain = b"Zip64 locator and 64-bit central-directory sizes. ".repeat(100);
+        let compressed = deflate_of(&plain, 6);
+        let checksum = crc32(&plain);
+        let name = b"entry.txt";
+        let local_extra = zip64_extra_sizes(plain.len() as u64, compressed.len() as u64);
+        let central_extra = zip64_extra_with_offset(plain.len() as u64, compressed.len() as u64, 0);
+        let mut zip = Vec::new();
+
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&45u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&checksum.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&local_extra);
+        zip.extend_from_slice(&compressed);
+
+        let cd_offset = zip.len() as u64;
+        let mut central = Vec::new();
+        central.extend_from_slice(&CD_SIG.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&8u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&checksum.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&(central_extra.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+        central.extend_from_slice(&u32::MAX.to_le_bytes()); // Zip64 local header offset
+        central.extend_from_slice(name);
+        central.extend_from_slice(&central_extra);
+        let cd_size = central.len() as u64;
+        zip.extend_from_slice(&central);
+
+        let zip64_eocd_offset = zip.len() as u64;
+        zip.extend_from_slice(&ZIP64_EOCD_SIG.to_le_bytes());
+        zip.extend_from_slice(&44u64.to_le_bytes()); // fixed Zip64 EOCD payload size
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u32.to_le_bytes()); // disk number
+        zip.extend_from_slice(&0u32.to_le_bytes()); // central-directory disk
+        zip.extend_from_slice(&1u64.to_le_bytes()); // entries on disk
+        zip.extend_from_slice(&1u64.to_le_bytes()); // total entries
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&ZIP64_LOCATOR_SIG.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // disk with Zip64 EOCD
+        zip.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        zip.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&u16::MAX.to_le_bytes());
+        zip.extend_from_slice(&u16::MAX.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment length
+        (zip, plain)
+    }
+
+    #[test]
+    fn zip64_locator_and_extra_sizes_roundtrip() {
+        let (zip, plain) = make_zip64();
+        let entries = zip_entries(&zip).expect("Zip64 entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].uncomp, plain.len() as u64);
+        assert_eq!(entries[0].comp as usize, deflate_of(&plain, 6).len());
+        assert_eq!(entries[0].local_off, 0);
+
+        let split = zip_split_checked(&zip).expect("Zip64 zip_split_checked");
+        assert_eq!(split.raw, plain);
+        assert_eq!(zip_recombine(&split.raw, &split.rec).unwrap(), zip);
+    }
+
+    #[test]
+    fn malformed_zip64_metadata_is_rejected_without_panics() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        fn signature(bytes: &[u8], sig: u32) -> usize {
+            bytes
+                .windows(4)
+                .position(|window| u32le(window, 0) == sig)
+                .expect("fixture signature")
+        }
+        fn patch<const N: usize>(bytes: &mut [u8], offset: usize, value: [u8; N]) {
+            bytes[offset..offset + N].copy_from_slice(&value);
+        }
+
+        let (good, _) = make_zip64();
+        let eocd = signature(&good, EOCD_SIG);
+        let locator = signature(&good, ZIP64_LOCATOR_SIG);
+        let record = signature(&good, ZIP64_EOCD_SIG);
+        let central = signature(&good, CD_SIG);
+        let extra = central + 46 + u16le(&good, central + 28) as usize;
+        let mut malformed = Vec::new();
+
+        let mut bad = good.clone();
+        patch(&mut bad, locator, 0u32.to_le_bytes()); // missing locator
+        malformed.push(("missing locator", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, locator + 8, u64::MAX.to_le_bytes());
+        malformed.push(("locator offset overflow", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, locator + 16, 2u32.to_le_bytes());
+        malformed.push(("multiple disks", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, record + 4, 43u64.to_le_bytes());
+        malformed.push(("short Zip64 EOCD", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, record + 4, u64::MAX.to_le_bytes());
+        malformed.push(("Zip64 EOCD size overflow", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, eocd + 10, 2u16.to_le_bytes());
+        malformed.push(("EOCD entry count mismatch", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, central + 42, 1u32.to_le_bytes());
+        malformed.push(("conflicting 32-bit local offset", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, extra, 0xCAFEu16.to_le_bytes());
+        malformed.push(("missing ZIP64 extra field", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, extra + 2, 15u16.to_le_bytes());
+        malformed.push(("truncated ZIP64 values", bad));
+
+        for (label, bytes) in malformed {
+            let outcome = catch_unwind(AssertUnwindSafe(|| zip_entries(&bytes)));
+            assert!(outcome.is_ok(), "panic for {label}");
+            assert!(outcome.unwrap().is_err(), "accepted {label}");
+        }
     }
 
     #[test]

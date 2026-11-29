@@ -16,9 +16,9 @@
 //! Декодер `join` строго обратен энкодеру; сумма потоков бит-в-бит
 //! восстанавливает вход.
 //!
-//! Скоростная часть: 4-way бакетизация — блок делится на бакеты по
-//! BUCKET_SIZE (4 МиБ), под каждый — своя пара однослотовых хеш-таблиц
-//! (hash4/hash8), так что горячий рабочий набор ≈ 1 МиБ (умещается в L3).
+//! Скоростная часть: бакетизация — блок делится на бакеты по BUCKET_SIZE
+//! (4 МиБ), под каждый — парные hash4/hash8 таблицы. L1 использует по одному
+//! кандидату, L5/L9 — 4-way set-associative строки по 16 байт.
 //! Поиск совпадений ограничен окном max_window (до 512 МиБ; LDM-хук:
 //! на больших блоках поиск ведётся и по дальним бакетам).
 //! Уровни HYBR 1..9 управляют глубиной (lazy с 3, шаг вставки, размер
@@ -34,6 +34,7 @@ const SENTINEL: u32 = u32::MAX;
 // Индексы ограничены размерами таблиц; `usize::MAX` — маркер отсутствующего хеша.
 const NO_HASH: usize = usize::MAX;
 const NO_POSITION_HASH: u32 = u32::MAX;
+const SET_ASSOC_WAYS: usize = 4;
 
 /// Уровневые параметры HYBR (этап 07.1).
 ///
@@ -97,7 +98,7 @@ pub const L9: HybrLevel = HybrLevel {
     lazy2: true,
     lazy_max_len: 128,
     insert_step: 1,
-    max_tables: 4,
+    max_tables: 8,
     good_len: 1024,
     ldm_chains: true,
     optimal: true,
@@ -221,12 +222,17 @@ impl LzWorkspace {
     fn reset_for(&mut self, n_buckets: usize, bits: u32, max_tables: usize, n: usize, ldm: bool) {
         let need = n_buckets.clamp(1, max_tables);
         let want = 1usize << bits;
-        if self.tables.len() != need || self.tables[0].h4.len() != want {
-            self.tables = (0..need).map(|_| TablePair::new(bits)).collect();
+        // Keep L1's original one-way footprint; the larger L5/L9 tables use
+        // four candidates per hash (one 16-byte cache-line set).
+        let ways = if max_tables >= 4 { SET_ASSOC_WAYS } else { 1 };
+        if self.tables.len() != need
+            || self.tables[0].ways != ways
+            || self.tables[0].h4.len() != want * ways
+        {
+            self.tables = (0..need).map(|_| TablePair::new(bits, ways)).collect();
         } else {
             for t in &mut self.tables {
-                t.h4.fill(SENTINEL);
-                t.h8.fill(SENTINEL);
+                t.reset();
             }
         }
         self.ldm_on = ldm;
@@ -452,30 +458,98 @@ fn bucket_table_index(bucket: usize, table_count: usize) -> usize {
 fn insert_pos_hashed(tables: &mut [TablePair], pos: usize, hashes: PositionHashes) {
     let bucket = pos / BUCKET_SIZE;
     let table_index = bucket_table_index(bucket, tables.len());
-    let t = &mut tables[table_index];
-    t.h4[hashes.h4 as usize] = pos as u32;
-    if hashes.h8 != NO_POSITION_HASH {
-        t.h8[hashes.h8 as usize] = pos as u32;
-    }
+    tables[table_index].insert(hashes, pos as u32);
 }
 
 struct TablePair {
+    // Each hash owns `ways` adjacent u32 entries. Four ways form one 16-byte
+    // candidate set; hash4 and hash8 are stored in separate arrays.
     h4: Box<[u32]>,
     h8: Box<[u32]>,
+    next_h4: Box<[u8]>,
+    next_h8: Box<[u8]>,
+    ways: usize,
 }
 
 impl TablePair {
-    fn new(bits: u32) -> Self {
+    fn new(bits: u32, ways: usize) -> Self {
+        let count = 1usize << bits;
         Self {
-            h4: vec![SENTINEL; 1 << bits].into_boxed_slice(),
-            h8: vec![SENTINEL; 1 << bits].into_boxed_slice(),
+            h4: vec![SENTINEL; count * ways].into_boxed_slice(),
+            h8: vec![SENTINEL; count * ways].into_boxed_slice(),
+            next_h4: vec![0; count].into_boxed_slice(),
+            next_h8: vec![0; count].into_boxed_slice(),
+            ways,
         }
+    }
+
+    fn reset(&mut self) {
+        self.h4.fill(SENTINEL);
+        self.h8.fill(SENTINEL);
+        self.next_h4.fill(0);
+        self.next_h8.fill(0);
+    }
+
+    #[inline]
+    fn insert_one(values: &mut [u32], next: &mut [u8], ways: usize, hash: usize, pos: u32) {
+        let slot = next[hash] as usize;
+        values[hash * ways + slot] = pos;
+        next[hash] = ((slot + 1) % ways) as u8;
+    }
+
+    #[inline]
+    fn insert(&mut self, hashes: PositionHashes, pos: u32) {
+        let ways = self.ways;
+        Self::insert_one(
+            &mut self.h4,
+            &mut self.next_h4,
+            ways,
+            hashes.h4 as usize,
+            pos,
+        );
+        if hashes.h8 != NO_POSITION_HASH {
+            Self::insert_one(
+                &mut self.h8,
+                &mut self.next_h8,
+                ways,
+                hashes.h8 as usize,
+                pos,
+            );
+        }
+    }
+
+    #[inline]
+    fn candidates<'a>(&'a self, values: &'a [u32], hash: usize) -> &'a [u32] {
+        let start = hash * self.ways;
+        &values[start..start + self.ways]
+    }
+}
+
+#[inline(always)]
+fn consider_candidate(
+    data: &[u8],
+    i: usize,
+    candidate: u32,
+    match_cap: usize,
+    min_len: usize,
+    best: &mut (usize, usize),
+) {
+    if candidate == SENTINEL {
+        return;
+    }
+    let candidate = candidate as usize;
+    if candidate >= i {
+        return;
+    }
+    let len = match_len(data, candidate, i, match_cap);
+    let offset = i - candidate;
+    if len >= min_len && len > best.1 && is_profitable_match(len, offset) {
+        *best = (offset, len);
     }
 }
 
 /// Поиск лучшего совпадения в позиции i (без вставки позиций).
-/// 4-way: сначала таблица текущего бакета, затем (LDM-хук) дальние
-/// таблицы, если окно превышает размер бакета.
+/// Сначала проверяются наборы текущего бакета, затем более дальние бакеты.
 fn find_match(
     tables: &[TablePair],
     data: &[u8],
@@ -487,48 +561,33 @@ fn find_match(
 ) -> (usize, usize) {
     // (offset, len); cap_len — потолок длины кандидата (DP: сегментируем
     // длинные совпадения, чтобы не получать квадратику на повторах)
-    let mut best_len = 0usize;
-    let mut best_off = 0usize;
+    let mut best = (0usize, 0usize);
     let n = data.len();
     if i + MIN_MATCH > n || tables.is_empty() {
-        return (0, 0);
+        return best;
     }
     let cur_bucket = i / BUCKET_SIZE;
     let match_cap = cap_len.min(n - i);
     // Хеши рассчитаны вызывающим кодом, чтобы их же использовать при вставке.
-    // Порядок таблиц: текущий бакет, затем предыдущие.
     let tb = tables.len();
-    // Для 1/2/4 таблиц индекс вычисляется маской, без целочисленного деления.
     let mut table_index = bucket_table_index(cur_bucket, tb);
     for _ in 0..tb {
         let t = &tables[table_index];
-        // hash4
-        let c4 = t.h4[hashes.h4 as usize];
-        if c4 != SENTINEL {
-            let c = c4 as usize;
-            if c < i {
-                let l = match_len(data, c, i, match_cap);
-                if l >= min_len && l > best_len && is_profitable_match(l, i - c) {
-                    best_len = l;
-                    best_off = i - c;
-                }
-            }
+        let c4s = t.candidates(&t.h4, hashes.h4 as usize);
+        for &candidate in c4s {
+            consider_candidate(data, i, candidate, match_cap, min_len, &mut best);
         }
-        // hash8 — обычно длиннее; не сравниваем повторно кандидата hash4.
+        // hash8 обычно быстрее приводит к длинному совпадению; пропускаем
+        // кандидатов, уже проверенных в hash4 того же бакета.
         if hashes.h8 != NO_POSITION_HASH {
-            let c8 = t.h8[hashes.h8 as usize];
-            if c8 != SENTINEL && c8 != c4 {
-                let c = c8 as usize;
-                if c < i {
-                    let l = match_len(data, c, i, match_cap);
-                    if l >= min_len && l > best_len && is_profitable_match(l, i - c) {
-                        best_len = l;
-                        best_off = i - c;
-                    }
+            let c8s = t.candidates(&t.h8, hashes.h8 as usize);
+            for &candidate in c8s {
+                if !c4s.contains(&candidate) {
+                    consider_candidate(data, i, candidate, match_cap, min_len, &mut best);
                 }
             }
         }
-        if best_len >= good_len {
+        if best.1 >= good_len {
             break; // достаточно длинно — не тратим время на дальние таблицы
         }
         table_index = if table_index == 0 {
@@ -537,7 +596,7 @@ fn find_match(
             table_index - 1
         };
     }
-    (best_off, best_len)
+    best
 }
 
 /// Записать длину кодом+extra (LEB128) в потоки энкодера.
@@ -951,6 +1010,8 @@ fn coded_total(s: &SplitStreams) -> u64 {
     let coded_len = |data: &[u8], order1: bool| -> u64 {
         if data.is_empty() {
             0
+        } else if !rans::can_compress(data.len(), order1) {
+            data.len() as u64
         } else {
             rans::encode(data, order1).len().min(data.len()) as u64
         }
@@ -1532,6 +1593,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn four_way_hash_sets_preserve_non_mru_match_candidates() {
+        let mut data = vec![b'!'; 40];
+        data[0..8].copy_from_slice(b"ABCDxxxx");
+        data[8..12].copy_from_slice(b"EFGH");
+        data[16..20].copy_from_slice(b"IJKL");
+        data[24..28].copy_from_slice(b"MNOP");
+        data[32..40].copy_from_slice(b"ABCDyyyy");
+        let hashes = PositionHashes {
+            word: 0,
+            h4: 0,
+            h8: NO_POSITION_HASH,
+        };
+
+        let mut four_way = vec![TablePair::new(1, SET_ASSOC_WAYS)];
+        for pos in [0, 8, 16, 24] {
+            insert_pos_hashed(&mut four_way, pos, hashes);
+        }
+        assert_eq!(
+            find_match(&four_way, &data, 32, hashes, 4, usize::MAX, 8),
+            (32, 4),
+            "the useful older candidate should survive three hash collisions"
+        );
+
+        let mut direct_mapped = vec![TablePair::new(1, 1)];
+        for pos in [0, 8, 16, 24] {
+            insert_pos_hashed(&mut direct_mapped, pos, hashes);
+        }
+        assert_eq!(
+            find_match(&direct_mapped, &data, 32, hashes, 4, usize::MAX, 8),
+            (0, 0),
+            "single-slot table is expected to have evicted the match"
+        );
     }
 
     #[test]

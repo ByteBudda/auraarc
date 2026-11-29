@@ -11,6 +11,11 @@
 > Balanced/L5. Сначала зафиксировать воспроизводимый baseline и согласовать
 > mapping/default, затем считать числа критерием качества. Подробности —
 > `AUDIT_2026-11-28.md`.
+>
+> **Текущий порядок работ по решению пользователя:** сначала полировка
+> `auraarc-core` и `aura-codec` (этап 11 и относящиеся к ядру пункты этапа 12),
+> затем SFX/установщик и остальной UI. Не начинать отложенные SFX/UI-функции,
+> пока core/codec не пройдут приёмку.
 
 ## Опорный бенчмарк
 
@@ -302,38 +307,48 @@ L3 → 10.7 → 10.8 → 10.9.
   в NTFS (корпуса с десятками тысяч мелких файлов).
 
 ### 11.2 — Декодер rANS + Preflate (P1)
-- rans::decode: убрать std::thread::scope (4 OS-потока на каждый поток
-  контейнера — 64+ конкурирующих потоков при 8–16 воркерах); 4 автомата
-  x0..x3 декодировать в одном цикле на одном ядре (суперскалярно).
-- Order-1 контекст: делить поток не round-robin (контекст data[i-N]),
-  а на 4 непрерывные четверти с передачей граничного байта в init_ctx;
-  расширить контекст с 4 до 6–7 бит (prev >> 2 — 64 таблицы по 512 Б,
-  весь набор сидит в L1). Прирост плотности на тексте/JSON/XML/x86.
-- preflate.rs: BitReader/BitWriter на 64-битном аккумуляторе, хранить
-  развёрнутые коды Хаффмана (сейчас побитовые циклы) — ускорение
-  разбора png/zip/apk в 5–8 раз; Zip64 EOCD Locator (0x07064b50) —
-  не отбрасывать архивы >4 ГиБ (apk/whl/pak).
+- ✅ `rans::decode`: убран `std::thread::scope`; до 4 независимых состояний
+  интерливятся в одном цикле, байты пишутся прямо в результирующий буфер без
+  промежуточных `Vec` на подпотоки.
+- ✅ Order-1 mode 2: 64 контекста `prev >> 2`, непрерывные четверти и
+  граничный `init_ctx`; короткие потоки сохраняют legacy mode 1, а decoder
+  по-прежнему читает старый round-robin payload. Добавлена нижняя граница
+  header size, чтобы не строить модели, которые гарантированно не сожмутся.
+- ✅ Preflate: BitReader собирает биты через 64-bit window, Huffman code
+  записывается одним развёрнутым полем; добавлен Zip64 EOCD Locator/record и
+  ZIP64 extra parsing с roundtrip-регрессией.
+- **Приёмка ещё открыта:** полный offline `aura-codec` suite после 11.3-правок
+  прошёл в isolated crate: 80 unit + 11 integration tests. Speed/ratio на
+  целевом корпусе не измерены. `zip_entries` сохраняет hard cap 512 MiB на
+  входной файл, поэтому реальный >4-GiB ZIP benchmark/use case не подтверждён;
+  Windows/workspace интеграция также не проверена.
 
 ### 11.3 — Плотность матчинга и BCJ2 (P1)
-- lz_split.rs: 4-way set-associative бакеты (4 кандидата в одной
-  16-байтной строке кэша) вместо 1-слотовых таблиц для L5/L9;
-  max_tables 4 → 8 на L9 (покрыть всё 32-МиБ окно solid-блока).
-- bcj2.rs: RIP-относительные инструкции x86-64 (LEA/MOV
-  48 8D 05/0D/15/1D/25/2D/35/3D, 4C 8D …) — в боковой адресный поток
-  (до 30–40% смещений в современных exe/dll).
-- stand.rs: закрытие solid-блока при смене file_class — не склеивать
-  код с ассетами (ложные 0xE8/0xE9 засоряют боковые потоки).
+- ✅ `lz_split.rs`: L5/L9 теперь используют 4 кандидата на hash-set, L1
+  сохраняет односотовый footprint; L9 расширен до 8 бакетных таблиц.
+  Регрессия доказывает, что полезный старый кандидат переживает три hash
+  collision; `lz_split::tests` прошли 14/14.
+- ✅ `bcj2.rs`/`block.rs`: добавлен reversible RIP-relative LEA/MOV path
+  (`REX.W 8D/8B/89`, ModRM RIP disp32) в новый transform ID 7 и отдельный
+  9-й rANS/RAW-поток; transform ID 6 и старые 8-stream блоки оставлены
+  неизменными. BCJ2 tests 5/5, block tests 17/17, включая malformed count и
+  контейнерный roundtrip.
+- **Приёмка открыта:** полный offline suite в isolated `aura-codec` прошёл
+  (80 unit + 11 integration tests); workspace-интеграция не проверена.
+  Выигрыш плотности/скорости и память (L9 таблицы + LDM) не измерены.
+  Файл-классы и закрытие HYSD solid-блока на границе `file_class` уже
+  реализованы ранее; сохранять этот маршрут, не дублировать.
 
 ### 11.4 — Надёжность HYSD и FEC (P0/P1, перепроверено 2026-11-28)
-- **P1, воспроизведено:** `stand.rs::verify_file` паникует, если range
-  указывает на block вне `block_count`; `file_count=u64::MAX` вызывает
-  `capacity overflow` до проверки наличия метаданных. Проверить счётчики
-  до аллокации, `block < block_count` до индексации и checked
-  `offset + len <= raw.len()` до среза. Отчёт: `AUDIT_2026-11-28.md`.
-- **P2, исправлено в рабочей копии:** `fec::decode` валидирует длину каждого
-  present-шарда до fast path без потерь; regression `malformed_dimensions_and_present_shard_lengths_are_rejected`
-  подтверждает отказ для коротких shard-ов. Standalone `rustc --test`
-  прогон `fec.rs` прошёл 11/11; Cargo/workspace пока не проверены.
+- ✅ **P1, исправлено:** `stand.rs::verify_file` проверяет file/block/range
+  counts до резервирования, `block < block_count` до индексации и checked
+  `offset + len <= raw.len()` до среза. `malformed_hysd_seed_corpus_returns_errors_without_panics`
+  и `verify_rejects_range_outside_decompressed_block_without_panicking` прошли
+  в полном offline `aura-codec` integration suite (11/11).
+- ✅ **P2, исправлено:** `fec::decode` валидирует длину каждого present-шарда
+  до fast path без потерь. Регрессия
+  `malformed_dimensions_and_present_shard_lengths_are_rejected`; FEC-модуль
+  прошёл в полном offline codec suite. Workspace/core ещё не проверен.
 - Потеря синхронизации при повреждении префикса `clen` и FEC-защита
   метаданных — отдельные задачи после базовой валидации HYSD.
 - Замена скалярного GF(2^8) на SIMD/GF(2^16) — **только после baseline**:
@@ -426,12 +441,25 @@ brotli-эксперименты, ProjFS) снимаются с приорите�
   вынесена в std-only `crates/auraarc-core/src/extract_order.rs`, используемый
   полным extractor; прямой `rustc --test` для этого production-модуля прошёл
   **2/2**: ограничение permit-окна и прогресс при задержанном первом чанке с
-  sparse IDs; бинарник тестов повторён 20 раз без сбоев. `rustfmt` разобрал
-  `aura.rs`, `git diff --check` чист. Это проверяет
-  scheduler helper, но не весь extractor: Cargo test блокирован отсутствующим
-  `flate2`, реальные `.aura` roundtrip/hash, peak memory, throughput и Windows
-  runtime не проверены. Лимит full path — по числу чанков, не строгий byte
-  budget; precomp-PNG blob требует отдельного бюджета.
+  sparse IDs; бинарник тестов повторён 20 раз без сбоев. До этих правок
+  `rustfmt` разобрал `aura.rs`, а `git diff --check` был чист. Сейчас изменённые
+  Rust-файлы прошли syntax parse через isolated `syn`, но `cargo fmt --check`
+  недоступен: в toolchain нет `cargo-fmt`/`rustfmt`. Это проверяет scheduler
+  helper, но не весь extractor: Cargo test блокирован до компиляции,
+  потому что доступный offline vendor не содержит `argon2`; реальные `.aura`
+  roundtrip/hash, peak memory, throughput и Windows runtime не проверены. В
+  рабочей копии добавлена ранняя проверка chunk size до чтения/аллокации:
+  32 МиБ для solid, максимум 36 МиБ для CDC dedup-pack, +16 bytes только для
+  AEAD tag; HYBR/zstd/LZMA2 decode ограничен индексированным `orig_len`, а
+  LZMA2 читает не более `orig_len+1`. Precomp-PNG ограничен 64 МиБ
+  распакованного IDAT и 128.5 МиБ blob; blob/source reads ограничены и
+  fallible, размер restored PNG сверяется с footer. Isolated `png.rs` tests
+  прошли 3/3 (test RAW cap), copied LZMA2 output-cap harness — 1/1; новые
+  `aura.rs` parse/decode regressions пока не скомпилированы. Footer теперь
+  ограничен 64 МиБ и count/name budgets; backscan читает 1-МиБ окна в пределах
+  128 МиБ хвоста и ограничивает число/объём повторных кандидатов. Builder тоже
+  отказывает до выделения футера, если индекс выходит за этот бюджет. Full path
+  по-прежнему ограничен числом чанков, не строгим общим byte budget.
 
   **Дальше:** подтвердить full/selected/dedup roundtrip и output hashes на
   запущенном crate; отдельной интеграционной проверкой задержать первый read
@@ -522,20 +550,18 @@ P0 не закрывать.
   HYBR decode для 32-МиБ блоков, 256-seed malformed HYBR test через публичный
   `decompress_block`, структурный HYSD corpus из 128 seeded архивов, и
   regressions out-of-raw range, empty-only archive и split-LZ output bomb.
-- **Проверка пока ограниченная:** Cargo check/test остановился до компиляции на
-  отсутствующем offline `flate2`. Standalone `rustc` harness с production
-  `stand.rs`, `block.rs`, `lz_split.rs`, `rans.rs`, `bcj2.rs` и настоящим
-  `fec.rs` прошёл malformed/count/range seeds, plain/empty verification,
-  preflate reconstruction glue и FEC repair; `blake3`, zstd, BCJ, CDC и
-  preflate в интегрированном harness были заглушками. Отдельно под `rustc --test`
-  прошли `leb128_rejects_overflow_and_noncanonical_forms`,
-  `stored_deflate_roundtrip_without_external_compressor` и
-  `malformed_reconstruction_seed_corpus_never_panics` с passthrough-заглушкой
-  `flate2` (без настоящего inflate). Отдельно harness-ами выполнены
-  `decompress_block` corpus (256 seeds) и структурный HYSD corpus (133 seeds);
-  это не fuzzer/property framework, и интегрированный harness имел внешние
-  заглушки. Cargo regressions и полный workspace test не запускались;
-  §12.2 остаётся открытым до их выполнения.
+  `aura.rs` дополнительно ограничивает footer/count/name/ref allocation,
+  валидирует footer limits до индексации и propagates `read_dir` entry errors.
+- **Проверка пока ограниченная:** полный offline `aura-codec` suite в isolated
+  crate прошёл 80 unit + 11 integration tests, включая seeded HYBR/HYSD,
+  range-outside-raw и malformed ZIP64 regressions. `auraarc-core` Cargo test
+  остановился до компиляции: доступный offline vendor не содержит `argon2`;
+  новые core regressions для footer/KDF/read_dir и PNG archive extraction не
+  проверены в workspace. Отдельные предыдущие harness-ы с production
+  `stand.rs`/`fec.rs` прошли, но использовали заглушки для BLAKE3, zstd, BCJ,
+  CDC и preflate; malformed preflate tests проходили с passthrough-заглушкой
+  `flate2`. Это не fuzzer/property framework. Workspace regressions пока не
+  запускались; §12.2 остаётся открытым до их выполнения.
 
 ### 12.3 — UI операции не должны исчезать (P1)
 
@@ -743,12 +769,36 @@ UI — системный sans: заголовок экрана 19 px, заго�
 
 ### 12.7 — Бюджеты и отказоустойчивость (P2, после P0/P1)
 
-- Установить измеряемый memory/time budget для Argon2-параметров архива;
-  malicious KDF header должен быть отклонён/ограничен до дорогой аллокации.
-- В `walk_dir` не проглатывать ошибки отдельных элементов `read_dir`:
-  упаковка должна вернуть ошибку либо явно показать неполный набор входов.
-- Проверить append crash-safe fault injection на каждой границе записи,
-  fsync/обрыве и повторном append (включая encrypted nonce uniqueness).
+- **[PATCHED; CORE TESTS PENDING] KDF:** заголовок `.aura` теперь ограничен
+  256 МиБ Argon2 memory, `t<=16`, `p<=4` и общим `m*t<=1 GiB-pass`; нулевые
+  и недопустимые параметры отклоняются до `derive_key`. Добавлена boundary/
+  hostile-header regression. Это parser budget, не benchmark результата KDF.
+- **[PATCHED; CORE TESTS PENDING] walk_dir:** ошибки отдельных `read_dir`
+  entries больше не теряются через `.flatten()`; упаковка возвращает ошибку.
+  Буфер `DirEntry` в активных DFS-кадрах ограничен общим бюджетом 100 000,
+  итоговый набор также ограничен и выделяется fallibly. Добавлены injected
+  iterator-error, hard-cap и nested-budget regressions; точные helper-функции и
+  четыре теста прошли isolated `rustc --test` harness (4/4). Отдельный harness с
+  точными `walk_dir`/`dir_walk_frame` и файловыми helper-ами прошёл 2/2 (DFS,
+  порядок и лимит); ни один из них не заменяет core build.
+- **[PATCHED; CORE TESTS PENDING] Footer/index:** `.aura` footer ограничен
+  64 МиБ, файлами/чанками/refs/name bytes; чтение и векторные reserves
+  fallible, writer отказывает до сборки футера при превышении cap. Crash
+  backscan использует 1-МиБ окна, хвост 128 МиБ, не хранит массив кандидатов
+  и ограничивает retries общим бюджетом footer reads. Добавлены regressions
+  для точной длины/суммы футера, v3 legacy nonce, duplicate v4 nonce, чтения и
+  append-upgrade зашифрованного v3, а также повторного encrypted append после
+  записи незакоммиченного ciphertext; core-тесты пока не запускались. Isolated `rustc --test`
+  harness с точными `build_footer`/`parse_footer` и минимальными типами прошёл
+  4/4 contract cases; это не заменяет workspace build.
+- **Append boundary regressions добавлены, core tests pending:**
+  `append_recovers_after_backup_footer_and_trailer_write_boundaries` покрывает
+  partial/full backup footer, partial trailer и полный backup trailer; после
+  каждой recovery проверяет retry и verify. Encrypted-тесты также моделируют
+  незакоммиченный ciphertext и truncation на partial/full final-footer и
+  partial-trailer границах, затем проверяют recovery и свежий nonce при retry.
+  Это crash-state моделирование, не реальные ошибки `write_all`/`sync_all`;
+  fault-injection в системные вызовы остаётся открытым.
 - Убрать stat/read/decode файлов из render/UI callback; сравнить задержку
   реакции до/после на большом списке и сетевом пути.
 
