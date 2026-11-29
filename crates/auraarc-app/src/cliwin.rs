@@ -547,6 +547,14 @@ impl Shared {
     }
 }
 
+pub(crate) fn is_finalizing_snapshot(snapshot: &UiState) -> bool {
+    !snapshot.done
+        && matches!(
+            snapshot.stage.as_str(),
+            "Сохранение архива" | "Синхронизация с диском" | "Сохранение томов"
+        )
+}
+
 static SHARED: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 static LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
 fn set_shared(shared: Arc<Shared>) {
@@ -1459,6 +1467,8 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
         let meta = META.lock().unwrap().clone();
         let Some(meta) = meta else { return };
         let snap = shared.snapshot();
+        let finalizing = is_finalizing_snapshot(&snap);
+        let animation_elapsed = shared.elapsed().as_secs_f32();
         let overall_percent = shared.percent();
         let file_percent = shared.file_percent();
         let w = rc.right as f32;
@@ -1509,12 +1519,16 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
 
         let current_label = if snap.done {
             snap.stage.clone()
+        } else if finalizing {
+            format!("{}: {}", snap.stage, snap.file)
         } else if snap.file.is_empty() {
             format!("{} · текущий файл", snap.stage)
         } else {
             format!("Текущий файл: {}", snap.file)
         };
-        let current_pct = if snap.file_done || snap.done || snap.file_size.unwrap_or(0) > 0 {
+        let current_pct = if finalizing {
+            format!("{} МБ", fmt_mb(snap.file_bytes_done))
+        } else if snap.file_done || snap.done || snap.file_size.unwrap_or(0) > 0 {
             format!("{file_percent:.0}%")
         } else {
             "—".to_string()
@@ -1560,7 +1574,9 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             c_track(),
             None,
         );
-        if file_percent > 0.0 {
+        if finalizing {
+            indeterminate_bar(hdc, bx, current_y, bw, current_h, animation_elapsed);
+        } else if file_percent > 0.0 {
             gradient_bar(
                 hdc,
                 bx,
@@ -1573,7 +1589,20 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             );
         }
 
-        let overall_label = if snap.entries_total > 0 {
+        let finalizing_heading = match snap.stage.as_str() {
+            "Сохранение томов" => "Сохранение томов",
+            "Синхронизация с диском" => "Синхронизация архива",
+            _ => "Сохранение архива",
+        };
+        let overall_label = if finalizing && snap.entries_total > 0 {
+            format!(
+                "{finalizing_heading} · {} / {} файлов",
+                snap.entries_done.min(snap.entries_total),
+                snap.entries_total
+            )
+        } else if finalizing {
+            finalizing_heading.to_string()
+        } else if snap.entries_total > 0 {
             format!(
                 "Вся операция · {} / {} файлов",
                 snap.entries_done.min(snap.entries_total),
@@ -1582,7 +1611,9 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
         } else {
             "Вся операция".to_string()
         };
-        let overall_pct = if snap.done || snap.bytes_total > 0 || snap.entries_total > 0 {
+        let overall_pct = if finalizing {
+            "…".to_string()
+        } else if snap.done || snap.bytes_total > 0 || snap.entries_total > 0 {
             format!("{overall_percent:.0}%")
         } else {
             "—".to_string()
@@ -1626,7 +1657,9 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             c_track(),
             None,
         );
-        if overall_percent > 0.0 {
+        if finalizing {
+            indeterminate_bar(hdc, bx, overall_y, bw, overall_h, animation_elapsed);
+        } else if overall_percent > 0.0 {
             gradient_bar(
                 hdc,
                 bx,
@@ -1651,7 +1684,9 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             0.0
         };
 
-        let mut v_done = if snap.bytes_total > 0 {
+        let mut v_done = if finalizing {
+            format!("{} МБ", fmt_mb(snap.file_bytes_done))
+        } else if snap.bytes_total > 0 {
             format!(
                 "{} / {} МБ",
                 fmt_mb(estimate as u64),
@@ -1675,13 +1710,13 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
                 v_done
             };
         }
-        let v_speed = if snap.done || speed <= 0.0 {
+        let v_speed = if finalizing || snap.done || speed <= 0.0 {
             "—".to_string()
         } else {
             format!("{} МБ/с", fmt_speed(speed))
         };
         let v_elapsed = fmt_mmss(shared.elapsed_secs());
-        let v_eta = if snap.done {
+        let v_eta = if finalizing || snap.done {
             "—".to_string()
         } else if speed > 0.0
             && overall_percent > 0.0
@@ -1695,7 +1730,16 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             "—".to_string()
         };
 
-        stat_card(hdc, cx, sy, sw, sh, k, "Обработано", &v_done);
+        stat_card(
+            hdc,
+            cx,
+            sy,
+            sw,
+            sh,
+            k,
+            if finalizing { "Записано" } else { "Обработано" },
+            &v_done,
+        );
         stat_card(hdc, cx + sw + gap, sy, sw, sh, k, "Скорость", &v_speed);
         stat_card(hdc, cx, sy + sh + gap, sw, sh, k, "Прошло", &v_elapsed);
         stat_card(
@@ -1866,6 +1910,31 @@ fn gradient_bar(
             let _ = DeleteObject(HGDIOBJ(rgn.0));
         }
     }
+}
+
+fn indeterminate_bar(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    x: f32,
+    y: f32,
+    track_w: f32,
+    height: f32,
+    elapsed_secs: f32,
+) {
+    let segment_w = (track_w * 0.28).max(height * 2.0);
+    let cycle = elapsed_secs.rem_euclid(1.6) / 1.6;
+    let sweep = if cycle < 0.5 {
+        cycle * 2.0
+    } else {
+        (1.0 - cycle) * 2.0
+    };
+    let left = x + (track_w - segment_w).max(0.0) * sweep;
+    let segment = RECT {
+        left: left as i32,
+        top: y as i32,
+        right: (left + segment_w.min(track_w)) as i32,
+        bottom: (y + height) as i32,
+    };
+    rr(hdc, &segment, (height / 2.0).max(1.0) as i32, c_cyan(), None);
 }
 
 /// Скруглённый прямоугольник с заливкой и рамкой.
@@ -2446,5 +2515,25 @@ mod progress_estimate_tests {
 
         assert!(*shared.cur_start.lock().unwrap() > old_anchor);
         assert!(shared.estimate_bytes() >= (8 * 1024 * 1024) as f64);
+    }
+
+    #[test]
+    fn final_archive_write_stays_in_a_non_completed_phase() {
+        let shared = Shared::new(true);
+        {
+            let mut ui = shared.ui.lock().unwrap();
+            ui.stage = "Синхронизация с диском".into();
+            ui.file = "archive.aura".into();
+            ui.bytes_total = 100;
+            ui.bytes_done = 100;
+            ui.file_bytes_done = 42;
+        }
+
+        assert!(is_finalizing_snapshot(&shared.snapshot()));
+        assert_eq!(shared.percent(), 99.0);
+
+        shared.ui.lock().unwrap().done = true;
+        assert!(!is_finalizing_snapshot(&shared.snapshot()));
+        assert_eq!(shared.percent(), 100.0);
     }
 }

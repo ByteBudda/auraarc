@@ -83,7 +83,12 @@ impl ProgressView {
             ))
     }
 
-    fn render_route(&self, percent: Option<f32>) -> impl IntoElement {
+    fn render_route(
+        &self,
+        percent: Option<f32>,
+        finalizing: bool,
+        stage: &str,
+    ) -> impl IntoElement {
         let mut route = h_flex()
             .flex_1()
             .min_w_0()
@@ -111,16 +116,18 @@ impl ProgressView {
             .child(route)
             .child(
                 div()
-                    .w(px(48.0))
-                    .text_size(px(14.0))
+                    .w(px(if finalizing { 128.0 } else { 48.0 }))
+                    .text_size(px(if finalizing { 11.0 } else { 14.0 }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb_h(ACCENT))
                     .text_right()
-                    .child(
+                    .child(if finalizing {
+                        finalizing_label(stage).to_string()
+                    } else {
                         percent
                             .map(|value| format!("{value:.0}%"))
-                            .unwrap_or_else(|| "—".to_string()),
-                    ),
+                            .unwrap_or_else(|| "—".to_string())
+                    }),
             )
     }
 
@@ -129,6 +136,8 @@ impl ProgressView {
         snapshot: &UiState,
         overall_percent: Option<f32>,
         file_percent: Option<f32>,
+        finalizing: bool,
+        animation_elapsed: f32,
     ) -> impl IntoElement {
         let files = if snapshot.entries_total > 0 {
             format!(
@@ -153,9 +162,27 @@ impl ProgressView {
         } else {
             Some(snapshot.file.clone())
         };
-        let file_pct = file_percent
-            .map(|value| format!("{value:.0}%"))
-            .unwrap_or_else(|| "—".to_string());
+        let file_pct = if finalizing {
+            format!("{} МБ записано", format_mb(snapshot.file_bytes_done))
+        } else {
+            file_percent
+                .map(|value| format!("{value:.0}%"))
+                .unwrap_or_else(|| "—".to_string())
+        };
+        let overall_bar = if finalizing {
+            progress_bar_indeterminate("progress-overall-bar", 5.0, animation_elapsed)
+                .into_any_element()
+        } else {
+            progress_bar("progress-overall-bar", overall_percent.unwrap_or(0.0), 5.0)
+                .into_any_element()
+        };
+        let file_bar = if finalizing {
+            progress_bar_indeterminate("progress-current-file-bar", 4.0, animation_elapsed)
+                .into_any_element()
+        } else {
+            progress_bar("progress-current-file-bar", file_percent.unwrap_or(0.0), 4.0)
+                .into_any_element()
+        };
 
         let mut file_name = div()
             .id("progress-current-file")
@@ -191,25 +218,27 @@ impl ProgressView {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb_h(SUB))
-                            .child(format!("Общий прогресс{files}")),
+                            .child(if finalizing {
+                                format!("{}{files}", finalizing_heading(&snapshot.stage))
+                            } else {
+                                format!("Общий прогресс{files}")
+                            }),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb_h(TEXT))
-                            .child(
+                            .child(if finalizing {
+                                finalizing_label(&snapshot.stage).to_string()
+                            } else {
                                 overall_percent
                                     .map(|value| format!("{value:.0}%"))
-                                    .unwrap_or_else(|| "—".to_string()),
-                            ),
+                                    .unwrap_or_else(|| "—".to_string())
+                            }),
                     ),
             )
-            .child(progress_bar(
-                "progress-overall-bar",
-                overall_percent.unwrap_or(0.0),
-                5.0,
-            ))
+            .child(overall_bar)
             .child(
                 h_flex()
                     .w_full()
@@ -219,7 +248,11 @@ impl ProgressView {
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb_h(MUTED))
-                            .child("Текущий файл"),
+                            .child(if finalizing {
+                                finalizing_detail(&snapshot.stage)
+                            } else {
+                                "Текущий файл"
+                            }),
                     )
                     .child(
                         div()
@@ -229,14 +262,10 @@ impl ProgressView {
                     ),
             )
             .child(file_name)
-            .child(progress_bar(
-                "progress-current-file-bar",
-                file_percent.unwrap_or(0.0),
-                4.0,
-            ))
+            .child(file_bar)
     }
 
-    fn render_metrics(&self, snapshot: &UiState) -> impl IntoElement {
+    fn render_metrics(&self, snapshot: &UiState, finalizing: bool) -> impl IntoElement {
         let estimate = self.shared.estimate_bytes();
         let elapsed = self.shared.elapsed().as_secs_f64();
         let speed_mib = if elapsed > 0.5 {
@@ -244,7 +273,9 @@ impl ProgressView {
         } else {
             0.0
         };
-        let processed = if snapshot.bytes_total > 0 {
+        let processed = if finalizing {
+            format!("{} МБ", format_mb(snapshot.file_bytes_done))
+        } else if snapshot.bytes_total > 0 {
             format!(
                 "{} / {} МБ",
                 format_mb(estimate as u64),
@@ -259,13 +290,13 @@ impl ProgressView {
         } else {
             "—".to_string()
         };
-        let speed = if snapshot.done || speed_mib <= 0.0 {
+        let speed = if finalizing || snapshot.done || speed_mib <= 0.0 {
             "—".to_string()
         } else {
             format!("{} МБ/с", format_speed(speed_mib))
         };
         let elapsed = format_duration(self.shared.elapsed_secs());
-        let eta = if snapshot.done {
+        let eta = if finalizing || snapshot.done {
             "—".to_string()
         } else if speed_mib > 0.0
             && snapshot.bytes_total > 0
@@ -284,7 +315,10 @@ impl ProgressView {
             .h(px(30.0))
             .min_h(px(30.0))
             .items_center()
-            .child(metric("Обработано", &processed))
+            .child(metric(
+                if finalizing { "Записано" } else { "Обработано" },
+                &processed,
+            ))
             .child(metric_divider())
             .child(metric("Скорость", &speed))
             .child(metric_divider())
@@ -429,13 +463,16 @@ impl Render for ProgressView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.shared.snapshot();
         let has_overall = snapshot.done || snapshot.bytes_total > 0 || snapshot.entries_total > 0;
+        let finalizing = crate::cliwin::is_finalizing_snapshot(&snapshot);
         let overall_percent = if snapshot.done {
             100.0
         } else {
             self.shared.percent().clamp(0.0, 100.0)
         };
-        let overall_label_percent = has_overall.then_some(overall_percent);
-        let file_percent = if snapshot.done || snapshot.file_done {
+        let overall_label_percent = (has_overall && !finalizing).then_some(overall_percent);
+        let file_percent = if finalizing {
+            None
+        } else if snapshot.done || snapshot.file_done {
             Some(100.0)
         } else {
             snapshot
@@ -443,6 +480,7 @@ impl Render for ProgressView {
                 .filter(|size| *size > 0)
                 .map(|_| self.shared.file_percent().clamp(0.0, 100.0))
         };
+        let animation_elapsed = self.shared.elapsed().as_secs_f32();
         let maximized = window.is_maximized();
 
         v_flex()
@@ -462,13 +500,19 @@ impl Render for ProgressView {
                     .px(px(14.0))
                     .py(px(8.0))
                     .gap(px(6.0))
-                    .child(self.render_route(overall_label_percent))
+                    .child(self.render_route(
+                        overall_label_percent,
+                        finalizing,
+                        &snapshot.stage,
+                    ))
                     .child(self.render_progress_card(
                         &snapshot,
                         overall_label_percent,
                         file_percent,
+                        finalizing,
+                        animation_elapsed,
                     ))
-                    .child(self.render_metrics(&snapshot))
+                    .child(self.render_metrics(&snapshot, finalizing))
                     .child(div().flex_1())
                     .child(self.render_actions(&snapshot, cx)),
             )
@@ -565,6 +609,30 @@ fn titlebar_maximize_control(maximized: bool) -> impl IntoElement {
         .child(icon)
 }
 
+fn finalizing_heading(stage: &str) -> &'static str {
+    match stage {
+        "Сохранение томов" => "Сохранение томов",
+        "Синхронизация с диском" => "Синхронизация архива",
+        _ => "Сохранение архива",
+    }
+}
+
+fn finalizing_label(stage: &str) -> &'static str {
+    match stage {
+        "Сохранение томов" => "Сохранение томов…",
+        "Синхронизация с диском" => "Синхронизация…",
+        _ => "Сохранение…",
+    }
+}
+
+fn finalizing_detail(stage: &str) -> &'static str {
+    if stage == "Сохранение томов" {
+        "Запись томов"
+    } else {
+        "Запись архива"
+    }
+}
+
 fn progress_bar(id: &'static str, percent: f32, height: f32) -> impl IntoElement {
     let fraction = (percent.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
     div()
@@ -582,6 +650,40 @@ fn progress_bar(id: &'static str, percent: f32, height: f32) -> impl IntoElement
                 .left(px(0.0))
                 .h_full()
                 .w(relative(fraction))
+                .rounded_full()
+                .bg(rgb_h(ACCENT)),
+        )
+}
+
+fn progress_bar_indeterminate(
+    id: &'static str,
+    height: f32,
+    elapsed_secs: f32,
+) -> impl IntoElement {
+    let width = 0.28;
+    let cycle = elapsed_secs.rem_euclid(1.6) / 1.6;
+    let sweep = if cycle < 0.5 {
+        cycle * 2.0
+    } else {
+        (1.0 - cycle) * 2.0
+    };
+    let left = sweep * (1.0 - width);
+
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .h(px(height))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgb_h(LINE))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(relative(left))
+                .h_full()
+                .w(relative(width))
                 .rounded_full()
                 .bg(rgb_h(ACCENT)),
         )

@@ -52,6 +52,11 @@ thread_local! {
 #[derive(Clone)]
 pub struct ProgressSession(Arc<ProgressState>);
 
+/// A progress callback captured from the current scope. Unlike thread-local
+/// reporting functions, this reporter can safely be moved into worker threads.
+#[derive(Clone)]
+pub struct ProgressReporter(Option<Arc<ProgressState>>);
+
 /// Guard восстанавливает предыдущую сессию при выходе из scoped-операции.
 pub struct ProgressScope(Option<Arc<ProgressState>>);
 
@@ -68,6 +73,36 @@ impl ProgressSession {
     pub fn enter(&self) -> ProgressScope {
         let previous = CURRENT.with(|current| current.replace(Some(self.0.clone())));
         ProgressScope(previous)
+    }
+}
+
+impl ProgressReporter {
+    /// Capture the scoped session on this thread, if one is active.
+    pub fn capture() -> Self {
+        Self(CURRENT.with(|current| current.borrow().clone()))
+    }
+
+    /// Report a partial update through the captured scope, or through the
+    /// legacy global handler when no scoped session was active at capture.
+    pub fn report_partial(
+        &self,
+        file: &str,
+        stage: &str,
+        file_size: Option<u64>,
+        file_bytes_done: u64,
+    ) {
+        if let Some(state) = &self.0 {
+            report_scoped(
+                state,
+                file,
+                stage,
+                file_size,
+                file_bytes_done,
+                false,
+            );
+        } else {
+            report_progress_partial(file, stage, file_size, file_bytes_done);
+        }
     }
 }
 

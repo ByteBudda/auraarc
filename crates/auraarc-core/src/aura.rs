@@ -22,7 +22,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use aura_arc::extractor::SafeDir;
-use aura_arc::progress::report_progress;
+use aura_arc::progress::{report_progress, report_progress_partial, ProgressReporter};
 
 use crate::archives::safe_rel;
 use crate::extract_cache::FifoChunkCache;
@@ -219,6 +219,58 @@ fn elapsed_ns(started: std::time::Instant) -> u64 {
     started.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
+const AURA_SAVE_STAGE: &str = "Сохранение архива";
+const AURA_SYNC_STAGE: &str = "Синхронизация с диском";
+const WRITE_PROGRESS_CHUNK: usize = 1024 * 1024;
+const READ_PROGRESS_CHUNK: u64 = 1024 * 1024;
+
+struct SaveProgress {
+    reporter: ProgressReporter,
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    file: String,
+    last_reported: u64,
+    last_report_at: std::time::Instant,
+}
+
+impl SaveProgress {
+    fn new(
+        reporter: ProgressReporter,
+        enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        file: String,
+    ) -> Self {
+        Self {
+            reporter,
+            enabled,
+            bytes,
+            file,
+            last_reported: 0,
+            last_report_at: std::time::Instant::now(),
+        }
+    }
+
+    fn update(&mut self, bytes_written: u64) {
+        self.bytes
+            .store(bytes_written, std::sync::atomic::Ordering::Relaxed);
+        if !self.enabled.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if bytes_written.saturating_sub(self.last_reported) >= WRITE_PROGRESS_CHUNK as u64
+            || self.last_report_at.elapsed() >= std::time::Duration::from_millis(100)
+        {
+            self.reporter.report_partial(
+                &self.file,
+                AURA_SAVE_STAGE,
+                None,
+                bytes_written,
+            );
+            self.last_reported = bytes_written;
+            self.last_report_at = std::time::Instant::now();
+        }
+    }
+}
+
 fn profiled_write_all<W: std::io::Write + ?Sized>(
     writer: &mut W,
     bytes: &[u8],
@@ -235,6 +287,30 @@ fn profiled_write_all<W: std::io::Write + ?Sized>(
     } else {
         writer.write_all(bytes)
     }
+}
+
+fn profiled_write_with_progress<W: std::io::Write + ?Sized>(
+    writer: &mut W,
+    bytes: &[u8],
+    profile: Option<&PackProfile>,
+    file_pos: &mut u64,
+    progress_base: u64,
+    progress: &mut SaveProgress,
+) -> std::io::Result<()> {
+    for part in bytes.chunks(WRITE_PROGRESS_CHUNK) {
+        profiled_write_all(writer, part, profile)?;
+        *file_pos = (*file_pos).saturating_add(part.len() as u64);
+        progress.update(file_pos.saturating_sub(progress_base));
+    }
+    Ok(())
+}
+
+fn mapped_progress(done: u64, source_size: u64, display_size: u64) -> u64 {
+    if source_size == 0 {
+        return 0;
+    }
+    let done = done.min(source_size) as u128;
+    ((done * display_size as u128) / source_size as u128).min(display_size as u128) as u64
 }
 
 fn profiled_read_exact<R: std::io::Read + ?Sized>(
@@ -2365,6 +2441,16 @@ fn tmp_aura_path(out: &Path) -> PathBuf {
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     out.with_extension(format!("aura.tmp{}_{}", std::process::id(), n))
 }
+
+fn aura_progress_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.aura".to_string());
+    name.split_once(".aura.tmp")
+        .map(|(base, _)| format!("{base}.aura"))
+        .unwrap_or(name)
+}
 // ---------------------------------------------------------------------
 // Этап 6: FastCDC-дедупликация
 // ---------------------------------------------------------------------
@@ -2414,6 +2500,10 @@ fn pack_dedup(
     let has_fec = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let err: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let progress_reporter = ProgressReporter::capture();
+    let save_file = aura_progress_name(sink_path);
+    let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let end_pos: u64 = match std::thread::scope(|s| -> Result<u64, String> {
         // backpressure: ограниченные каналы (≈2×воркеров), иначе на
         // больших архивах очередь готовых паков съедает память
@@ -2431,6 +2521,10 @@ fn pack_dedup(
             let sink_path = sink_path.to_path_buf();
             let trailer_copy = trailer_copy;
             let profile = profile.clone();
+            let reporter = progress_reporter.clone();
+            let enabled = save_enabled.clone();
+            let bytes = save_bytes.clone();
+            let file = save_file.clone();
             s.spawn(move || -> Result<u64, String> {
                 let mut wf = File::options()
                     .write(true)
@@ -2441,6 +2535,7 @@ fn pack_dedup(
                     .map_err(|e| e.to_string())?;
                 let mut next = base_chunk;
                 let mut pos = sink_start;
+                let mut save_progress = SaveProgress::new(reporter, enabled, bytes, file);
                 let mut written = 0usize;
                 let mut last_copy = sink_start;
                 let mut pending: std::collections::BTreeMap<usize, (AuraChunkInfo, Vec<u8>)> =
@@ -2466,13 +2561,25 @@ fn pack_dedup(
                                     has_fec.store(true, std::sync::atomic::Ordering::SeqCst);
                                     info.fec_offset = pos + comp.len() as u64;
                                 }
-                                profiled_write_all(&mut wf, &comp, profile.as_deref())
-                                    .map_err(|e| e.to_string())?;
-                                pos += comp.len() as u64;
+                                profiled_write_with_progress(
+                                    &mut wf,
+                                    &comp,
+                                    profile.as_deref(),
+                                    &mut pos,
+                                    sink_start,
+                                    &mut save_progress,
+                                )
+                                .map_err(|e| e.to_string())?;
                                 if let Some(b) = blob {
-                                    profiled_write_all(&mut wf, &b, profile.as_deref())
-                                        .map_err(|e| e.to_string())?;
-                                    pos += b.len() as u64;
+                                    profiled_write_with_progress(
+                                        &mut wf,
+                                        &b,
+                                        profile.as_deref(),
+                                        &mut pos,
+                                        sink_start,
+                                        &mut save_progress,
+                                    )
+                                    .map_err(|e| e.to_string())?;
                                 }
                                 let mut g = infos.lock().unwrap();
                                 if next < g.len() + base_chunk {
@@ -2487,9 +2594,15 @@ fn pack_dedup(
                                     if written % 32 == 0
                                         || pos.saturating_sub(last_copy) >= 16 * 1024 * 1024
                                     {
-                                        profiled_write_all(&mut wf, tr, profile.as_deref())
-                                            .map_err(|e| e.to_string())?;
-                                        pos += TRAILER_SIZE as u64;
+                                        profiled_write_with_progress(
+                                            &mut wf,
+                                            tr,
+                                            profile.as_deref(),
+                                            &mut pos,
+                                            sink_start,
+                                            &mut save_progress,
+                                        )
+                                        .map_err(|e| e.to_string())?;
                                         last_copy = pos;
                                     }
                                 }
@@ -2628,6 +2741,8 @@ fn pack_dedup(
             // этап 7: precomp-PNG — CDC-нарезка идёт по перепакованному блобу
             let src = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let mut display_size = src.metadata().map_err(|e| e.to_string())?.len();
+            let mut processing_size = display_size;
+            report_progress_partial(rel, "Упаковка", Some(display_size), 0);
             let mut precomp = false;
             // level 0 (без Zstd) — precomp не помогает, только тратит CPU
             let precomp_src = if codec_cfg.zstd.is_some() {
@@ -2636,6 +2751,7 @@ fn pack_dedup(
                 None
             };
             let mut rdr: Box<dyn std::io::Read> = if let Some((blob, osz)) = precomp_src {
+                processing_size = blob.len() as u64;
                 display_size = osz;
                 precomp = true;
                 Box::new(std::io::Cursor::new(blob))
@@ -2667,8 +2783,13 @@ fn pack_dedup(
                     } else {
                         buf.extend_from_slice(&tmp[..n]);
                         read_so_far += n as u64;
-                        if read_so_far - last_report >= 4 * 1024 * 1024 {
-                            report_progress(rel, "Упаковка", Some(read_so_far), false);
+                        if read_so_far - last_report >= READ_PROGRESS_CHUNK {
+                            report_progress_partial(
+                                rel,
+                                "Упаковка",
+                                Some(display_size),
+                                mapped_progress(read_so_far, processing_size, display_size),
+                            );
                             last_report = read_so_far;
                         }
                     }
@@ -2736,6 +2857,13 @@ fn pack_dedup(
         // воркеры завершают оставшиеся паки, писатель дописывает всё
         drop(job_tx);
         drop(res_tx); // иначе res_rx не закроется и писатель будет ждать вечно
+        save_enabled.store(true, std::sync::atomic::Ordering::Release);
+        progress_reporter.report_partial(
+            &save_file,
+            AURA_SAVE_STAGE,
+            None,
+            save_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        );
         writer
             .join()
             .unwrap_or(Err("Поток упаковки прерван".into()))
@@ -2744,6 +2872,12 @@ fn pack_dedup(
         Err(e) => return Err(e),
     };
 
+    progress_reporter.report_partial(
+        &save_file,
+        AURA_SAVE_STAGE,
+        None,
+        save_bytes.load(std::sync::atomic::Ordering::Relaxed),
+    );
     if let Some(e) = err.lock().unwrap().take() {
         return Err(e);
     }
@@ -2873,14 +3007,38 @@ fn compress_aura_dedup_impl(
         };
     let total_orig = total_original_size(&packed.files)?;
 
+    let progress_reporter = ProgressReporter::capture();
+    let output_name = aura_progress_name(out);
+    let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(packed.end_pos));
+    let mut save_progress = SaveProgress::new(
+        progress_reporter.clone(),
+        save_enabled,
+        save_bytes,
+        output_name.clone(),
+    );
+    progress_reporter.report_partial(
+        &output_name,
+        AURA_SAVE_STAGE,
+        None,
+        packed.end_pos,
+    );
+    let mut output_pos = packed.end_pos;
     let footer = build_footer(&packed.files, &packed.chunks)?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
         .map_err(|e| format!("{}: {e}", guard.0.display()))?;
     let footer_offset = packed.end_pos;
-    profiled_write_all(&mut out_f, &footer, packed.profile.as_deref())
-        .map_err(|e| e.to_string())?;
+    profiled_write_with_progress(
+        &mut out_f,
+        &footer,
+        packed.profile.as_deref(),
+        &mut output_pos,
+        0,
+        &mut save_progress,
+    )
+    .map_err(|e| e.to_string())?;
     let footer_hash = blake3::hash(&footer);
     let trailer = build_trailer(
         footer.len() as u64,
@@ -2889,8 +3047,21 @@ fn compress_aura_dedup_impl(
         footer_hash.as_bytes(),
         flags,
     )?;
-    profiled_write_all(&mut out_f, &trailer, packed.profile.as_deref())
-        .map_err(|e| e.to_string())?;
+    profiled_write_with_progress(
+        &mut out_f,
+        &trailer,
+        packed.profile.as_deref(),
+        &mut output_pos,
+        0,
+        &mut save_progress,
+    )
+    .map_err(|e| e.to_string())?;
+    progress_reporter.report_partial(
+        &output_name,
+        AURA_SYNC_STAGE,
+        None,
+        output_pos,
+    );
     profiled_sync_all(&out_f, packed.profile.as_deref()).map_err(|e| e.to_string())?;
     drop(out_f);
     let renamed = std::fs::rename(&guard.0, out)
@@ -2902,14 +3073,7 @@ fn compress_aura_dedup_impl(
     if let Some(profile) = packed.profile.as_ref() {
         profile.report();
     }
-    report_progress(
-        &out.file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        "Упаковка",
-        None,
-        true,
-    );
+    report_progress(&output_name, "Упаковка", None, true);
     Ok(())
 }
 
@@ -2956,6 +3120,10 @@ fn pack_entries(
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let has_fec = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let err: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let progress_reporter = ProgressReporter::capture();
+    let save_file = aura_progress_name(sink_path);
+    let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let end_pos: u64 = match std::thread::scope(|s| -> Result<u64, String> {
         // backpressure: ограниченные каналы (≈2×воркеров), иначе на
         // больших архивах очередь готовых чанков съедает память
@@ -2973,6 +3141,10 @@ fn pack_entries(
             let sink_path = sink_path.to_path_buf();
             let trailer_copy = trailer_copy;
             let profile = profile.clone();
+            let reporter = progress_reporter.clone();
+            let enabled = save_enabled.clone();
+            let bytes = save_bytes.clone();
+            let file = save_file.clone();
             s.spawn(move || -> Result<u64, String> {
                 let mut wf = File::options()
                     .write(true)
@@ -2983,6 +3155,7 @@ fn pack_entries(
                     .map_err(|e| e.to_string())?;
                 let mut next = 0usize;
                 let mut pos = sink_start;
+                let mut save_progress = SaveProgress::new(reporter, enabled, bytes, file);
                 let mut written = 0usize;
                 let mut last_copy = sink_start;
                 let mut pending: std::collections::BTreeMap<usize, (AuraChunkInfo, Vec<u8>)> =
@@ -3008,13 +3181,25 @@ fn pack_entries(
                                     has_fec.store(true, std::sync::atomic::Ordering::SeqCst);
                                     info.fec_offset = pos + comp.len() as u64;
                                 }
-                                profiled_write_all(&mut wf, &comp, profile.as_deref())
-                                    .map_err(|e| e.to_string())?;
-                                pos += comp.len() as u64;
+                                profiled_write_with_progress(
+                                    &mut wf,
+                                    &comp,
+                                    profile.as_deref(),
+                                    &mut pos,
+                                    sink_start,
+                                    &mut save_progress,
+                                )
+                                .map_err(|e| e.to_string())?;
                                 if let Some(b) = blob {
-                                    profiled_write_all(&mut wf, &b, profile.as_deref())
-                                        .map_err(|e| e.to_string())?;
-                                    pos += b.len() as u64;
+                                    profiled_write_with_progress(
+                                        &mut wf,
+                                        &b,
+                                        profile.as_deref(),
+                                        &mut pos,
+                                        sink_start,
+                                        &mut save_progress,
+                                    )
+                                    .map_err(|e| e.to_string())?;
                                 }
                                 let mut g = infos.lock().unwrap();
                                 if next < g.len() {
@@ -3034,9 +3219,15 @@ fn pack_entries(
                                     if written % 32 == 0
                                         || pos.saturating_sub(last_copy) >= 16 * 1024 * 1024
                                     {
-                                        profiled_write_all(&mut wf, tr, profile.as_deref())
-                                            .map_err(|e| e.to_string())?;
-                                        pos += TRAILER_SIZE as u64;
+                                        profiled_write_with_progress(
+                                            &mut wf,
+                                            tr,
+                                            profile.as_deref(),
+                                            &mut pos,
+                                            sink_start,
+                                            &mut save_progress,
+                                        )
+                                        .map_err(|e| e.to_string())?;
                                         last_copy = pos;
                                     }
                                 }
@@ -3151,6 +3342,8 @@ fn pack_entries(
             let mut src = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let mut size = src.metadata().map_err(|e| e.to_string())?.len();
             let mut orig_size = size;
+            let mut processing_size = size;
+            report_progress_partial(rel, "Упаковка", Some(orig_size), 0);
             let mut precomp = false;
             // этап 7: precomp-PNG — читаем целиком и перепаковываем IDAT
             let mut mem: Option<std::io::Cursor<Vec<u8>>> = None;
@@ -3162,6 +3355,7 @@ fn pack_entries(
             };
             if let Some((blob, osz)) = precomp_src {
                 size = blob.len() as u64;
+                processing_size = size;
                 orig_size = osz;
                 precomp = true;
                 mem = Some(std::io::Cursor::new(blob));
@@ -3211,7 +3405,9 @@ fn pack_entries(
                     }
                 }
                 let free = (CHUNK_TARGET as u64 - (buf.len() as u64 - buf_offset)) as usize;
-                let want = free.min((size - done) as usize);
+                let want = free
+                    .min(READ_PROGRESS_CHUNK as usize)
+                    .min((size - done) as usize);
                 let start = buf.len();
                 buf.resize(start + want, 0);
                 match mem.as_mut() {
@@ -3221,8 +3417,13 @@ fn pack_entries(
                         .map_err(|e| e.to_string())?,
                 }
                 done += want as u64;
-                if done < size && done - last_report >= 4 * 1024 * 1024 {
-                    report_progress(rel, "Упаковка", Some(done), false);
+                if done < size && done - last_report >= READ_PROGRESS_CHUNK {
+                    report_progress_partial(
+                        rel,
+                        "Упаковка",
+                        Some(orig_size),
+                        mapped_progress(done, processing_size, orig_size),
+                    );
                     last_report = done;
                 }
                 let chunk_idx = (base_chunk + infos.lock().unwrap().len()) as u32;
@@ -3268,6 +3469,13 @@ fn pack_entries(
         // воркеры завершают оставшиеся чанки, писатель дописывает всё
         drop(job_tx);
         drop(res_tx); // иначе res_rx не закроется и писатель будет ждать вечно
+        save_enabled.store(true, std::sync::atomic::Ordering::Release);
+        progress_reporter.report_partial(
+            &save_file,
+            AURA_SAVE_STAGE,
+            None,
+            save_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        );
         writer
             .join()
             .unwrap_or(Err("Поток упаковки прерван".into()))
@@ -3276,6 +3484,12 @@ fn pack_entries(
         Err(e) => return Err(e),
     };
 
+    progress_reporter.report_partial(
+        &save_file,
+        AURA_SAVE_STAGE,
+        None,
+        save_bytes.load(std::sync::atomic::Ordering::Relaxed),
+    );
     if let Some(e) = err.lock().unwrap().take() {
         return Err(e);
     }
@@ -3383,14 +3597,38 @@ fn compress_aura_pw_m(
         };
     let total_orig = total_original_size(&packed.files)?;
 
+    let progress_reporter = ProgressReporter::capture();
+    let output_name = aura_progress_name(out);
+    let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(packed.end_pos));
+    let mut save_progress = SaveProgress::new(
+        progress_reporter.clone(),
+        save_enabled,
+        save_bytes,
+        output_name.clone(),
+    );
+    progress_reporter.report_partial(
+        &output_name,
+        AURA_SAVE_STAGE,
+        None,
+        packed.end_pos,
+    );
+    let mut output_pos = packed.end_pos;
     let footer = build_footer(&packed.files, &packed.chunks)?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
         .map_err(|e| format!("{}: {e}", guard.0.display()))?;
     let footer_offset = packed.end_pos;
-    profiled_write_all(&mut out_f, &footer, packed.profile.as_deref())
-        .map_err(|e| e.to_string())?;
+    profiled_write_with_progress(
+        &mut out_f,
+        &footer,
+        packed.profile.as_deref(),
+        &mut output_pos,
+        0,
+        &mut save_progress,
+    )
+    .map_err(|e| e.to_string())?;
     let footer_hash = blake3::hash(&footer);
     let trailer = build_trailer(
         footer.len() as u64,
@@ -3399,8 +3637,21 @@ fn compress_aura_pw_m(
         footer_hash.as_bytes(),
         flags,
     )?;
-    profiled_write_all(&mut out_f, &trailer, packed.profile.as_deref())
-        .map_err(|e| e.to_string())?;
+    profiled_write_with_progress(
+        &mut out_f,
+        &trailer,
+        packed.profile.as_deref(),
+        &mut output_pos,
+        0,
+        &mut save_progress,
+    )
+    .map_err(|e| e.to_string())?;
+    progress_reporter.report_partial(
+        &output_name,
+        AURA_SYNC_STAGE,
+        None,
+        output_pos,
+    );
     profiled_sync_all(&out_f, packed.profile.as_deref()).map_err(|e| e.to_string())?;
     drop(out_f);
     // успех — атомарно подменяем целевой файл; guard гасим до rename
@@ -3413,14 +3664,7 @@ fn compress_aura_pw_m(
     if let Some(profile) = packed.profile.as_ref() {
         profile.report();
     }
-    report_progress(
-        &out.file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        "Упаковка",
-        None,
-        true,
-    );
+    report_progress(&output_name, "Упаковка", None, true);
     Ok(())
 }
 
