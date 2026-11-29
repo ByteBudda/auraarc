@@ -57,6 +57,7 @@ const MAX_EXTRACT_WINDOW: usize = 4;
 struct PackProfile {
     started: std::time::Instant,
     mode: &'static str,
+    hybr_level: Option<u32>,
     chunks: std::sync::atomic::AtomicU64,
     raw_chunks: std::sync::atomic::AtomicU64,
     fast_bypass_chunks: std::sync::atomic::AtomicU64,
@@ -65,6 +66,13 @@ struct PackProfile {
     hash_ns: std::sync::atomic::AtomicU64,
     probe_ns: std::sync::atomic::AtomicU64,
     encode_ns: std::sync::atomic::AtomicU64,
+    fallback_ns: std::sync::atomic::AtomicU64,
+    bcj2_probe_ns: std::sync::atomic::AtomicU64,
+    bcj2_transform_ns: std::sync::atomic::AtomicU64,
+    delta_transform_ns: std::sync::atomic::AtomicU64,
+    split_lz_ns: std::sync::atomic::AtomicU64,
+    rans_pack_ns: std::sync::atomic::AtomicU64,
+    container_ns: std::sync::atomic::AtomicU64,
     source_read_ns: std::sync::atomic::AtomicU64,
     fec_ns: std::sync::atomic::AtomicU64,
     write_ns: std::sync::atomic::AtomicU64,
@@ -72,7 +80,7 @@ struct PackProfile {
 }
 
 impl PackProfile {
-    fn maybe_enable(mode: &'static str) -> Option<std::sync::Arc<Self>> {
+    fn maybe_enable(mode: &'static str, hybr_level: Option<u32>) -> Option<std::sync::Arc<Self>> {
         let enabled = std::env::var("AURA_PROFILE")
             .map(|value| {
                 !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
@@ -82,6 +90,7 @@ impl PackProfile {
             std::sync::Arc::new(Self {
                 started: std::time::Instant::now(),
                 mode,
+                hybr_level,
                 chunks: Default::default(),
                 raw_chunks: Default::default(),
                 fast_bypass_chunks: Default::default(),
@@ -90,6 +99,13 @@ impl PackProfile {
                 hash_ns: Default::default(),
                 probe_ns: Default::default(),
                 encode_ns: Default::default(),
+                fallback_ns: Default::default(),
+                bcj2_probe_ns: Default::default(),
+                bcj2_transform_ns: Default::default(),
+                delta_transform_ns: Default::default(),
+                split_lz_ns: Default::default(),
+                rans_pack_ns: Default::default(),
+                container_ns: Default::default(),
                 source_read_ns: Default::default(),
                 fec_ns: Default::default(),
                 write_ns: Default::default(),
@@ -119,9 +135,13 @@ impl PackProfile {
             "n/a".into()
         };
         let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        let hybr_level = self
+            .hybr_level
+            .map_or_else(|| "n/a".to_string(), |level| level.to_string());
         let line = format!(
-            "[AURA_PROFILE] mode={} chunks={} raw={} fast_bypass={} codec_input={} codec_output={} bytes ({}) | worker-sum ms: hash={:.1} probe={:.1} encode={:.1} | source_read={:.1} ms | writer ms: fec_encode={:.1} write_all={:.1} | sync_all={:.1} ms | wall={:.1} ms",
+            "[AURA_PROFILE] mode={} hybr_level={} chunks={} raw={} fast_bypass={} codec_input={} codec_output={} bytes ({}) | worker-sum ms: hash={:.1} probe={:.1} encode={:.1} fallback={:.1} bcj2_probe={:.1} bcj2_transform={:.1} delta_transform={:.1} split_lz={:.1} rans_pack={:.1} container={:.1} | source_read={:.1} ms | writer ms: fec_encode={:.1} write_all={:.1} | sync_all={:.1} ms | wall={:.1} ms",
             self.mode,
+            hybr_level,
             load(&self.chunks),
             load(&self.raw_chunks),
             load(&self.fast_bypass_chunks),
@@ -131,6 +151,13 @@ impl PackProfile {
             ms(load(&self.hash_ns)),
             ms(load(&self.probe_ns)),
             ms(load(&self.encode_ns)),
+            ms(load(&self.fallback_ns)),
+            ms(load(&self.bcj2_probe_ns)),
+            ms(load(&self.bcj2_transform_ns)),
+            ms(load(&self.delta_transform_ns)),
+            ms(load(&self.split_lz_ns)),
+            ms(load(&self.rans_pack_ns)),
+            ms(load(&self.container_ns)),
             ms(load(&self.source_read_ns)),
             ms(load(&self.fec_ns)),
             ms(load(&self.write_ns)),
@@ -1120,6 +1147,17 @@ fn compress_chunk_owned(
                     timing.encode_ns,
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                for (counter, elapsed) in [
+                    (&profile.fallback_ns, timing.fallback_ns),
+                    (&profile.bcj2_probe_ns, timing.bcj2_probe_ns),
+                    (&profile.bcj2_transform_ns, timing.bcj2_transform_ns),
+                    (&profile.delta_transform_ns, timing.delta_transform_ns),
+                    (&profile.split_lz_ns, timing.split_lz_ns),
+                    (&profile.rans_pack_ns, timing.rans_pack_ns),
+                    (&profile.container_ns, timing.container_ns),
+                ] {
+                    counter.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+                }
                 if timing.fast_bypassed {
                     profile.fast_bypass_chunks.fetch_add(
                         1,
@@ -1810,7 +1848,12 @@ fn pack_dedup(
 ) -> Result<DedupPacked, String> {
     /// Цель объёма пака (несжатые байты) — как solid-чанк.
     const PACK_TARGET: usize = CHUNK_TARGET;
-    let profile = PackProfile::maybe_enable("dedup");
+    let profile_hybr_level = if codec_cfg.method == CompressMethod::Hybr {
+        codec_cfg.hybr_level
+    } else {
+        None
+    };
+    let profile = PackProfile::maybe_enable("dedup", profile_hybr_level);
     let mut files_out: Vec<AuraFileRef> = Vec::with_capacity(entries.len());
     let dedup = std::sync::Arc::new(std::sync::Mutex::new(dedup));
 
@@ -2338,7 +2381,12 @@ fn pack_entries(
     sink_start: u64,
     trailer_copy: Option<[u8; TRAILER_SIZE]>,
 ) -> Result<PackedOut, String> {
-    let profile = PackProfile::maybe_enable("solid");
+    let profile_hybr_level = if codec_cfg.method == CompressMethod::Hybr {
+        codec_cfg.hybr_level
+    } else {
+        None
+    };
+    let profile = PackProfile::maybe_enable("solid", profile_hybr_level);
     let mut files_out: Vec<AuraFileRef> = Vec::with_capacity(entries.len());
     let mut buf: Vec<u8> = Vec::with_capacity(CHUNK_TARGET + 64 * 1024);
     let mut buf_offset: u64 = 0;

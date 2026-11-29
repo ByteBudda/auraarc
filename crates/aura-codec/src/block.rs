@@ -479,7 +479,7 @@ pub fn compress_block_hybr(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
         return Ok(raw_block_container(data, &blake3(data)));
     }
     let src_hash = blake3(data);
-    compress_block_hybr_unchecked(data, level, &src_hash)
+    compress_block_hybr_unchecked(data, level, &src_hash, None)
 }
 
 /// Для .aura: `None` означает, что лучший вариант — хранить исходный чанк
@@ -513,7 +513,46 @@ pub fn compress_block_hybr_if_smaller_with_hash(
 pub struct HybrBlockTiming {
     pub probe_ns: u64,
     pub encode_ns: u64,
+    pub fallback_ns: u64,
+    pub bcj2_probe_ns: u64,
+    pub bcj2_transform_ns: u64,
+    pub delta_transform_ns: u64,
+    pub split_lz_ns: u64,
+    pub rans_pack_ns: u64,
+    pub container_ns: u64,
     pub fast_bypassed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum HybrStage {
+    Fallback,
+    Bcj2Probe,
+    Bcj2Transform,
+    DeltaTransform,
+    SplitLz,
+    RansPack,
+    Container,
+}
+
+fn add_hybr_stage_time(
+    timing: &mut Option<&mut HybrBlockTiming>,
+    started: Option<std::time::Instant>,
+    stage: HybrStage,
+) {
+    let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) else {
+        return;
+    };
+    let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let counter = match stage {
+        HybrStage::Fallback => &mut timing.fallback_ns,
+        HybrStage::Bcj2Probe => &mut timing.bcj2_probe_ns,
+        HybrStage::Bcj2Transform => &mut timing.bcj2_transform_ns,
+        HybrStage::DeltaTransform => &mut timing.delta_transform_ns,
+        HybrStage::SplitLz => &mut timing.split_lz_ns,
+        HybrStage::RansPack => &mut timing.rans_pack_ns,
+        HybrStage::Container => &mut timing.container_ns,
+    };
+    *counter = (*counter).saturating_add(elapsed);
 }
 
 /// Profiled variant of `compress_block_hybr_if_smaller_with_hash`. It has
@@ -524,6 +563,7 @@ pub fn compress_block_hybr_if_smaller_with_hash_profiled(
     src_hash: &[u8; 32],
     timing: &mut HybrBlockTiming,
 ) -> Result<Option<Vec<u8>>, String> {
+    *timing = HybrBlockTiming::default();
     let started = std::time::Instant::now();
     let bypass = should_bypass_compression(data);
     timing.probe_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -534,7 +574,9 @@ pub fn compress_block_hybr_if_smaller_with_hash_profiled(
     }
 
     let started = std::time::Instant::now();
-    let result = compress_block_hybr_if_smaller_after_probe(data, level, src_hash);
+    let result = compress_block_hybr_if_smaller_after_probe_profiled(
+        data, level, src_hash, timing,
+    );
     timing.encode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     result
 }
@@ -544,7 +586,17 @@ fn compress_block_hybr_if_smaller_after_probe(
     level: u32,
     src_hash: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, String> {
-    let packed = compress_block_hybr_unchecked(data, level, src_hash)?;
+    let packed = compress_block_hybr_unchecked(data, level, src_hash, None)?;
+    Ok((packed.len() < data.len()).then_some(packed))
+}
+
+fn compress_block_hybr_if_smaller_after_probe_profiled(
+    data: &[u8],
+    level: u32,
+    src_hash: &[u8; 32],
+    timing: &mut HybrBlockTiming,
+) -> Result<Option<Vec<u8>>, String> {
+    let packed = compress_block_hybr_unchecked(data, level, src_hash, Some(timing))?;
     Ok((packed.len() < data.len()).then_some(packed))
 }
 
@@ -552,22 +604,33 @@ fn compress_block_hybr_unchecked(
     data: &[u8],
     level: u32,
     src_hash: &[u8; 32],
+    mut timing: Option<&mut HybrBlockTiming>,
 ) -> Result<Vec<u8>, String> {
     let level = level.clamp(1, 22);
     // Считаем настоящий fallback один раз: раньше сначала полностью
     // сжимали raw zstd для оценки, а при проигрыше HYBR повторно проходили
     // zstd в compress_block (уже после transform). Сравниваем готовые
     // контейнеры, включая заголовки, и возвращаем сохранённый fallback.
-    let fallback = compress_block_unchecked(data, level, src_hash)?;
+    let fallback_started = timing.as_ref().map(|_| std::time::Instant::now());
+    let fallback_result = compress_block_unchecked(data, level, src_hash);
+    add_hybr_stage_time(&mut timing, fallback_started, HybrStage::Fallback);
+    let fallback = fallback_result?;
     let fallback_len = fallback.len() as u64;
     let hybr_level = level.clamp(1, 9);
 
     // 1) BCJ2-Split для кодоподобных блоков (этап 04):
     //    тело → Split-LZ (5 потоков), адреса CALL/JMP/Jcc → 3 боковых потока
-    if !std::env::var_os("AURA_NO_BCJ").is_some() && code_like(data) {
+    let bcj2_probe_started = timing.as_ref().map(|_| std::time::Instant::now());
+    let has_bcj2_signal = !std::env::var_os("AURA_NO_BCJ").is_some() && code_like(data);
+    add_hybr_stage_time(&mut timing, bcj2_probe_started, HybrStage::Bcj2Probe);
+    if has_bcj2_signal {
+        let bcj2_started = timing.as_ref().map(|_| std::time::Instant::now());
         let b = crate::bcj2::encode(data);
+        add_hybr_stage_time(&mut timing, bcj2_started, HybrStage::Bcj2Transform);
         if !b.is_trivial() {
+            let split_started = timing.as_ref().map(|_| std::time::Instant::now());
             let s = split_ws(&b.body, hybr_level);
+            add_hybr_stage_time(&mut timing, split_started, HybrStage::SplitLz);
             if !s.is_empty() {
                 let entries = [
                     (s.literals, StreamKind::Order1),
@@ -579,17 +642,26 @@ fn compress_block_hybr_unchecked(
                     (b.jmps, StreamKind::Order0),
                     (b.jcc, StreamKind::Order0),
                 ];
+                let rans_started = timing.as_ref().map(|_| std::time::Instant::now());
                 let (descs, payloads, total) = pack_streams(entries);
+                add_hybr_stage_time(&mut timing, rans_started, HybrStage::RansPack);
                 if encoded_container_len(descs.len(), total) < fallback_len {
-                    return Ok(write_container(TRANSFORM_BCJ2, &descs, &payloads, src_hash));
+                    let container_started = timing.as_ref().map(|_| std::time::Instant::now());
+                    let packed = write_container(TRANSFORM_BCJ2, &descs, &payloads, src_hash);
+                    add_hybr_stage_time(&mut timing, container_started, HybrStage::Container);
+                    return Ok(packed);
                 }
             }
         }
     }
 
     // 2) обычный путь: delta-трансформ или без него + Split-LZ (5 потоков)
+    let delta_started = timing.as_ref().map(|_| std::time::Instant::now());
     let (transformed, transform) = transform_apply_simple(data);
+    add_hybr_stage_time(&mut timing, delta_started, HybrStage::DeltaTransform);
+    let split_started = timing.as_ref().map(|_| std::time::Instant::now());
     let s = split_ws(&transformed, hybr_level);
+    add_hybr_stage_time(&mut timing, split_started, HybrStage::SplitLz);
     if !s.is_empty() {
         let entries = [
             (s.literals, StreamKind::Order1),
@@ -598,9 +670,14 @@ fn compress_block_hybr_unchecked(
             (s.extra_lens, StreamKind::Order0),
             (s.offset_bits, StreamKind::Raw),
         ];
+        let rans_started = timing.as_ref().map(|_| std::time::Instant::now());
         let (descs, payloads, total) = pack_streams(entries);
+        add_hybr_stage_time(&mut timing, rans_started, HybrStage::RansPack);
         if encoded_container_len(descs.len(), total) < fallback_len {
-            return Ok(write_container(transform, &descs, &payloads, src_hash));
+            let container_started = timing.as_ref().map(|_| std::time::Instant::now());
+            let packed = write_container(transform, &descs, &payloads, src_hash);
+            add_hybr_stage_time(&mut timing, container_started, HybrStage::Container);
+            return Ok(packed);
         }
     }
     // Split-LZ не дал выигрыша — используем уже посчитанный fallback.
@@ -1046,6 +1123,26 @@ mod tests {
         assert_eq!(packed[8], CODEC_RAW);
         assert_eq!(packed.len(), noise.len() + 8 + 17 + 32);
         assert_eq!(decompress_block(&packed).unwrap(), noise);
+    }
+
+    #[test]
+    fn profiled_hybr_records_major_encode_stages() {
+        let data = vec![b'A'; 256 * 1024];
+        let hash = blake3(&data);
+        let mut timing = HybrBlockTiming::default();
+        let _ = compress_block_hybr_if_smaller_with_hash_profiled(
+            &data,
+            1,
+            &hash,
+            &mut timing,
+        )
+        .unwrap();
+
+        assert!(timing.fallback_ns > 0);
+        assert!(timing.delta_transform_ns > 0);
+        assert!(timing.split_lz_ns > 0);
+        assert!(timing.rans_pack_ns > 0);
+        assert!(timing.encode_ns >= timing.fallback_ns);
     }
 
     #[test]
