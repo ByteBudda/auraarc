@@ -197,6 +197,11 @@ const HYBR_PROBE_SAMPLE_LEN: usize = 4 * 1024;
 const HYBR_PROBE_SAMPLE_COUNT: usize = 16;
 const HYBR_PROBE_ENTROPY: f64 = 7.85;
 const RAW_PROBE_ZSTD_RATIO: f64 = 0.985;
+// Раунд 58 (6): скоростной гейт полного матчера. Если zstd-1 на сэмпле
+// уже даёт больше 85%, дорогой Split-LZ+DP не запускаем (реальные mp3/mp4:
+// полный путь выигрывает у zstd-1 только 0.3–1.8%).
+const HYBR_FAST_ZSTD_RATIO: f64 = 0.85;
+const HYBR_FAST_ZSTD_ENTROPY: f64 = 7.0;
 
 /// Собрать неперекрывающиеся, равномерно разнесённые пробы. Небольшие
 /// блоки намеренно не пробуем: накладные расходы пробы там не окупаются.
@@ -455,13 +460,22 @@ fn hybr_raw_probe_decision(data: &[u8], hint: BlockHint) -> RawProbeDecision {
     }
     // Preserve the established format-specific RAW bypass for MPEG-TS and
     // compressed ZIP payloads; the new entropy gate targets unrecognized data.
+    // Раунд 58 (6): если сигнатурная проба не дала bypass, НЕ возвращаем
+    // терминальный «полный путь»: на MPEG-TS в середине файла маленький
+    // сэмпл (16 КиБ × 4) даёт zstd-1 мнимую выгоду за счёт повторяющихся
+    // заголовков пакетов, и блок на 700 МБ .ts уходил в Split-LZ на
+    // 30–75 с при реальной выгоде ~3–5%. Проваливаемся к энтропийным
+    // гейтам — они решают по более широкому сэмплу.
     if has_precompressed_signature(data) {
-        return raw_probe_decision_for_hint(data, hint);
+        let d = raw_probe_decision_for_hint(data, hint);
+        if d.bypass {
+            return d;
+        }
     }
     if let Some(sample) = hybr_probe_sample(data) {
         let entropy = byte_entropy(&sample);
+        let zstd_sample = zstd::bulk::compress(&sample, -1);
         if entropy > HYBR_PROBE_ENTROPY {
-            let zstd_sample = zstd::bulk::compress(&sample, -1);
             if zstd_sample
                 .as_ref()
                 .is_ok_and(|encoded| encoded.len() as f64 / sample.len() as f64 > RAW_PROBE_ZSTD_RATIO)
@@ -478,8 +492,54 @@ fn hybr_raw_probe_decision(data: &[u8], hint: BlockHint) -> RawProbeDecision {
                 }
             }
         }
+        // Раунд 58 (6): широкий скоростной гейт на РЕАЛЬНЫХ данных.
+        // На mp3/mp4 zstd-1 уже даёт 86–100%, а полный Split-LZ+DP добавляет
+        // всего 0.3–1.8% ценой 100–200× времени (38 с на 169 МиБ mp3;
+        // 5 мин на 2 ГиБ mp4). Если сэмпл показывает, что zstd-1 берёт
+        // ≥ HYBR_FAST_ZSTD_RATIO, а ни дельта-, ни BCJ2-сигнала нет —
+        // дорогой матчер не запускаем: плотность теряется ≤ ~2% только
+        // на этих блоках, скорость вырастает на порядки.
+        if entropy > HYBR_FAST_ZSTD_ENTROPY {
+            if zstd_sample.as_ref().is_ok_and(|encoded| {
+                encoded.len() as f64 / sample.len() as f64 > HYBR_FAST_ZSTD_RATIO
+            }) {
+                let transform_signal = probe_has_delta_signal(&sample, entropy)
+                    || (matches!(hint, BlockHint::Generic | BlockHint::Code)
+                        && probe_has_bcj2_signal(&sample));
+                if !transform_signal {
+                    return RawProbeDecision {
+                        bypass: false,
+                        format_bypass: false,
+                        fast_zstd: true,
+                    };
+                }
+            }
+        }
     }
     raw_probe_decision_for_hint(data, hint)
+}
+
+/// ВРЕМЕННАЯ диагностика раунда 58: почему гейт RAW не срабатывает на
+/// реальных медиа (mp3/mp4). Возвращает энтропию, zstd-1 ratio сэмпла,
+/// дельта/BCJ2-сигналы и итоговое решение.
+#[doc(hidden)]
+pub fn debug_probe_stats(data: &[u8], hint: BlockHint) -> String {
+    let Some(sample) = hybr_probe_sample(data) else {
+        return "sample: none".to_string();
+    };
+    let entropy = byte_entropy(&sample);
+    let zstd_ratio = zstd::bulk::compress(&sample, 1)
+        .map(|c| c.len() as f64 / sample.len() as f64)
+        .unwrap_or(-1.0);
+    let delta = probe_has_delta_signal(&sample, entropy);
+    let bcj2 = probe_has_bcj2_signal(&sample);
+    let d = hybr_raw_probe_decision(data, hint);
+    format!(
+        "hint={hint:?} entropy={entropy:.3} zstd1_ratio={zstd_ratio:.4} delta_signal={delta} bcj2_signal={bcj2} mz_sig={} tszip_sig={} bypass={} format={} fast_zstd={} len={}",
+        has_mz_or_deflate_signature(data),
+        has_precompressed_signature(data),
+        d.bypass, d.format_bypass, d.fast_zstd, data.len()
+    )
 }
 
 fn game_package_probe_sample(data: &[u8]) -> Option<Vec<u8>> {

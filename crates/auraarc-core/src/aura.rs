@@ -1695,6 +1695,20 @@ fn compress_chunk_owned(
                         std::sync::atomic::Ordering::Relaxed,
                     );
                 }
+                // ВРЕМЕННАЯ отладка раунда 58: какие чанки не ушли в
+                // обход (RAW/fast_zstd) и сколько они стоили.
+                if std::env::var("AURA_CHUNK_DEBUG").is_ok()
+                    && !timing.fast_bypassed
+                    && !timing.format_bypassed
+                {
+                    eprintln!(
+                        "[CHUNK_DEBUG] len={} encode_ms={} split_lz_ms={} head={:02x?}",
+                        data.len(),
+                        timing.encode_ns / 1_000_000,
+                        timing.split_lz_ns / 1_000_000,
+                        &data[..data.len().min(8)],
+                    );
+                }
                 result?
             } else {
                 aura_codec::block::compress_block_hybr_if_smaller_with_hash(
