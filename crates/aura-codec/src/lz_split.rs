@@ -425,11 +425,21 @@ fn position_hashes(data: &[u8], pos: usize, bits4: u32, bits8: u32) -> PositionH
     }
 }
 
+#[inline]
+fn bucket_table_index(bucket: usize, table_count: usize) -> usize {
+    if table_count.is_power_of_two() {
+        bucket & (table_count - 1)
+    } else {
+        bucket % table_count
+    }
+}
+
 /// Подать позицию с уже вычисленными хешами в таблицу своего бакета.
 #[inline]
 fn insert_pos_hashed(tables: &mut [TablePair], pos: usize, hashes: PositionHashes) {
-    let b = pos / BUCKET_SIZE;
-    let t = &mut tables[b % tables.len()];
+    let bucket = pos / BUCKET_SIZE;
+    let table_index = bucket_table_index(bucket, tables.len());
+    let t = &mut tables[table_index];
     t.h4[hashes.h4] = pos as u32;
     if let Some(h8) = hashes.h8 {
         t.h8[h8] = pos as u32;
@@ -483,8 +493,8 @@ fn find_match(
     // Хеши рассчитаны вызывающим кодом, чтобы их же использовать при вставке.
     // Порядок таблиц: текущий бакет, затем предыдущие.
     let tb = tables.len();
-    // Делитель только один раз на позицию; дальше индекс циклически уменьшается.
-    let mut table_index = cur_bucket % tb;
+    // Для 1/2/4 таблиц индекс вычисляется маской, без целочисленного деления.
+    let mut table_index = bucket_table_index(cur_bucket, tb);
     for _ in 0..tb {
         let t = &tables[table_index];
         // hash4
@@ -1488,6 +1498,19 @@ fn join_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_table_index_matches_modulo_for_all_table_counts() {
+        for table_count in 1..=8 {
+            for bucket in 0..257 {
+                assert_eq!(
+                    bucket_table_index(bucket, table_count),
+                    bucket % table_count,
+                    "bucket={bucket}, table_count={table_count}"
+                );
+            }
+        }
+    }
 
     fn synthetic_code(len: usize) -> Vec<u8> {
         let mut v = Vec::with_capacity(len);
