@@ -1270,9 +1270,15 @@ mod tests {
     fn write_test_compressed_zip_header(data: &mut [u8], start: usize) {
         data[start..start + 4].copy_from_slice(&[b'P', b'K', 0x03, 0x04]);
         data[start + 4..start + 6].copy_from_slice(&20u16.to_le_bytes());
+        data[start + 6..start + 8].fill(0);
         data[start + 8..start + 10].copy_from_slice(&8u16.to_le_bytes());
+        data[start + 10..start + 18].fill(0);
+        data[start + 18..start + 22].copy_from_slice(&2u32.to_le_bytes());
+        data[start + 22..start + 26].fill(0);
         data[start + 26..start + 28].copy_from_slice(&1u16.to_le_bytes());
+        data[start + 28..start + 30].fill(0);
         data[start + 30] = b'x';
+        data[start + 31..start + 33].copy_from_slice(&[0x03, 0x00]);
     }
 
     #[test]
