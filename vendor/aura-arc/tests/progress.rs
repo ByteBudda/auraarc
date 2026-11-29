@@ -1,4 +1,5 @@
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aura_arc::progress::{
@@ -69,4 +70,21 @@ fn scoped_progress_reader_keeps_session_on_worker_thread() {
     assert!(completed.done);
     assert_eq!(completed.bytes_done, SIZE as u64);
     assert_eq!(completed.index, 1);
+}
+
+#[test]
+fn cancelled_progress_reader_returns_non_retryable_error() {
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let check_cancelled = cancelled.clone();
+    let session = ProgressSession::with_cancel_check(
+        Arc::new(|_| {}),
+        Some(Arc::new(move || check_cancelled.load(Ordering::SeqCst))),
+    );
+    let _scope = session.enter();
+    let mut reader = ProgressReader::new(Cursor::new(vec![1u8]), "data.bin", "Упаковка", Some(1));
+    let mut byte = [0u8; 1];
+
+    let error = reader.read(&mut byte).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(reader.bytes_read(), 0);
 }

@@ -30,6 +30,8 @@ pub struct ProgressInfo {
 }
 
 pub type ProgressHandler = Arc<dyn Fn(&ProgressInfo) + Send + Sync>;
+/// Operation-specific cancellation/pause check shared with scoped workers.
+pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 static HANDLER: RwLock<Option<ProgressHandler>> = RwLock::new(None);
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -37,6 +39,7 @@ static INDEX: AtomicU64 = AtomicU64::new(0);
 
 struct ProgressState {
     handler: ProgressHandler,
+    cancel_check: Option<CancelCheck>,
     bytes: AtomicU64,
     index: AtomicU64,
 }
@@ -62,8 +65,19 @@ pub struct ProgressScope(Option<Arc<ProgressState>>);
 
 impl ProgressSession {
     pub fn new(handler: ProgressHandler) -> Self {
+        Self::with_cancel_check(handler, None)
+    }
+
+    /// Create a scoped session with a cancellation check that is also visible
+    /// to reporters moved into worker threads. The callback should return
+    /// promptly unless a pause is active.
+    pub fn with_cancel_check(
+        handler: ProgressHandler,
+        cancel_check: Option<CancelCheck>,
+    ) -> Self {
         Self(Arc::new(ProgressState {
             handler,
+            cancel_check,
             bytes: AtomicU64::new(0),
             index: AtomicU64::new(0),
         }))
@@ -80,6 +94,16 @@ impl ProgressReporter {
     /// Capture the scoped session on this thread, if one is active.
     pub fn capture() -> Self {
         Self(CURRENT.with(|current| current.borrow().clone()))
+    }
+
+    /// Check whether the operation's cancellation flag is set. Unlike the
+    /// thread-local reporting functions, this works from worker threads after
+    /// the reporter has been captured by the caller.
+    pub fn is_cancelled(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|state| state.cancel_check.as_ref())
+            .is_some_and(|check| check())
     }
 
     /// Report a partial update through the captured scope, or through the
@@ -253,7 +277,29 @@ impl<R> ProgressReader<R> {
 
 impl<R: Read> Read for ProgressReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self
+            .session
+            .as_ref()
+            .and_then(|state| state.cancel_check.as_ref())
+            .is_some_and(|check| check())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "operation cancelled",
+            ));
+        }
         let read = self.inner.read(buffer)?;
+        if self
+            .session
+            .as_ref()
+            .and_then(|state| state.cancel_check.as_ref())
+            .is_some_and(|check| check())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "operation cancelled",
+            ));
+        }
         if read > 0 {
             self.bytes_read = self.bytes_read.saturating_add(read as u64);
             if self.bytes_read.saturating_sub(self.last_reported) >= 256 * 1024

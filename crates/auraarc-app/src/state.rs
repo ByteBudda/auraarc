@@ -193,6 +193,111 @@ pub struct PwPrompt {
 pub struct AppRef(pub WeakEntity<AuraApp>);
 impl Global for AppRef {}
 
+#[derive(Clone, Debug, Default)]
+pub struct SfxFileProperties {
+    /// Запустить этот файл после установки.
+    pub run_after_install: bool,
+    pub desktop_shortcut: bool,
+    pub startmenu_shortcut: bool,
+    pub shortcut_name: String,
+    pub arguments: String,
+}
+
+/// Рассчитать имена корней по тем же правилам коллизий, что и
+/// auraarc-core::aura::collect_entries. Индекс сохраняет первый совпавший
+/// корень, если пользователь добавил пересекающиеся пути.
+fn sfx_archive_roots(sources: &[PathBuf]) -> HashMap<PathBuf, (usize, String)> {
+    let mut roots = HashMap::new();
+    let mut used = HashSet::new();
+    for (index, source) in sources.iter().enumerate() {
+        let Some(base) = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let mut name = base.clone();
+        let mut suffix = 1u32;
+        while used.contains(&name.to_lowercase()) {
+            name = match base.rfind('.') {
+                Some(pos) if pos > 0 && base.len() - pos <= 6 => {
+                    format!("{} ({suffix}){}", &base[..pos], &base[pos..])
+                }
+                _ => format!("{base} ({suffix})"),
+            };
+            suffix += 1;
+        }
+        used.insert(name.to_lowercase());
+
+        if !sfx_is_reparse(source) {
+            roots.entry(source.clone()).or_insert((index, name));
+        }
+    }
+    roots
+}
+
+/// Найти путь файла в архиве по корням за O(глубины пути), а не
+/// O(числа выбранных файлов × числа корней источников).
+fn sfx_archive_target(
+    roots: &HashMap<PathBuf, (usize, String)>,
+    file: &std::path::Path,
+) -> Option<String> {
+    let mut matched: Option<(usize, &std::path::Path, &str)> = None;
+    let mut current = Some(file);
+    while let Some(path) = current {
+        if let Some((index, name)) = roots.get(path) {
+            let is_first_root = matched
+                .as_ref()
+                .map_or(true, |(matched_index, _, _)| index < matched_index);
+            if is_first_root {
+                matched = Some((*index, path, name));
+            }
+        }
+        current = path.parent();
+    }
+
+    let (_, root, name) = matched?;
+    if root == file {
+        Some(name.to_string())
+    } else {
+        Some(
+            std::path::Path::new(name)
+                .join(file.strip_prefix(root).ok()?)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
+pub(crate) fn sfx_is_reparse(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    sfx_metadata_is_reparse(&metadata)
+}
+
+pub(crate) fn sfx_is_real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.is_dir() && !sfx_metadata_is_reparse(&metadata))
+        .unwrap_or(false)
+}
+
+fn sfx_metadata_is_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub struct AuraApp {
     pub page: Page,
     pub dropping: bool,
@@ -236,7 +341,15 @@ pub struct AuraApp {
     pub sfx_title: Entity<InputState>,
     pub sfx_begin: Entity<InputState>,
     pub sfx_path: Entity<InputState>,
-    pub sfx_run: Entity<InputState>,
+    pub sfx_file_args: Entity<InputState>,
+    pub sfx_shortcut_name: Entity<InputState>,
+    pub sfx_selected_file: Option<PathBuf>,
+    pub sfx_file_properties: HashMap<PathBuf, SfxFileProperties>,
+    pub sfx_expanded_dirs: HashSet<PathBuf>,
+    pub sfx_dir_children: HashMap<PathBuf, Vec<PathBuf>>,
+    pub sfx_file_run_after_install: bool,
+    pub sfx_file_desktop_shortcut: bool,
+    pub sfx_file_startmenu_shortcut: bool,
     pub sfx_fin: Entity<InputState>,
     pub sfx_out: Entity<InputState>,
     pub sfx_image: Entity<InputState>,
@@ -247,8 +360,6 @@ pub struct AuraApp {
     /// Раунд 56: пароль payload (шифрование .aura) и лицензионные ключи.
     pub sfx_pw: Entity<InputState>,
     pub sfx_keys: Entity<InputState>,
-    pub sc_desktop: bool,
-    pub sc_startmenu: bool,
     pub run_wait: bool,
     pub auto_start: bool,
     pub silent: bool,
@@ -398,7 +509,10 @@ impl AuraApp {
             cx.new(|cx| InputState::new(window, cx).default_value("Установить приложение?"));
         let sfx_path =
             cx.new(|cx| InputState::new(window, cx).default_value("%LocalAppData%\\AuraArc*"));
-        let sfx_run = cx.new(|cx| InputState::new(window, cx).placeholder("app.exe --start"));
+        let sfx_file_args =
+            cx.new(|cx| InputState::new(window, cx).placeholder("--start --silent"));
+        let sfx_shortcut_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Имя ярлыка"));
         let sfx_fin = cx.new(|cx| InputState::new(window, cx).placeholder("Установка завершена!"));
         let sfx_out = cx.new(|cx| {
             let def = default_save_dir(&settings);
@@ -455,7 +569,15 @@ impl AuraApp {
             sfx_title,
             sfx_begin,
             sfx_path,
-            sfx_run,
+            sfx_file_args,
+            sfx_shortcut_name,
+            sfx_selected_file: None,
+            sfx_file_properties: HashMap::new(),
+            sfx_expanded_dirs: HashSet::new(),
+            sfx_dir_children: HashMap::new(),
+            sfx_file_run_after_install: false,
+            sfx_file_desktop_shortcut: false,
+            sfx_file_startmenu_shortcut: false,
             sfx_fin,
             sfx_out,
             sfx_image,
@@ -464,8 +586,6 @@ impl AuraApp {
             sfx_license,
             sfx_pw,
             sfx_keys,
-            sc_desktop: true,
-            sc_startmenu: false,
             run_wait: true,
             auto_start: true,
             silent: false,
@@ -1286,13 +1406,115 @@ impl AuraApp {
 
     pub fn remove_source(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.sources.len() {
-            self.sources.remove(idx);
+            let removed = self.sources.remove(idx);
+            self.sfx_file_properties
+                .retain(|path, _| path != &removed && !path.starts_with(&removed));
+            self.sfx_expanded_dirs
+                .retain(|path| path != &removed && !path.starts_with(&removed));
+            self.sfx_dir_children
+                .retain(|path, _| path != &removed && !path.starts_with(&removed));
+            if self
+                .sfx_selected_file
+                .as_ref()
+                .is_some_and(|path| path == &removed || path.starts_with(&removed))
+            {
+                self.sfx_selected_file = None;
+                self.sfx_file_run_after_install = false;
+                self.sfx_file_desktop_shortcut = false;
+                self.sfx_file_startmenu_shortcut = false;
+            }
             cx.notify();
         }
     }
 
     pub fn clear_sources(&mut self, cx: &mut Context<Self>) {
         self.sources.clear();
+        self.sfx_file_properties.clear();
+        self.sfx_expanded_dirs.clear();
+        self.sfx_dir_children.clear();
+        self.sfx_selected_file = None;
+        self.sfx_file_run_after_install = false;
+        self.sfx_file_desktop_shortcut = false;
+        self.sfx_file_startmenu_shortcut = false;
+        cx.notify();
+    }
+
+    pub fn select_sfx_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_current_sfx_file_properties(cx);
+        let properties = self.sfx_file_properties.get(&path).cloned().unwrap_or_default();
+        let shortcut_name = if properties.shortcut_name.trim().is_empty() {
+            path.file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            properties.shortcut_name
+        };
+        self.sfx_file_args.update(cx, |state, cx| {
+            state.set_value(properties.arguments, window, cx)
+        });
+        self.sfx_shortcut_name.update(cx, |state, cx| {
+            state.set_value(shortcut_name, window, cx)
+        });
+        self.sfx_file_run_after_install = properties.run_after_install;
+        self.sfx_file_desktop_shortcut = properties.desktop_shortcut;
+        self.sfx_file_startmenu_shortcut = properties.startmenu_shortcut;
+        self.sfx_selected_file = Some(path);
+        cx.notify();
+    }
+
+    pub fn save_current_sfx_file_properties(&mut self, cx: &Context<Self>) {
+        let Some(path) = self.sfx_selected_file.clone() else {
+            return;
+        };
+        self.sfx_file_properties.insert(
+            path,
+            SfxFileProperties {
+                run_after_install: self.sfx_file_run_after_install,
+                desktop_shortcut: self.sfx_file_desktop_shortcut,
+                startmenu_shortcut: self.sfx_file_startmenu_shortcut,
+                shortcut_name: self.sfx_shortcut_name.read(cx).value().to_string(),
+                arguments: self.sfx_file_args.read(cx).value().to_string(),
+            },
+        );
+    }
+
+    pub fn toggle_sfx_directory(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sfx_expanded_dirs.remove(&path) {
+            cx.notify();
+            return;
+        }
+        if !self.sfx_dir_children.contains_key(&path) {
+            let entries = match std::fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    self.toast_err(
+                        format!("Не удалось открыть папку {}: {error}", path.display()),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            };
+            let mut children = entries
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    (!sfx_is_reparse(&path)).then_some(path)
+                })
+                .collect::<Vec<_>>();
+            children.sort_by_key(|child| child.file_name().map(|name| name.to_os_string()));
+            self.sfx_dir_children.insert(path.clone(), children);
+        }
+        self.sfx_expanded_dirs.insert(path);
         cx.notify();
     }
 
@@ -2325,6 +2547,7 @@ impl AuraApp {
             self.toast_err("Добавьте содержимое установщика", window, cx);
             return;
         }
+        self.save_current_sfx_file_properties(cx);
         // Lite и Full используют разные исполняемые модули. Не подменяем
         // отсутствующий Lite-stub полным: это делает режимы неразличимыми.
         let exe_dir = std::env::current_exe()
@@ -2360,7 +2583,6 @@ impl AuraApp {
         let title = self.sfx_title.read(cx).value().to_string();
         let begin = self.sfx_begin.read(cx).value().to_string();
         let install_path = self.sfx_path.read(cx).value().to_string();
-        let run = self.sfx_run.read(cx).value().to_string();
         let fin = self.sfx_fin.read(cx).value().to_string();
         // оформление установщика: фоновая картинка, README, лицензия
         let decor = self.sfx_decor(cx);
@@ -2401,48 +2623,72 @@ impl AuraApp {
                 }
             }
         };
-        // иконка ярлыков: %TARGET%\<основной exe из RunProgram>
-        let shortcut_icon = if ico_b64.is_empty() || run.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "%TARGET%\\{}",
-                run.split_whitespace().next().unwrap_or(&run)
-            )
-        };
+        // Свойства хранятся для каждого файла отдельно. RunProgram и ярлыки
+        // используют относительный путь из payload, включая корень папки.
+        let mut file_run_programs = Vec::new();
+        let mut file_shortcuts = Vec::new();
+        if !self.plain_sfx {
+            let archive_roots = sfx_archive_roots(&self.sources);
+            let mut properties = self.sfx_file_properties.iter().collect::<Vec<_>>();
+            properties.sort_by(|(left, _), (right, _)| left.cmp(right));
+            for (path, properties) in properties {
+                let Some(relative) = sfx_archive_target(&archive_roots, path) else {
+                    continue;
+                };
+                let relative = relative.replace('/', "\\");
+                let target = format!("%TARGET%\\{relative}");
+                let args = properties.arguments.trim().to_string();
+                if properties.run_after_install {
+                    let mut command = format!("\"{target}\"");
+                    if !args.is_empty() {
+                        command.push(' ');
+                        command.push_str(&args);
+                    }
+                    file_run_programs.push(command);
+                }
+                if properties.desktop_shortcut || properties.startmenu_shortcut {
+                    let name = if properties.shortcut_name.trim().is_empty() {
+                        path.file_stem()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| relative.clone())
+                    } else {
+                        properties.shortcut_name.trim().to_string()
+                    };
+                    let icon = if ico_b64.is_empty() {
+                        String::new()
+                    } else {
+                        target.clone()
+                    };
+                    if properties.desktop_shortcut {
+                        file_shortcuts.push(auraarc_core::sfx::ShortcutSpec {
+                            loc: "desktop".into(),
+                            name: name.clone(),
+                            target: target.clone(),
+                            args: args.clone(),
+                            icon: icon.clone(),
+                        });
+                    }
+                    if properties.startmenu_shortcut {
+                        file_shortcuts.push(auraarc_core::sfx::ShortcutSpec {
+                            loc: "startmenu".into(),
+                            name,
+                            target,
+                            args,
+                            icon,
+                        });
+                    }
+                }
+            }
+        }
 
         let cfg = auraarc_core::sfx::SfxConfig {
             title: title.clone(),
             begin_prompt: if self.silent { String::new() } else { begin },
             extract_title: title.clone(),
             install_path: install_path.clone(),
-            run_programs: vec![run.clone()]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect(),
+            run_programs: file_run_programs,
             run_wait: self.run_wait,
-            shortcuts: {
-                let mut v = Vec::new();
-                if self.sc_desktop && !run.is_empty() {
-                    v.push(auraarc_core::sfx::ShortcutSpec {
-                        loc: "desktop".into(),
-                        name: title.clone(),
-                        target: "%TARGET%\\".to_string() + &run,
-                        args: String::new(),
-                        icon: shortcut_icon.clone(),
-                    });
-                }
-                if self.sc_startmenu && !run.is_empty() {
-                    v.push(auraarc_core::sfx::ShortcutSpec {
-                        loc: "startmenu".into(),
-                        name: title.clone(),
-                        target: "%TARGET%\\".to_string() + &run,
-                        args: String::new(),
-                        icon: shortcut_icon.clone(),
-                    });
-                }
-                v
-            },
+            shortcuts: file_shortcuts,
             finish_message: fin,
             auto_start: self.auto_start,
             silent: self.silent,

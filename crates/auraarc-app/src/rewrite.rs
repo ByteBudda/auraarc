@@ -137,13 +137,13 @@ fn rebuild(
     // расширение в конце имени — архиватор выбирается по suffix.
     *slot.lock().unwrap() =
         crate::cliwin::CancelCleanup::Files(vec![tmp.to_path_buf(), tmp_out.to_path_buf()]);
-    let totals = source_totals(&sources);
+    let (total_bytes, total_count) = source_totals(&sources, cancel, pause)?;
     {
         let _guard = install_progress(
             tx.clone(),
             "Упаковка",
-            Some(totals.0),
-            Some(totals.1),
+            Some(total_bytes),
+            Some(total_count),
             cancel,
             pause,
         );
@@ -286,7 +286,7 @@ pub fn run_add(path: PathBuf, sources: Vec<PathBuf>, password: Option<String>) -
                     .map_err(|e| e.to_string())?;
             }
 
-            let (new_bytes, new_count) = source_totals(&sources);
+            let (new_bytes, new_count) = source_totals(&sources, cancel, pause)?;
             let mut bytes_done = 0u64;
             let mut entries_done = 0u64;
             for source in &sources {

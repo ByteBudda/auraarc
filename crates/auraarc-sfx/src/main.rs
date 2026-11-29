@@ -413,16 +413,10 @@ fn run() -> i32 {
     // затем стартует программа); при run_wait — до карточки, как раньше.
     let run_programs = || {
         for prog_cmd in &setup.run_programs {
-            // %TARGET% подставляем в кавычках: без них путь с пробелами
-            // (C:\Program Files\…) ломал split_cmdline — prog отрезался
-            // по первому пробелу
-            let target_q = format!(
-                "\\\"{}\\\"",
-                target.to_string_lossy().trim_end_matches('\\')
-            );
-            let cmd = prog_cmd
-                .replace("%TARGET%\\", &target_q)
-                .replace("%TARGET%", &target_q);
+            // Заменяем макрос сырым путём: кавычки должны охватывать весь
+            // executable path, включая вложенные каталоги, а не только корень.
+            let target_path = target.to_string_lossy().trim_end_matches('\\').to_string();
+            let cmd = prog_cmd.replace("%TARGET%", &target_path);
             if let Err(e) = installer_ui::run_program(&target.to_string_lossy(), &cmd, setup.run_wait) {
                 if !silent {
                     installer_ui::error_box(&setup.title, &e);

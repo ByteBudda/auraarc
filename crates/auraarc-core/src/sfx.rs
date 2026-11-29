@@ -260,8 +260,16 @@ impl SfxConfig {
                 "BeginPrompt" => s.begin_prompt = value,
                 "ExtractTitle" => s.extract_title = value,
                 "InstallPath" => s.install_path = value,
-                "RunProgram" | "RunProgram2" | "RunProgram3" | "RunProgram4" | "RunProgram5"
-                | "RunProgram6" | "RunProgram7" | "RunProgram8" | "RunProgram9" => {
+                "RunProgram" => {
+                    if !value.is_empty() {
+                        s.run_programs.push(value);
+                    }
+                }
+                _ if key
+                    .strip_prefix("RunProgram")
+                    .and_then(|suffix| suffix.parse::<usize>().ok())
+                    .is_some_and(|index| index >= 2) =>
+                {
                     if !value.is_empty() {
                         s.run_programs.push(value);
                     }
@@ -451,6 +459,15 @@ mod tests {
     fn roundtrip_default() {
         let c = SfxConfig::default();
         assert_eq!(SfxConfig::parse(&c.serialize()), c);
+    }
+
+    #[test]
+    fn roundtrip_many_file_specific_run_programs() {
+        let mut config = SfxConfig::default();
+        config.run_programs = (0..140)
+            .map(|index| format!("\"%TARGET%\\\\app-{index}.exe\" --mode={index}"))
+            .collect();
+        assert_eq!(SfxConfig::parse(&config.serialize()), config);
     }
 
     #[test]

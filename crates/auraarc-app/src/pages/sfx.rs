@@ -13,10 +13,10 @@ use gpui_component::{
     v_flex, Disableable, IconName, Sizable, StyledExt as _,
 };
 
-use crate::state::AuraApp;
+use crate::state::{sfx_is_real_dir, sfx_is_reparse, AuraApp};
 use auraarc_ui::fmt::fmt_size;
 use auraarc_ui::theme::{rgb_h, tint, ACCENT, BAD, LABEL_W, TEXT_DIM, TEXT_FAINT};
-use auraarc_ui::widgets::{glass_panel, page_title, section_title, seg_button};
+use auraarc_ui::widgets::{file_badge, glass_panel, page_title, section_title, seg_button};
 
 impl AuraApp {
     pub fn render_sfx(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -48,7 +48,7 @@ impl AuraApp {
             .w_full()
             .gap(px(1.0))
             .overflow_y_scrollbar()
-            .max_h(px(170.0));
+            .max_h(px(260.0));
         if self.sources.is_empty() {
             source_rows = source_rows.child(
                 div()
@@ -59,18 +59,19 @@ impl AuraApp {
                     .child("Добавьте файлы или папки для пакета"),
             );
         } else {
-            for (index, path) in self.sources.iter().enumerate() {
-                let name = path.to_string_lossy().to_string();
-                let is_dir = path.is_dir();
-                let size = if is_dir {
-                    "папка".to_string()
-                } else {
-                    std::fs::metadata(path)
-                        .map(|metadata| fmt_size(metadata.len()))
-                        .unwrap_or_else(|_| "—".to_string())
-                };
-                source_rows =
-                    source_rows.child(super::create::source_row(index, name, is_dir, size));
+            let roots = self.sources.clone();
+            for (index, path) in roots.into_iter().enumerate() {
+                source_rows = source_rows.child(self.render_sfx_source_row(
+                    path.clone(),
+                    path.clone(),
+                    0,
+                    Some(index),
+                    cx,
+                ));
+                if sfx_is_real_dir(&path) && self.sfx_expanded_dirs.contains(&path) {
+                    let children = self.render_sfx_directory_children(path.clone(), path, 1, cx);
+                    source_rows = source_rows.children(children);
+                }
             }
         }
         let sources_panel = glass_panel()
@@ -131,6 +132,88 @@ impl AuraApp {
                     .child(source_rows),
             );
 
+        let file_properties_panel = if let Some(path) = self.sfx_selected_file.clone() {
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            glass_panel()
+                .w_full()
+                .v_flex()
+                .p(px(12.0))
+                .gap(px(9.0))
+                .child(section_title(&format!("Свойства файла: {file_name}")))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb_h(TEXT_FAINT))
+                        .child(path.to_string_lossy().into_owned()),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .child(
+                            Switch::new("sfx-file-run")
+                                .checked(self.sfx_file_run_after_install)
+                                .label("Запустить после установки")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.sfx_file_run_after_install = *value;
+                                    this.save_current_sfx_file_properties(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("sfx-file-desktop")
+                                .checked(self.sfx_file_desktop_shortcut)
+                                .label("Ярлык на рабочий стол")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.sfx_file_desktop_shortcut = *value;
+                                    this.save_current_sfx_file_properties(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("sfx-file-startmenu")
+                                .checked(self.sfx_file_startmenu_shortcut)
+                                .label("Ярлык в меню «Пуск»")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.sfx_file_startmenu_shortcut = *value;
+                                    this.save_current_sfx_file_properties(cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(field(
+                    "Имя ярлыка:",
+                    Input::new(&self.sfx_shortcut_name).flex_1(),
+                ))
+                .child(field(
+                    "Аргументы запуска:",
+                    Input::new(&self.sfx_file_args).flex_1(),
+                ))
+                .child(auraarc_ui::widgets::hint(
+                    "Аргументы применяются и к ярлыку, и к запуску после установки. Путь файла внутри пакета сохраняет структуру папок.",
+                ))
+        } else {
+            glass_panel()
+                .w_full()
+                .v_flex()
+                .p(px(12.0))
+                .gap(px(8.0))
+                .child(section_title("Свойства файла"))
+                .child(auraarc_ui::widgets::hint(
+                    "Раскройте папку и нажмите «Настроить» у файла, чтобы задать ярлыки, запуск и аргументы.",
+                ))
+        };
+        let mut sources_section = v_flex()
+            .w_full()
+            .gap(px(10.0))
+            .child(sources_panel);
+        if !self.plain_sfx {
+            sources_section = sources_section.child(file_properties_panel);
+        }
+
         let mut parameters_panel = glass_panel()
             .w_full()
             .v_flex()
@@ -186,10 +269,6 @@ impl AuraApp {
                     "Вопрос перед установкой:",
                     Input::new(&self.sfx_begin).flex_1(),
                 ))
-                .child(field(
-                    "Запустить после установки:",
-                    Input::new(&self.sfx_run).flex_1(),
-                ))
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -223,36 +302,13 @@ impl AuraApp {
                         ),
                 )
                 .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap(px(12.0))
-                        .child(
-                            Switch::new("sc-desktop")
-                                .checked(self.sc_desktop)
-                                .label("Ярлык на рабочий стол")
-                                .on_change(cx.listener(|this, value: &bool, _, cx| {
-                                    this.sc_desktop = *value;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Switch::new("sc-startmenu")
-                                .checked(self.sc_startmenu)
-                                .label("Ярлык в меню «Пуск»")
-                                .on_change(cx.listener(|this, value: &bool, _, cx| {
-                                    this.sc_startmenu = *value;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Switch::new("elevation")
-                                .checked(self.elevation)
-                                .label("Права администратора")
-                                .on_change(cx.listener(|this, value: &bool, _, cx| {
-                                    this.elevation = *value;
-                                    cx.notify();
-                                })),
-                        ),
+                    Switch::new("elevation")
+                        .checked(self.elevation)
+                        .label("Права администратора")
+                        .on_change(cx.listener(|this, value: &bool, _, cx| {
+                            this.elevation = *value;
+                            cx.notify();
+                        })),
                 )
                 .child(field(
                     "README после установки:",
@@ -490,7 +546,7 @@ impl AuraApp {
                                     })),
                             ),
                     )
-                    .child(sources_panel)
+                    .child(sources_section)
                     .child(
                         h_flex()
                             .w_full()
@@ -505,6 +561,137 @@ impl AuraApp {
             )
             .into_any_element()
     }
+
+    fn render_sfx_source_row(
+        &mut self,
+        path: std::path::PathBuf,
+        root: std::path::PathBuf,
+        depth: usize,
+        remove_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dir = sfx_is_real_dir(&path);
+        let expanded = self.sfx_expanded_dirs.contains(&path);
+        let selected = self.sfx_selected_file.as_ref() == Some(&path);
+        let label = if depth == 0 {
+            path.to_string_lossy().into_owned()
+        } else {
+            path.strip_prefix(&root)
+                .map(|relative| relative.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+        };
+        let size = if is_dir {
+            self.sfx_dir_children
+                .get(&path)
+                .map(|children| format!("папка · {} элементов", children.len()))
+                .unwrap_or_else(|| "папка".to_string())
+        } else {
+            std::fs::metadata(&path)
+                .map(|metadata| fmt_size(metadata.len()))
+                .unwrap_or_else(|_| "—".to_string())
+        };
+
+        let mut row = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(8.0 + depth as f32 * 14.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(if selected { tint(ACCENT, 0.12) } else { tint(ACCENT, 0.015) })
+            .hover(|style| style.bg(tint(ACCENT, 0.075)));
+
+        if is_dir {
+            let toggle_path = path.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!("sfx-expand-{}", path.display())))
+                    .small()
+                    .icon(if expanded { IconName::FolderOpen } else { IconName::FolderClosed })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_sfx_directory(toggle_path.clone(), window, cx)
+                    })),
+            );
+        } else {
+            row = row.child(file_badge(&label, false));
+        }
+        row = row
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(rgb_h(TEXT_DIM))
+                    .truncate()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(rgb_h(TEXT_FAINT))
+                    .child(size),
+            );
+
+        if !is_dir && !sfx_is_reparse(&path) && !self.plain_sfx {
+            let selected_path = path.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!("sfx-properties-{}", path.display())))
+                    .label(if selected { "Свойства" } else { "Настроить" })
+                    .small()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_sfx_file(selected_path.clone(), window, cx)
+                    })),
+            );
+        }
+
+        if let Some(index) = remove_index {
+            row = row.child(
+                Button::new(SharedString::from(format!("sfx-remove-{index}")))
+                    .small()
+                    .danger()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_source(index, cx))),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn render_sfx_directory_children(
+        &mut self,
+        directory: std::path::PathBuf,
+        root: std::path::PathBuf,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let children = self
+            .sfx_dir_children
+            .get(&directory)
+            .cloned()
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        for child in children {
+            let is_dir = sfx_is_real_dir(&child);
+            rows.push(self.render_sfx_source_row(
+                child.clone(),
+                root.clone(),
+                depth,
+                None,
+                cx,
+            ));
+            if is_dir && self.sfx_expanded_dirs.contains(&child) {
+                rows.extend(self.render_sfx_directory_children(
+                    child,
+                    root.clone(),
+                    depth + 1,
+                    cx,
+                ));
+            }
+        }
+        rows
+    }
 }
 
 fn reset_sfx_fields(this: &mut AuraApp, window: &mut gpui::Window, cx: &mut Context<AuraApp>) {
@@ -517,8 +704,15 @@ fn reset_sfx_fields(this: &mut AuraApp, window: &mut gpui::Window, cx: &mut Cont
     this.sfx_path.update(cx, |state, cx| {
         state.set_value("%LocalAppData%\\AuraArc*".to_string(), window, cx)
     });
-    this.sfx_run
+    this.sfx_file_args
         .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_shortcut_name
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_selected_file = None;
+    this.sfx_file_properties.clear();
+    this.sfx_file_run_after_install = false;
+    this.sfx_file_desktop_shortcut = false;
+    this.sfx_file_startmenu_shortcut = false;
     this.sfx_fin
         .update(cx, |state, cx| state.set_value(String::new(), window, cx));
     this.sfx_out
@@ -535,8 +729,6 @@ fn reset_sfx_fields(this: &mut AuraApp, window: &mut gpui::Window, cx: &mut Cont
         .update(cx, |state, cx| state.set_value(String::new(), window, cx));
     this.sfx_keys
         .update(cx, |state, cx| state.set_value(String::new(), window, cx));
-    this.sc_desktop = true;
-    this.sc_startmenu = false;
     this.run_wait = true;
     this.auto_start = true;
     this.silent = false;

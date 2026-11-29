@@ -95,16 +95,20 @@ pub(crate) fn install_progress(
     let last = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
     let cancel = cancel.clone();
     let pause = pause.clone();
-    let handler: aura_arc::progress::ProgressHandler = Arc::new(move |info| {
-        // Пауза/отмена не затрагивают UI-поток. Долгие копирования
-        // отчитываются порциями, поэтому токены проверяются регулярно.
+    let cancel_check: aura_arc::progress::CancelCheck = Arc::new(move || {
         while pause.load(std::sync::atomic::Ordering::SeqCst) {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                panic!("AuraArc: операция отменена пользователем");
+                return true;
             }
             std::thread::sleep(Duration::from_millis(80));
         }
-        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        cancel.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let handler_cancel_check = cancel_check.clone();
+    let handler: aura_arc::progress::ProgressHandler = Arc::new(move |info| {
+        // Пауза/отмена также доступны внутренним worker-потокам через
+        // ProgressReporter; при отмене callback прерывает синхронные readers.
+        if handler_cancel_check() {
             panic!("AuraArc: операция отменена пользователем");
         }
         let mut send = false;
@@ -128,7 +132,10 @@ pub(crate) fn install_progress(
             }));
         }
     });
-    let session = aura_arc::progress::ProgressSession::new(handler);
+    let session = aura_arc::progress::ProgressSession::with_cancel_check(
+        handler,
+        Some(cancel_check),
+    );
     ProgressGuard {
         _scope: session.enter(),
     }
@@ -145,27 +152,41 @@ pub(crate) fn is_reparse(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn source_totals(files: &[PathBuf]) -> (u64, u64) {
-    fn walk(p: &Path, bytes: &mut u64, count: &mut u64, depth: u32) {
+pub(crate) fn source_totals(
+    files: &[PathBuf],
+    cancel: &CancelToken,
+    pause: &PauseToken,
+) -> Result<(u64, u64), String> {
+    fn walk(
+        p: &Path,
+        bytes: &mut u64,
+        count: &mut u64,
+        depth: u32,
+        cancel: &CancelToken,
+        pause: &PauseToken,
+    ) -> Result<(), String> {
+        check_cancel_pause(cancel, pause)?;
         // reparse-точки не разворачиваем + ограничение глубины — защита от
         // вечного обхода на junction-циклах
         if p.is_dir() && !is_reparse(p) && depth < 64 {
             if let Ok(rd) = std::fs::read_dir(p) {
-                for e in rd.flatten() {
-                    walk(&e.path(), bytes, count, depth + 1);
+                for entry in rd.flatten() {
+                    check_cancel_pause(cancel, pause)?;
+                    walk(&entry.path(), bytes, count, depth + 1, cancel, pause)?;
                 }
             }
-        } else if let Ok(m) = std::fs::metadata(p) {
-            *bytes += m.len();
+        } else if let Ok(metadata) = std::fs::metadata(p) {
+            *bytes += metadata.len();
             *count += 1;
         }
+        Ok(())
     }
     let mut bytes = 0;
     let mut count = 0;
-    for f in files {
-        walk(f, &mut bytes, &mut count, 0);
+    for file in files {
+        walk(file, &mut bytes, &mut count, 0, cancel, pause)?;
     }
-    (bytes, count)
+    Ok((bytes, count))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -631,7 +652,18 @@ pub fn run_test_pw(path: PathBuf, password: String) -> OpHandle {
 
 pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
-        let (bytes, count) = source_totals(&files);
+        let (bytes, count) = match source_totals(&files, cancel, pause) {
+            Ok(totals) => totals,
+            Err(error) => {
+                let result = if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok("Операция отменена".into())
+                } else {
+                    Err(error)
+                };
+                let _ = tx.send(OpEvent::Done(result));
+                return;
+            }
+        };
         let _guard = install_progress(
             tx.clone(),
             "Упаковка",
@@ -756,7 +788,7 @@ pub fn run_build_sfx(
         let mut backups = Vec::new();
         let res = run_tracked(cancel, slot, || {
             (|| -> Result<String, String> {
-                let (bytes, count) = source_totals(&files);
+                let (bytes, count) = source_totals(&files, cancel, pause)?;
                 let archive = {
                     let _guard = install_progress(
                         tx.clone(),

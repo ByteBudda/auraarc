@@ -91,12 +91,21 @@ fn acquire_in_flight(
     available: &std::sync::mpsc::Receiver<()>,
     failed: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
+    let reporter = ProgressReporter::capture();
     loop {
+        if reporter.is_cancelled() {
+            failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err("Операция отменена".into());
+        }
         if failed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("Упаковка остановлена".into());
         }
         match available.recv_timeout(std::time::Duration::from_millis(25)) {
             Ok(()) => {
+                if reporter.is_cancelled() {
+                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err("Операция отменена".into());
+                }
                 if failed.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err("Упаковка остановлена".into());
                 }
@@ -2217,7 +2226,11 @@ fn collect_entries(files: &[PathBuf]) -> Result<Vec<(String, bool, PathBuf, Opti
     // одинаковый basename — без дедупликации вторая запись молча заменила
     // бы первую в индексе (как prepare_targets в archives.rs)
     let mut used: std::collections::HashSet<String> = Default::default();
+    let reporter = ProgressReporter::capture();
     for src in files {
+        if reporter.is_cancelled() {
+            return Err("Операция отменена".into());
+        }
         let base = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2244,9 +2257,13 @@ fn collect_dir_entries<T>(
     entries: impl Iterator<Item = std::io::Result<T>>,
     max_entries: usize,
 ) -> Result<Vec<T>, String> {
+    let reporter = ProgressReporter::capture();
     let max_entries = max_entries.min(MAX_AURA_FILES);
     let mut collected = Vec::new();
     for entry in entries {
+        if reporter.is_cancelled() {
+            return Err("Операция отменена".into());
+        }
         let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
         if collected.len() >= max_entries {
             return Err(format!(
@@ -2313,8 +2330,12 @@ fn walk_dir(
         rel_prefix.to_owned(),
         initial_budget,
     )?);
+    let reporter = ProgressReporter::capture();
 
     loop {
+        if reporter.is_cancelled() {
+            return Err("Операция отменена".into());
+        }
         let next = match stack.last_mut() {
             Some(frame) => frame
                 .entries
@@ -2430,7 +2451,8 @@ fn ext_key(rel: &str) -> String {
 /// Этап 7: precomp-PNG — если файл выглядит как PNG и перепаковка IDAT
 /// выгодна, вернуть (блоб, исходный размер). Иначе None — файл пойдёт как есть.
 fn precomp_source(path: &Path, size: u64) -> Option<(Vec<u8>, u64)> {
-    if size > crate::png::PRECOMP_MAX {
+    let reporter = ProgressReporter::capture();
+    if reporter.is_cancelled() || size > crate::png::PRECOMP_MAX {
         return None;
     }
     let ext_ok = path
@@ -2445,11 +2467,27 @@ fn precomp_source(path: &Path, size: u64) -> Option<(Vec<u8>, u64)> {
     bytes.try_reserve_exact(capacity).ok()?;
     let f = File::open(path).ok()?;
     let mut limited = f.take(size.checked_add(1)?);
-    limited.read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 != size || !crate::png::png_candidate(size, Some(&bytes)) {
+    let mut read_buffer = [0u8; 256 * 1024];
+    loop {
+        if reporter.is_cancelled() {
+            return None;
+        }
+        let read = limited.read(&mut read_buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&read_buffer[..read]);
+    }
+    if reporter.is_cancelled()
+        || bytes.len() as u64 != size
+        || !crate::png::png_candidate(size, Some(&bytes))
+    {
         return None;
     }
     let blob = crate::png::png_precomp(&bytes)?;
+    if reporter.is_cancelled() {
+        return None;
+    }
     Some((blob, size))
 }
 
@@ -2600,6 +2638,7 @@ fn pack_dedup(
             let enabled = save_enabled.clone();
             let bytes = save_bytes.clone();
             let file = save_file.clone();
+            let cancel_reporter = reporter.clone();
             s.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> Result<u64, String> {
@@ -2620,6 +2659,10 @@ fn pack_dedup(
                             (AuraChunkInfo, Vec<u8>),
                         > = Default::default();
                         loop {
+                            if cancel_reporter.is_cancelled() {
+                                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                return Err("Операция отменена".into());
+                            }
                             match res_rx.recv() {
                                 Ok(Ok((id, info, comp))) => {
                                     push_ordered_result(
@@ -2740,12 +2783,18 @@ fn pack_dedup(
             let has_raw = has_raw.clone();
             let crypto = crypto.clone();
             let profile = profile.clone();
+            let cancel_reporter = progress_reporter.clone();
             s.spawn(move || {
                 let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
                         let job = job_rx.lock().unwrap().recv();
                         let Ok((id, data)) = job else { break };
                         if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        if cancel_reporter.is_cancelled() {
+                            failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = res_tx.send(Err("Операция отменена".into()));
                             break;
                         }
                         let orig_len = data.len() as u32;
@@ -2758,6 +2807,11 @@ fn pack_dedup(
                                     break;
                                 }
                             };
+                        if cancel_reporter.is_cancelled() {
+                            failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = res_tx.send(Err("Операция отменена".into()));
+                            break;
+                        }
                         if let Some(profile) = profile.as_ref() {
                             profile.record_chunk(orig_len as u64, comp.len() as u64, raw);
                         }
@@ -2856,6 +2910,10 @@ fn pack_dedup(
         let mut pack: Vec<u8> = Vec::with_capacity(PACK_TARGET + CDC_MAX);
         let mut pack_permit_held = false;
         for (rel, is_dir, path, mtime) in entries {
+            if progress_reporter.is_cancelled() {
+                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err("Операция отменена".into());
+            }
             if failed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("Упаковка остановлена".into());
             }
@@ -2903,6 +2961,10 @@ fn pack_dedup(
             let mut eof = false;
             let mut input_permit_held = false;
             loop {
+                if progress_reporter.is_cancelled() {
+                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err("Операция отменена".into());
+                }
                 if failed.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err("Упаковка остановлена".into());
                 }
@@ -3328,6 +3390,7 @@ fn pack_entries(
             let enabled = save_enabled.clone();
             let bytes = save_bytes.clone();
             let file = save_file.clone();
+            let cancel_reporter = reporter.clone();
             s.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> Result<u64, String> {
@@ -3348,6 +3411,10 @@ fn pack_entries(
                             (AuraChunkInfo, Vec<u8>),
                         > = Default::default();
                         loop {
+                            if cancel_reporter.is_cancelled() {
+                                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                return Err("Операция отменена".into());
+                            }
                             match res_rx.recv() {
                                 Ok(Ok((seq, info, comp))) => {
                                     push_ordered_result(
@@ -3465,12 +3532,18 @@ fn pack_entries(
             let has_raw = has_raw.clone();
             let crypto = crypto.clone();
             let profile = profile.clone();
+            let cancel_reporter = progress_reporter.clone();
             s.spawn(move || {
                 let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
                         let job = job_rx.lock().unwrap().recv();
                         let Ok((seq, data)) = job else { break };
                         if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        if cancel_reporter.is_cancelled() {
+                            failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = res_tx.send(Err("Операция отменена".into()));
                             break;
                         }
                         let orig_len = data.len() as u32;
@@ -3483,6 +3556,11 @@ fn pack_entries(
                                     break;
                                 }
                             };
+                        if cancel_reporter.is_cancelled() {
+                            failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = res_tx.send(Err("Операция отменена".into()));
+                            break;
+                        }
                         if let Some(profile) = profile.as_ref() {
                             profile.record_chunk(orig_len as u64, comp.len() as u64, raw);
                         }
@@ -3543,6 +3621,10 @@ fn pack_entries(
         report_progress("", "Упаковка", None, false);
         // (записи добавляются в files_out с уже готовыми ссылками)
         for (rel, is_dir, path, mtime) in entries {
+            if progress_reporter.is_cancelled() {
+                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err("Операция отменена".into());
+            }
             if failed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("Упаковка остановлена".into());
             }
@@ -3590,6 +3672,10 @@ fn pack_entries(
             // иначе 0% и «время неизвестно» до конца первого файла
             let mut last_report: u64 = 0;
             while done < size {
+                if progress_reporter.is_cancelled() {
+                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err("Операция отменена".into());
+                }
                 if failed.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err("Упаковка остановлена".into());
                 }
@@ -5083,6 +5169,66 @@ mod tests {
             written_before_unwind,
             CHUNK_TARGET as u64,
             "the submitted solid chunk must be drained before unwind"
+        );
+    }
+
+    #[test]
+    fn scoped_cancel_check_stops_before_finishing_the_current_file() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let d = tmp_dir("cancel_current_file");
+        let src = d.join("large.bin");
+        let size = CHUNK_TARGET as u64 * 4;
+        File::create(&src).unwrap().set_len(size).unwrap();
+        let sink = d.join("partial-cancel.aura");
+        File::create(&sink).unwrap();
+        let cancel_at = CHUNK_TARGET as u64 + READ_PROGRESS_CHUNK;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let max_file_bytes = Arc::new(AtomicU64::new(0));
+        let handler_cancelled = cancelled.clone();
+        let handler_max_file_bytes = max_file_bytes.clone();
+        let handler: aura_arc::progress::ProgressHandler = Arc::new(move |info| {
+            if info.stage == "Упаковка" {
+                handler_max_file_bytes.fetch_max(info.file_bytes_done, Ordering::SeqCst);
+                if info.file_bytes_done >= cancel_at {
+                    handler_cancelled.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        let check_cancelled = cancelled.clone();
+        let session = aura_arc::progress::ProgressSession::with_cancel_check(
+            handler,
+            Some(Arc::new(move || check_cancelled.load(Ordering::SeqCst))),
+        );
+        let _scope = session.enter();
+        let entries = vec![("large.bin".to_string(), false, src, None)];
+        let result = pack_entries(
+            &entries,
+            CodecCfg {
+                zstd: None,
+                lzma_dict: None,
+                wlog_max: 27,
+                method: CompressMethod::Zstd,
+                hybr_level: None,
+            },
+            None,
+            0,
+            0,
+            false,
+            &sink,
+            0,
+            None,
+        );
+        let bytes_read = max_file_bytes.load(Ordering::SeqCst);
+        drop(_scope);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(result.err().as_deref(), Some("Операция отменена"));
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(bytes_read >= cancel_at, "the cancellation threshold was reached");
+        assert!(
+            bytes_read < size,
+            "cancellation must stop reading before the current file is complete"
         );
     }
 
