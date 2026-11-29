@@ -372,13 +372,32 @@ enum StreamKind {
 }
 
 /// Переиспользуемая память матч-файндера воркера (без аллокаций между блоками).
-fn split_ws(data: &[u8], hybr_level: u32) -> crate::lz_split::SplitStreams {
+fn split_ws(
+    data: &[u8],
+    hybr_level: u32,
+    mut timing: Option<&mut HybrBlockTiming>,
+) -> crate::lz_split::SplitStreams {
     thread_local! {
         static WS: std::cell::RefCell<crate::lz_split::LzWorkspace> = Default::default();
     }
     WS.with(|ws| {
         let mut ws = ws.borrow_mut();
-        crate::lz_split::split_into(data, hybr_level, &mut ws)
+        if let Some(timing) = timing.as_deref_mut() {
+            let mut split_timing = crate::lz_split::LzSplitTiming::default();
+            let streams = crate::lz_split::split_into_profiled(
+                data,
+                hybr_level,
+                &mut ws,
+                &mut split_timing,
+            );
+            timing.split_greedy_ns = timing.split_greedy_ns.saturating_add(split_timing.greedy_ns);
+            timing.split_prices_ns = timing.split_prices_ns.saturating_add(split_timing.prices_ns);
+            timing.split_dp_ns = timing.split_dp_ns.saturating_add(split_timing.dp_ns);
+            timing.split_score_ns = timing.split_score_ns.saturating_add(split_timing.score_ns);
+            streams
+        } else {
+            crate::lz_split::split_into(data, hybr_level, &mut ws)
+        }
     })
 }
 
@@ -518,6 +537,10 @@ pub struct HybrBlockTiming {
     pub bcj2_transform_ns: u64,
     pub delta_transform_ns: u64,
     pub split_lz_ns: u64,
+    pub split_greedy_ns: u64,
+    pub split_prices_ns: u64,
+    pub split_dp_ns: u64,
+    pub split_score_ns: u64,
     pub rans_pack_ns: u64,
     pub container_ns: u64,
     pub fast_bypassed: bool,
@@ -629,7 +652,7 @@ fn compress_block_hybr_unchecked(
         add_hybr_stage_time(&mut timing, bcj2_started, HybrStage::Bcj2Transform);
         if !b.is_trivial() {
             let split_started = timing.as_ref().map(|_| std::time::Instant::now());
-            let s = split_ws(&b.body, hybr_level);
+            let s = split_ws(&b.body, hybr_level, timing.as_deref_mut());
             add_hybr_stage_time(&mut timing, split_started, HybrStage::SplitLz);
             if !s.is_empty() {
                 let entries = [
@@ -660,7 +683,7 @@ fn compress_block_hybr_unchecked(
     let (transformed, transform) = transform_apply_simple(data);
     add_hybr_stage_time(&mut timing, delta_started, HybrStage::DeltaTransform);
     let split_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let s = split_ws(&transformed, hybr_level);
+    let s = split_ws(&transformed, hybr_level, timing.as_deref_mut());
     add_hybr_stage_time(&mut timing, split_started, HybrStage::SplitLz);
     if !s.is_empty() {
         let entries = [

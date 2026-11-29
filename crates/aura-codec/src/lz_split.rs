@@ -258,6 +258,40 @@ impl SplitStreams {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LzSplitTiming {
+    pub(crate) greedy_ns: u64,
+    pub(crate) prices_ns: u64,
+    pub(crate) dp_ns: u64,
+    pub(crate) score_ns: u64,
+}
+
+#[derive(Clone, Copy)]
+enum LzSplitPhase {
+    Greedy,
+    Prices,
+    Dp,
+    Score,
+}
+
+fn add_lz_split_phase_time(
+    timing: &mut Option<&mut LzSplitTiming>,
+    started: Option<std::time::Instant>,
+    phase: LzSplitPhase,
+) {
+    let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) else {
+        return;
+    };
+    let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let counter = match phase {
+        LzSplitPhase::Greedy => &mut timing.greedy_ns,
+        LzSplitPhase::Prices => &mut timing.prices_ns,
+        LzSplitPhase::Dp => &mut timing.dp_ns,
+        LzSplitPhase::Score => &mut timing.score_ns,
+    };
+    *counter = (*counter).saturating_add(elapsed);
+}
+
 // ---------------------------------------------------------------------
 // Битовый писатель/читатель (LSB-first)
 // ---------------------------------------------------------------------
@@ -423,6 +457,9 @@ fn find_match(
         return (0, 0);
     }
     let cur_bucket = i / BUCKET_SIZE;
+    // Хеш текущего суффикса одинаков для всех бакетных таблиц.
+    let h4 = hash4(&data[i..], bits4);
+    let h8 = (i + 8 <= n).then(|| hash8(&data[i..], bits8));
     // порядок: текущий бакет, затем предыдущие (дальше — длинные совпадения
     // найдёт hash8; до 512 МиБ, как в контракте LDM)
     let tb = tables.len();
@@ -430,7 +467,7 @@ fn find_match(
         let b = (cur_bucket + tb - k) % tb;
         let t = &tables[b];
         // hash4
-        let c4 = t.h4[hash4(&data[i..], bits4)];
+        let c4 = t.h4[h4];
         if c4 != SENTINEL {
             let c = c4 as usize;
             if c < i {
@@ -441,10 +478,10 @@ fn find_match(
                 }
             }
         }
-        // hash8 — обычно длиннее
-        if i + 8 <= n {
-            let c8 = t.h8[hash8(&data[i..], bits8)];
-            if c8 != SENTINEL {
+        // hash8 — обычно длиннее; не сравниваем повторно кандидата hash4.
+        if let Some(h8) = h8 {
+            let c8 = t.h8[h8];
+            if c8 != SENTINEL && c8 != c4 {
                 let c = c8 as usize;
                 if c < i {
                     let l = match_len(data, c, i, cap_len.min(n - i));
@@ -798,19 +835,27 @@ fn hist_of(data: &[u8]) -> [u32; 256] {
     h
 }
 
-fn split_optimal(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStreams {
+fn split_optimal(
+    data: &[u8],
+    cfg: HybrLevel,
+    ws: &mut LzWorkspace,
+    timing: &mut Option<&mut LzSplitTiming>,
+) -> SplitStreams {
     let bits = cfg.bits;
     let n = data.len();
     let n_buckets = n.div_ceil(BUCKET_SIZE);
-    // Проход 1: жадный парсинг → реальные частоты потоков (цены символов).
+    // Проход 1: жадный парсинг → реальные частоты потоков (цены).
+    let greedy_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
     let (greedy, sparse_prefix) = split_greedy_core(data, cfg, ws);
+    add_lz_split_phase_time(timing, greedy_started, LzSplitPhase::Greedy);
     // DP не окупается на блоке, где даже L9 не нашёл полезных совпадений
     // в начальной пробе. Жадный результат уже валиден; поиск цепей снижен
     // до глубины L1 с редкими rescue-пробами на дальние повторы.
     if sparse_prefix {
         return greedy;
     }
+    let prices_started = timing.as_ref().map(|_| std::time::Instant::now());
     let lit_p = price_table(&hist_of(&greedy.literals));
     let tok_h = hist_of(&greedy.tokens);
     let tok_p = price_table(&tok_h);
@@ -820,14 +865,19 @@ fn split_optimal(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStre
     let ex_avg = avg_price(&ex_h, &ex_p);
     let sl_h = hist_of(&greedy.offset_slots);
     let slot_p = price_table(&sl_h);
+    add_lz_split_phase_time(timing, prices_started, LzSplitPhase::Prices);
     // Проход 2: DP с ценами из прохода 1.
+    let dp_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
     let dp = dp_parse(data, cfg, ws, &lit_p, tok_avg, ex_avg, &slot_p);
+    add_lz_split_phase_time(timing, dp_started, LzSplitPhase::Dp);
     // Точная закодированная стоимость обоих кандидатов (rANS) — DP не может
     // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
     // решает реальное кодирование.
+    let score_started = timing.as_ref().map(|_| std::time::Instant::now());
     let g_cost = coded_total(&greedy);
     let d_cost = coded_total(&dp);
+    add_lz_split_phase_time(timing, score_started, LzSplitPhase::Score);
     if std::env::var_os("AURA_OPT_DEBUG").is_some() {
         eprintln!(
             "opt: greedy={} (tok={} lit={}) dp={} (tok={} lit={})",
@@ -1070,6 +1120,24 @@ pub fn split(data: &[u8], hybr_level: u32) -> SplitStreams {
 
 /// То же с переиспользуемой памятью матч-файндера (без аллокаций).
 pub fn split_into(data: &[u8], hybr_level: u32, ws: &mut LzWorkspace) -> SplitStreams {
+    split_into_inner(data, hybr_level, ws, None)
+}
+
+pub(crate) fn split_into_profiled(
+    data: &[u8],
+    hybr_level: u32,
+    ws: &mut LzWorkspace,
+    timing: &mut LzSplitTiming,
+) -> SplitStreams {
+    split_into_inner(data, hybr_level, ws, Some(timing))
+}
+
+fn split_into_inner(
+    data: &[u8],
+    hybr_level: u32,
+    ws: &mut LzWorkspace,
+    mut timing: Option<&mut LzSplitTiming>,
+) -> SplitStreams {
     let cfg = hybr_level_cfg(hybr_level);
     let bits = cfg.bits;
     let n = data.len();
@@ -1077,7 +1145,7 @@ pub fn split_into(data: &[u8], hybr_level: u32, ws: &mut LzWorkspace) -> SplitSt
         return SplitStreams::default();
     }
     if cfg.optimal && !std::env::var_os("AURA_NO_OPT").is_some() {
-        return split_optimal(data, cfg, ws);
+        return split_optimal(data, cfg, ws, &mut timing);
     }
     let n_buckets = n.div_ceil(BUCKET_SIZE);
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
@@ -1752,6 +1820,29 @@ mod opt_price_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn profiled_optimal_records_subphases() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let data: Vec<u8> = (0..32 * 1024)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 32) as u8
+            })
+            .collect();
+        let mut ws = LzWorkspace::new();
+        let mut timing = LzSplitTiming::default();
+        {
+            let mut profile = Some(&mut timing);
+            let _ = split_optimal(&data, L9, &mut ws, &mut profile);
+        }
+        assert!(timing.greedy_ns > 0);
+        assert!(timing.prices_ns > 0);
+        assert!(timing.dp_ns > 0);
+        assert!(timing.score_ns > 0);
     }
 
     #[test]
