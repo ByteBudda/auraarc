@@ -408,16 +408,36 @@ fn match_len(data: &[u8], cand: usize, i: usize, cap: usize) -> usize {
     l
 }
 
+#[derive(Clone, Copy)]
+struct PositionHashes {
+    h4: usize,
+    h8: Option<usize>,
+}
+
+#[inline]
+fn position_hashes(data: &[u8], pos: usize, bits4: u32, bits8: u32) -> PositionHashes {
+    PositionHashes {
+        h4: hash4(&data[pos..], bits4),
+        h8: (pos + 8 <= data.len()).then(|| hash8(&data[pos..], bits8)),
+    }
+}
+
+/// Подать позицию с уже вычисленными хешами в таблицу своего бакета.
+#[inline]
+fn insert_pos_hashed(tables: &mut [TablePair], pos: usize, hashes: PositionHashes) {
+    let b = pos / BUCKET_SIZE;
+    let t = &mut tables[b % tables.len()];
+    t.h4[hashes.h4] = pos as u32;
+    if let Some(h8) = hashes.h8 {
+        t.h8[h8] = pos as u32;
+    }
+}
+
 /// Подать позицию в таблицы (4-way: таблица выбирается по бакету).
 #[inline]
 fn insert_pos(tables: &mut [TablePair], data: &[u8], pos: usize, bits4: u32, bits8: u32) {
-    let b = pos / BUCKET_SIZE;
-    let t = &mut tables[b % tables.len()];
     if pos + MIN_MATCH <= data.len() {
-        t.h4[hash4(&data[pos..], bits4)] = pos as u32;
-    }
-    if pos + 8 <= data.len() {
-        t.h8[hash8(&data[pos..], bits8)] = pos as u32;
+        insert_pos_hashed(tables, pos, position_hashes(data, pos, bits4, bits8));
     }
 }
 
@@ -442,8 +462,7 @@ fn find_match(
     tables: &[TablePair],
     data: &[u8],
     i: usize,
-    bits4: u32,
-    bits8: u32,
+    hashes: PositionHashes,
     min_len: usize,
     good_len: usize,
     cap_len: usize,
@@ -453,25 +472,24 @@ fn find_match(
     let mut best_len = 0usize;
     let mut best_off = 0usize;
     let n = data.len();
-    if i + MIN_MATCH > n {
+    if i + MIN_MATCH > n || tables.is_empty() {
         return (0, 0);
     }
     let cur_bucket = i / BUCKET_SIZE;
-    // Хеш текущего суффикса одинаков для всех бакетных таблиц.
-    let h4 = hash4(&data[i..], bits4);
-    let h8 = (i + 8 <= n).then(|| hash8(&data[i..], bits8));
-    // порядок: текущий бакет, затем предыдущие (дальше — длинные совпадения
-    // найдёт hash8; до 512 МиБ, как в контракте LDM)
+    let match_cap = cap_len.min(n - i);
+    // Хеши рассчитаны вызывающим кодом, чтобы их же использовать при вставке.
+    // Порядок таблиц: текущий бакет, затем предыдущие.
     let tb = tables.len();
-    for k in 0..tb {
-        let b = (cur_bucket + tb - k) % tb;
-        let t = &tables[b];
+    // Делитель только один раз на позицию; дальше индекс циклически уменьшается.
+    let mut table_index = cur_bucket % tb;
+    for _ in 0..tb {
+        let t = &tables[table_index];
         // hash4
-        let c4 = t.h4[h4];
+        let c4 = t.h4[hashes.h4];
         if c4 != SENTINEL {
             let c = c4 as usize;
             if c < i {
-                let l = match_len(data, c, i, cap_len.min(n - i));
+                let l = match_len(data, c, i, match_cap);
                 if l >= min_len && l > best_len && is_profitable_match(l, i - c) {
                     best_len = l;
                     best_off = i - c;
@@ -479,12 +497,12 @@ fn find_match(
             }
         }
         // hash8 — обычно длиннее; не сравниваем повторно кандидата hash4.
-        if let Some(h8) = h8 {
+        if let Some(h8) = hashes.h8 {
             let c8 = t.h8[h8];
             if c8 != SENTINEL && c8 != c4 {
                 let c = c8 as usize;
                 if c < i {
-                    let l = match_len(data, c, i, cap_len.min(n - i));
+                    let l = match_len(data, c, i, match_cap);
                     if l >= min_len && l > best_len && is_profitable_match(l, i - c) {
                         best_len = l;
                         best_off = i - c;
@@ -495,6 +513,11 @@ fn find_match(
         if best_len >= good_len {
             break; // достаточно длинно — не тратим время на дальние таблицы
         }
+        table_index = if table_index == 0 {
+            tb - 1
+        } else {
+            table_index - 1
+        };
     }
     (best_off, best_len)
 }
@@ -980,12 +1003,12 @@ fn dp_parse(
             }
             // переходы: совпадение (кандидат считается один раз)
             if gi + MIN_MATCH <= n {
+                let hashes = position_hashes(data, gi, bits, bits);
                 let (mut off, mut len0) = find_match(
                     &ws.tables,
                     data,
                     gi,
-                    bits,
-                    bits,
+                    hashes,
                     MIN_MATCH,
                     cfg.good_len,
                     OPT_CAP,
@@ -1012,7 +1035,7 @@ fn dp_parse(
                 }
                 ldm_probe.observe_match(gi, len0);
                 // вставляем позицию ПОСЛЕ поиска (в кандидаты не попадёт)
-                insert_pos(&mut ws.tables, data, gi, bits, bits);
+                insert_pos_hashed(&mut ws.tables, gi, hashes);
                 if ldm_enabled && gi + 8 <= n && len0 < 4096 {
                     // у длинного кандидата позиция и так попадёт в пак —
                     // не забиваем LDM-цепь (важно для периодических данных)
@@ -1176,12 +1199,12 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
 
     while i + MIN_MATCH <= n {
         ldm_probe.maybe_reduce_depth(i, &mut ldm_depth);
+        let hashes = position_hashes(data, i, bits, bits);
         let (off1, len1) = find_match(
             &tables,
             data,
             i,
-            bits,
-            bits,
+            hashes,
             MIN_MATCH,
             cfg.good_len,
             usize::MAX,
@@ -1208,12 +1231,12 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
             // ленивое совпадение: если совпадение в i+1 (или i+2 на L9)
             // лучше — пропускаем литерал(ы)
             if i + 1 + MIN_MATCH <= n {
+                let next_hashes = position_hashes(data, i + 1, bits, bits);
                 let (_, len2) = find_match(
                     &tables,
                     data,
                     i + 1,
-                    bits,
-                    bits,
+                    next_hashes,
                     MIN_MATCH,
                     cfg.good_len,
                     usize::MAX,
@@ -1222,12 +1245,12 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
                     use_off = 0;
                     use_len = 0;
                 } else if cfg.lazy2 && use_len < 32 && i + 2 + MIN_MATCH <= n {
+                    let next2_hashes = position_hashes(data, i + 2, bits, bits);
                     let (_, len3) = find_match(
                         &tables,
                         data,
                         i + 2,
-                        bits,
-                        bits,
+                        next2_hashes,
                         MIN_MATCH,
                         cfg.good_len,
                         usize::MAX,
@@ -1243,7 +1266,7 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
             ldm_probe.observe_match(i, use_len);
         }
         if use_len == 0 {
-            insert_pos(&mut tables, data, i, bits, bits);
+            insert_pos_hashed(&mut tables, i, hashes);
             if ldm_enabled && i + 8 <= n {
                 ldm_insert(ldm_head, ldm_chain, data, i);
             }
