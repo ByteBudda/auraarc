@@ -540,7 +540,7 @@ impl Shared {
         ui.stage = "Отмена…".to_string();
     }
 
-    /// Atomically claim normal completion unless a close/cancel won first.
+    /// Synchronous CLI worker claims completion unless close/cancel won first.
     fn try_claim_completion(&self) -> bool {
         let _ui = self.ui.lock().unwrap();
         if self.cancel.load(Ordering::SeqCst) {
@@ -2281,7 +2281,7 @@ mod progress_close_policy_tests {
     use std::sync::Arc;
 
     #[test]
-    fn close_and_worker_completion_are_linearized() {
+    fn cli_close_and_worker_completion_are_linearized() {
         let completed = Shared::new(false);
         assert!(completed.try_claim_completion());
         completed.request_cancel();
@@ -2295,7 +2295,7 @@ mod progress_close_policy_tests {
     }
 
     #[test]
-    fn simultaneous_close_and_completion_have_a_single_winner() {
+    fn simultaneous_cli_close_and_completion_have_a_single_winner() {
         for _ in 0..8 {
             let shared = Shared::new(false);
             let start = Arc::new(std::sync::Barrier::new(3));
