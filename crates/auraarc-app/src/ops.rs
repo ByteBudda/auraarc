@@ -887,4 +887,58 @@ mod progress_tests {
         );
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn tracked_worker_distinguishes_cancellation_from_unexpected_panic() {
+        let slot = crate::cliwin::new_cancel_slot();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let panic_result = run_tracked(&cancel, &slot, || -> Result<String, String> {
+            panic!("unexpected worker panic");
+        });
+        assert_eq!(
+            panic_result.unwrap_err(),
+            "Фоновая операция завершилась аварийно"
+        );
+
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cancel_result = run_tracked(&cancel, &slot, || -> Result<String, String> {
+            panic!("cancelled work must not start");
+        });
+        assert_eq!(cancel_result.unwrap(), "Операция отменена");
+    }
+
+    #[test]
+    fn cancellation_cleanup_runs_on_the_background_operation_worker() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "aura_cancel_worker_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let partial = d.join("partial.out");
+        std::fs::write(&partial, b"partial output").unwrap();
+
+        let slot = crate::cliwin::new_cancel_slot();
+        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![partial.clone()]);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let result = std::thread::spawn(move || {
+            run_tracked(&worker_cancel, &slot, || {
+                worker_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("Операция отменена".into())
+            })
+        })
+        .join()
+        .unwrap();
+
+        let cancellation = result.unwrap();
+        let partial_exists = partial.exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(cancellation, "Операция отменена");
+        assert!(!partial_exists, "worker cleanup should remove partial output");
+    }
 }

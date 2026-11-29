@@ -326,7 +326,6 @@ pub(crate) struct Shared {
     cur_start: Mutex<std::time::Instant>,
     started: std::time::Instant,
     cleanup: std::sync::Mutex<CancelSlot>,
-    cleaning: AtomicBool,
     gui: bool,
     hover: std::sync::atomic::AtomicI32,
     last_wh: Mutex<(i32, i32)>,
@@ -381,7 +380,6 @@ impl Shared {
             cur_start: Mutex::new(std::time::Instant::now()),
             started: std::time::Instant::now(),
             cleanup: std::sync::Mutex::new(new_cancel_slot()),
-            cleaning: AtomicBool::new(false),
             gui,
             hover: std::sync::atomic::AtomicI32::new(0),
             last_wh: Mutex::new((0, 0)),
@@ -725,13 +723,13 @@ pub fn gui_open(
     let window = match cx.open_window(options, move |window, app| {
         window.set_window_title(&title);
         window.on_window_should_close(app, move |_, app| {
-            if close_shared.is_done() {
-                true
-            } else {
+            if !close_shared.is_done() {
                 close_shared.request_cancel();
                 close_view.update(app, |_, cx| cx.notify());
-                false
             }
+            // Cancellation continues on the operation worker after the window
+            // is removed; never retain a busy progress window as a modal UI.
+            true
         });
         root_view
     }) {
@@ -752,7 +750,7 @@ pub fn gui_open(
         cx.background_executor()
             .timer(std::time::Duration::from_millis(200))
             .await;
-        let close = refresh_shared.can_close();
+        let close = refresh_shared.can_close() || refresh_shared.is_cancelling();
         let _ = cx.update(|app| {
             refresh_view.update(app, |_, cx| cx.notify());
             if close {
@@ -836,20 +834,6 @@ fn create_window_for(title_w: &[u16]) -> HWND {
     }
 }
 
-/// Единая точка отмены: чистит частичные файлы и завершает процесс.
-/// Вызов безопасен из любого потока: если чистку уже выполняет другой
-/// поток — ждём его (он сам завершит процесс), а не рубим exit раньше.
-fn cancel_exit(shared: &Shared) {
-    // главный поток/хук уже чистит — дожидаемся его выхода
-    while shared.cleaning.load(Ordering::SeqCst) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    if !shared.cleaning.swap(true, Ordering::SeqCst) {
-        run_slot_cleanup(&shared.cleanup.lock().unwrap().clone());
-    }
-    std::process::exit(2);
-}
-
 struct Live {
     start: std::time::Instant,
     bytes: Mutex<u64>,
@@ -892,7 +876,7 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
     let s = shared.clone();
     let handler: ProgressHandler = Arc::new(move |info: &ProgressInfo| {
         if s.cancel.load(Ordering::SeqCst) {
-            cancel_exit(&s);
+            panic!("AuraArc: операция отменена пользователем");
         }
         // пауза между файлами: ждём возобновления
         if s.pause.load(Ordering::SeqCst) {
@@ -902,7 +886,7 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
             }
             s.ui.lock().unwrap().paused = false;
             if s.cancel.load(Ordering::SeqCst) {
-                cancel_exit(&s);
+                panic!("AuraArc: операция отменена пользователем");
             }
         }
         s.apply_progress(info);
@@ -1018,10 +1002,6 @@ fn run_with_progress_gpui(
             window.on_window_should_close(app, move |_, _| {
                 match progress_close_action(false, close_shared.is_done()) {
                     ProgressCloseAction::Close => true,
-                    ProgressCloseAction::CancelAndKeepOpen => {
-                        close_shared.request_cancel();
-                        false
-                    }
                     ProgressCloseAction::CancelAndClose => {
                         close_shared.request_cancel();
                         true
@@ -1052,6 +1032,16 @@ fn run_with_progress_gpui(
                 work()
             }))
             .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
+            set_progress_handler(None);
+            let result = if worker_shared.cancel.load(Ordering::SeqCst) {
+                // The progress window has already closed. Abort/clean on this
+                // worker thread, then notify the caller that cancellation is done.
+                let cleanup = worker_shared.cleanup.lock().unwrap().clone();
+                run_slot_cleanup(&cleanup);
+                Err("Операция отменена".to_string())
+            } else {
+                result
+            };
 
             let mut ui = worker_shared.ui.lock().unwrap();
             ui.done = true;
@@ -1079,7 +1069,7 @@ fn run_with_progress_gpui(
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(200))
                 .await;
-            let close = refresh_shared.can_close();
+            let close = refresh_shared.can_close() || refresh_shared.is_cancelling();
             let _ = cx.update(|app| {
                 refresh_view.update(app, |_, cx| cx.notify());
                 if close {
@@ -1096,14 +1086,13 @@ fn run_with_progress_gpui(
     if !opened.load(Ordering::SeqCst) {
         return None;
     }
-    if shared.cancel.load(Ordering::SeqCst) {
-        // X в контекстной операции закрывает окно сразу, затем очищаем
-        // частичные результаты и завершаем процесс кодом отмены.
-        cancel_exit(&shared);
-    }
     let result = result_rx
         .recv()
         .unwrap_or_else(|_| Err("поток операции завершился аварийно".into()));
+    if shared.cancel.load(Ordering::SeqCst) {
+        // Очистка завершилась в worker-е до отправки result; окно уже закрыто.
+        return Some(2);
+    }
     if shared.hidden.load(Ordering::SeqCst) && result.is_ok() {
         let body = pw("Операция успешно завершена");
         let title = pw("AuraArc");
@@ -1166,8 +1155,19 @@ fn run_with_progress_win32(
     // Рабочий поток: обработчик прогресса + работа
     let shared2 = shared.clone();
     let worker = std::thread::spawn(move || {
-        attach_progress_handler(&shared2, bytes_total, entries_total);
-        let res = work();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            attach_progress_handler(&shared2, bytes_total, entries_total);
+            work()
+        }))
+        .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
+        set_progress_handler(None);
+        let res = if shared2.cancel.load(Ordering::SeqCst) {
+            let cleanup = shared2.cleanup.lock().unwrap().clone();
+            run_slot_cleanup(&cleanup);
+            Err("Операция отменена".to_string())
+        } else {
+            res
+        };
         let mut ui = shared2.ui.lock().unwrap();
         ui.done = true;
         match &res {
@@ -1241,12 +1241,9 @@ fn run_with_progress_win32(
         }
     }
 
-    let cancelled = shared.cancel.load(Ordering::SeqCst);
-    if cancelled {
-        // частичные файлы чистим сразу (файлы открыты с FILE_SHARE_DELETE)
-        // и завершаемся немедленно: отмена обязана быть мгновенной
-        cancel_exit(&shared);
-    }
+    // The window is already gone. Cancellation and cleanup run on `worker`;
+    // joining here only keeps this synchronous CLI command alive until cleanup
+    // has completed, without blocking any visible progress UI.
     let res = match worker.join() {
         Ok(r) => r,
         // паника воркера — не маскируем под успех (код 0 = «успех» для Проводника)
@@ -1256,6 +1253,9 @@ fn run_with_progress_win32(
             return 1;
         }
     };
+    if shared.cancel.load(Ordering::SeqCst) {
+        return 2;
+    }
     let hidden = shared.hidden.load(Ordering::SeqCst);
     if hidden && res.is_ok() {
         unsafe {
@@ -1285,15 +1285,12 @@ static META: Mutex<Option<Meta>> = Mutex::new(None);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProgressCloseAction {
     Close,
-    CancelAndKeepOpen,
     CancelAndClose,
 }
 
-fn progress_close_action(gui: bool, done: bool) -> ProgressCloseAction {
+fn progress_close_action(_gui: bool, done: bool) -> ProgressCloseAction {
     if done {
         ProgressCloseAction::Close
-    } else if gui {
-        ProgressCloseAction::CancelAndKeepOpen
     } else {
         ProgressCloseAction::CancelAndClose
     }
@@ -1372,11 +1369,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 match hit {
                     BTN_CANCEL => {
                         shared.request_cancel();
-                        if shared.gui {
-                            let _ = InvalidateRect(hwnd, None, false);
-                        } else {
-                            close_cli_progress_window(hwnd);
-                        }
+                        close_cli_progress_window(hwnd);
                     }
                     BTN_PAUSE => {
                         if !shared.ui.lock().unwrap().done {
@@ -1399,11 +1392,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_CLOSE => {
             if let Some(shared) = shared_for(hwnd) {
                 match progress_close_action(shared.gui, shared.is_done()) {
-                    ProgressCloseAction::CancelAndKeepOpen => {
-                        shared.request_cancel();
-                        let _ = InvalidateRect(hwnd, None, false);
-                        return LRESULT(0);
-                    }
                     ProgressCloseAction::CancelAndClose => {
                         shared.request_cancel();
                         close_cli_progress_window(hwnd);
@@ -2267,17 +2255,17 @@ pub fn prompt_password(title: &str, label: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Политика закрытия окна прогресса: занятая GUI-операция просит отмену и
-// оставляет окно на месте; CLI-операция просит отмену и завершает свой loop.
+// Любое закрытие активного окна прогресса просит отмену и закрывает окно;
+// работа и очистка продолжаются на worker-потоке.
 #[cfg(test)]
 mod progress_close_policy_tests {
     use super::{progress_close_action, ProgressCloseAction};
 
     #[test]
-    fn busy_close_cancels_without_leaving_an_invisible_worker() {
+    fn busy_close_requests_cancel_and_closes_immediately() {
         assert_eq!(
             progress_close_action(true, false),
-            ProgressCloseAction::CancelAndKeepOpen
+            ProgressCloseAction::CancelAndClose
         );
         assert_eq!(
             progress_close_action(false, false),

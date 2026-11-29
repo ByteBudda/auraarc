@@ -692,6 +692,8 @@ const OPT_SEG: usize = 4 * 1024 * 1024;
 /// Потолок длины кандидата в DP: длинные совпадения режутся на куски
 /// (потеря ~0.05% на 64 КиБ-совпадении, зато нет квадратики на повторах).
 const OPT_CAP: usize = 64 * 1024;
+/// Run the expensive DP only if the greedy parse saves at least 3% versus raw.
+const OPT_MIN_GREEDY_GAIN_PERCENT: u128 = 3;
 /// Сколько коротких длин перебирать помимо полной (окно 256 — иначе DP
 /// не может выравниваться под период данных и фрагментирует парсинг).
 const OPT_LEN_WINDOW: usize = 256;
@@ -954,6 +956,16 @@ fn split_optimal(
     if sparse_prefix {
         return greedy;
     }
+    // Compare the exact greedy rANS payload cost with the raw input before
+    // building DP prices. If greedy saves under 3%, the expensive parse is
+    // unlikely to repay its CPU cost; callers still compare this result with
+    // their zstd fallback.
+    let score_started = timing.as_ref().map(|_| std::time::Instant::now());
+    let g_cost = coded_total(&greedy);
+    add_lz_split_phase_time(timing, score_started, LzSplitPhase::Score);
+    if greedy_gain_below_dp_threshold(n, g_cost) {
+        return greedy;
+    }
     let prices_started = timing.as_ref().map(|_| std::time::Instant::now());
     let lit_p = price_table(&hist_of(&greedy.literals));
     let tok_h = hist_of(&greedy.tokens);
@@ -974,7 +986,6 @@ fn split_optimal(
     // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
     // решает реальное кодирование.
     let score_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let g_cost = coded_total(&greedy);
     let d_cost = coded_total(&dp);
     add_lz_split_phase_time(timing, score_started, LzSplitPhase::Score);
     if let Some(timing) = timing.as_deref_mut() {
@@ -1002,6 +1013,13 @@ fn split_optimal(
     } else {
         greedy
     }
+}
+
+/// Whether greedy saves less than the configured percentage against raw input.
+#[inline]
+fn greedy_gain_below_dp_threshold(input_len: usize, greedy_cost: u64) -> bool {
+    let required_saving_percent = 100 - OPT_MIN_GREEDY_GAIN_PERCENT;
+    (greedy_cost as u128) * 100 > (input_len as u128) * required_saving_percent
 }
 
 /// Стоимость потоков после адаптивной rANS/RAW-упаковки.
@@ -2035,7 +2053,10 @@ mod opt_price_tests {
     }
 
     #[test]
-    fn profiled_optimal_records_subphases() {
+    fn greedy_with_under_three_percent_gain_skips_dp() {
+        assert!(greedy_gain_below_dp_threshold(1_000, 971));
+        assert!(!greedy_gain_below_dp_threshold(1_000, 970));
+
         let mut seed = 0xD1B5_4A32_D192_ED03u64;
         let data: Vec<u8> = (0..32 * 1024)
             .map(|_| {
@@ -2045,6 +2066,37 @@ mod opt_price_tests {
                 (seed >> 32) as u8
             })
             .collect();
+        let cfg = hybr_level_cfg(9);
+        let mut ws = LzWorkspace::new();
+        ws.reset_for(
+            data.len().div_ceil(BUCKET_SIZE),
+            cfg.bits,
+            cfg.max_tables,
+            data.len(),
+            cfg.ldm_chains,
+        );
+        let (greedy, sparse_prefix) = split_greedy_core(&data, cfg, &mut ws);
+        assert!(!sparse_prefix, "this case must exercise the 3% gate, not sparse-prefix");
+        assert!(greedy_gain_below_dp_threshold(
+            data.len(),
+            super::coded_total(&greedy),
+        ));
+
+        let mut timing = LzSplitTiming::default();
+        let parsed = {
+            let mut profile = Some(&mut timing);
+            split_optimal(&data, cfg, &mut ws, &mut profile)
+        };
+        assert_eq!(timing.dp_ns, 0, "DP should not run");
+        assert_eq!(timing.prices_ns, 0, "price tables should not be built");
+        assert_eq!(timing.dp_trials, 0);
+        assert!(timing.score_ns > 0, "greedy cost must be measured");
+        assert_eq!(join(&parsed, data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn profiled_optimal_records_subphases() {
+        let data = vec![0xA5; 32 * 1024];
         let mut ws = LzWorkspace::new();
         let mut timing = LzSplitTiming::default();
         {

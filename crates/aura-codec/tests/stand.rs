@@ -50,6 +50,51 @@ mod tests {
         v
     }
 
+    fn synthetic_noise(len: usize) -> Vec<u8> {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        (0..len)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 32) as u8
+            })
+            .collect()
+    }
+
+    fn referenced_block_ids(archive: &PathBuf, file_name: &str) -> Vec<u32> {
+        let bytes = fs::read(archive).unwrap();
+        let file_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let block_count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let mut offset = 20usize;
+        for _ in 0..block_count {
+            let payload_len =
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 4 + payload_len;
+        }
+        for _ in 0..file_count {
+            let name_len =
+                u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) as usize;
+            offset += 2;
+            let name = &bytes[offset..offset + name_len];
+            offset += name_len + 8 + 32 + 1;
+            let range_count =
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 4;
+            let mut blocks = Vec::with_capacity(range_count);
+            for _ in 0..range_count {
+                blocks.push(u32::from_le_bytes(
+                    bytes[offset..offset + 4].try_into().unwrap(),
+                ));
+                offset += 4 + 8 + 8;
+            }
+            if name == file_name.as_bytes() {
+                return blocks;
+            }
+        }
+        panic!("file metadata not found for {file_name}");
+    }
+
     fn write(d: &PathBuf, rel: &str, data: &[u8]) {
         let p = d.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -135,15 +180,15 @@ mod tests {
         let code = synthetic_code(2 << 20);
         let pcm = synthetic_pcm(2 << 20);
         let notes: Vec<u8> = "текстовые заметки проекта ".repeat(40_000).into_bytes();
-        let big = synthetic_code(BLOCK_TARGET + (3 << 20));
+        let big = synthetic_noise(BLOCK_TARGET + (3 << 20));
         let expected: u64 =
             code.len() as u64 + pcm.len() as u64 + notes.len() as u64 + big.len() as u64;
         write(&src, "code.exe", &code);
         write(&src, "audio.wav", &pcm);
         write(&src, "notes.txt", &notes);
         write(&src, "empty.bin", b"");
-        // крупный файл — пересекает границы блоков
-        write(&src, "big/data.bin", &big);
+        // Один большой игровой пакет обязан породить несколько заданий пула.
+        write(&src, "big/data.ucas", &big);
         let out = root.join("corpus.hysd");
 
         let nop = |_: u64| {};
@@ -154,6 +199,12 @@ mod tests {
             rep.blocks >= 2,
             "должно быть несколько блоков: {}",
             rep.blocks
+        );
+        let big_refs = referenced_block_ids(&out, "big/data.ucas");
+        let big_blocks: std::collections::BTreeSet<_> = big_refs.iter().copied().collect();
+        assert!(
+            big_blocks.len() >= 2,
+            "single .ucas file must reference multiple worker blocks: {big_blocks:?}"
         );
         let v = verify_file(&out, Arc::new(nop)).expect("verify");
         assert!(v.failed.is_empty(), "провалы: {:?}", v.failed);

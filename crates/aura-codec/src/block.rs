@@ -184,12 +184,18 @@ fn delta_byte_entropy(sample: &[u8], stride: usize) -> f64 {
 const DELTA_SAMPLE_CAP: usize = 1024 * 1024;
 const DELTA_ENTROPY_GAIN: f64 = 0.35;
 
-/// Быстрая проба перед дорогим HYBR-путём: четыре разнесённых образца,
-/// суммарно 64 КиБ для больших блоков.
+/// Историческая проба для не-HYBR Zstd fallback и preflate profitability:
+/// четыре разнесённых образца, суммарно 64 КиБ для больших блоков.
 const RAW_PROBE_SAMPLE_LEN: usize = 16 * 1024;
 const RAW_PROBE_SAMPLE_COUNT: usize = 4;
 const RAW_PROBE_MIN_BLOCK: usize = 256 * 1024;
 const RAW_PROBE_ENTROPY: f64 = 7.92;
+
+/// HYBR-путь использует более мелкие распределённые выборки для раннего
+/// решения до дорогого Split-LZ/rANS.
+const HYBR_PROBE_SAMPLE_LEN: usize = 4 * 1024;
+const HYBR_PROBE_SAMPLE_COUNT: usize = 16;
+const HYBR_PROBE_ENTROPY: f64 = 7.85;
 const RAW_PROBE_ZSTD_RATIO: f64 = 0.985;
 
 /// Собрать неперекрывающиеся, равномерно разнесённые пробы. Небольшие
@@ -206,6 +212,24 @@ fn raw_probe_sample(data: &[u8]) -> Option<Vec<u8>> {
     let mut sample = Vec::with_capacity(sample_len * RAW_PROBE_SAMPLE_COUNT);
     for i in 0..RAW_PROBE_SAMPLE_COUNT {
         let start = last_start * i / (RAW_PROBE_SAMPLE_COUNT - 1);
+        sample.extend_from_slice(&data[start..start + sample_len]);
+    }
+    Some(sample)
+}
+
+/// HYBR's smaller, evenly distributed probe: 16 × 4 KiB = 64 KiB.
+fn hybr_probe_sample(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < RAW_PROBE_MIN_BLOCK {
+        return None;
+    }
+    let sample_len = HYBR_PROBE_SAMPLE_LEN.min(data.len() / HYBR_PROBE_SAMPLE_COUNT);
+    if sample_len == 0 {
+        return None;
+    }
+    let last_start = data.len() - sample_len;
+    let mut sample = Vec::with_capacity(sample_len * HYBR_PROBE_SAMPLE_COUNT);
+    for i in 0..HYBR_PROBE_SAMPLE_COUNT {
+        let start = last_start * i / (HYBR_PROBE_SAMPLE_COUNT - 1);
         sample.extend_from_slice(&data[start..start + sample_len]);
     }
     Some(sample)
@@ -277,6 +301,27 @@ fn has_precompressed_signature(data: &[u8]) -> bool {
     })
 }
 
+/// Signatures that should keep the full HYBR path available. MZ is checked at
+/// the start of a block; Deflate wrappers include PNG, ZIP, gzip and zlib.
+fn has_mz_or_deflate_signature(data: &[u8]) -> bool {
+    if data.starts_with(b"MZ")
+        || data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"PK\x05\x06")
+        || data.starts_with(b"PK\x07\x08")
+        || data.starts_with(b"\x1f\x8b")
+    {
+        return true;
+    }
+    let Some(&cmf) = data.first() else {
+        return false;
+    };
+    let Some(&flg) = data.get(1) else {
+        return false;
+    };
+    cmf & 0x0f == 8 && cmf >> 4 <= 7 && u16::from_be_bytes([cmf, flg]) % 31 == 0
+}
+
 /// Защита от ложного RAW для PCM: высокий энтропийный исходник может
 /// стать хорошо сжимаемым после stride-delta.
 fn probe_has_delta_signal(sample: &[u8], raw_entropy: f64) -> bool {
@@ -317,6 +362,7 @@ fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
 struct RawProbeDecision {
     bypass: bool,
     format_bypass: bool,
+    fast_zstd: bool,
 }
 
 fn raw_probe_decision(data: &[u8]) -> RawProbeDecision {
@@ -334,6 +380,7 @@ fn raw_probe_decision_for_hint(data: &[u8], hint: BlockHint) -> RawProbeDecision
         BlockHint::Incompressible => RawProbeDecision {
             bypass: true,
             format_bypass: false,
+            fast_zstd: false,
         },
         BlockHint::GamePackage => {
             let Some(sample) = game_package_probe_sample(data) else {
@@ -362,6 +409,47 @@ fn raw_probe_decision_for_hint(data: &[u8], hint: BlockHint) -> RawProbeDecision
         }
         BlockHint::Generic | BlockHint::Code => raw_probe_decision(data),
     }
+}
+
+/// HYBR-only gate. The raw fallback keeps its historical probe for callers such
+/// as preflate profitability; high-entropy candidates here use one full-block
+/// zstd -1 pass instead of Split-LZ/rANS so long-distance repeats remain visible.
+fn hybr_raw_probe_decision(data: &[u8], hint: BlockHint) -> RawProbeDecision {
+    if hint == BlockHint::Incompressible {
+        return raw_probe_decision_for_hint(data, hint);
+    }
+    // These classes/signatures may benefit from transforms or format-aware
+    // parsing; do not hide them behind the high-entropy fast path.
+    if hint == BlockHint::Deflate || has_mz_or_deflate_signature(data) {
+        return RawProbeDecision::default();
+    }
+    // Preserve the established format-specific RAW bypass for MPEG-TS and
+    // compressed ZIP payloads; the new entropy gate targets unrecognized data.
+    if has_precompressed_signature(data) {
+        return raw_probe_decision_for_hint(data, hint);
+    }
+    if let Some(sample) = hybr_probe_sample(data) {
+        let entropy = byte_entropy(&sample);
+        if entropy > HYBR_PROBE_ENTROPY {
+            let zstd_sample = zstd::bulk::compress(&sample, -1);
+            if zstd_sample
+                .as_ref()
+                .is_ok_and(|encoded| encoded.len() as f64 / sample.len() as f64 > RAW_PROBE_ZSTD_RATIO)
+            {
+                let transform_signal = probe_has_delta_signal(&sample, entropy)
+                    || (matches!(hint, BlockHint::Generic | BlockHint::Code)
+                        && probe_has_bcj2_signal(&sample));
+                if !transform_signal {
+                    return RawProbeDecision {
+                        bypass: false,
+                        format_bypass: false,
+                        fast_zstd: true,
+                    };
+                }
+            }
+        }
+    }
+    raw_probe_decision_for_hint(data, hint)
 }
 
 fn game_package_probe_sample(data: &[u8]) -> Option<Vec<u8>> {
@@ -404,6 +492,7 @@ fn raw_probe_decision_from_sample(
     RawProbeDecision {
         bypass: true,
         format_bypass: format_signature,
+        fast_zstd: false,
     }
 }
 
@@ -524,6 +613,17 @@ fn compress_block_unchecked_with_hint(
     };
     let descs = [(codec, orig_len, payload.len() as u64)];
     Ok(write_container(transform, &descs, &[payload], src_hash))
+}
+
+/// Fast high-entropy HYBR candidate: retain a full-block zstd -1 pass so
+/// cross-sample and long-distance repetitions are not discarded by the probe.
+fn compress_block_fast_zstd(data: &[u8], src_hash: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let comp = zstd::bulk::compress(data, -1).map_err(|e| format!("zstd: {e}"))?;
+    if comp.len() >= data.len().saturating_mul(RAW_THRESHOLD_PCT) / 100 {
+        return Ok(raw_block_container(data, src_hash));
+    }
+    let descs = [(CODEC_ZSTD, data.len() as u64, comp.len() as u64)];
+    Ok(write_container(TRANSFORM_NONE, &descs, &[comp], src_hash))
 }
 
 fn transform_apply_for_hint(data: &[u8], hint: BlockHint) -> (Vec<u8>, u8) {
@@ -731,10 +831,14 @@ pub fn compress_block_hybr_with_hint(
     level: u32,
     hint: BlockHint,
 ) -> Result<Vec<u8>, String> {
-    if raw_probe_decision_for_hint(data, hint).bypass {
+    let decision = hybr_raw_probe_decision(data, hint);
+    if decision.bypass {
         return Ok(raw_block_container(data, &blake3(data)));
     }
     let src_hash = blake3(data);
+    if decision.fast_zstd {
+        return compress_block_fast_zstd(data, &src_hash);
+    }
     compress_block_hybr_unchecked(data, level, &src_hash, None, hint)
 }
 
@@ -742,10 +846,15 @@ pub fn compress_block_hybr_with_hint(
 /// RAW. Так не создаём и сразу не выбрасываем полноценную RAW-обёртку HYBR
 /// (ещё одну копию чанка) на высокоэнтропийных блоках.
 pub fn compress_block_hybr_if_smaller(data: &[u8], level: u32) -> Result<Option<Vec<u8>>, String> {
-    if should_bypass_compression(data) {
+    let decision = hybr_raw_probe_decision(data, BlockHint::Generic);
+    if decision.bypass {
         return Ok(None);
     }
     let src_hash = blake3(data);
+    if decision.fast_zstd {
+        let packed = compress_block_fast_zstd(data, &src_hash)?;
+        return Ok((packed.len() < data.len()).then_some(packed));
+    }
     compress_block_hybr_if_smaller_after_probe(data, level, &src_hash)
 }
 
@@ -757,8 +866,13 @@ pub fn compress_block_hybr_if_smaller_with_hash(
     level: u32,
     src_hash: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, String> {
-    if should_bypass_compression(data) {
+    let decision = hybr_raw_probe_decision(data, BlockHint::Generic);
+    if decision.bypass {
         return Ok(None);
+    }
+    if decision.fast_zstd {
+        let packed = compress_block_fast_zstd(data, src_hash)?;
+        return Ok((packed.len() < data.len()).then_some(packed));
     }
     compress_block_hybr_if_smaller_after_probe(data, level, src_hash)
 }
@@ -829,13 +943,22 @@ pub fn compress_block_hybr_if_smaller_with_hash_profiled(
 ) -> Result<Option<Vec<u8>>, String> {
     *timing = HybrBlockTiming::default();
     let started = std::time::Instant::now();
-    let decision = raw_probe_decision(data);
+    let decision = hybr_raw_probe_decision(data, BlockHint::Generic);
     timing.probe_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    timing.fast_bypassed = decision.bypass;
+    timing.fast_bypassed = decision.bypass || decision.fast_zstd;
     timing.format_bypassed = decision.format_bypass;
     if decision.bypass {
         timing.encode_ns = 0;
         return Ok(None);
+    }
+    if decision.fast_zstd {
+        let started = std::time::Instant::now();
+        let packed = compress_block_fast_zstd(data, src_hash);
+        let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        timing.fallback_ns = elapsed;
+        timing.encode_ns = elapsed;
+        let packed = packed?;
+        return Ok((packed.len() < data.len()).then_some(packed));
     }
 
     let started = std::time::Instant::now();
@@ -1493,6 +1616,37 @@ mod tests {
     }
 
     #[test]
+    fn hybr_probe_uses_sixteen_4k_slices_and_fast_zstd_keeps_long_repeats() {
+        let unit = synthetic_noise(256 * 1024);
+        let data = unit.repeat(4);
+        let sample = hybr_probe_sample(&data).expect("large HYBR probe");
+        assert_eq!(sample.len(), HYBR_PROBE_SAMPLE_COUNT * HYBR_PROBE_SAMPLE_LEN);
+        assert_eq!(&sample[..HYBR_PROBE_SAMPLE_LEN], &data[..HYBR_PROBE_SAMPLE_LEN]);
+        assert_eq!(
+            &sample[sample.len() - HYBR_PROBE_SAMPLE_LEN..],
+            &data[data.len() - HYBR_PROBE_SAMPLE_LEN..]
+        );
+        let decision = hybr_raw_probe_decision(&data, BlockHint::Generic);
+        assert!(decision.fast_zstd, "high-entropy sampled regions should skip HYBR");
+
+        let packed = compress_block_hybr_with_hint(&data, 9, BlockHint::Generic).unwrap();
+        assert!(packed.len() < data.len() / 2, "zstd -1 should retain long repeats");
+        assert_eq!(decompress_block(&packed).unwrap(), data);
+
+        let mut mz = synthetic_noise(1 << 20);
+        mz[..2].copy_from_slice(b"MZ");
+        assert!(has_mz_or_deflate_signature(&mz));
+        let decision = hybr_raw_probe_decision(&mz, BlockHint::Generic);
+        assert!(!decision.fast_zstd && !decision.bypass);
+
+        let mut gzip = synthetic_noise(1 << 20);
+        gzip[..2].copy_from_slice(b"\x1f\x8b");
+        assert!(has_mz_or_deflate_signature(&gzip));
+        let decision = hybr_raw_probe_decision(&gzip, BlockHint::Generic);
+        assert!(!decision.fast_zstd && !decision.bypass);
+    }
+
+    #[test]
     fn game_package_hint_applies_the_lower_entropy_bypass_threshold() {
         let data = synthetic_limited_entropy(256 * 1024, 200);
         let sample = game_package_probe_sample(&data).expect("game probe sample");
@@ -1633,6 +1787,8 @@ mod tests {
         .unwrap()
         .is_none());
         assert!(timing.fast_bypassed);
+        assert!(timing.fallback_ns > 0, "fast zstd fallback should be timed");
+        assert_eq!(timing.split_lz_ns, 0, "Split-LZ must be bypassed");
 
         let packed = compress_block_hybr(&noise, 9).unwrap();
         assert_eq!(packed[5], TRANSFORM_NONE);

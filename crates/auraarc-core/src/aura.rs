@@ -66,6 +66,76 @@ const MAX_INFLIGHT_EXTRACT: usize = 16;
 /// может держать несколько буферов по ~32 МиБ, поэтому не раздуваем reorder queue.
 const MAX_EXTRACT_WINDOW: usize = 4;
 
+/// Credits are held from the first input byte of a chunk/pack until its
+/// ordered disk write (including per-chunk FEC) is complete. Bounded job and
+/// result channels alone are insufficient: the writer can drain results into
+/// an unbounded reorder map while waiting for an earlier slow chunk.
+fn new_in_flight_window(
+    capacity: usize,
+) -> (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let capacity = capacity.max(1);
+    let (release, available) = std::sync::mpsc::sync_channel(capacity);
+    for _ in 0..capacity {
+        release.send(()).expect("in-flight credit channel is open");
+    }
+    (release, available)
+}
+
+/// Acquire a credit without becoming permanently stuck if the writer or a
+/// worker failed. The reader owns the receiver, the ordered writer returns
+/// credits only after persisting the corresponding sequence number.
+fn acquire_in_flight(
+    available: &std::sync::mpsc::Receiver<()>,
+    failed: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    loop {
+        if failed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Упаковка остановлена".into());
+        }
+        match available.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(()) => {
+                if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Упаковка остановлена".into());
+                }
+                return Ok(());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Поток записи остановлен".into());
+            }
+        }
+    }
+}
+
+/// Insert one completed result and synchronously drain every newly-contiguous
+/// sequence. `write` must finish writing all bytes before returning; this is
+/// also where the pipeline returns the corresponding in-flight credits.
+fn push_ordered_result<T>(
+    pending: &mut std::collections::BTreeMap<usize, T>,
+    next: &mut usize,
+    seq: usize,
+    value: T,
+    mut write: impl FnMut(usize, T) -> Result<(), String>,
+) -> Result<usize, String> {
+    if seq < *next || pending.contains_key(&seq) {
+        return Err(format!("Повторный или устаревший номер чанка: {seq}"));
+    }
+    pending.insert(seq, value);
+    let mut written = 0usize;
+    while let Some(value) = pending.remove(next) {
+        let seq = *next;
+        write(seq, value)?;
+        *next = next
+            .checked_add(1)
+            .ok_or_else(|| "Переполнение номера чанка".to_string())?;
+        written += 1;
+    }
+    Ok(written)
+}
+
 /// Opt-in timing counters for one .aura pack operation (`AURA_PROFILE=1`).
 /// Worker timings are accumulated across threads and can exceed wall time.
 struct PackProfile {
@@ -2505,19 +2575,24 @@ fn pack_dedup(
     let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let end_pos: u64 = match std::thread::scope(|s| -> Result<u64, String> {
-        // backpressure: ограниченные каналы (≈2×воркеров), иначе на
-        // больших архивах очередь готовых паков съедает память
-        let cap = workers().saturating_mul(2).max(1);
+        // Ограничиваем не только очереди, но все задания с момента чтения
+        // до упорядоченной записи (включая результаты в reorder map).
+        let n_workers = workers();
+        let cap = n_workers.saturating_mul(2).max(1);
+        let (permit_tx, permit_rx) = new_in_flight_window(cap);
         let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(cap);
         let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
         let (res_tx, res_rx) =
             std::sync::mpsc::sync_channel::<Result<(usize, AuraChunkInfo, Vec<u8>), String>>(cap);
 
-        // писатель: пишет паки по порядку id + FEC-блок (этап 5)
+        // Писатель удерживает credit для каждого результата в reorder map и
+        // возвращает его только после чанка и его FEC на диске.
         let writer = {
             let infos = infos.clone();
             let err = err.clone();
+            let failed = failed.clone();
             let has_fec = has_fec.clone();
+            let permit_release = permit_tx.clone();
             let sink_path = sink_path.to_path_buf();
             let trailer_copy = trailer_copy;
             let profile = profile.clone();
@@ -2525,168 +2600,216 @@ fn pack_dedup(
             let enabled = save_enabled.clone();
             let bytes = save_bytes.clone();
             let file = save_file.clone();
-            s.spawn(move || -> Result<u64, String> {
-                let mut wf = File::options()
-                    .write(true)
-                    .open(&sink_path)
-                    .map_err(|e| format!("{}: {e}", sink_path.display()))?;
-                use std::io::{Seek, Write as _};
-                wf.seek(SeekFrom::Start(sink_start))
-                    .map_err(|e| e.to_string())?;
-                let mut next = base_chunk;
-                let mut pos = sink_start;
-                let mut save_progress = SaveProgress::new(reporter, enabled, bytes, file);
-                let mut written = 0usize;
-                let mut last_copy = sink_start;
-                let mut pending: std::collections::BTreeMap<usize, (AuraChunkInfo, Vec<u8>)> =
-                    Default::default();
-                loop {
-                    match res_rx.recv() {
-                        Ok(Ok((id, info, comp))) => {
-                            pending.insert(id, (info, comp));
-                            while let Some((mut info, comp)) = pending.remove(&next) {
-                                info.offset = pos;
-                                // раунд 53: FEC-блок пишется, только если
-                                // паритет съедает меньше половины выигрыша
-                                // сжатия — иначе несжимаемые данные
-                                // раздувались бы паритетом (fec_offset==0
-                                // декодер трактует как «без FEC»)
-                                let blob =
-                                    if fec && fec_pays(info.orig_len as u64, comp.len() as u64) {
-                                        Some(profiled_fec_encode(&comp, profile.as_deref())?)
-                                    } else {
-                                        None
-                                    };
-                                if blob.is_some() {
-                                    has_fec.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    info.fec_offset = pos + comp.len() as u64;
+            s.spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<u64, String> {
+                        let mut wf = File::options()
+                            .write(true)
+                            .open(&sink_path)
+                            .map_err(|e| format!("{}: {e}", sink_path.display()))?;
+                        use std::io::{Seek, Write as _};
+                        wf.seek(SeekFrom::Start(sink_start))
+                            .map_err(|e| e.to_string())?;
+                        let mut next = base_chunk;
+                        let mut pos = sink_start;
+                        let mut save_progress = SaveProgress::new(reporter, enabled, bytes, file);
+                        let mut written = 0usize;
+                        let mut last_copy = sink_start;
+                        let mut pending: std::collections::BTreeMap<
+                            usize,
+                            (AuraChunkInfo, Vec<u8>),
+                        > = Default::default();
+                        loop {
+                            match res_rx.recv() {
+                                Ok(Ok((id, info, comp))) => {
+                                    push_ordered_result(
+                                        &mut pending,
+                                        &mut next,
+                                        id,
+                                        (info, comp),
+                                        |seq, (mut info, comp)| {
+                                            info.offset = pos;
+                                            // FEC сохраняет прежний контейнерный формат:
+                                            // паритет идёт сразу за финальными байтами чанка.
+                                            let blob =
+                                                if fec
+                                                    && fec_pays(
+                                                        info.orig_len as u64,
+                                                        comp.len() as u64,
+                                                    )
+                                                {
+                                                    Some(profiled_fec_encode(
+                                                        &comp,
+                                                        profile.as_deref(),
+                                                    )?)
+                                                } else {
+                                                    None
+                                                };
+                                            if blob.is_some() {
+                                                has_fec.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                                info.fec_offset = pos + comp.len() as u64;
+                                            }
+                                            profiled_write_with_progress(
+                                                &mut wf,
+                                                &comp,
+                                                profile.as_deref(),
+                                                &mut pos,
+                                                sink_start,
+                                                &mut save_progress,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            if let Some(blob) = blob {
+                                                profiled_write_with_progress(
+                                                    &mut wf,
+                                                    &blob,
+                                                    profile.as_deref(),
+                                                    &mut pos,
+                                                    sink_start,
+                                                    &mut save_progress,
+                                                )
+                                                .map_err(|e| e.to_string())?;
+                                            }
+                                            let mut chunks = infos.lock().unwrap();
+                                            let index = seq.checked_sub(base_chunk).ok_or_else(|| {
+                                                "Внутренняя ошибка порядка чанков".to_string()
+                                            })?;
+                                            let slot = chunks.get_mut(index).ok_or_else(|| {
+                                                "Отсутствует метадата записанного чанка".to_string()
+                                            })?;
+                                            *slot = info;
+                                            drop(chunks);
+                                            written += 1;
+                                            // append-only: сохраняем действующий
+                                            // трейлер в пределах окна recovery-scan.
+                                            if let Some(tr) = &trailer_copy {
+                                                if written % 32 == 0
+                                                    || pos.saturating_sub(last_copy)
+                                                        >= 16 * 1024 * 1024
+                                                {
+                                                    profiled_write_with_progress(
+                                                        &mut wf,
+                                                        tr,
+                                                        profile.as_deref(),
+                                                        &mut pos,
+                                                        sink_start,
+                                                        &mut save_progress,
+                                                    )
+                                                    .map_err(|e| e.to_string())?;
+                                                    last_copy = pos;
+                                                }
+                                            }
+                                            permit_release
+                                                .send(())
+                                                .map_err(|_| "Читатель упаковки остановлен".to_string())?;
+                                            Ok(())
+                                        },
+                                    )?;
                                 }
-                                profiled_write_with_progress(
-                                    &mut wf,
-                                    &comp,
-                                    profile.as_deref(),
-                                    &mut pos,
-                                    sink_start,
-                                    &mut save_progress,
-                                )
-                                .map_err(|e| e.to_string())?;
-                                if let Some(b) = blob {
-                                    profiled_write_with_progress(
-                                        &mut wf,
-                                        &b,
-                                        profile.as_deref(),
-                                        &mut pos,
-                                        sink_start,
-                                        &mut save_progress,
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                                }
-                                let mut g = infos.lock().unwrap();
-                                if next < g.len() + base_chunk {
-                                    g[next - base_chunk] = info;
-                                }
-                                drop(g);
-                                next += 1;
-                                written += 1;
-                                // append-only: копия текущего валидного
-                                // трейлера каждые 32 чанка (не реже 64 МиБ)
-                                if let Some(tr) = &trailer_copy {
-                                    if written % 32 == 0
-                                        || pos.saturating_sub(last_copy) >= 16 * 1024 * 1024
-                                    {
-                                        profiled_write_with_progress(
-                                            &mut wf,
-                                            tr,
-                                            profile.as_deref(),
-                                            &mut pos,
-                                            sink_start,
-                                            &mut save_progress,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                        last_copy = pos;
-                                    }
-                                }
+                                Ok(Err(error)) => return Err(error),
+                                Err(_) => break,
                             }
                         }
-                        Ok(Err(e)) => {
-                            *err.lock().unwrap() = Some(e);
-                            break;
+                        if !pending.is_empty() {
+                            return Err("Поток результатов завершился с пропущенным паком".into());
                         }
-                        Err(_) => break,
+                        wf.flush().map_err(|e| e.to_string())?;
+                        Ok(pos)
+                    },
+                ))
+                .unwrap_or_else(|_| Err("Поток записи прерван".into()));
+                if let Err(error) = &result {
+                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let mut slot = err.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(error.clone());
                     }
                 }
-                let _ = wf.flush();
-                Ok(pos)
+                result
             })
         };
 
         // пул компрессоров (compression + шифрование)
         let crypto = std::sync::Arc::new(crypto);
-        for _ in 0..workers() {
+        for _ in 0..n_workers {
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
             let failed = failed.clone();
             let has_raw = has_raw.clone();
             let crypto = crypto.clone();
             let profile = profile.clone();
-            s.spawn(move || loop {
-                let job = job_rx.lock().unwrap().recv();
-                let Ok((id, data)) = job else { break };
-                if failed.load(std::sync::atomic::Ordering::SeqCst) {
-                    continue;
-                }
-                let orig_len = data.len() as u32;
-                let (comp, codec, raw, hash) =
-                    match compress_chunk_owned(data, &codec_cfg, profile.as_deref()) {
-                        Ok(result) => result,
-                        Err(er) => {
-                            let _ = res_tx.send(Err(er));
+            s.spawn(move || {
+                let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loop {
+                        let job = job_rx.lock().unwrap().recv();
+                        let Ok((id, data)) = job else { break };
+                        if failed.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
                         }
-                    };
-                if let Some(profile) = profile.as_ref() {
-                    profile.record_chunk(orig_len as u64, comp.len() as u64, raw);
-                }
-                if raw {
-                    has_raw.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                let mut info = AuraChunkInfo {
-                    comp_len: comp.len() as u64,
-                    orig_len,
-                    hash,
-                    offset: 0,
-                    fec_offset: 0,
-                    codec,
-                    nonce_index: None,
-                };
-                let comp = if let Some((key, base)) = crypto.as_ref() {
-                    let Some(nonce_index) = id
-                        .checked_sub(base_chunk)
-                        .and_then(|seq| u64::try_from(seq).ok())
-                        .and_then(|seq| nonce_start_index.checked_add(seq))
-                    else {
-                        let _ = res_tx.send(Err("Счётчик nonce .aura переполнен".into()));
-                        break;
-                    };
-                    info.nonce_index = Some(nonce_index);
-                    match aead_seal(
-                        key,
-                        &chunk_nonce(base, nonce_index),
-                        info.hash.as_slice(),
-                        &comp,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            let _ = res_tx.send(Err(e));
+                        let orig_len = data.len() as u32;
+                        let (comp, codec, raw, hash) =
+                            match compress_chunk_owned(data, &codec_cfg, profile.as_deref()) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let _ = res_tx.send(Err(error));
+                                    break;
+                                }
+                            };
+                        if let Some(profile) = profile.as_ref() {
+                            profile.record_chunk(orig_len as u64, comp.len() as u64, raw);
+                        }
+                        if raw {
+                            has_raw.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let mut info = AuraChunkInfo {
+                            comp_len: comp.len() as u64,
+                            orig_len,
+                            hash,
+                            offset: 0,
+                            fec_offset: 0,
+                            codec,
+                            nonce_index: None,
+                        };
+                        let comp = if let Some((key, base)) = crypto.as_ref() {
+                            let Some(nonce_index) = id
+                                .checked_sub(base_chunk)
+                                .and_then(|seq| u64::try_from(seq).ok())
+                                .and_then(|seq| nonce_start_index.checked_add(seq))
+                            else {
+                                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let _ = res_tx.send(Err("Счётчик nonce .aura переполнен".into()));
+                                break;
+                            };
+                            info.nonce_index = Some(nonce_index);
+                            match aead_seal(
+                                key,
+                                &chunk_nonce(base, nonce_index),
+                                info.hash.as_slice(),
+                                &comp,
+                            ) {
+                                Ok(comp) => comp,
+                                Err(error) => {
+                                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let _ = res_tx.send(Err(error));
+                                    break;
+                                }
+                            }
+                        } else {
+                            comp
+                        };
+                        info.comp_len = comp.len() as u64;
+                        if res_tx.send(Ok((id, info, comp))).is_err() {
+                            failed.store(true, std::sync::atomic::Ordering::SeqCst);
                             break;
                         }
                     }
-                } else {
-                    comp
-                };
-                info.comp_len = comp.len() as u64;
-                if res_tx.send(Ok((id, info, comp))).is_err() {
-                    break;
+                }));
+                if worker_result.is_err() {
+                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = res_tx.send(Err("Поток сжатия прерван".into()));
                 }
             });
         }
@@ -2697,9 +2820,14 @@ fn pack_dedup(
             base_chunk: usize,
             infos: &std::sync::Mutex<Vec<AuraChunkInfo>>,
             job_tx: &std::sync::mpsc::SyncSender<(usize, Vec<u8>)>,
-        ) {
+            permit_held: &mut bool,
+            failed: &std::sync::atomic::AtomicBool,
+        ) -> Result<(), String> {
             if pack.is_empty() {
-                return;
+                return Ok(());
+            }
+            if !*permit_held {
+                return Err("Внутренняя ошибка окна упаковки".into());
             }
             let seq = {
                 let mut g = infos.lock().unwrap();
@@ -2716,12 +2844,21 @@ fn pack_dedup(
             };
             let data = std::mem::take(pack);
             pack.reserve(PACK_TARGET + CDC_MAX);
-            let _ = job_tx.send((seq, data));
+            job_tx.send((seq, data)).map_err(|_| {
+                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                "Пул сжатия остановлен".to_string()
+            })?;
+            *permit_held = false;
+            Ok(())
         }
 
         report_progress("", "Упаковка", None, false);
         let mut pack: Vec<u8> = Vec::with_capacity(PACK_TARGET + CDC_MAX);
+        let mut pack_permit_held = false;
         for (rel, is_dir, path, mtime) in entries {
+            if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("Упаковка остановлена".into());
+            }
             if rel.as_bytes().len() > 65535 {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err(format!("Слишком длинное имя записи: {rel}"));
@@ -2764,8 +2901,16 @@ fn pack_dedup(
             let mut last_report: u64 = 0;
             let mut buf: Vec<u8> = Vec::with_capacity(CDC_MAX + 256 * 1024);
             let mut eof = false;
+            let mut input_permit_held = false;
             loop {
+                if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Упаковка остановлена".into());
+                }
                 if !eof && buf.len() < CDC_MAX {
+                    if !input_permit_held {
+                        acquire_in_flight(&permit_rx, &failed)?;
+                        input_permit_held = true;
+                    }
                     let mut tmp = [0u8; 256 * 1024];
                     let read_started = profile.as_ref().map(|_| std::time::Instant::now());
                     let read_result = rdr.read(&mut tmp);
@@ -2780,6 +2925,12 @@ fn pack_dedup(
                     let n = read_result.map_err(|e| e.to_string())?;
                     if n == 0 {
                         eof = true;
+                        if buf.is_empty() && input_permit_held {
+                            permit_tx.send(()).map_err(|_| {
+                                "Поток упаковки остановлен".to_string()
+                            })?;
+                            input_permit_held = false;
+                        }
                     } else {
                         buf.extend_from_slice(&tmp[..n]);
                         read_so_far += n as u64;
@@ -2828,11 +2979,22 @@ fn pack_dedup(
                             let g = infos.lock().unwrap();
                             base_chunk + g.len()
                         };
+                        if pack.is_empty() {
+                            acquire_in_flight(&permit_rx, &failed)?;
+                            pack_permit_held = true;
+                        }
                         let v = (seq, pack.len() as u64, cut as u32);
                         g.insert(h, v);
                         pack.extend_from_slice(&chunk);
                         if pack.len() >= PACK_TARGET {
-                            flush_pack(&mut pack, base_chunk, &infos, &job_tx);
+                            flush_pack(
+                                &mut pack,
+                                base_chunk,
+                                &infos,
+                                &job_tx,
+                                &mut pack_permit_held,
+                                &failed,
+                            )?;
                         }
                         v
                     }
@@ -2842,6 +3004,12 @@ fn pack_dedup(
                     offset: slot.1,
                     len: slot.2,
                 });
+                if buf.is_empty() && input_permit_held {
+                    permit_tx
+                        .send(())
+                        .map_err(|_| "Поток упаковки остановлен".to_string())?;
+                    input_permit_held = false;
+                }
             }
             files_out.push(AuraFileRef {
                 name: rel.clone(),
@@ -2853,7 +3021,14 @@ fn pack_dedup(
             });
             report_progress(rel, "Упаковка", Some(display_size), true);
         }
-        flush_pack(&mut pack, base_chunk, &infos, &job_tx);
+        flush_pack(
+            &mut pack,
+            base_chunk,
+            &infos,
+            &job_tx,
+            &mut pack_permit_held,
+            &failed,
+        )?;
         // воркеры завершают оставшиеся паки, писатель дописывает всё
         drop(job_tx);
         drop(res_tx); // иначе res_rx не закроется и писатель будет ждать вечно
@@ -2869,7 +3044,9 @@ fn pack_dedup(
             .unwrap_or(Err("Поток упаковки прерван".into()))
     }) {
         Ok(pos) => pos,
-        Err(e) => return Err(e),
+        Err(error) => {
+            return Err(err.lock().unwrap().take().unwrap_or(error));
+        }
     };
 
     progress_reporter.report_partial(
@@ -3114,6 +3291,7 @@ fn pack_entries(
     let mut files_out: Vec<AuraFileRef> = Vec::with_capacity(entries.len());
     let mut buf: Vec<u8> = Vec::with_capacity(CHUNK_TARGET + 64 * 1024);
     let mut buf_offset: u64 = 0;
+    let mut read_permit_held = false;
 
     let infos: std::sync::Arc<std::sync::Mutex<Vec<AuraChunkInfo>>> = Default::default();
     let has_raw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3125,19 +3303,24 @@ fn pack_entries(
     let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let end_pos: u64 = match std::thread::scope(|s| -> Result<u64, String> {
-        // backpressure: ограниченные каналы (≈2×воркеров), иначе на
-        // больших архивах очередь готовых чанков съедает память
-        let cap = workers().saturating_mul(2).max(1);
+        // Строгое окно num_workers*2 охватывает частично читаемый чанк,
+        // задания воркеров, результаты и reorder map до ordered write.
+        let n_workers = workers();
+        let cap = n_workers.saturating_mul(2).max(1);
+        let (permit_tx, permit_rx) = new_in_flight_window(cap);
         let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(cap);
         let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
         let (res_tx, res_rx) =
             std::sync::mpsc::sync_channel::<Result<(usize, AuraChunkInfo, Vec<u8>), String>>(cap);
 
-        // писатель: пишет чанки по порядку, заполняет infos и смещения (v2)
+        // Писатель держит reorder map в пределах credits и сразу пишет
+        // каждый освободившийся последовательный чанк (+ его FEC).
         let writer = {
             let infos = infos.clone();
             let err = err.clone();
+            let failed = failed.clone();
             let has_fec = has_fec.clone();
+            let permit_release = permit_tx.clone();
             let sink_path = sink_path.to_path_buf();
             let trailer_copy = trailer_copy;
             let profile = profile.clone();
@@ -3145,109 +3328,137 @@ fn pack_entries(
             let enabled = save_enabled.clone();
             let bytes = save_bytes.clone();
             let file = save_file.clone();
-            s.spawn(move || -> Result<u64, String> {
-                let mut wf = File::options()
-                    .write(true)
-                    .open(&sink_path)
-                    .map_err(|e| format!("{}: {e}", sink_path.display()))?;
-                use std::io::{Seek, Write as _};
-                wf.seek(SeekFrom::Start(sink_start))
-                    .map_err(|e| e.to_string())?;
-                let mut next = 0usize;
-                let mut pos = sink_start;
-                let mut save_progress = SaveProgress::new(reporter, enabled, bytes, file);
-                let mut written = 0usize;
-                let mut last_copy = sink_start;
-                let mut pending: std::collections::BTreeMap<usize, (AuraChunkInfo, Vec<u8>)> =
-                    Default::default();
-                loop {
-                    match res_rx.recv() {
-                        Ok(Ok((seq, info, comp))) => {
-                            pending.insert(seq, (info, comp));
-                            while let Some((mut info, comp)) = pending.remove(&next) {
-                                info.offset = pos;
-                                // этап 5: FEC-блок пишется сразу после чанка;
-                                // кодируется над финальными (на-дисковыми)
-                                // байтами — шифротекстом для зашифрованных.
-                                // раунд 53: паритет — только при достаточном
-                                // выигрыше сжатия (см. fec_pays)
-                                let blob =
-                                    if fec && fec_pays(info.orig_len as u64, comp.len() as u64) {
-                                        Some(profiled_fec_encode(&comp, profile.as_deref())?)
-                                    } else {
-                                        None
-                                    };
-                                if blob.is_some() {
-                                    has_fec.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    info.fec_offset = pos + comp.len() as u64;
+            s.spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<u64, String> {
+                        let mut wf = File::options()
+                            .write(true)
+                            .open(&sink_path)
+                            .map_err(|e| format!("{}: {e}", sink_path.display()))?;
+                        use std::io::{Seek, Write as _};
+                        wf.seek(SeekFrom::Start(sink_start))
+                            .map_err(|e| e.to_string())?;
+                        let mut next = 0usize;
+                        let mut pos = sink_start;
+                        let mut save_progress = SaveProgress::new(reporter, enabled, bytes, file);
+                        let mut written = 0usize;
+                        let mut last_copy = sink_start;
+                        let mut pending: std::collections::BTreeMap<
+                            usize,
+                            (AuraChunkInfo, Vec<u8>),
+                        > = Default::default();
+                        loop {
+                            match res_rx.recv() {
+                                Ok(Ok((seq, info, comp))) => {
+                                    push_ordered_result(
+                                        &mut pending,
+                                        &mut next,
+                                        seq,
+                                        (info, comp),
+                                        |seq, (mut info, comp)| {
+                                            info.offset = pos;
+                                            // FEC остается совместимым: parity-блок
+                                            // записывается сразу после compressed bytes.
+                                            let blob =
+                                                if fec
+                                                    && fec_pays(
+                                                        info.orig_len as u64,
+                                                        comp.len() as u64,
+                                                    )
+                                                {
+                                                    Some(profiled_fec_encode(
+                                                        &comp,
+                                                        profile.as_deref(),
+                                                    )?)
+                                                } else {
+                                                    None
+                                                };
+                                            if blob.is_some() {
+                                                has_fec.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                                info.fec_offset = pos + comp.len() as u64;
+                                            }
+                                            profiled_write_with_progress(
+                                                &mut wf,
+                                                &comp,
+                                                profile.as_deref(),
+                                                &mut pos,
+                                                sink_start,
+                                                &mut save_progress,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            if let Some(blob) = blob {
+                                                profiled_write_with_progress(
+                                                    &mut wf,
+                                                    &blob,
+                                                    profile.as_deref(),
+                                                    &mut pos,
+                                                    sink_start,
+                                                    &mut save_progress,
+                                                )
+                                                .map_err(|e| e.to_string())?;
+                                            }
+                                            let mut chunks = infos.lock().unwrap();
+                                            let slot = chunks.get_mut(seq).ok_or_else(|| {
+                                                "Отсутствует метадата записанного чанка".to_string()
+                                            })?;
+                                            *slot = info;
+                                            drop(chunks);
+                                            written += 1;
+                                            // append-only: после записи чанка
+                                            // сохраняем валидный trailer для recovery.
+                                            if let Some(tr) = &trailer_copy {
+                                                if written % 32 == 0
+                                                    || pos.saturating_sub(last_copy)
+                                                        >= 16 * 1024 * 1024
+                                                {
+                                                    profiled_write_with_progress(
+                                                        &mut wf,
+                                                        tr,
+                                                        profile.as_deref(),
+                                                        &mut pos,
+                                                        sink_start,
+                                                        &mut save_progress,
+                                                    )
+                                                    .map_err(|e| e.to_string())?;
+                                                    last_copy = pos;
+                                                }
+                                            }
+                                            permit_release
+                                                .send(())
+                                                .map_err(|_| "Читатель упаковки остановлен".to_string())?;
+                                            Ok(())
+                                        },
+                                    )?;
                                 }
-                                profiled_write_with_progress(
-                                    &mut wf,
-                                    &comp,
-                                    profile.as_deref(),
-                                    &mut pos,
-                                    sink_start,
-                                    &mut save_progress,
-                                )
-                                .map_err(|e| e.to_string())?;
-                                if let Some(b) = blob {
-                                    profiled_write_with_progress(
-                                        &mut wf,
-                                        &b,
-                                        profile.as_deref(),
-                                        &mut pos,
-                                        sink_start,
-                                        &mut save_progress,
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                                }
-                                let mut g = infos.lock().unwrap();
-                                if next < g.len() {
-                                    g[next] = info;
-                                }
-                                drop(g);
-                                next += 1;
-                                written += 1;
-                                // append-only: копия текущего валидного
-                                // трейлера каждые 32 чанка — после обрыва
-                                // добавления валидный трейлер остаётся в
-                                // хвосте и open_index_backscan находит его
-                                // (стриминговый скан всего файла не нужен)
-                                if let Some(tr) = &trailer_copy {
-                                    // Copy well before the 128-MiB backscan cap; one
-                                    // max-sized chunk may overshoot this interval.
-                                    if written % 32 == 0
-                                        || pos.saturating_sub(last_copy) >= 16 * 1024 * 1024
-                                    {
-                                        profiled_write_with_progress(
-                                            &mut wf,
-                                            tr,
-                                            profile.as_deref(),
-                                            &mut pos,
-                                            sink_start,
-                                            &mut save_progress,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                        last_copy = pos;
-                                    }
-                                }
+                                Ok(Err(error)) => return Err(error),
+                                Err(_) => break, // все воркеры закончили
                             }
                         }
-                        Ok(Err(e)) => {
-                            *err.lock().unwrap() = Some(e);
-                            break;
+                        if !pending.is_empty() {
+                            return Err("Поток результатов завершился с пропущенным чанком".into());
                         }
-                        Err(_) => break, // все воркеры закончили
+                        wf.flush().map_err(|e| e.to_string())?;
+                        Ok(pos)
+                    },
+                ))
+                .unwrap_or_else(|_| Err("Поток записи прерван".into()));
+                if let Err(error) = &result {
+                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let mut slot = err.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(error.clone());
                     }
                 }
-                let _ = wf.flush();
-                Ok(pos)
+                result
             })
         };
 
-        // пул компрессоров
+        // пул компрессоров (compression + шифрование)
         let crypto = std::sync::Arc::new(crypto);
-        for _ in 0..workers() {
+        for _ in 0..n_workers {
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
             let failed = failed.clone();
@@ -3255,66 +3466,76 @@ fn pack_entries(
             let crypto = crypto.clone();
             let profile = profile.clone();
             s.spawn(move || {
-                loop {
-                    let job = job_rx.lock().unwrap().recv();
-                    let Ok((seq, data)) = job else { break };
-                    if failed.load(std::sync::atomic::Ordering::SeqCst) {
-                        continue;
-                    }
-                    let orig_len = data.len() as u32;
-                    let (comp, codec, raw, hash) =
-                        match compress_chunk_owned(data, &codec_cfg, profile.as_deref()) {
-                            Ok(result) => result,
-                            Err(er) => {
-                                let _ = res_tx.send(Err(er));
-                                break;
-                            }
-                        };
-                    if let Some(profile) = profile.as_ref() {
-                        profile.record_chunk(orig_len as u64, comp.len() as u64, raw);
-                    }
-                    if raw {
-                        has_raw.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    let mut info = AuraChunkInfo {
-                        comp_len: comp.len() as u64,
-                        orig_len,
-                        hash,
-                        offset: 0,
-                        fec_offset: 0,
-                        codec,
-                        nonce_index: None,
-                    };
-                    // v4 stores an append-unique counter per chunk; v1-v3
-                    // remain readable with their legacy global chunk indices.
-                    let comp = if let Some((key, base)) = crypto.as_ref() {
-                        let Some(nonce_index) = u64::try_from(seq)
-                            .ok()
-                            .and_then(|seq| nonce_start_index.checked_add(seq))
-                        else {
-                            let _ = res_tx.send(Err("Счётчик nonce .aura переполнен".into()));
+                let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loop {
+                        let job = job_rx.lock().unwrap().recv();
+                        let Ok((seq, data)) = job else { break };
+                        if failed.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
-                        };
-                        info.nonce_index = Some(nonce_index);
-                        match aead_seal(
-                            key,
-                            &chunk_nonce(base, nonce_index),
-                            info.hash.as_slice(),
-                            &comp,
-                        ) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                let _ = res_tx.send(Err(e));
-                                break;
-                            }
                         }
-                    } else {
-                        comp
-                    };
-                    info.comp_len = comp.len() as u64;
-                    if res_tx.send(Ok((seq, info, comp))).is_err() {
-                        break;
+                        let orig_len = data.len() as u32;
+                        let (comp, codec, raw, hash) =
+                            match compress_chunk_owned(data, &codec_cfg, profile.as_deref()) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let _ = res_tx.send(Err(error));
+                                    break;
+                                }
+                            };
+                        if let Some(profile) = profile.as_ref() {
+                            profile.record_chunk(orig_len as u64, comp.len() as u64, raw);
+                        }
+                        if raw {
+                            has_raw.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let mut info = AuraChunkInfo {
+                            comp_len: comp.len() as u64,
+                            orig_len,
+                            hash,
+                            offset: 0,
+                            fec_offset: 0,
+                            codec,
+                            nonce_index: None,
+                        };
+                        // v4 stores an append-unique counter per chunk; v1-v3
+                        // remain readable with their legacy global chunk indices.
+                        let comp = if let Some((key, base)) = crypto.as_ref() {
+                            let Some(nonce_index) = u64::try_from(seq)
+                                .ok()
+                                .and_then(|seq| nonce_start_index.checked_add(seq))
+                            else {
+                                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let _ = res_tx.send(Err("Счётчик nonce .aura переполнен".into()));
+                                break;
+                            };
+                            info.nonce_index = Some(nonce_index);
+                            match aead_seal(
+                                key,
+                                &chunk_nonce(base, nonce_index),
+                                info.hash.as_slice(),
+                                &comp,
+                            ) {
+                                Ok(comp) => comp,
+                                Err(error) => {
+                                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let _ = res_tx.send(Err(error));
+                                    break;
+                                }
+                            }
+                        } else {
+                            comp
+                        };
+                        info.comp_len = comp.len() as u64;
+                        if res_tx.send(Ok((seq, info, comp))).is_err() {
+                            failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
                     }
+                }));
+                if worker_result.is_err() {
+                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = res_tx.send(Err("Поток сжатия прерван".into()));
                 }
             });
         }
@@ -3322,6 +3543,9 @@ fn pack_entries(
         report_progress("", "Упаковка", None, false);
         // (записи добавляются в files_out с уже готовыми ссылками)
         for (rel, is_dir, path, mtime) in entries {
+            if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("Упаковка остановлена".into());
+            }
             // имя записи в индексе — u16-длина: сверхдлинные пути отбраковываем
             if rel.as_bytes().len() > 65535 {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3366,6 +3590,9 @@ fn pack_entries(
             // иначе 0% и «время неизвестно» до конца первого файла
             let mut last_report: u64 = 0;
             while done < size {
+                if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Упаковка остановлена".into());
+                }
                 // чанк полон — отдаём пулу на сжатие (CORE-01)
                 if buf.len() as u64 - buf_offset >= CHUNK_TARGET as u64 {
                     let take = (buf.len() as u64 - buf_offset) as usize;
@@ -3393,7 +3620,11 @@ fn pack_entries(
                         });
                         g.len() - 1
                     };
-                    let _ = job_tx.send((seq, data));
+                    job_tx.send((seq, data)).map_err(|_| {
+                        failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        "Пул сжатия остановлен".to_string()
+                    })?;
+                    read_permit_held = false;
                     if can_move {
                         buf_offset = 0;
                     } else {
@@ -3403,6 +3634,10 @@ fn pack_entries(
                             buf_offset = 0;
                         }
                     }
+                }
+                if !read_permit_held {
+                    acquire_in_flight(&permit_rx, &failed)?;
+                    read_permit_held = true;
                 }
                 let free = (CHUNK_TARGET as u64 - (buf.len() as u64 - buf_offset)) as usize;
                 let want = free
@@ -3451,6 +3686,9 @@ fn pack_entries(
             } else {
                 buf[buf_offset as usize..].to_vec()
             };
+            if !read_permit_held {
+                return Err("Внутренняя ошибка окна упаковки".into());
+            }
             let seq = {
                 let mut g = infos.lock().unwrap();
                 g.push(AuraChunkInfo {
@@ -3464,7 +3702,11 @@ fn pack_entries(
                 });
                 g.len() - 1
             };
-            let _ = job_tx.send((seq, data));
+            job_tx.send((seq, data)).map_err(|_| {
+                failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                "Пул сжатия остановлен".to_string()
+            })?;
+            read_permit_held = false;
         }
         // воркеры завершают оставшиеся чанки, писатель дописывает всё
         drop(job_tx);
@@ -3481,7 +3723,9 @@ fn pack_entries(
             .unwrap_or(Err("Поток упаковки прерван".into()))
     }) {
         Ok(pos) => pos,
-        Err(e) => return Err(e),
+        Err(error) => {
+            return Err(err.lock().unwrap().take().unwrap_or(error));
+        }
     };
 
     progress_reporter.report_partial(
@@ -4729,6 +4973,169 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn reorder_window_backpressures_until_results_are_written_in_order() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::TryRecvError;
+
+        let capacity = 2;
+        let (release, available) = new_in_flight_window(capacity);
+        let failed = AtomicBool::new(false);
+        for _ in 0..capacity {
+            acquire_in_flight(&available, &failed).unwrap();
+        }
+        assert!(matches!(available.try_recv(), Err(TryRecvError::Empty)));
+
+        let mut next = 0;
+        let mut pending = std::collections::BTreeMap::new();
+        let mut written = Vec::new();
+        let drained = push_ordered_result(&mut pending, &mut next, 1, 1, |seq, value| {
+            assert_eq!(seq, value);
+            written.push(seq);
+            release.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drained, 0);
+        assert_eq!(pending.len(), 1);
+        assert!(written.is_empty(), "later chunks must wait for the gap");
+        assert!(matches!(available.try_recv(), Err(TryRecvError::Empty)));
+
+        let drained = push_ordered_result(&mut pending, &mut next, 0, 0, |seq, value| {
+            assert_eq!(seq, value);
+            written.push(seq);
+            release.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drained, 2);
+        assert_eq!(written, [0, 1]);
+        assert_eq!(next, 2);
+        assert!(pending.is_empty());
+        assert!(available.try_recv().is_ok());
+        assert!(available.try_recv().is_ok());
+    }
+
+    #[test]
+    fn waiting_reader_stops_promptly_when_cancellation_is_signalled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let (release, available) = new_in_flight_window(1);
+        let failed = Arc::new(AtomicBool::new(false));
+        acquire_in_flight(&available, &failed).unwrap();
+        let worker_failed = failed.clone();
+        let waiter = std::thread::spawn(move || acquire_in_flight(&available, &worker_failed));
+
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        failed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            waiter.join().unwrap().unwrap_err(),
+            "Упаковка остановлена"
+        );
+        drop(release);
+    }
+
+    #[test]
+    fn progress_cancellation_unwinds_after_chunk_submission() {
+        use std::sync::Arc;
+
+        let d = tmp_dir("cancel_stream");
+        let src = d.join("large.bin");
+        let size = CHUNK_TARGET as u64 + 3 * READ_PROGRESS_CHUNK;
+        File::create(&src).unwrap().set_len(size).unwrap();
+        let sink = d.join("partial.aura");
+        File::create(&sink).unwrap();
+        let cancel_at = CHUNK_TARGET as u64 + READ_PROGRESS_CHUNK;
+        let session = aura_arc::progress::ProgressSession::new(Arc::new(move |info| {
+            if info.stage == "Упаковка" && info.file_bytes_done >= cancel_at {
+                panic!("test cancellation");
+            }
+        }));
+        let _scope = session.enter();
+        let entries = vec![("large.bin".to_string(), false, src, None)];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pack_entries(
+                &entries,
+                CodecCfg {
+                    zstd: None,
+                    lzma_dict: None,
+                    wlog_max: 27,
+                    method: CompressMethod::Zstd,
+                    hybr_level: None,
+                },
+                None,
+                0,
+                0,
+                false,
+                &sink,
+                0,
+                None,
+            )
+        }));
+        drop(_scope);
+        let written_before_unwind = std::fs::metadata(&sink).unwrap().len();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(result.is_err(), "the progress callback should cancel packing");
+        assert_eq!(
+            written_before_unwind,
+            CHUNK_TARGET as u64,
+            "the submitted solid chunk must be drained before unwind"
+        );
+    }
+
+    #[test]
+    fn dedup_cancellation_unwinds_after_pack_submission() {
+        use std::sync::Arc;
+
+        let d = tmp_dir("cancel_dedup_stream");
+        let src = d.join("large.bin");
+        let size = CHUNK_TARGET + 4 * CDC_MAX;
+        let payload = rnd_payload(size, 0x13A5_7B9D);
+        std::fs::write(&src, payload).unwrap();
+        let sink = d.join("partial-dedup.aura");
+        File::create(&sink).unwrap();
+        // Wait until the CDC reader has processed past one full pack boundary;
+        // cancellation then unwinds after a pack has been submitted, with more
+        // source bytes still buffered for FastCDC.
+        let cancel_at = CHUNK_TARGET as u64 + CDC_MAX as u64 + READ_PROGRESS_CHUNK;
+        let session = aura_arc::progress::ProgressSession::new(Arc::new(move |info| {
+            if info.stage == "Упаковка" && info.file_bytes_done >= cancel_at {
+                panic!("test cancellation");
+            }
+        }));
+        let scope = session.enter();
+        let entries = vec![("large.bin".to_string(), false, src, None)];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pack_dedup(
+                &entries,
+                CodecCfg {
+                    zstd: None,
+                    lzma_dict: None,
+                    wlog_max: 27,
+                    method: CompressMethod::Zstd,
+                    hybr_level: None,
+                },
+                None,
+                0,
+                0,
+                false,
+                Default::default(),
+                &sink,
+                0,
+                None,
+            )
+        }));
+        drop(scope);
+        let written_before_unwind = std::fs::metadata(&sink).unwrap().len();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(result.is_err(), "the progress callback should cancel packing");
+        assert!(
+            written_before_unwind >= CHUNK_TARGET as u64,
+            "the submitted dedup pack must be drained before unwind"
+        );
     }
 
     #[test]
@@ -6001,6 +6408,39 @@ mod fec_tests {
         extract_aura(&arc, &d.join("out"), &index, None).expect("восстановление");
         assert_eq!(std::fs::read(d.join("out").join("a.txt")).unwrap(), payload);
         verify_aura(&arc, &index, None).expect("verify после восстановления");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn streaming_fec_keeps_inline_layout_and_recovers_ordered_multichunk_archive() {
+        let d = std::env::temp_dir().join(format!("aura_fec_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("large.bin");
+        // 34 MiB forces two solid chunks; both have enough savings for inline FEC.
+        let payload = super::semi_payload(272, 0x5A17_3C91);
+        std::fs::write(&src, &payload).unwrap();
+        let arc = d.join("streamed.aura");
+        compress_aura_m(&[src.clone()], &arc, 1, None, CompressMethod::Zstd, false)
+            .expect("streamed pack with FEC");
+
+        let (index, _, _) = open_index(&arc).unwrap();
+        assert!(index.chunks.len() >= 2, "must exercise reorder across chunks");
+        assert!(index.flags & FLAG_HAS_FEC != 0);
+        for pair in index.chunks.windows(2) {
+            assert!(pair[0].offset < pair[1].offset, "ordered chunk offsets");
+        }
+        assert!(index.chunks.iter().all(|chunk| {
+            chunk.fec_offset != 0 && chunk.fec_offset == chunk.offset + chunk.comp_len
+        }));
+
+        // The existing .aura parity blob stays inline after its compressed chunk.
+        corrupt_subblocks(&arc, 0, &[0, 1]);
+        let (damaged_index, _, _) = open_index(&arc).unwrap();
+        extract_aura(&arc, &d.join("out"), &damaged_index, None)
+            .expect("inline parity restores the first streamed chunk");
+        assert_eq!(std::fs::read(d.join("out/large.bin")).unwrap(), payload);
+        verify_aura(&arc, &damaged_index, None).expect("verify restored archive");
         let _ = std::fs::remove_dir_all(&d);
     }
 

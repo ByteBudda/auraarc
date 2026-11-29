@@ -438,9 +438,10 @@ impl ProgressView {
                 .hover(|style| style.bg(tint(BAD, 0.18)))
                 .text_size(px(11.0))
                 .text_color(rgb_h(BAD))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.shared.request_cancel();
                     cx.notify();
+                    window.remove_window();
                 }))
                 .child("Отмена")
                 .into_any_element()
@@ -461,6 +462,11 @@ impl ProgressView {
 
 impl Render for ProgressView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.shared.is_cancelling() {
+            // GuiWindow::request_cancel can originate from the parent window;
+            // close this view on its next render while the worker unwinds.
+            window.remove_window();
+        }
         let snapshot = self.shared.snapshot();
         let has_overall = snapshot.done || snapshot.bytes_total > 0 || snapshot.entries_total > 0;
         let finalizing = crate::cliwin::is_finalizing_snapshot(&snapshot);

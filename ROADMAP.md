@@ -279,13 +279,16 @@ L3 → 10.7 → 10.8 → 10.9.
 (по внешнему ревью кода aura-codec/auraarc-core; порядок — патчами)
 
 ### 11.1 — Скорость упаковки (P1)
-- Проверка: установлен временный Rust 1.88 в `target/rust-toolchain-1.88`;
-  все 13 тестов `lz_split` + `rans` прошли через отдельный rustc harness
-  (включая sparse-prefix и L9 optimal parse). Workspace `cargo test` не смог
-  разрешить `flate2` из пустого offline-кеша, поэтому `block.rs`/`.aura` ещё
-  не собраны. `cargo fmt --check` нашёл широкие форматные расхождения по
-  репозиторию; массовый reformat не применялся. Бенчмарков нет — прирост
-  скорости и влияние на плотность пока не подтверждены.
+- **Историческая проверка:** временный Rust 1.88 в
+  `target/rust-toolchain-1.88`; все 13 тестов `lz_split` + `rans` прошли через
+  отдельный rustc harness (sparse-prefix и L9 optimal parse). Тогда workspace
+  `cargo test` не смог разрешить `flate2`; `cargo fmt --check` нашёл широкие
+  форматные расхождения, массовый reformat не применялся.
+- **Текущее окружение:** Cargo/rustc 1.100.1 доступны в локальном Python toolchain,
+  но `rustfmt`/`cargo-fmt` отсутствуют. Для локальных native тестов нужен system
+  linker (`-C link-self-contained=no -C linker-features=-lld`); результаты
+  повторного codec suite и workspace dependency blocker записаны в 11.2.
+  Бенчмарков нет — прирост скорости и влияние на плотность пока не подтверждены.
 - ✅ `block.rs`: four-point probe (4 × 16 КиБ) перед Split-LZ, трансформами
   и полным zstd. RAW выбирается только при Shannon entropy > 7.92 бит/байт
   И zstd-1 ratio > 0.985; дешёвые delta/BCJ2-пробы защищают PCM и машинный
@@ -317,11 +320,18 @@ L3 → 10.7 → 10.8 → 10.9.
 - ✅ Preflate: BitReader собирает биты через 64-bit window, Huffman code
   записывается одним развёрнутым полем; добавлен Zip64 EOCD Locator/record и
   ZIP64 extra parsing с roundtrip-регрессией.
-- **Приёмка ещё открыта:** текущий изолированный offline `cargo test --release`
-  прошёл: 80 unit + 11 integration tests. Это не workspace build.
-  Speed/ratio на целевом корпусе не измерены. `zip_entries` сохраняет hard cap
-  512 MiB на входной файл, поэтому реальный >4-GiB ZIP benchmark/use case не
-  подтверждён; Windows/workspace интеграция также не проверена.
+- **Приёмка ещё открыта:** повторный полный isolated offline release suite для
+  текущих исходников `crates/aura-codec` прошёл: 80 unit + 11 integration tests.
+  Тест выполнялся из временной копии крейта с локальным vendor-набором
+  `~/.cargo/auraarc-vendor/aura-codec`, Rust 1.100.1; sandbox требует системный
+  linker (`-C link-self-contained=no -C linker-features=-lld`). Это не workspace
+  build и не проверка совместимости с Rust 1.88. Workspace-команда
+  `cargo test --locked --offline -p aura-arc --lib` остановилась до компиляции:
+  локальный crates.io index не содержит `blake3`. `rustfmt` в установленном
+  toolchain отсутствует. Speed/ratio на целевом корпусе не измерены. `zip_entries`
+  сохраняет hard cap 512 MiB на входной файл, поэтому реальный >4-GiB ZIP
+  benchmark/use case не подтверждён; Windows/workspace интеграция также не
+  проверена.
 
 ### 11.3 — Плотность матчинга и BCJ2 (P1)
 - ✅ `lz_split.rs`: L5/L9 теперь используют 4 кандидата на hash-set, L1
@@ -441,12 +451,16 @@ brotli-эксперименты, ProjFS) снимаются с приорите�
   вынесена в std-only `crates/auraarc-core/src/extract_order.rs`, используемый
   полным extractor; прямой `rustc --test` для этого production-модуля прошёл
   **2/2**: ограничение permit-окна и прогресс при задержанном первом чанке с
-  sparse IDs; бинарник тестов повторён 20 раз без сбоев. До этих правок
+  sparse IDs; бинарник тестов повторён 20 раз без сбоев. В текущем окружении
+  точный модуль повторно собран Rust 1.100.1 и тоже прошёл **2/2**; отдельный
+  прямой тест `extract_cache.rs` прошёл **2/2** для FIFO byte-budget eviction.
+  До этих правок
   `rustfmt` разобрал `aura.rs`, а `git diff --check` был чист. Сейчас изменённые
   Rust-файлы прошли syntax parse через isolated `syn`, но `cargo fmt --check`
-  недоступен: в toolchain нет `cargo-fmt`/`rustfmt`. Это проверяет scheduler
-  helper, но не весь extractor: Cargo test блокирован до компиляции,
-  потому что доступный offline vendor не содержит `argon2`; реальные `.aura`
+  недоступен: установленный toolchain 1.100.1 не содержит `rustfmt`. Это
+  проверяет scheduler helper, но не весь extractor: актуальный workspace test
+  остановился до компиляции на отсутствующем в offline registry пакете `blake3`;
+  реальные `.aura`
   roundtrip/hash, peak memory, throughput и Windows runtime не проверены. В
   рабочей копии добавлена ранняя проверка chunk size до чтения/аллокации:
   32 МиБ для solid, максимум 36 МиБ для CDC dedup-pack, +16 bytes только для
@@ -490,10 +504,10 @@ pre-existing links в `.aura`/ZIP/vendor, root link и успешной уста
 Для target без поддерживаемого backend сборка намеренно завершается ошибкой,
 а не переходит на небезопасный path-based fallback.
 
-**Приёмка P0 пока не подтверждена:** workspace `cargo test --locked -p aura-arc
---no-default-features --no-run` не дошёл до компиляции: локальный онлайн-запрос к
-crates.io index завершился TLS/network error, а offline-попытка ранее
-останавливалась на отсутствующем пакете `flate2`. Отдельный harness с точными
+**Приёмка P0 пока не подтверждена:** свежая попытка workspace
+`cargo test --locked --offline -p aura-arc --lib` остановилась до компиляции:
+локальный crates.io index не содержит `blake3`; более ранний онлайн-запрос к
+index завершился TLS/network error. Отдельный harness с точными
 `safe_fs.rs`/`unix.rs` из репозитория скомпилирован против `rustix 1.1.6` (его
 checksum совпадает с `Cargo.lock`); реальные Rustix syscalls прошли 6/6 проверок
 root/nested/final symlink rejection, sentinel preservation, traversal rejection
@@ -504,10 +518,10 @@ dва `bool`-поля, которым передавались целые лит
 (`FILE_RENAME_INFO.ReplaceIfExists` и `FILE_DISPOSITION_INFO.DeleteFile`);
 права ancestor traversal также сужены, но это не Windows build verification.
 Добавленный `.github/workflows/archive-extraction-security.yml` содержит
-Ubuntu/Windows vendor и `.aura`/external ZIP regressions. GitHub создал run
-`46151399374`, но оба job были остановлены до запуска шагов из-за сообщения
-GitHub о failed account payments/spending limit; ни одна тестовая команда там не
-выполнилась. После восстановления Actions billing workflow нужно перезапустить.
+Ubuntu/Windows vendor и `.aura`/external ZIP regressions. Последний PR run
+`46264998315` не запустил ни один job: GitHub сообщает о failed account
+payments/spending limit, оба job завершились с нулём шагов. После восстановления
+Actions billing workflow нужно перезапустить.
 До успешных workspace Unix integration tests и Windows build/runtime проверок
 P0 не закрывать.
 
@@ -557,31 +571,45 @@ P0 не закрывать.
   zstd или пропуска фильтра. Регрессии прошли exact-source harness-ы: trailer
   1/1, footer/parser 5/5 и decoder unknown-ID short-circuit 1/1 (decoder
   dependencies были заглушками); это не заменяет core build.
-- **Проверка пока ограниченная:** isolated offline `aura-codec` release suite
-  прошёл 80 unit + 11 integration tests, включая seeded HYBR/HYSD,
-  range-outside-raw и malformed ZIP64 regressions. `auraarc-core` Cargo test
-  остановился до компиляции: доступный offline vendor не содержит `argon2`;
+- **Проверка пока ограниченная:** повторный прогон isolated offline
+  `aura-codec` release suite на текущих исходниках прошёл: 80 unit + 11
+  integration tests, включая seeded HYBR/HYSD, range-outside-raw и malformed
+  ZIP64 regressions. Тесты запускались с Rust 1.100.1 и локальным codec vendor,
+  не в workspace. Свежая workspace попытка
+  `cargo test --locked --offline -p aura-arc --lib` остановилась на разрешении
+  зависимостей: локальный crates.io index не содержит `blake3`;
   новые core regressions для footer/KDF/read_dir и PNG archive extraction не
-  проверены в workspace. Отдельные предыдущие harness-ы с production
-  `stand.rs`/`fec.rs` прошли, но использовали заглушки для BLAKE3, zstd, BCJ,
-  CDC и preflate; malformed preflate tests проходили с passthrough-заглушкой
-  `flate2`. Это не fuzzer/property framework. Workspace regressions пока не
-  запускались; §12.2 остаётся открытым до их выполнения.
+  компилировались. Отдельные предыдущие harness-ы с production `stand.rs`/`fec.rs`
+  прошли, но использовали заглушки для BLAKE3, zstd, BCJ, CDC и preflate;
+  malformed preflate tests проходили с passthrough-заглушкой `flate2`. Это не
+  fuzzer/property framework. Workspace regressions всё ещё не запускались;
+  §12.2 остаётся открытым до их выполнения.
 
 ### 12.3 — UI операции не должны исчезать (P1)
 
 - **Изменение в рабочей копии (2026-11-28):** в GUI убрано сворачивание
   `active_window` сразу после `gui_open` — активным могло быть само окно
-  прогресса; его X запрашивает отмену и оставляет окно до завершения. Контекстные
-  `--compress`/`--extract` переведены на тот же GPUI-view; старый Win32 UI остаётся
-  fallback при невозможности открыть GPUI. Win32 CLI-X теперь тоже равен
-  безопасной отмене, а не закрытию окна с продолжающейся невидимой операцией.
-  После завершения окно закрывается штатно. Кнопка «В фоне»
-  остаётся явным скрытием; CLI показывает итоговый MessageBox. Добавлен тест
-  таблицы политики закрытия (GUI/CLI × running/done), но Rust-тест и Windows
+  прогресса. Контекстные `--compress`/`--extract` используют тот же GPUI-view;
+  старый Win32 UI остаётся fallback. Теперь крестик и кнопка отмены запрашивают
+  отмену и сразу закрывают progress window; операция разворачивается и cleanup
+  выполняется на worker-потоке, не удерживая видимое окно. То же для CLI GPUI и
+  Win32 fallback; синхронный CLI ждёт завершения worker после закрытия UI.
+  «В фоне» остаётся отдельным действием. Добавлены отдельные тесты политики
+  закрытия, worker cleanup и различия cancel/panic; app Rust-тесты/Windows
   runtime ещё не запускались.
-- Развести regressions для GUI cancellation и аварийной паники; закрытие окна,
-  отмена и завершение должны давать три различимых результата.
+- **Ограничение памяти `.aura` в рабочей копии:** solid и CDC-dedup pipeline
+  удерживают credit с начала чтения чанка/пака до его ordered write вместе с
+  FEC; окно ёмкостью `2 * workers` охватывает задания, результаты и reorder map.
+  Порядок чанков и inline FEC сохранены. Добавлены регрессии backpressure/order,
+  отмены обоих pack-путей и многоблочного FEC/roundtrip; workspace core build и
+  эти тесты пока не запущены: offline Cargo не разрешает `blake3`, online index
+  получает TLS connect error, а Rust toolchain не содержит rustfmt.
+- **Scope:** для ограничения памяти и закрытия progress window стендовый `.hysd`
+  не требуется; format не менялся. Пересмотреть это только при отдельном
+  пользовательском сценарии, который реально использует standalone HYSD.
+- Проверить на доступном Windows workspace, что закрытие, отмена и завершение
+  дают ожидаемые разные результаты; соответствующие policy/worker regressions
+  добавлены, но пока не запускались.
 - **ETA в рабочей копии:** fallback-оверлей считает скорость по сумме
   завершённых байтов и частичных байтов текущего файла; вынесен helper
   `estimate_eta_seconds` и добавлены регрессии: большой файл получает ETA до
