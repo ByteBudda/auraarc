@@ -1578,12 +1578,13 @@ fn zip_entries(file: &[u8]) -> Result<Vec<ZipEntry>, String> {
     Ok(entries)
 }
 
-/// Разобрать deflate-записи zip: позиции данных в файле + распакованные
-/// данные (с проверкой CRC32). Прочие методы и шифрованные — пропускаются.
+/// Найти DEFLATE-диапазоны в ZIP без предварительного inflate. `split()` ниже
+/// одновременно строит raw-поток и проверяет размер/CRC, поэтому каждую запись
+/// распаковываем ровно один раз. Прочие методы и шифрованные — пропускаются.
 fn zip_deflate_entries(
     file: &[u8],
     entries: &[ZipEntry],
-) -> Result<Vec<(usize, usize, Vec<u8>)>, String> {
+) -> Result<Vec<(usize, usize, usize, u32)>, String> {
     let mut out = Vec::new();
     let mut raw_total = 0usize;
     for e in entries {
@@ -1607,7 +1608,7 @@ fn zip_deflate_entries(
             .ok_or("zip: смещение данных переполнено")?;
         let comp_len =
             usize::try_from(e.comp).map_err(|_| "zip: длина DEFLATE вне адресного пространства")?;
-        let data_end = data_off
+        let _data_end = data_off
             .checked_add(comp_len)
             .filter(|&end| end <= file.len())
             .ok_or("zip: данные записи за файлом")?;
@@ -1620,29 +1621,13 @@ fn zip_deflate_entries(
             .checked_add(uncomp_len)
             .filter(|&total| total <= MAX_PREFLATE_OUTPUT)
             .ok_or("zip: суммарный распакованный размер превышает лимит")?;
-        let comp_data = &file[data_off..data_end];
-        use std::io::Read as _;
-        let rd = flate2::read::DeflateDecoder::new(comp_data);
-        let mut bounded = rd.take(e.uncomp as u64 + 1);
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(uncomp_len)
-            .map_err(|_| "zip: не удалось выделить память для распаковки")?;
-        bounded
-            .read_to_end(&mut raw)
-            .map_err(|_: std::io::Error| "zip: inflate не удался")?;
-        if raw.len() != uncomp_len {
-            return Err("zip: размер после inflate не совпал".into());
-        }
-        if crc32(&raw) != e.crc {
-            return Err("zip: CRC32 записи не совпал".into());
-        }
         out.try_reserve(1)
-            .map_err(|_| "zip: не удалось выделить таблицу распакованных записей")?;
-        out.push((data_off, comp_len, raw));
+            .map_err(|_| "zip: не удалось выделить таблицу записей")?;
+        out.push((data_off, comp_len, uncomp_len, e.crc));
     }
     // порядок локальных заголовков в файле может отличаться от порядка
     // центрального каталога — выравниваем по смещению данных
-    out.sort_by_key(|(off, _, _)| *off);
+    out.sort_by_key(|(off, _, _, _)| *off);
     Ok(out)
 }
 
@@ -1662,28 +1647,32 @@ pub fn zip_split(file: &[u8]) -> Result<Split, String> {
     append_journal(&mut rec, b"ZIP1")?;
     put_varint_journal(&mut rec, defs.len() as u64)?;
     let mut raw = Vec::new();
-    for (off, clen, data) in &defs {
+    for &(off, clen, uncomp_len, expected_crc) in &defs {
         let end = off
-            .checked_add(*clen)
+            .checked_add(clen)
             .filter(|&end| end <= file.len())
             .ok_or("zip: DEFLATE-диапазон вне файла")?;
-        let defl = &file[*off..end];
-        let split = split(defl)?;
-        if split.raw.len() != data.len() {
+        let defl = &file[off..end];
+        let mut split = split(defl)?;
+        let split_raw_len = split.raw.len();
+        if split_raw_len != uncomp_len {
             return Err("zip: размер deflate/inflate не сходится".into());
+        }
+        if crc32(&split.raw) != expected_crc {
+            return Err("zip: CRC32 записи не совпал".into());
         }
         let raw_end = raw
             .len()
-            .checked_add(data.len())
+            .checked_add(split_raw_len)
             .filter(|&len| len <= MAX_PREFLATE_OUTPUT)
             .ok_or("zip: распакованные записи превышают лимит")?;
         if raw_end > raw.capacity() {
-            raw.try_reserve(data.len())
+            raw.try_reserve(split_raw_len)
                 .map_err(|_| "zip: не удалось собрать распакованные записи")?;
         }
-        raw.extend_from_slice(data);
-        put_varint_journal(&mut rec, *clen as u64)?;
-        put_varint_journal(&mut rec, split.raw.len() as u64)?;
+        raw.append(&mut split.raw);
+        put_varint_journal(&mut rec, clen as u64)?;
+        put_varint_journal(&mut rec, split_raw_len as u64)?;
         put_varint_journal(&mut rec, split.rec.len() as u64)?;
         append_journal(&mut rec, &split.rec)?;
     }
@@ -1692,13 +1681,13 @@ pub fn zip_split(file: &[u8]) -> Result<Split, String> {
     segs.try_reserve(defs.len().saturating_mul(2).saturating_add(1))
         .map_err(|_| "zip: не удалось выделить таблицу сегментов")?;
     let mut pos = 0usize;
-    for (off, clen, _) in &defs {
-        if *off > pos {
+    for &(off, clen, _, _) in &defs {
+        if off > pos {
             segs.push((0u8, pos, off - pos));
         }
-        segs.push((1, *off, *clen));
+        segs.push((1, off, clen));
         pos = off
-            .checked_add(*clen)
+            .checked_add(clen)
             .ok_or("zip: конец записи переполнен")?;
     }
     if pos < file.len() {

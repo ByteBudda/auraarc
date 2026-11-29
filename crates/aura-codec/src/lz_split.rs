@@ -31,6 +31,9 @@ pub const MAX_WINDOW: usize = 512 * 1024 * 1024;
 pub const MAX_BLOCK: usize = 1024 * 1024 * 1024; // защита декодера от переполнения
 const MAX_OFFSET_SLOT: u32 = usize::BITS - (MAX_WINDOW - 1).leading_zeros();
 const SENTINEL: u32 = u32::MAX;
+// Индексы ограничены размерами таблиц; `usize::MAX` — маркер отсутствующего хеша.
+const NO_HASH: usize = usize::MAX;
+const NO_POSITION_HASH: u32 = u32::MAX;
 
 /// Уровневые параметры HYBR (этап 07.1).
 ///
@@ -112,13 +115,10 @@ pub fn hybr_level_cfg(level: u32) -> HybrLevel {
     }
 }
 
-/// Проверка: окупается ли совпадение длиной len на дистанции offset
-/// с учётом цены записи (token 1Б + slot 1Б + slot-1 бит офсета).
-#[inline(always)]
 /// Хеш LDM (8 байт, независимый множитель — не коллидирует со scroll
-/// hash8 основной таблицы).
-fn hash8_ldm(p: &[u8]) -> usize {
-    let v = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
+/// hash8 основной таблицы). Принимает уже загруженное слово.
+#[inline(always)]
+fn hash8_ldm_value(v: u64) -> usize {
     (v.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) >> (64 - LDM_BITS)) as usize
 }
 
@@ -175,6 +175,8 @@ impl LdmPrefixProbe {
     }
 }
 
+/// Проверка: окупается ли совпадение длиной `len` на дистанции `offset`
+/// с учётом цены токена, слота и битов смещения.
 fn is_profitable_match(len: usize, offset: usize) -> bool {
     match len {
         0..=3 => false,
@@ -386,15 +388,13 @@ impl<'a> BitReader<'a> {
 // ---------------------------------------------------------------------
 
 #[inline]
-fn hash4(p: &[u8], bits: u32) -> usize {
-    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-    (v.wrapping_mul(2654435761) >> (32 - bits)) as usize
+fn hash4_value(v: u32, bits: u32) -> u32 {
+    v.wrapping_mul(2654435761) >> (32 - bits)
 }
 
 #[inline]
-fn hash8(p: &[u8], bits: u32) -> usize {
-    let v = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
-    (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize
+fn hash8_value(v: u64, bits: u32) -> u32 {
+    (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as u32
 }
 
 /// Длина совпадения от (cand, i) вперёд (лимит — конец данных).
@@ -412,16 +412,29 @@ fn match_len(data: &[u8], cand: usize, i: usize, cap: usize) -> usize {
 }
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct PositionHashes {
-    h4: usize,
-    h8: Option<usize>,
+    word: u64, // исходное 8-байтовое слово для отложенного LDM-хеша
+    h4: u32,
+    h8: u32, // NO_POSITION_HASH, если осталось меньше 8 байт
 }
 
 #[inline]
 fn position_hashes(data: &[u8], pos: usize, bits4: u32, bits8: u32) -> PositionHashes {
-    PositionHashes {
-        h4: hash4(&data[pos..], bits4),
-        h8: (pos + 8 <= data.len()).then(|| hash8(&data[pos..], bits8)),
+    if pos + 8 <= data.len() {
+        let word = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        PositionHashes {
+            word,
+            h4: hash4_value(word as u32, bits4),
+            h8: hash8_value(word, bits8),
+        }
+    } else {
+        let word4 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        PositionHashes {
+            word: 0,
+            h4: hash4_value(word4, bits4),
+            h8: NO_POSITION_HASH,
+        }
     }
 }
 
@@ -440,17 +453,9 @@ fn insert_pos_hashed(tables: &mut [TablePair], pos: usize, hashes: PositionHashe
     let bucket = pos / BUCKET_SIZE;
     let table_index = bucket_table_index(bucket, tables.len());
     let t = &mut tables[table_index];
-    t.h4[hashes.h4] = pos as u32;
-    if let Some(h8) = hashes.h8 {
-        t.h8[h8] = pos as u32;
-    }
-}
-
-/// Подать позицию в таблицы (4-way: таблица выбирается по бакету).
-#[inline]
-fn insert_pos(tables: &mut [TablePair], data: &[u8], pos: usize, bits4: u32, bits8: u32) {
-    if pos + MIN_MATCH <= data.len() {
-        insert_pos_hashed(tables, pos, position_hashes(data, pos, bits4, bits8));
+    t.h4[hashes.h4 as usize] = pos as u32;
+    if hashes.h8 != NO_POSITION_HASH {
+        t.h8[hashes.h8 as usize] = pos as u32;
     }
 }
 
@@ -498,7 +503,7 @@ fn find_match(
     for _ in 0..tb {
         let t = &tables[table_index];
         // hash4
-        let c4 = t.h4[hashes.h4];
+        let c4 = t.h4[hashes.h4 as usize];
         if c4 != SENTINEL {
             let c = c4 as usize;
             if c < i {
@@ -510,8 +515,8 @@ fn find_match(
             }
         }
         // hash8 — обычно длиннее; не сравниваем повторно кандидата hash4.
-        if let Some(h8) = hashes.h8 {
-            let c8 = t.h8[h8];
+        if hashes.h8 != NO_POSITION_HASH {
+            let c8 = t.h8[hashes.h8 as usize];
             if c8 != SENTINEL && c8 != c4 {
                 let c = c8 as usize;
                 if c < i {
@@ -562,15 +567,14 @@ fn push_len_code(val: usize, base: usize, tok: &mut u8, nibble_hi: bool, extra: 
     }
 }
 
-/// Вставить позицию в цепи LDM (вызывается на тех же позициях, что и
-/// insert_pos). Цепь не сбрасывается между блоками — валидность
+/// Вставить позицию в цепи LDM (вызывается вместе с insert_pos_hashed).
+/// Цепь не сбрасывается между блоками — валидность
 /// обеспечивается тем, что head обнуляется, а ссылки ведут только на
 /// позиции, вставленные в текущем блоке.
 #[inline]
-fn ldm_insert(head: &mut [u32], chain: &mut [u32], data: &[u8], pos: usize) {
-    let h = hash8_ldm(&data[pos..]);
-    chain[pos] = head[h];
-    head[h] = pos as u32;
+fn ldm_insert_hashed(head: &mut [u32], chain: &mut [u32], pos: usize, hash: usize) {
+    chain[pos] = head[hash];
+    head[hash] = pos as u32;
 }
 
 /// Поиск дальнего совпадения по цепям LDM. Возвращает лучшую пару из
@@ -580,6 +584,7 @@ fn ldm_find(
     chain: &[u32],
     data: &[u8],
     i: usize,
+    hash: usize,
     max_off: usize,
     depth_limit: usize,
     best: (usize, usize),
@@ -589,8 +594,7 @@ fn ldm_find(
     if i + 8 > n {
         return best;
     }
-    let h = hash8_ldm(&data[i..]);
-    let mut c = head[h] as usize;
+    let mut c = head[hash] as usize;
     let (mut b_off, mut b_len) = best;
     let mut depth = depth_limit.min(LDM_DEPTH);
     while c != SENTINEL as usize && depth > 0 {
@@ -1038,16 +1042,20 @@ fn dp_parse(
                     OPT_CAP,
                 );
                 let rescue = ldm_probe.should_rescue(gi);
+                let mut ldm_hash = NO_HASH;
                 if ldm_depth > 0
                     && (gi & 3) == 0
+                    && hashes.h8 != NO_POSITION_HASH
                     && (len0 == 0 || (rescue && len0 < LDM_REENABLE_MATCH))
                 {
+                    ldm_hash = hash8_ldm_value(hashes.word);
                     let depth = if rescue { LDM_DEPTH } else { ldm_depth };
                     (off, len0) = ldm_find(
                         &ws.ldm_head,
                         &ws.ldm_chain,
                         data,
                         gi,
+                        ldm_hash,
                         max_off,
                         depth,
                         (off, len0),
@@ -1060,10 +1068,13 @@ fn dp_parse(
                 ldm_probe.observe_match(gi, len0);
                 // вставляем позицию ПОСЛЕ поиска (в кандидаты не попадёт)
                 insert_pos_hashed(&mut ws.tables, gi, hashes);
-                if ldm_enabled && gi + 8 <= n && len0 < 4096 {
-                    // у длинного кандидата позиция и так попадёт в пак —
-                    // не забиваем LDM-цепь (важно для периодических данных)
-                    ldm_insert(&mut ws.ldm_head, &mut ws.ldm_chain, data, gi);
+                if ldm_enabled && len0 < 4096 && hashes.h8 != NO_POSITION_HASH {
+                    // У длинного кандидата позиция и так попадёт в пак —
+                    // не забиваем LDM-цепь (важно для периодических данных).
+                    if ldm_hash == NO_HASH {
+                        ldm_hash = hash8_ldm_value(hashes.word);
+                    }
+                    ldm_insert_hashed(&mut ws.ldm_head, &mut ws.ldm_chain, gi, ldm_hash);
                 }
                 if len0 >= MIN_MATCH && off > 0 && gi >= off {
                     let len = len0.min(m - i);
@@ -1235,13 +1246,20 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
         );
         let rescue = ldm_probe.should_rescue(i);
         let (mut use_off, mut use_len) = (off1, len1);
-        if ldm_depth > 0 && (i & 3) == 0 && (len1 == 0 || (rescue && len1 < LDM_REENABLE_MATCH)) {
+        let mut ldm_hash = NO_HASH;
+        if ldm_depth > 0
+            && (i & 3) == 0
+            && hashes.h8 != NO_POSITION_HASH
+            && (len1 == 0 || (rescue && len1 < LDM_REENABLE_MATCH))
+        {
+            ldm_hash = hash8_ldm_value(hashes.word);
             let depth = if rescue { LDM_DEPTH } else { ldm_depth };
             (use_off, use_len) = ldm_find(
                 ldm_head,
                 ldm_chain,
                 data,
                 i,
+                ldm_hash,
                 max_off,
                 depth,
                 (off1, len1),
@@ -1291,8 +1309,11 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
         }
         if use_len == 0 {
             insert_pos_hashed(&mut tables, i, hashes);
-            if ldm_enabled && i + 8 <= n {
-                ldm_insert(ldm_head, ldm_chain, data, i);
+            if ldm_enabled && hashes.h8 != NO_POSITION_HASH {
+                if ldm_hash == NO_HASH {
+                    ldm_hash = hash8_ldm_value(hashes.word);
+                }
+                ldm_insert_hashed(ldm_head, ldm_chain, i, ldm_hash);
             }
             i += 1;
             continue;
@@ -1319,9 +1340,10 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
         let mut p = i + 1;
         while p + MIN_MATCH <= n && p < end {
             if (p - i) % cfg.insert_step == 0 {
-                insert_pos(&mut tables, data, p, bits, bits);
-                if ldm_enabled && p + 8 <= n {
-                    ldm_insert(ldm_head, ldm_chain, data, p);
+                let hashes = position_hashes(data, p, bits, bits);
+                insert_pos_hashed(&mut tables, p, hashes);
+                if ldm_enabled && hashes.h8 != NO_POSITION_HASH {
+                    ldm_insert_hashed(ldm_head, ldm_chain, p, hash8_ldm_value(hashes.word));
                 }
             }
             p += 1;
@@ -1508,6 +1530,36 @@ mod tests {
                     bucket % table_count,
                     "bucket={bucket}, table_count={table_count}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn position_hashes_are_16_bytes() {
+        assert_eq!(std::mem::size_of::<PositionHashes>(), 16);
+    }
+
+    #[test]
+    fn position_hashes_match_individual_reference_hashes() {
+        let data: Vec<u8> = (0..37).map(|i| (i * 29) as u8).collect();
+        for pos in 0..=data.len() - MIN_MATCH {
+            let hashes = position_hashes(&data, pos, 18, 18);
+            let h4 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            let expected_h4 = (h4.wrapping_mul(2654435761) >> (32 - 18)) as u32;
+            assert_eq!(hashes.h4, expected_h4);
+
+            if pos + 8 <= data.len() {
+                let word8 = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                let expected_h8 =
+                    (word8.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 18)) as u32;
+                let expected_ldm = (word8.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                    >> (64 - LDM_BITS)) as usize;
+                assert_eq!(hashes.word, word8);
+                assert_eq!(hashes.h8, expected_h8);
+                assert_eq!(hash8_ldm_value(hashes.word), expected_ldm);
+            } else {
+                assert_eq!(hashes.h8, NO_POSITION_HASH);
+                assert_eq!(hashes.word, 0);
             }
         }
     }

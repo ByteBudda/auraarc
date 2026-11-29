@@ -232,6 +232,16 @@ pub fn pack_dir_fec(
     if files.len() > MAX_VERIFY_FILES {
         return Err("HYSD: каталог содержит больше файлов, чем поддерживает формат verify".into());
     }
+    let fec_params = match fec_m {
+        Some(mfec) if mfec == 0 || mfec > 128 => {
+            return Err("fec: m должен быть в 1..=128".into());
+        }
+        Some(mfec) => Some((
+            mfec,
+            (crate::fec::MAX_SHARDS - mfec).min(FEC_K_TARGET),
+        )),
+        None => None,
+    };
     let t0 = std::time::Instant::now();
     let mut of = File::create(out).map_err(|e| e.to_string())?;
     let mut wbuf = std::io::BufWriter::with_capacity(1 << 20, &mut of);
@@ -578,10 +588,7 @@ pub fn pack_dir_fec(
     // FEC-постпроход: поток блоков (u32 comp_len + payload) с позиции 20
     // читается последовательно, чётность аккумулируется по шардам
     let mut fec_parity = 0u64;
-    if let Some(mfec) = fec_m {
-        if mfec == 0 || mfec > 128 {
-            return Err("fec: m должен быть в 1..=128".into());
-        }
+    if let Some((mfec, k_target)) = fec_params {
         // пересканируем заголовки блоков → длины потока
         let mut rf = File::open(out).map_err(|e| e.to_string())?;
         rf.seek(SeekFrom::Start(20)).map_err(|e| e.to_string())?;
@@ -594,7 +601,7 @@ pub fn pack_dir_fec(
             rf.seek(SeekFrom::Current(clen as i64))
                 .map_err(|e| e.to_string())?;
         }
-        let shard_len = (stream_len.div_ceil(FEC_K_TARGET as u64) as usize).max(64 * 1024);
+        let shard_len = (stream_len.div_ceil(k_target as u64) as usize).max(64 * 1024);
         let k = stream_len.div_ceil(shard_len as u64) as usize;
         let mut pb =
             crate::fec::ParityBuilder::new(k, mfec, shard_len).map_err(|e| format!("fec: {e}"))?;

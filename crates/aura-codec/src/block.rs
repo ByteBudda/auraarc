@@ -490,7 +490,7 @@ fn split_ws(
 fn pack_streams(
     streams: impl IntoIterator<Item = (Vec<u8>, StreamKind)>,
 ) -> (Vec<(u8, u64, u64)>, Vec<Vec<u8>>, u64) {
-    let mut streams = streams.into_iter();
+    let streams = streams.into_iter();
     let capacity = streams.size_hint().0;
     let mut descs = Vec::with_capacity(capacity);
     let mut payloads = Vec::with_capacity(capacity);

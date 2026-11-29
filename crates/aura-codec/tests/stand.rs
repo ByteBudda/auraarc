@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn stand_preflate_zip() {
+    fn stand_unprofitable_zip_falls_back_and_roundtrips() {
         let root = std::env::temp_dir().join("aura_hysd_pfzip");
         let _ = fs::remove_dir_all(&root);
         let src = root.join("src");
@@ -262,7 +262,13 @@ mod tests {
         let out = root.join("pfzip.hysd");
         let nop = |_: u64| {};
         let rep = pack_dir(&src, &out, 9, Arc::new(nop), true).expect("pack");
-        assert_eq!(rep.pf_files, 2, "preflate не сработал: {rep:?}");
+        // The JAR repeats random 64-KiB blocks outside DEFLATE's 32-KiB window,
+        // but its reconstruction journal costs more than HYBR saves. Keep it
+        // verbatim; only the adjacent PNG should pass the profitability gate.
+        assert_eq!(
+            rep.pf_files, 1,
+            "ZIP fallback or PNG preflate regressed: {rep:?}"
+        );
         let v = verify_file(&out, Arc::new(nop)).expect("verify");
         assert!(v.failed.is_empty(), "провалы: {:?}", v.failed);
         assert_eq!(v.files_ok, 2);
@@ -312,6 +318,24 @@ mod tests {
         let v = verify_file(&out, Arc::new(nop)).expect("verify");
         assert!(v.failed.is_empty(), "провалы: {:?}", v.failed);
         assert_eq!(v.files_ok, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_fec_parameters_are_rejected_before_output_creation() {
+        let root = std::env::temp_dir().join(format!("aura_fec_invalid_{}", std::process::id()));
+        let src = root.join("src");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&src).unwrap();
+        write(&src, "input.bin", b"small input");
+        let nop = |_: u64| {};
+        for mfec in [0, 129] {
+            let out = root.join(format!("invalid-{mfec}.hysd"));
+            let err = pack_dir_fec(&src, &out, 1, Arc::new(nop), true, Some(mfec))
+                .expect_err("invalid FEC parameter was accepted");
+            assert!(err.contains("m должен быть в 1..=128"), "{err}");
+            assert!(!out.exists(), "output was created before validating m={mfec}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
