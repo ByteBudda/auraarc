@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    div, prelude::*, px, size, App, AppContext as _, Bounds, Context, Div, Entity, FontWeight,
+    div, prelude::*, px, size, App, Bounds, Context, Div, Entity, FontWeight,
     IntoElement, ParentElement, Render, SharedString, Stateful, Styled, Window, WindowBounds,
     WindowControlArea, WindowDecorations, WindowOptions,
 };
@@ -505,7 +505,8 @@ pub(crate) fn choose(default_format: Format, default_level: u32) -> Option<Choic
     if !opened.load(Ordering::SeqCst) {
         crate::startup::fatal("AuraArc", "Не удалось открыть окно выбора формата архива.");
     }
-    result.lock().unwrap().take()
+    let choice = result.lock().unwrap().take();
+    choice
 }
 
 #[cfg(test)]
