@@ -90,7 +90,9 @@ fn ensure_helper_window() -> Result<windows::Win32::Foundation::HWND, String> {
     static CREATE: Mutex<Option<usize>> = Mutex::new(None);
     let mut guard = CREATE.lock().map_err(|e| format!("лок: {e}"))?;
     if let Some(h) = *guard {
-        return Ok(windows::Win32::Foundation::HWND(h as *mut core::ffi::c_void));
+        return Ok(windows::Win32::Foundation::HWND(
+            h as *mut core::ffi::c_void,
+        ));
     }
     unsafe {
         use windows::core::PCWSTR;
@@ -169,7 +171,7 @@ fn run_drag_out_impl(
         archive.display()
     ));
     // плоское извлечение: перетаскиваются сами файлы без структуры;
-    // зашифрованные архивы — с сохранённым паролем
+    // зашифрованные архивы — с паролем текущего сеанса
     let res = auraarc_core::archives::extract_selected_flat(
         &archive,
         &temp,
@@ -227,8 +229,7 @@ fn cleanup_old_drag_dirs() {
 }
 use windows::Win32::Foundation::{BOOL, HGLOBAL};
 use windows::Win32::System::Com::{
-    IDataObject, IEnumFORMATETC, FORMATETC,
-    STGMEDIUM_0, DATADIR_GET, DVASPECT_CONTENT,
+    IDataObject, IEnumFORMATETC, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM_0,
     TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::Memory::{
@@ -276,9 +277,9 @@ impl FileDataObject {
             let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes)?;
             let p = GlobalLock(h);
             if p.is_null() {
-                return Err(windows::core::Error::from_hresult(
-                    windows::core::HRESULT(0x8007_0008_u32 as i32),
-                ));
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x8007_0008_u32 as i32,
+                )));
             }
             let base = p as *mut u8;
             // DROPFILES { pFiles=20, pt=0, fNC=0, fWide=1 }
@@ -328,8 +329,9 @@ impl FileDataObject {
 
 impl IDataObject_Impl for FileDataObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
-        let fmt = unsafe { pformatetcin.as_ref() }
-            .ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0064_u32 as i32)))?; // DV_E_FORMATETC
+        let fmt = unsafe { pformatetcin.as_ref() }.ok_or_else(|| {
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0064_u32 as i32))
+        })?; // DV_E_FORMATETC
         if fmt.cfFormat == CF_HDROP && fmt.tymed == TYMED_HGLOBAL.0 as u32 {
             let h = self.make_hdrop()?;
             return Ok(STGMEDIUM {
@@ -354,7 +356,11 @@ impl IDataObject_Impl for FileDataObject_Impl {
                                 let _ = GlobalUnlock(copy);
                                 let _ = GlobalUnlock(*h);
                             } else {
-                                std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, size);
+                                std::ptr::copy_nonoverlapping(
+                                    src as *const u8,
+                                    dst as *mut u8,
+                                    size,
+                                );
                                 let _ = GlobalUnlock(*h);
                                 let _ = GlobalUnlock(copy);
                             }
@@ -388,7 +394,9 @@ impl IDataObject_Impl for FileDataObject_Impl {
                 }
             }
         }
-        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0064_u32 as i32)))
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x8004_0064_u32 as i32,
+        )))
     }
 
     fn GetDataHere(
@@ -396,7 +404,9 @@ impl IDataObject_Impl for FileDataObject_Impl {
         _pformatetc: *const FORMATETC,
         _pmedium: *mut STGMEDIUM,
     ) -> windows::core::Result<()> {
-        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0066_u32 as i32))) // DV_E_TYMED
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x8004_0066_u32 as i32,
+        ))) // DV_E_TYMED
     }
 
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> windows::core::HRESULT {
@@ -450,13 +460,18 @@ impl IDataObject_Impl for FileDataObject_Impl {
         frelease: BOOL,
     ) -> windows::core::Result<()> {
         let Some(fmt) = (unsafe { pformatetc.as_ref() }) else {
-            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0064_u32 as i32)));
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8004_0064_u32 as i32,
+            )));
         };
         let Some(med) = (unsafe { pmedium.as_ref() }) else {
-            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32)));
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8000_4005_u32 as i32,
+            )));
         };
         if fmt.tymed == TYMED_ISTREAM.0 as u32 && med.tymed == TYMED_ISTREAM.0 as u32 {
-            let st_opt: Option<windows::Win32::System::Com::IStream> = unsafe { core::mem::ManuallyDrop::into_inner(core::ptr::read(&med.u.pstm)) };
+            let st_opt: Option<windows::Win32::System::Com::IStream> =
+                unsafe { core::mem::ManuallyDrop::into_inner(core::ptr::read(&med.u.pstm)) };
             if let Some(st) = st_opt {
                 // frelease=TRUE: поток уже наш; frelease=FALSE — просто клонируем
                 self.store_stream(fmt.cfFormat, *fmt, st);
@@ -467,13 +482,17 @@ impl IDataObject_Impl for FileDataObject_Impl {
             )));
         }
         if fmt.tymed != TYMED_HGLOBAL.0 as u32 || med.tymed != TYMED_HGLOBAL.0 as u32 {
-            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0066_u32 as i32))); // DV_E_TYMED
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8004_0066_u32 as i32,
+            ))); // DV_E_TYMED
         }
         if !frelease.as_bool() {
             // без передачи владения — скопируем сами
             let size = unsafe { GlobalSize(med.u.hGlobal) };
             if size == 0 {
-                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32)));
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x8000_4005_u32 as i32,
+                )));
             }
             let copy = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size) }?;
             unsafe {
@@ -489,9 +508,9 @@ impl IDataObject_Impl for FileDataObject_Impl {
                 }
                 if src.is_null() || dst.is_null() {
                     let _ = windows::Win32::Foundation::GlobalFree(copy);
-                    return Err(windows::core::Error::from_hresult(
-                        windows::core::HRESULT(0x8000_4005_u32 as i32),
-                    ));
+                    return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                        0x8000_4005_u32 as i32,
+                    )));
                 }
             }
             self.store_format(fmt.cfFormat, *fmt, copy);
@@ -514,7 +533,9 @@ impl IDataObject_Impl for FileDataObject_Impl {
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
         if dwdirection != DATADIR_GET.0 as u32 {
-            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32)));
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8000_4005_u32 as i32,
+            )));
         }
         let mut fmts = vec![FORMATETC {
             cfFormat: CF_HDROP,
@@ -538,15 +559,21 @@ impl IDataObject_Impl for FileDataObject_Impl {
         _advf: u32,
         _padvsink: Option<&windows::Win32::System::Com::IAdviseSink>,
     ) -> windows::core::Result<u32> {
-        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0069_u32 as i32))) // OLE_E_ADVISENOTSUPPORTED
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x8004_0069_u32 as i32,
+        ))) // OLE_E_ADVISENOTSUPPORTED
     }
 
     fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
-        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0069_u32 as i32)))
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x8004_0069_u32 as i32,
+        )))
     }
 
     fn EnumDAdvise(&self) -> windows::core::Result<windows::Win32::System::Com::IEnumSTATDATA> {
-        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8004_0069_u32 as i32)))
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x8004_0069_u32 as i32,
+        )))
     }
 }
 
@@ -613,7 +640,7 @@ pub fn run_drag(files: Vec<PathBuf>) -> bool {
         // Менеджер drag-image: рисует призрак перетаскивания как в Проводнике.
         // Он пишет картинку в data object через SetData (DragImageBits) —
         // поэтому SetData у нас сохраняет форматы.
-        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
         if let Ok(helper) = CoCreateInstance::<
             Option<&windows::core::IUnknown>,
             windows::Win32::UI::Shell::IDragSourceHelper2,
@@ -622,7 +649,8 @@ pub fn run_drag(files: Vec<PathBuf>) -> bool {
             None,
             CLSCTX_INPROC_SERVER,
         ) {
-            let _ = helper.SetFlags(windows::Win32::UI::Shell::DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);
+            let _ =
+                helper.SetFlags(windows::Win32::UI::Shell::DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);
             let hwnd = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
             // InitializeFromWindow на gpui-окне ломает копирование приёмника
             // (drop=COPY, но файлы не копируются) — вместо него рисуем

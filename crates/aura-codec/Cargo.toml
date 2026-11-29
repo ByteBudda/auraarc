@@ -5,10 +5,13 @@ edition.workspace = true
 description = "Гибридный кодек HYBR для формата .aura (дорожная карта v2)"
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # этап 01: контейнер блока HYBR — zstd как временный кодек потока,
 # BCJ x86 через lzma-rust2 (тот же, что в auraarc-core)
 zstd = { version = "0.14", features = ["experimental"] }
 blake3 = "1"
 lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "encoder"] }
+
+[dev-dependencies]
+# Только тестовые fixtures: production ZIP/PNG paths не делают второй inflate.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 

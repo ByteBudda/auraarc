@@ -2,406 +2,739 @@
 
 use gpui::{
     div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    Styled,
 };
-use gpui::prelude::FluentBuilder as _;
 use gpui_component::{
     button::{Button, ButtonVariants},
-    h_flex, input::Input, switch::Switch, v_flex, Disableable, IconName, Sizable,
-    StyledExt as _,
+    h_flex,
+    input::Input,
+    scroll::ScrollableElement,
+    switch::Switch,
+    v_flex, Disableable, IconName, Sizable, StyledExt as _,
 };
 
-use crate::state::AuraApp;
-use auraarc_ui::theme::{rgb_h, tint, LABEL_W, TEXT_DIM, TEXT_FAINT};
-use auraarc_ui::widgets::{glass_panel, page_title, section_title};
+use crate::state::{sfx_is_real_dir, sfx_is_reparse, AuraApp};
+use auraarc_ui::fmt::fmt_size;
+use auraarc_ui::theme::{rgb_h, tint, ACCENT, BAD, LABEL_W, TEXT_DIM, TEXT_FAINT};
+use auraarc_ui::widgets::{file_badge, glass_panel, page_title, section_title, seg_button};
 
 impl AuraApp {
     pub fn render_sfx(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let sfx_out_value = self.sfx_out.read(cx).value().to_string();
+        let path_presets: &[&str] = if self.plain_sfx {
+            &[
+                ".\\AuroraArc-Extracted",
+                "%TEMP%\\AuroraArc",
+                "%USERPROFILE%\\Downloads",
+            ]
+        } else {
+            &[
+                "%ProgramFiles%\\AuraArc",
+                "%LOCALAPPDATA%\\AuraArc",
+                "%TEMP%\\AuraArc",
+            ]
+        };
+        let stub_name = if self.plain_sfx {
+            "auraarc-sfx-lite.exe"
+        } else {
+            "auraarc-sfx.exe"
+        };
         let stub_ok = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join("auraarc-sfx.exe").is_file()))
+            .and_then(|path| path.parent().map(|dir| dir.join(stub_name).is_file()))
             .unwrap_or(false);
+
+        let mut source_rows = v_flex()
+            .w_full()
+            .gap(px(1.0))
+            .overflow_y_scrollbar()
+            .max_h(px(260.0));
+        if self.sources.is_empty() {
+            source_rows = source_rows.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(18.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb_h(TEXT_FAINT))
+                    .child("Добавьте файлы или папки для пакета"),
+            );
+        } else {
+            let roots = self.sources.clone();
+            for (index, path) in roots.into_iter().enumerate() {
+                source_rows = source_rows.child(self.render_sfx_source_row(
+                    path.clone(),
+                    path.clone(),
+                    0,
+                    Some(index),
+                    cx,
+                ));
+                if sfx_is_real_dir(&path) && self.sfx_expanded_dirs.contains(&path) {
+                    let children = self.render_sfx_directory_children(path.clone(), path, 1, cx);
+                    source_rows = source_rows.children(children);
+                }
+            }
+        }
+        let sources_panel = glass_panel()
+            .w_full()
+            .max_w(px(1200.0))
+            .v_flex()
+            .p(px(12.0))
+            .gap(px(10.0))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(section_title(&format!(
+                        "Содержимое пакета ({})",
+                        self.sources.len()
+                    )))
+                    .child(
+                        h_flex()
+                            .gap(px(7.0))
+                            .child(
+                                Button::new("sfx-add")
+                                    .label("Файлы")
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_files_flow(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("sfx-add-folder")
+                                    .label("Папку")
+                                    .small()
+                                    .icon(IconName::FolderClosed)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_folder_flow(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("sfx-clear")
+                                    .label("Очистить")
+                                    .small()
+                                    .danger()
+                                    .disabled(self.sources.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| this.clear_sources(cx))),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(tint(ACCENT, 0.30))
+                    .overflow_hidden()
+                    .child(source_rows),
+            );
+
+        let file_properties_panel = if let Some(path) = self.sfx_selected_file.clone() {
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            glass_panel()
+                .w_full()
+                .v_flex()
+                .p(px(12.0))
+                .gap(px(9.0))
+                .child(section_title(&format!("Свойства файла: {file_name}")))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb_h(TEXT_FAINT))
+                        .child(path.to_string_lossy().into_owned()),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .child(
+                            Switch::new("sfx-file-run")
+                                .checked(self.sfx_file_run_after_install)
+                                .label("Запустить после установки")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.sfx_file_run_after_install = *value;
+                                    this.save_current_sfx_file_properties(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("sfx-file-desktop")
+                                .checked(self.sfx_file_desktop_shortcut)
+                                .label("Ярлык на рабочий стол")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.sfx_file_desktop_shortcut = *value;
+                                    this.save_current_sfx_file_properties(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("sfx-file-startmenu")
+                                .checked(self.sfx_file_startmenu_shortcut)
+                                .label("Ярлык в меню «Пуск»")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.sfx_file_startmenu_shortcut = *value;
+                                    this.save_current_sfx_file_properties(cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(field(
+                    "Имя ярлыка:",
+                    Input::new(&self.sfx_shortcut_name).flex_1(),
+                ))
+                .child(field(
+                    "Аргументы запуска:",
+                    Input::new(&self.sfx_file_args).flex_1(),
+                ))
+                .child(auraarc_ui::widgets::hint(
+                    "Аргументы применяются и к ярлыку, и к запуску после установки. Путь файла внутри пакета сохраняет структуру папок.",
+                ))
+        } else {
+            glass_panel()
+                .w_full()
+                .v_flex()
+                .p(px(12.0))
+                .gap(px(8.0))
+                .child(section_title("Свойства файла"))
+                .child(auraarc_ui::widgets::hint(
+                    "Раскройте папку и нажмите «Настроить» у файла, чтобы задать ярлыки, запуск и аргументы.",
+                ))
+        };
+        let mut sources_section = v_flex()
+            .w_full()
+            .gap(px(10.0))
+            .child(sources_panel);
+        if !self.plain_sfx {
+            sources_section = sources_section.child(file_properties_panel);
+        }
+
+        let mut parameters_panel = glass_panel()
+            .w_full()
+            .v_flex()
+            .p(px(12.0))
+            .gap(px(12.0))
+            .child(section_title(if self.plain_sfx {
+                "Параметры распаковки"
+            } else {
+                "Параметры установки"
+            }))
+            .child(field(
+                if self.plain_sfx {
+                    "Заголовок окна (необязательно):"
+                } else {
+                    "Заголовок окна:"
+                },
+                Input::new(&self.sfx_title).flex_1(),
+            ))
+            .child(field(
+                if self.plain_sfx {
+                    "Каталог распаковки по умолчанию:"
+                } else {
+                    "Каталог установки:"
+                },
+                Input::new(&self.sfx_path).flex_1(),
+            ))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .children(path_presets.iter().enumerate().map(|(index, template)| {
+                        let template = *template;
+                        let path = template.to_string();
+                        Button::new(SharedString::from(format!("sfx-path-preset-{index}")))
+                            .label(template)
+                            .small()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.sfx_path.update(cx, |state, cx| {
+                                    state.set_value(path.clone(), window, cx)
+                                });
+                            }))
+                    })),
+            )
+            .child(auraarc_ui::widgets::hint(if self.plain_sfx {
+                "Каталог, предлагаемый пользователю по умолчанию при извлечении."
+            } else {
+                "«*» в конце каталога — путь запрашивается у пользователя при установке; переменные окружения поддерживаются."
+            }));
+
+        if !self.plain_sfx {
+            parameters_panel = parameters_panel
+                .child(field(
+                    "Вопрос перед установкой:",
+                    Input::new(&self.sfx_begin).flex_1(),
+                ))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .child(
+                            Switch::new("autorun")
+                                .checked(self.auto_start)
+                                .label("Запустить сразу")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.auto_start = *value;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("run-wait")
+                                .checked(self.run_wait)
+                                .label("Ждать завершения программы")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.run_wait = *value;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("silent")
+                                .checked(self.silent)
+                                .label("Тихая установка (/S)")
+                                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                    this.silent = *value;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    Switch::new("elevation")
+                        .checked(self.elevation)
+                        .label("Права администратора")
+                        .on_change(cx.listener(|this, value: &bool, _, cx| {
+                            this.elevation = *value;
+                            cx.notify();
+                        })),
+                )
+                .child(field(
+                    "README после установки:",
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.0))
+                        .child(Input::new(&self.sfx_readme).flex_1().cleanable(true))
+                        .child(
+                            Button::new("browse-sfx-readme")
+                                .label("Обзор…")
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_sfx_readme_flow(window, cx)
+                                })),
+                        ),
+                ))
+                .child(field(
+                    "Сообщение в конце:",
+                    Input::new(&self.sfx_fin).flex_1(),
+                ))
+                .child(auraarc_ui::widgets::hint(
+                    "Если указан README, показывается он, а «Сообщение в конце» не выводится.",
+                ));
+        }
+
+        let mut protection_panel = glass_panel()
+            .w_full()
+            .v_flex()
+            .p(px(12.0))
+            .gap(px(10.0))
+            .child(section_title(if self.plain_sfx {
+                "Защита распаковки"
+            } else {
+                "Защита и лицензирование"
+            }))
+            .child(field(
+                "Пароль payload:",
+                Input::new(&self.sfx_pw).mask_toggle().flex_1(),
+            ))
+            .child(auraarc_ui::widgets::hint(if self.plain_sfx {
+                "При заданном пароле содержимое пакета шифруется; пароль потребуется перед распаковкой."
+            } else {
+                "Payload шифруется XChaCha20-Poly1305; в тихом режиме пароль передаётся через /P=пароль."
+            }));
+
+        if !self.plain_sfx {
+            protection_panel = protection_panel
+                .child(field(
+                    "Лицензионные ключи:",
+                    Input::new(&self.sfx_keys).flex_1(),
+                ))
+                .child(auraarc_ui::widgets::hint(
+                    "В установщик попадают только BLAKE3-хэши; в тихом режиме ключ передаётся через /KEY=ключ.",
+                ))
+                .child(field(
+                    "EULA (.txt/.rtf):",
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.0))
+                        .child(Input::new(&self.sfx_license).flex_1().cleanable(true))
+                        .child(
+                            Button::new("browse-sfx-license")
+                                .label("Обзор…")
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_sfx_license_flow(window, cx)
+                                })),
+                        ),
+                ));
+        }
+
+        let mut right_column = v_flex()
+            .flex_1()
+            .min_w(px(360.0))
+            .gap(px(12.0))
+            .child(protection_panel);
+
+        if !self.plain_sfx {
+            let appearance_panel = glass_panel()
+                .w_full()
+                .v_flex()
+                .p(px(12.0))
+                .gap(px(10.0))
+                .child(section_title("Оформление, иконка и модуль"))
+                .child(field(
+                    "Фон карточек:",
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.0))
+                        .child(Input::new(&self.sfx_image).flex_1().cleanable(true))
+                        .child(
+                            Button::new("browse-sfx-image")
+                                .label("Обзор…")
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_sfx_image_flow(window, cx)
+                                })),
+                        ),
+                ))
+                .child(field(
+                    "Иконка (.ico):",
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.0))
+                        .child(Input::new(&self.sfx_ico).flex_1().cleanable(true))
+                        .child(
+                            Button::new("browse-sfx-ico")
+                                .label("Обзор…")
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_sfx_ico_flow(window, cx)
+                                })),
+                        ),
+                ))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(seg_button(
+                            "sfx-mod-glass",
+                            "AuraArc Glass",
+                            self.sfx_module == "glass",
+                            cx.listener(|this, _, _, cx| this.set_sfx_module("glass", cx)),
+                        ))
+                        .child(seg_button(
+                            "sfx-mod-classic",
+                            "Классический",
+                            self.sfx_module == "classic",
+                            cx.listener(|this, _, _, cx| this.set_sfx_module("classic", cx)),
+                        )),
+                )
+                .child(auraarc_ui::widgets::hint(
+                    "README показывается после установки; лицензия запрашивается до установки.",
+                ));
+            right_column = right_column.child(appearance_panel);
+        }
+
+        let mut output_panel = glass_panel()
+            .w_full()
+            .v_flex()
+            .p(px(12.0))
+            .gap(px(9.0))
+            .child(section_title(if self.plain_sfx {
+                "Файл Lite SFX"
+            } else {
+                "Файл установщика"
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(Input::new(&self.sfx_out).flex_1().cleanable(true))
+                    .child(
+                        Button::new("browse-sfx-out")
+                            .label("Обзор…")
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_sfx_out_flow(window, cx)
+                            })),
+                    ),
+            );
+        if !stub_ok {
+            output_panel = output_panel.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(tint(BAD, 0.9))
+                    .child(format!("{stub_name} не найден рядом с AuraArc.exe")),
+            );
+        }
+
+        let build_button = Button::new("do-build-sfx")
+            .label(if self.plain_sfx {
+                "Собрать Lite SFX"
+            } else {
+                "Собрать установщик"
+            })
+            .primary()
+            .large()
+            .disabled(self.sources.is_empty() || sfx_out_value.trim().is_empty() || !stub_ok)
+            .on_click(cx.listener(|this, _, window, cx| this.start_build_sfx(window, cx)));
 
         v_flex()
             .id("page-sfx")
             .size_full()
             .items_center()
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .gap(px(16.0))
-            .child(page_title(
-                "SFX-установщик",
-                "Собственный самораспаковывающийся установщик: конфиг, ярлыки, автозапуск",
-            ))
-            // содержимое
+            .overflow_y_scrollbar()
+            .p(px(16.0))
+            .gap(px(14.0))
             .child(
-                glass_panel()
+                v_flex()
                     .w_full()
-                    .max_w(px(760.0))
-                    .v_flex()
-                    .p(px(12.0))
-                    .gap(px(10.0))
+                    .max_w(px(1200.0))
+                    .gap(px(14.0))
+                    .child(page_title(
+                        if self.plain_sfx {
+                            "Lite SFX"
+                        } else {
+                            "SFX-установщик"
+                        },
+                        "Создание самораспаковывающегося пакета.",
+                    ))
                     .child(
                         h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(section_title(&format!(
-                                "Содержимое установщика ({})",
-                                self.sources.len()
-                            )))
-                            .child(
-                                h_flex()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Button::new("sfx-add")
-                                            .label("Добавить файлы")
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_files_flow(window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sfx-add-folder")
-                                            .label("Добавить папку")
-                                            .small()
-                                            .icon(IconName::FolderClosed)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_folder_flow(window, cx)
-                                            })),
-                                    ),
-                            )
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb_h(TEXT_FAINT))
-                            .truncate()
-                            .child(if self.sources.is_empty() {
-                                "Пусто — добавьте файлы или папки для установки".to_string()
-                            } else {
-                                self.sources
-                                    .iter()
-                                    .map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
-                                    .collect::<Vec<_>>()
-                                    .join("  •  ")
-                            }),
-                    ),
-            )
-            // параметры
-            .child(
-                glass_panel()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .v_flex()
-                    .p(px(12.0))
-                    .gap(px(12.0))
-                    // режим SFX — первым: он определяет, какие поля вообще
-                    // влияют на сборку (аудит: при plain_sfx активные поля
-                    // молча игнорируются установщиком)
-                    .child(
-                        Switch::new("sfx-plain")
-                            .checked(self.plain_sfx)
-                            .label("Обычный SFX — только распаковка (без шагов установки)")
-                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                this.set_plain_sfx(*v, cx);
-                            })),
-                    )
-                    .child(field("Заголовок окна:", Input::new(&self.sfx_title).flex_1()))
-                    // шаги установки — только для полного SFX
-                    .when(!self.plain_sfx, |panel| {
-                        panel
-                            .child(field(
-                                "Вопрос перед установкой:",
-                                Input::new(&self.sfx_begin).flex_1(),
-                            ))
-                            .child(field(
-                                "Запустить после установки:",
-                                Input::new(&self.sfx_run).flex_1(),
-                            ))
-                            .child(field(
-                                "Сообщение в конце:",
-                                Input::new(&self.sfx_fin).flex_1(),
-                            ))
-                            .child(auraarc_ui::widgets::hint(
-                                "Если указан README, показывается он, а «Сообщение в конце» не выводится",
-                            ))
-                    })
-                    .child(field(
-                        "Каталог установки:",
-                        Input::new(&self.sfx_path).flex_1(),
-                    ))
-                    .child(
-                        h_flex().gap(px(6.0)).children(
-                            ["%ProgramFiles%\\AuraArc", "%LOCALAPPDATA%\\AuraArc", "%APPDATA%\\AuraArc", "%TEMP%\\AuraArc"]
-                                .iter()
-                                .enumerate()
-                                .map(|(i, tpl)| {
-                                    let b = Button::new(SharedString::from(format!("sfx-tpl-{i}")))
-                                        .label(*tpl)
-                                        .small();
-                                    b.on_click({
-                                        let tpl = *tpl;
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.sfx_path.update(cx, |s, cx| {
-                                                s.set_value(tpl.to_string(), window, cx)
-                                            });
-                                        })
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
-                    )
-                    .child(auraarc_ui::widgets::hint(
-                        "«*» в конце каталога — путь запрашивается у пользователя при установке; переменные окружения поддерживаются: %ProgramFiles%, %LOCALAPPDATA%, %APPDATA%, %TEMP% и другие — кнопки выше подставляют готовые шаблоны",
-                    ))
-                    // раунд 56: пароль payload и лицензионные ключи
-                    .child(field(
-                        "Пароль payload:",
-                        Input::new(&self.sfx_pw).flex_1(),
-                    ))
-                    .child(auraarc_ui::widgets::hint(
-                        "Если задан, payload шифруется (XChaCha20-Poly1305), установщик запросит пароль перед распаковкой (в тихом режиме — только /P=пароль)",
-                    ))
-                    .child(field(
-                        "Лицензионные ключи:",
-                        Input::new(&self.sfx_keys).flex_1(),
-                    ))
-                    .child(auraarc_ui::widgets::hint(
-                        "Через запятую. В установщик попадают только BLAKE3-хэши; пользователь вводит любой из ключей (регистр и разделители не важны); в тихом режиме — /KEY=ключ",
-                    ))
-                    // ярлыки, автозапуск и ожидание — только для полного SFX
-                    .when(!self.plain_sfx, |panel| {
-                        panel
-                            .child(auraarc_ui::widgets::hint(
-                                "Ярлыки создаются только если заполнено «Запустить после установки»",
-                            ))
-                            .child(
-                                h_flex()
-                                    .gap(px(26.0))
-                                    .flex_wrap()
-                                    .child(
-                                        Switch::new("sc-desktop")
-                                            .checked(self.sc_desktop)
-                                            .label("Ярлык на рабочий стол")
-                                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                                this.sc_desktop = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Switch::new("sc-startmenu")
-                                            .checked(self.sc_startmenu)
-                                            .label("Ярлык в меню «Пуск»")
-                                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                                this.sc_startmenu = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Switch::new("autorun")
-                                            .checked(self.auto_start)
-                                            .label("Запустить сразу")
-                                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                                this.auto_start = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    // раунд 49: раньше run_wait был без UI и всегда
-                                    // true — «Запустить сразу» фактически не работало
-                                    .child(
-                                        Switch::new("run-wait")
-                                            .checked(self.run_wait)
-                                            .label("Ждать завершения программы")
-                                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                                this.run_wait = *v;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Switch::new("elevation")
-                                            .checked(self.elevation)
-                                            .label("Права администратора")
-                                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                                this.elevation = *v;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                    })
-                    .child(
-                        Switch::new("silent")
-                            .checked(self.silent)
-                            .label("Тихая установка (/S)")
-                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                this.silent = *v;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            // оформление установщика — отдельная панель верхнего уровня
-            // (аудит: раньше была вложенной стеклянной панелью с двойной рамкой)
-            .child(
-                glass_panel()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .v_flex()
-                    .p(px(12.0))
-                    .gap(px(10.0))
-                    .child(section_title("Оформление установщика (опционально)"))
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .child(Input::new(&self.sfx_image).flex_1().cleanable(true))
-                            .child(
-                                Button::new("browse-sfx-image")
-                                    .label("Обзор…")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.browse_sfx_image_flow(window, cx)
-                                    })),
-                            ),
-                    )
-                    // раунд 57 (10.2): своя иконка установщика
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(LABEL_W))
-                                    .text_size(px(13.0))
-                                    .text_color(rgb_h(TEXT_DIM))
-                                    .child("Иконка (.ico):".to_string()),
-                            )
-                            .child(Input::new(&self.sfx_ico).flex_1().cleanable(true))
-                            .child(
-                                Button::new("browse-sfx-ico")
-                                    .label("Обзор…")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.browse_sfx_ico_flow(window, cx)
-                                    })),
-                            ),
-                    )
-                    // README и лицензия действуют только в полном SFX
-                    .when(!self.plain_sfx, |panel| {
-                        panel
-                            .child(
-                                h_flex()
-                                    .gap(px(8.0))
-                                    .child(Input::new(&self.sfx_readme).flex_1().cleanable(true))
-                                    .child(
-                                        Button::new("browse-sfx-readme")
-                                            .label("Обзор…")
-                                            .small()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.browse_sfx_readme_flow(window, cx)
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap(px(8.0))
-                                    .child(Input::new(&self.sfx_license).flex_1().cleanable(true))
-                                    .child(
-                                        Button::new("browse-sfx-license")
-                                            .label("Обзор…")
-                                            .small()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.browse_sfx_license_flow(window, cx)
-                                            })),
-                                    ),
-                            )
-                    })
-                    .child(auraarc_ui::widgets::hint(
-                        "Картинка — фон карточек установщика; иконка (.ico) встраивается в exe установщика, ставится на его окна и ярлыки (при ярлыках берётся основной exe из «Запустить после установки»); README показывается после установки и имеет приоритет над «Сообщением в конце»; лицензия — «Принимаю/Отмена» перед установкой",
-                    )),
-            )
-            // вывод + сборка
-            .child(
-                glass_panel()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .v_flex()
-                    .p(px(12.0))
-                    .gap(px(10.0))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(section_title("SFX-модуль")),
-                    )
-                    .child(
-                        // выбор модуля: дизайн карточек установщика
-                        // (в дальнейшем — новые модули в этом списке)
-                        h_flex()
-                            .gap(px(8.0))
+                            .w_full()
                             .flex_wrap()
-                            .child({
-                                let b = Button::new("sfx-mod-glass")
-                                    .label("AuraArc Glass (тёмный)")
-                                    .small();
-                                let b = if self.sfx_module == "glass" { b.primary() } else { b };
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_sfx_module("glass", cx);
-                                }))
-                            })
-                            .child({
-                                let b = Button::new("sfx-mod-classic")
-                                    .label("Классический (светлый)")
-                                    .small();
-                                let b = if self.sfx_module == "classic" { b.primary() } else { b };
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_sfx_module("classic", cx);
-                                }))
-                            }),
-                    )
-                    .child(div().h(px(2.0)))
-                    .child(
-                        h_flex()
                             .justify_between()
                             .items_center()
-                            .child(section_title("Файл установщика"))
-                            .when(!stub_ok, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(tint(0xFF6B7A, 0.9))
-                                        .child("auraarc-sfx.exe не найден рядом с AuraArc.exe".to_string()),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .child(Input::new(&self.sfx_out).flex_1().cleanable(true))
+                            .gap(px(10.0))
                             .child(
-                                Button::new("browse-sfx-out")
-                                    .label("Обзор…")
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(seg_button(
+                                        "sfx-mode-full",
+                                        "Полный установщик",
+                                        !self.plain_sfx,
+                                        cx.listener(|this, _, _, cx| this.set_plain_sfx(false, cx)),
+                                    ))
+                                    .child(seg_button(
+                                        "sfx-mode-lite",
+                                        "Lite SFX · только распаковка",
+                                        self.plain_sfx,
+                                        cx.listener(|this, _, _, cx| this.set_plain_sfx(true, cx)),
+                                    )),
+                            )
+                            .child(
+                                Button::new("sfx-reset-fields")
+                                    .label("Сбросить поля")
                                     .small()
+                                    .ghost()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.browse_sfx_out_flow(window, cx)
+                                        reset_sfx_fields(this, window, cx);
                                     })),
                             ),
                     )
+                    .child(sources_section)
                     .child(
                         h_flex()
-                            .justify_end()
-                            .child(
-                                Button::new("do-build-sfx")
-                                    .label("Собрать установщик")
-                                    .primary()
-                                    .large()
-                                    .disabled(self.sources.is_empty() || sfx_out_value.trim().is_empty() || !stub_ok)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_build_sfx(window, cx)
-                                    })),
-                            ),
-                    ),
+                            .w_full()
+                            .flex_wrap()
+                            .items_start()
+                            .gap(px(12.0))
+                            .child(v_flex().flex_1().min_w(px(360.0)).child(parameters_panel))
+                            .child(right_column),
+                    )
+                    .child(output_panel)
+                    .child(h_flex().w_full().justify_end().child(build_button)),
             )
             .into_any_element()
     }
+
+    fn render_sfx_source_row(
+        &mut self,
+        path: std::path::PathBuf,
+        root: std::path::PathBuf,
+        depth: usize,
+        remove_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dir = sfx_is_real_dir(&path);
+        let expanded = self.sfx_expanded_dirs.contains(&path);
+        let selected = self.sfx_selected_file.as_ref() == Some(&path);
+        let label = if depth == 0 {
+            path.to_string_lossy().into_owned()
+        } else {
+            path.strip_prefix(&root)
+                .map(|relative| relative.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+        };
+        let size = if is_dir {
+            self.sfx_dir_children
+                .get(&path)
+                .map(|children| format!("папка · {} элементов", children.len()))
+                .unwrap_or_else(|| "папка".to_string())
+        } else {
+            std::fs::metadata(&path)
+                .map(|metadata| fmt_size(metadata.len()))
+                .unwrap_or_else(|_| "—".to_string())
+        };
+
+        let mut row = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(8.0 + depth as f32 * 14.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(if selected { tint(ACCENT, 0.12) } else { tint(ACCENT, 0.015) })
+            .hover(|style| style.bg(tint(ACCENT, 0.075)));
+
+        if is_dir {
+            let toggle_path = path.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!("sfx-expand-{}", path.display())))
+                    .small()
+                    .icon(if expanded { IconName::FolderOpen } else { IconName::FolderClosed })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_sfx_directory(toggle_path.clone(), window, cx)
+                    })),
+            );
+        } else {
+            row = row.child(file_badge(&label, false));
+        }
+        row = row
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(rgb_h(TEXT_DIM))
+                    .truncate()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(rgb_h(TEXT_FAINT))
+                    .child(size),
+            );
+
+        if !is_dir && !sfx_is_reparse(&path) && !self.plain_sfx {
+            let selected_path = path.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!("sfx-properties-{}", path.display())))
+                    .label(if selected { "Свойства" } else { "Настроить" })
+                    .small()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_sfx_file(selected_path.clone(), window, cx)
+                    })),
+            );
+        }
+
+        if let Some(index) = remove_index {
+            row = row.child(
+                Button::new(SharedString::from(format!("sfx-remove-{index}")))
+                    .small()
+                    .danger()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_source(index, cx))),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn render_sfx_directory_children(
+        &mut self,
+        directory: std::path::PathBuf,
+        root: std::path::PathBuf,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let children = self
+            .sfx_dir_children
+            .get(&directory)
+            .cloned()
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        for child in children {
+            let is_dir = sfx_is_real_dir(&child);
+            rows.push(self.render_sfx_source_row(
+                child.clone(),
+                root.clone(),
+                depth,
+                None,
+                cx,
+            ));
+            if is_dir && self.sfx_expanded_dirs.contains(&child) {
+                rows.extend(self.render_sfx_directory_children(
+                    child,
+                    root.clone(),
+                    depth + 1,
+                    cx,
+                ));
+            }
+        }
+        rows
+    }
+}
+
+fn reset_sfx_fields(this: &mut AuraApp, window: &mut gpui::Window, cx: &mut Context<AuraApp>) {
+    this.sfx_title.update(cx, |state, cx| {
+        state.set_value("AuraArc Установщик".to_string(), window, cx)
+    });
+    this.sfx_begin.update(cx, |state, cx| {
+        state.set_value("Установить приложение?".to_string(), window, cx)
+    });
+    this.sfx_path.update(cx, |state, cx| {
+        state.set_value("%LocalAppData%\\AuraArc*".to_string(), window, cx)
+    });
+    this.sfx_file_args
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_shortcut_name
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_selected_file = None;
+    this.sfx_file_properties.clear();
+    this.sfx_file_run_after_install = false;
+    this.sfx_file_desktop_shortcut = false;
+    this.sfx_file_startmenu_shortcut = false;
+    this.sfx_fin
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_out
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_image
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_ico
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_readme
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_license
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_pw
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.sfx_keys
+        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    this.run_wait = true;
+    this.auto_start = true;
+    this.silent = false;
+    this.elevation = false;
+    this.set_plain_sfx(false, cx);
+    this.set_sfx_module("glass", cx);
 }
 
 fn field(label: &str, control: impl IntoElement) -> impl IntoElement {

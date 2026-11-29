@@ -1,4 +1,3 @@
-use std::fs::create_dir_all;
 use std::io::Read;
 use std::path::Path;
 use std::{fs::File, path::PathBuf};
@@ -6,7 +5,7 @@ use std::{fs::File, path::PathBuf};
 use crate::{Error, Result};
 use ar::Archive;
 
-use crate::extractor::{Entries, Entry as ToteEntry, ToteExtractor};
+use crate::extractor::{Entries, Entry as ToteEntry, SafeDir, ToteExtractor, safe_relative};
 
 /// AR ormat extractor implementation.
 pub(super) struct Extractor {}
@@ -27,6 +26,7 @@ impl ToteExtractor for Extractor {
 }
 
 fn extract_ar<R: Read>(mut archive: ar::Archive<R>, base: PathBuf) -> Result<()> {
+    let root = SafeDir::open(&base).map_err(Error::IO)?;
     let mut errs = vec![];
     while let Some(entry) = archive.next_entry() {
         let mut entry = match entry {
@@ -50,27 +50,35 @@ fn extract_ar<R: Read>(mut archive: ar::Archive<R>, base: PathBuf) -> Result<()>
         let size = header.size();
         log::info!("extracting {path:?} ({size} bytes)");
 
-        let Some(dest) = crate::extractor::safe_dest(&base, &path.to_string_lossy()) else {
+        let Some(relative) = safe_relative(&path.to_string_lossy()) else {
             continue;
         };
-        if is_file(header.mode())
-            && let Err(e) = write_to(&mut entry, &dest, &mut errs)
-        {
-            errs.push(e);
+        if is_file(header.mode()) {
+            let display = path.to_string_lossy().into_owned();
+            crate::progress::report_progress(&display, "Извлечение", Some(size), false);
+            match write_to(&mut entry, &root, &relative, &display, size) {
+                Ok(()) => {
+                    crate::progress::report_progress(&display, "Извлечение", Some(size), true)
+                }
+                Err(error) => errs.push(error),
+            }
         }
     }
-    Ok(())
+    Error::error_or_else(|| (), errs)
 }
 
-fn write_to<R: Read>(entry: &mut ar::Entry<R>, dest: &Path, errs: &mut Vec<Error>) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        create_dir_all(parent).map_err(Error::IO)?;
-    }
-    let mut dest_file = File::create(dest).map_err(Error::IO)?;
-    if let Err(e) = std::io::copy(entry, &mut dest_file) {
-        errs.push(Error::IO(e));
-    }
-    Ok(())
+fn write_to<R: Read>(
+    entry: &mut ar::Entry<R>,
+    root: &SafeDir,
+    relative: &Path,
+    name: &str,
+    size: u64,
+) -> Result<()> {
+    let mut output = root.create_file(relative).map_err(Error::IO)?;
+    let mut progress_reader =
+        crate::progress::ProgressReader::new(entry, name.to_string(), "Извлечение", Some(size));
+    std::io::copy(&mut progress_reader, &mut output).map_err(Error::IO)?;
+    output.commit().map_err(Error::IO)
 }
 
 fn is_file(mode: u32) -> bool {

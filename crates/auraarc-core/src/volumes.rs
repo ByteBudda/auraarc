@@ -19,6 +19,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
+use aura_arc::progress::report_progress_partial;
+
 /// Разрезать архив `src` на тома по `vol_size` байт: `base-1.aura`,
 /// `base-2.aura`, … (base — имя БЕЗ расширения). Последний том может
 /// быть короче. Исходный файл НЕ удаляется. Возвращает пути и размеры
@@ -37,6 +39,14 @@ pub fn split_aura(src: &Path, base: &Path, vol_size: u64) -> Result<Vec<(PathBuf
     if n_vols > 9999 {
         return Err("слишком много томов".into());
     }
+    let progress_file = base
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.aura".to_string());
+    report_progress_partial(&progress_file, "Сохранение томов", Some(total), 0);
+    let mut progress_done = 0u64;
+    let mut last_reported = 0u64;
+    let mut last_report_at = std::time::Instant::now();
     let mut f = File::open(src).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(n_vols as usize);
     let mut buf = vec![0u8; 1024 * 1024];
@@ -51,6 +61,19 @@ pub fn split_aura(src: &Path, base: &Path, vol_size: u64) -> Result<Vec<(PathBuf
                 Ok(n) => {
                     vf.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                     written += n as u64;
+                    progress_done = progress_done.saturating_add(n as u64);
+                    if progress_done.saturating_sub(last_reported) >= 4 * 1024 * 1024
+                        || last_report_at.elapsed() >= std::time::Duration::from_millis(100)
+                    {
+                        report_progress_partial(
+                            &progress_file,
+                            "Сохранение томов",
+                            Some(total),
+                            progress_done.min(total),
+                        );
+                        last_reported = progress_done;
+                        last_report_at = std::time::Instant::now();
+                    }
                 }
                 Err(e) => return Err(e.to_string()),
             }
@@ -64,6 +87,12 @@ pub fn split_aura(src: &Path, base: &Path, vol_size: u64) -> Result<Vec<(PathBuf
     if out.is_empty() {
         return Err("нарезка не дала томов".into());
     }
+    report_progress_partial(
+        &progress_file,
+        "Сохранение томов",
+        Some(total),
+        progress_done.min(total),
+    );
     Ok(out)
 }
 
@@ -126,7 +155,10 @@ pub fn parse_volume_name(path: &Path) -> Option<(PathBuf, u32)> {
 /// Возвращает (тома (путь, размер), номер известного тома).
 pub fn find_volumes(any_path: &Path) -> Result<(Vec<(PathBuf, u64)>, u32), String> {
     let Some((stem, known)) = parse_volume_name(any_path) else {
-        return Err(format!("{}: это не том многотомного архива", any_path.display()));
+        return Err(format!(
+            "{}: это не том многотомного архива",
+            any_path.display()
+        ));
     };
     let dir = stem.parent().unwrap_or(Path::new("."));
     let stem_name = stem
@@ -135,8 +167,7 @@ pub fn find_volumes(any_path: &Path) -> Result<(Vec<(PathBuf, u64)>, u32), Strin
         .unwrap_or_default();
     // собираем все тома с этим stem в каталоге
     let mut found: Vec<(u32, PathBuf, u64)> = Vec::new();
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for e in entries.flatten() {
         let p = e.path();
         if let Some((st, n)) = parse_volume_name(&p) {
@@ -160,7 +191,10 @@ pub fn find_volumes(any_path: &Path) -> Result<(Vec<(PathBuf, u64)>, u32), Strin
     }
     if found.is_empty() {
         // известный том не существует — честная ошибка с его номером
-        let p = volume_path(&PathBuf::from(format!("{}/{}", dir.display(), stem_name)), known);
+        let p = volume_path(
+            &PathBuf::from(format!("{}/{}", dir.display(), stem_name)),
+            known,
+        );
         return Err(format!("том {} не найден", p.display()));
     }
     let vols: Vec<(PathBuf, u64)> = found.into_iter().map(|(_, p, l)| (p, l)).collect();
@@ -206,7 +240,11 @@ impl AuraReader {
                 acc += len;
                 ends.push(acc);
             }
-            Ok(Self::Multi { vols, ends, cur: None })
+            Ok(Self::Multi {
+                vols,
+                ends,
+                cur: None,
+            })
         } else {
             Ok(Self::Single(File::open(path).map_err(|e| e.to_string())?))
         }

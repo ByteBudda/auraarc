@@ -108,6 +108,12 @@ fn run() -> i32 {
     }
 
     let setup = config::parse(&cfg_text);
+    let configured_title = setup.title.trim();
+    let extraction_title = if configured_title.is_empty() {
+        "Распаковка архива".to_string()
+    } else {
+        format!("Распаковка — {configured_title}")
+    };
     // раунд 57: иконка окон установщика из конфига (base64 PNG/ICO)
     installer_ui::set_window_icon_bytes(&setup.icon_bytes);
     if setup.silent {
@@ -126,9 +132,9 @@ fn run() -> i32 {
         None if silent => PathBuf::from(installer_ui::expand_env(&base)),
         None if ask_user => {
             let shown = installer_ui::expand_env(&base);
-            match installer_ui::ask_install(
-                &setup.title,
-                "Укажите каталог для распаковки:",
+            match installer_ui::ask_extract(
+                &extraction_title,
+                "Выберите папку для распаковки архива:",
                 &shown,
                 setup.light,
                 &setup.image_bmp,
@@ -140,7 +146,10 @@ fn run() -> i32 {
         None => PathBuf::from(installer_ui::expand_env(&base)),
     };
     if let Err(e) = std::fs::create_dir_all(&target) {
-        return fail(&setup.title, &format!("Не удалось создать каталог {}: {e}", target.display()));
+        return fail(
+            &extraction_title,
+            &format!("Не удалось создать каталог {}: {e}", target.display()),
+        );
     }
 
     // 4. Архив из тела установщика → временный файл (потоково)
@@ -154,7 +163,7 @@ fn run() -> i32 {
         Some(&temp_arc),
     ) {
         let _ = std::fs::remove_file(&temp_arc);
-        return fail(&setup.title, &format!("Не удалось создать временный файл: {e}"));
+        return fail(&extraction_title, &format!("Не удалось создать временный файл: {e}"));
     }
 
     // 5. Пароль payload (зашифрованный архив): спросить до распаковки
@@ -167,7 +176,7 @@ fn run() -> i32 {
             _ if silent => {
                 let _ = std::fs::remove_file(&temp_arc);
                 return fail(
-                    &setup.title,
+                    &extraction_title,
                     "Архив защищён паролем. В тихом режиме укажите его ключом /P=<пароль>.",
                 );
             }
@@ -175,7 +184,7 @@ fn run() -> i32 {
                 let mut pass = None;
                 for _ in 0..3 {
                     match installer_ui::input_card(
-                        &setup.title,
+                        &extraction_title,
                         "Архив защищён паролем. Введите пароль:",
                         true,
                         setup.light,
@@ -207,11 +216,27 @@ fn run() -> i32 {
         std::collections::HashSet::new()
     };
     let result = if overwrite_mode == 1 {
-        extract_with_progress(&temp_arc, &target, silent, &setup, payload_pass.as_deref())
+        extract_with_progress_ui(
+            &temp_arc,
+            &target,
+            silent,
+            &setup,
+            payload_pass.as_deref(),
+            &extraction_title,
+            "Подготовка распаковки…",
+        )
     } else {
         let staging = std::env::temp_dir().join(format!("AuraArcSfxOut_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&staging);
-        let res = extract_with_progress(&temp_arc, &staging, silent, &setup, payload_pass.as_deref());
+        let res = extract_with_progress_ui(
+            &temp_arc,
+            &staging,
+            silent,
+            &setup,
+            payload_pass.as_deref(),
+            &extraction_title,
+            "Подготовка распаковки…",
+        );
         if let Err(e) = res {
             let _ = std::fs::remove_dir_all(&staging);
             Err(e)
@@ -219,7 +244,7 @@ fn run() -> i32 {
             let mut skip_existing = overwrite_mode == 2;
             if overwrite_mode == 0 && dir_has_files(&target) && !silent {
                 match installer_ui::ask3(
-                    &setup.extract_title,
+                    &extraction_title,
                     "Каталог распаковки не пуст.\n\n«Да» — заменить существующие файлы,\n«Нет» — пропускать существующие,\n«Отмена» — прервать распаковку.",
                 ) {
                     Some(true) => skip_existing = false,
@@ -247,12 +272,17 @@ fn run() -> i32 {
             delete_untracked(&target, &target, &keep);
             return 1602;
         }
-        return fail(&setup.title, &format!("Ошибка распаковки: {e}"));
+        return fail(&extraction_title, &format!("Ошибка распаковки: {e}"));
     }
 
     // 7. Финальная карточка (только не в тихом режиме)
     if !silent && !setup.finish_message.is_empty() {
-        installer_ui::finish_card(&setup.title, &setup.finish_message, setup.light, &setup.image_bmp);
+        installer_ui::finish_card(
+            &extraction_title,
+            &setup.finish_message,
+            setup.light,
+            &setup.image_bmp,
+        );
     }
     0
 }

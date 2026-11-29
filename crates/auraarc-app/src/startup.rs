@@ -86,7 +86,11 @@ pub fn log(msg: &str) {
         .unwrap_or(0);
     let line = format!("[{ts}] {msg}\n");
     use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -117,8 +121,8 @@ static BOX_SHOWN: AtomicBool = AtomicBool::new(false);
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let msg = info.to_string();
-        // контролируемая отмена операции (cliwin::progress_hook развёртывает
-        // панику на границе файлов) — это НЕ крах: не пугаем пользователя
+        // отмена фоновой операции (ops::install_progress прерывает worker
+        // паникой) — это НЕ крах: не пугаем пользователя
         if msg.contains("операция отменена пользователем") {
             log("ПАНИКА (контролируемая отмена): {msg}");
             return;

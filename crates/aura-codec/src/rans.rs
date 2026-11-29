@@ -1,12 +1,13 @@
 //! 4-way interleaved rANS (этап 03) — энтропийное кодирование потоков
 //! Split-LZ вместо zstd (схема ryg_rans, 32-битные состояния).
 //!
-//! Поток делится на N ≤ 4 чередующиеся подпоследовательности (round-robin
-//! по позиции), каждая кодируется своим автоматом. Литeралы — Order-1:
-//! 16 контекстов по `prev >> 4` (prev — предыдущий байт ВНУТРИ
-//! подпоследовательности; начальный контекст подпотока передаётся явно).
+//! Order-0 и legacy Order-1 (mode 0/1) делят поток round-robin; mode 1
+//! сохраняется для чтения существующих блоков. Новый Order-1 (mode 2)
+//! делит поток на N ≤ 4 непрерывных четверти и использует 64 контекста
+//! `prev >> 2` с явным граничным контекстом каждой четверти.
 //! tokens / offset_slots / extra_lens — Order-0.
-//! Декодирование подпотоков параллельно на пуле потоков.
+//! Декодирование чередует состояния подпотоков в одном цикле без создания
+//! OS-потоков на каждый HYBR-блок.
 //!
 //! Инварианты (проверены численно, схема ryg):
 //! * энкодер ренормализует ДО put, порог x_max = ((L>>S)<<8)·freq;
@@ -16,8 +17,11 @@
 //!
 //! Раскладка payload'а (little-endian):
 //! ```text
-//! u8 mode (0 = Order-0, 1 = Order-1), u8 n_streams (0 = пустой вход)
-//! таблицы частот: Order-0 — 256 × u16; Order-1 — 16 × 256 × u16
+//! u8 mode (0 = Order-0 round-robin; 1 = legacy Order-1 round-robin;
+//!         2 = Order-1 6-bit context / contiguous quarters),
+//! u8 n_streams (0 = пустой вход)
+//! таблицы частот: mode 0 — 256 × u16; mode 1 — 16 × 256 × u16;
+//! mode 2 — 64 × 256 × u16
 //! Order-1: n_streams × u8 начальный контекст
 //! n_streams × u32 состояние (LE)      // после put, до эмиссий
 //! n_streams × u32 длина подпотока (байт)
@@ -30,10 +34,20 @@ const M: u32 = 1 << S;
 const MASK: u32 = M - 1;
 const L: u32 = 1 << 23;
 const X_MAX_BASE: u32 = (L >> S) << 8; // 2^19; порог = X_MAX_BASE * freq
-/// Число чередующихся потоков.
+/// Максимальный декодируемый поток совпадает с лимитом блока HYBR.
+const MAX_DECODE_LEN: usize = 1024 * 1024 * 1024;
+/// Число независимых состояний rANS.
 pub const N: usize = 4;
-/// Порог параллельного декодирования (байты выхода).
-const PARALLEL_THRESHOLD: usize = 1024 * 1024;
+/// Число контекстов нового Order-1 режима (prev >> 2).
+pub const ORDER1_CONTEXT_COUNT: usize = 64;
+const LEGACY_CONTEXT_COUNT: usize = 16;
+const MODE_ORDER0: u8 = 0;
+const MODE_ORDER1_LEGACY: u8 = 1;
+const MODE_ORDER1_6BIT: u8 = 2;
+const LEGACY_CONTEXT_SHIFT: u32 = 4;
+const CONTEXT_SHIFT: u32 = 2;
+const ORDER1_LEGACY_HEADER_LEN: usize = 2 + LEGACY_CONTEXT_COUNT * 512 + 9 * N;
+const ORDER1_6BIT_HEADER_LEN: usize = 2 + ORDER1_CONTEXT_COUNT * 512 + 9 * N;
 
 // ---------------------------------------------------------------------
 // Таблицы частот
@@ -56,8 +70,8 @@ impl Table {
             let mut sum: u64 = 0;
             for s in 0..256 {
                 if counts[s] > 0 {
-                    let f = ((counts[s] as u64 * M as u64 + total / 2) / total)
-                        .clamp(1, M as u64) as u32;
+                    let f = ((counts[s] as u64 * M as u64 + total / 2) / total).clamp(1, M as u64)
+                        as u32;
                     freq[s] = f;
                     sum += f as u64;
                 }
@@ -145,249 +159,362 @@ impl Table {
 // Кодирование (обратный обход символов, подпотоки последовательно)
 // ---------------------------------------------------------------------
 
-/// Кодировать поток. order1: Order-1 (16 контекстов) или Order-0.
+fn contiguous_substream_range(total: usize, streams: usize, lane: usize) -> (usize, usize) {
+    let base = total / streams;
+    let extra = total % streams;
+    let len = base + usize::from(lane < extra);
+    let start = lane * base + lane.min(extra);
+    (start, len)
+}
+
+fn encoder_mode(data_len: usize, order1: bool) -> u8 {
+    if !order1 {
+        MODE_ORDER0
+    } else if data_len > ORDER1_6BIT_HEADER_LEN {
+        MODE_ORDER1_6BIT
+    } else {
+        MODE_ORDER1_LEGACY
+    }
+}
+
+/// Быстрая нижняя граница payload. Если исходный поток не длиннее заголовка,
+/// rANS физически не может уменьшить его, поэтому вызывающим кодерам/оценщикам
+/// не нужно строить частотные таблицы.
+pub fn can_compress(data_len: usize, order1: bool) -> bool {
+    if data_len == 0 {
+        return false;
+    }
+    let mode = encoder_mode(data_len, order1);
+    let n_streams = N.min(data_len);
+    let table_count = match mode {
+        MODE_ORDER0 => 1,
+        MODE_ORDER1_LEGACY => LEGACY_CONTEXT_COUNT,
+        MODE_ORDER1_6BIT => ORDER1_CONTEXT_COUNT,
+        _ => unreachable!(),
+    };
+    let context_bytes = if mode == MODE_ORDER0 { 0 } else { n_streams };
+    let minimum_payload = if n_streams == N && mode == MODE_ORDER1_LEGACY {
+        ORDER1_LEGACY_HEADER_LEN
+    } else if n_streams == N && mode == MODE_ORDER1_6BIT {
+        ORDER1_6BIT_HEADER_LEN
+    } else {
+        2 + table_count * 512 + context_bytes + n_streams * 8
+    };
+    data_len > minimum_payload
+}
+
+/// Кодировать поток. Order-1 использует legacy mode 1 на коротких потоках
+/// (16 контекстов, round-robin), а mode 2 на крупных (64 контекста и
+/// непрерывные четверти). Order-0 остаётся в mode 0.
 pub fn encode(data: &[u8], order1: bool) -> Vec<u8> {
+    let mode = encoder_mode(data.len(), order1);
     if data.is_empty() {
-        return vec![if order1 { 1 } else { 0 }, 0];
+        return vec![mode, 0];
     }
     let n_streams = N.min(data.len());
-
-    // 1) частоты по всему потоку (правило контекста совпадает с подпотоками:
-    //    в полном потоке prev = data[i-N], в подпотоке sub[k-1] — тот же байт)
-    let (tables, table_bytes) = if order1 {
-        let mut counts = vec![[0u32; 256]; 16];
-        for (i, &b) in data.iter().enumerate() {
-            let ctx = if i >= N {
-                (data[i - N] >> 4) as usize
-            } else {
-                0
-            };
-            counts[ctx][b as usize] += 1;
-        }
-        let tables: Vec<Table> = counts.iter().map(Table::from_counts).collect();
-        let mut tb = Vec::with_capacity(16 * 512);
-        for t in &tables {
-            tb.extend_from_slice(&t.serialize());
-        }
-        (tables, tb)
-    } else {
-        let mut counts = [0u32; 256];
-        for &b in data {
-            counts[b as usize] += 1;
-        }
-        let t = Table::from_counts(&counts);
-        let tb = t.serialize();
-        (vec![t], tb)
+    let context_shift = match mode {
+        MODE_ORDER0 => None,
+        MODE_ORDER1_LEGACY => Some(LEGACY_CONTEXT_SHIFT),
+        MODE_ORDER1_6BIT => Some(CONTEXT_SHIFT),
+        _ => unreachable!(),
+    };
+    let contiguous = mode == MODE_ORDER1_6BIT;
+    let table_count = match mode {
+        MODE_ORDER0 => 1,
+        MODE_ORDER1_LEGACY => LEGACY_CONTEXT_COUNT,
+        MODE_ORDER1_6BIT => ORDER1_CONTEXT_COUNT,
+        _ => unreachable!(),
     };
 
-    // 2) подпотоки: обратный обход, свои состояния
+    // Частотные модели используют ровно ту зависимость, которую читает
+    // соответствующий lane: i-N для legacy round-robin, i-1 для новых
+    // непрерывных четвертей.
+    let mut counts = vec![[0u32; 256]; table_count];
+    for (i, &byte) in data.iter().enumerate() {
+        let context = match mode {
+            MODE_ORDER0 => 0,
+            MODE_ORDER1_LEGACY if i >= N => (data[i - N] >> LEGACY_CONTEXT_SHIFT) as usize,
+            MODE_ORDER1_LEGACY => 0,
+            MODE_ORDER1_6BIT if i > 0 => (data[i - 1] >> CONTEXT_SHIFT) as usize,
+            MODE_ORDER1_6BIT => 0,
+            _ => unreachable!(),
+        };
+        counts[context][byte as usize] += 1;
+    }
+    let tables: Vec<Table> = counts.iter().map(Table::from_counts).collect();
+    let mut table_bytes = Vec::with_capacity(table_count * 512);
+    for table in &tables {
+        table_bytes.extend_from_slice(&table.serialize());
+    }
+
+    let mut starts = Vec::with_capacity(n_streams);
+    let mut sub_lens = Vec::with_capacity(n_streams);
+    for lane in 0..n_streams {
+        if contiguous {
+            let (start, len) = contiguous_substream_range(data.len(), n_streams, lane);
+            starts.push(start);
+            sub_lens.push(len);
+        } else {
+            starts.push(lane);
+            sub_lens.push((data.len() - lane).div_ceil(n_streams));
+        }
+    }
+
     let mut out = Vec::with_capacity(2 + table_bytes.len() + data.len() / 2 + 64);
-    out.push(if order1 { 1 } else { 0 });
+    out.push(mode);
     out.push(n_streams as u8);
     out.extend_from_slice(&table_bytes);
 
-    // начальные контексты (Order-1): для подпотока j ≥ N prev = data[j-N]
-    if order1 {
-        for j in 0..n_streams {
-            out.push(if j >= N { data[j - N] >> 4 } else { 0 });
+    let mut initial_contexts = Vec::with_capacity(n_streams);
+    if let Some(shift) = context_shift {
+        for &start in &starts {
+            let context = if contiguous && start > 0 {
+                data[start - 1] >> shift
+            } else {
+                0
+            };
+            initial_contexts.push(context);
+            out.push(context);
         }
     }
 
     let mut states: Vec<u32> = Vec::with_capacity(n_streams);
     let mut parts: Vec<Vec<u8>> = Vec::with_capacity(n_streams);
-    for j in 0..n_streams {
-        let sub: Vec<u8> = data[j..].iter().step_by(N).copied().collect();
-        let init_ctx = if order1 && j >= N {
-            (data[j - N] >> 4) as usize
-        } else {
-            0
-        };
-        // эмиссии собираются в хронологическом порядке; раскладка вперёд —
-        // обратная (ryg пишет в убывающий указатель)
-        let mut emitted: Vec<u8> = Vec::with_capacity(sub.len() / 2 + 8);
-        let mut x = L;
-        for k in (0..sub.len()).rev() {
-            let b = sub[k] as usize;
-            let (f, c) = if order1 {
-                let ctx = if k > 0 {
-                    (sub[k - 1] >> 4) as usize
-                } else {
-                    init_ctx
-                };
-                (tables[ctx].freq[b], tables[ctx].cum[b])
+    for lane in 0..n_streams {
+        let mut emitted: Vec<u8> = Vec::with_capacity(sub_lens[lane] / 2 + 8);
+        let mut state = L;
+        for k in (0..sub_lens[lane]).rev() {
+            let index = if contiguous {
+                starts[lane] + k
             } else {
-                (tables[0].freq[b], tables[0].cum[b])
+                lane + N * k
             };
-            // renorm ДО put: while x ≥ (L>>S)<<8 · f
-            let x_max = X_MAX_BASE * f;
-            while x >= x_max {
-                emitted.push((x & 0xFF) as u8);
-                x >>= 8;
+            let symbol = data[index] as usize;
+            let table_index = if let Some(shift) = context_shift {
+                let context = if k == 0 {
+                    initial_contexts[lane]
+                } else {
+                    let previous = if contiguous { index - 1 } else { index - N };
+                    data[previous] >> shift
+                };
+                context as usize
+            } else {
+                0
+            };
+            let frequency = tables[table_index].freq[symbol];
+            let cumulative = tables[table_index].cum[symbol];
+            // renorm ДО put: while x ≥ (L>>S)<<8 · freq
+            let x_max = X_MAX_BASE * frequency;
+            while state >= x_max {
+                emitted.push((state & 0xFF) as u8);
+                state >>= 8;
             }
-            x = ((x / f) << S) + (x % f) + c;
+            state = ((state / frequency) << S) + (state % frequency) + cumulative;
         }
-        // раскладка вперёд = обратный порядок эмиссий (состояние идёт
-        // отдельным полем в заголовке payload'а)
+        // Раскладка вперёд — обратный порядок эмиссий (ryg пишет вниз).
         emitted.reverse();
-        states.push(x);
+        states.push(state);
         parts.push(emitted);
     }
-    for st in &states {
-        out.extend_from_slice(&st.to_le_bytes());
+    for state in &states {
+        out.extend_from_slice(&state.to_le_bytes());
     }
-    for p in &parts {
-        out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+    for part in &parts {
+        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
     }
-    for p in &parts {
-        out.extend_from_slice(p);
+    for part in &parts {
+        out.extend_from_slice(part);
     }
     out
 }
 
 // ---------------------------------------------------------------------
-// Декодирование (параллельное по подпотокам)
+// Декодирование (4 interleaved states в одном потоке выполнения)
 // ---------------------------------------------------------------------
 
-fn decode_substream(
+#[inline(always)]
+fn decode_symbol_step(
     tables: &[Table],
-    state: u32,
+    state: &mut u32,
     payload: &[u8],
-    orig_len_sub: usize,
-    init_ctx: u8,
-    order1: bool,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(orig_len_sub);
-    let mut x = state;
-    let mut pos = 0usize;
-    let mut ctx = init_ctx as usize;
-    for _ in 0..orig_len_sub {
-        // renorm ПОСЛЕ шага — но перед первым шагом состояние ≥ L гарантировано
-        // (энкодер put всегда даёт x ≥ L); ryg: renorm внутри advance после шага
-        // — здесь: peek → step → renorm
-        let cum = (x & MASK) as usize;
-        let sym = tables[if order1 { ctx } else { 0 }]
-            .lookup
-            .get(cum)
+    payload_pos: &mut usize,
+    context: &mut usize,
+    context_shift: Option<u32>,
+) -> Result<u8, String> {
+    // peek → advance → renorm; для четырёх состояний шаги интерливятся
+    // вызывающим циклом, чтобы CPU мог перекрывать независимые зависимости.
+    let cum = (*state & MASK) as usize;
+    let table = &tables[if context_shift.is_some() { *context } else { 0 }];
+    let sym = table
+        .lookup
+        .get(cum)
+        .copied()
+        .ok_or("rANS: кумулятив вне таблицы")?;
+    let frequency = table.freq[sym as usize];
+    let cumulative = table.cum[sym as usize];
+    let mut next_state = frequency * (*state >> S) + (cum as u32 - cumulative);
+    while next_state < L {
+        let byte = payload
+            .get(*payload_pos)
             .copied()
-            .ok_or("rANS: кумулятив вне таблицы")?;
-        let t = &tables[if order1 { ctx } else { 0 }];
-        let f = t.freq[sym as usize];
-        let c = t.cum[sym as usize];
-        x = f * (x >> S) + (cum as u32 - c);
-        // renorm
-        while x < L {
-            if pos >= payload.len() {
-                return Err("rANS: обрыв подпотока".into());
-            }
-            x = (x << 8) | payload[pos] as u32;
-            pos += 1;
-        }
-        out.push(sym);
-        if order1 {
-            ctx = (sym >> 4) as usize;
-        }
+            .ok_or("rANS: обрыв подпотока")?;
+        next_state = (next_state << 8) | byte as u32;
+        *payload_pos += 1;
     }
-    if pos != payload.len() {
-        return Err("rANS: подпоток не исчерпан".into());
+    *state = next_state;
+    if let Some(shift) = context_shift {
+        *context = (sym >> shift) as usize;
     }
-    Ok(out)
+    Ok(sym)
 }
 
 /// Декодировать payload, созданный `encode`. orig_len — длина исходного
-/// потока (берётся из контейнера). Подпотоки декодируются параллельно.
+/// потока (берётся из контейнера). Подпотоки читаются interleaved, без spawn.
 pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
-    if orig_len == 0 {
-        if payload.len() >= 2 && payload[1] == 0 {
-            return Ok(Vec::new());
-        }
-        return Err("rANS: пустой поток с не-пустым payload".into());
+    if orig_len > MAX_DECODE_LEN {
+        return Err(format!(
+            "rANS: длина потока {orig_len} превышает лимит {MAX_DECODE_LEN}"
+        ));
     }
     if payload.len() < 2 {
         return Err("rANS: обрыв заголовка".into());
     }
-    let order1 = payload[0] == 1;
+    let (context_shift, n_tables, contiguous) = match payload[0] {
+        MODE_ORDER0 => (None, 1usize, false),
+        MODE_ORDER1_LEGACY => (Some(LEGACY_CONTEXT_SHIFT), 16usize, false),
+        MODE_ORDER1_6BIT => (Some(CONTEXT_SHIFT), ORDER1_CONTEXT_COUNT, true),
+        mode => return Err(format!("rANS: неизвестный режим {mode}")),
+    };
     let n_streams = payload[1] as usize;
-    if n_streams == 0 || n_streams > N {
-        return Err(format!("rANS: некорректное число потоков {n_streams}"));
+    if orig_len == 0 {
+        if n_streams == 0 && payload.len() == 2 {
+            return Ok(Vec::new());
+        }
+        return Err("rANS: пустой поток с не-пустым payload".into());
     }
-    let n_tables = if order1 { 16 } else { 1 };
+    if n_streams == 0 || n_streams > N || n_streams > orig_len {
+        return Err(format!(
+            "rANS: некорректное число потоков {n_streams} для длины {orig_len}"
+        ));
+    }
     let mut pos = 2usize;
     let tables = Table::deserialize(&payload[pos..], n_tables)?;
     pos += n_tables * 512;
     let mut init_ctx = vec![0u8; n_streams];
-    if order1 {
-        if pos + n_streams > payload.len() {
+    if context_shift.is_some() {
+        let ctx_end = pos
+            .checked_add(n_streams)
+            .ok_or_else(|| "rANS: переполнение контекстов".to_string())?;
+        if ctx_end > payload.len() {
             return Err("rANS: обрыв контекстов".into());
         }
-        init_ctx.copy_from_slice(&payload[pos..pos + n_streams]);
-        pos += n_streams;
+        init_ctx.copy_from_slice(&payload[pos..ctx_end]);
+        if init_ctx.iter().any(|&ctx| ctx as usize >= n_tables) {
+            return Err("rANS: начальный контекст вне таблиц".into());
+        }
+        pos = ctx_end;
     }
-    if pos + n_streams * 8 > payload.len() {
+    let state_bytes = n_streams
+        .checked_mul(8)
+        .ok_or_else(|| "rANS: переполнение состояний".to_string())?;
+    let states_end = pos
+        .checked_add(state_bytes)
+        .ok_or_else(|| "rANS: переполнение состояний".to_string())?;
+    if states_end > payload.len() {
         return Err("rANS: обрыв состояний".into());
     }
     let mut states = Vec::with_capacity(n_streams);
     let mut lens = Vec::with_capacity(n_streams);
     for j in 0..n_streams {
-        states.push(u32::from_le_bytes(
-            payload[pos + j * 4..pos + j * 4 + 4].try_into().unwrap(),
-        ));
+        let state_start = pos + j * 4;
+        let state = u32::from_le_bytes(payload[state_start..state_start + 4].try_into().unwrap());
+        if !(L..(1 << 31)).contains(&state) {
+            return Err(format!("rANS: недопустимое начальное состояние {state}"));
+        }
+        states.push(state);
+
+        let len_start = pos + n_streams * 4 + j * 4;
         lens.push(u32::from_le_bytes(
-            payload[pos + n_streams * 4 + j * 4..pos + n_streams * 4 + j * 4 + 4]
-                .try_into()
-                .unwrap(),
+            payload[len_start..len_start + 4].try_into().unwrap(),
         ));
     }
-    pos += n_streams * 8;
-    let total_comp: usize = lens.iter().map(|&l| l as usize).sum();
-    if pos + total_comp != payload.len() {
+    pos = states_end;
+    let total_comp = lens.iter().try_fold(0usize, |sum, &len| {
+        let len = usize::try_from(len)
+            .map_err(|_| "rANS: длина подпотока не помещается в адресное пространство")?;
+        sum.checked_add(len)
+            .ok_or("rANS: переполнение длин подпотоков")
+    })?;
+    if pos.checked_add(total_comp) != Some(payload.len()) {
         return Err("rANS: длина подпотоков не сходится".into());
     }
-    // число символов подпотока j
-    let sub_len = |j: usize| (orig_len - j).div_ceil(n_streams);
+    let mut stream_payloads = Vec::with_capacity(n_streams);
+    let mut off = pos;
+    for &len in &lens {
+        let len = usize::try_from(len)
+            .map_err(|_| "rANS: длина подпотока не помещается в адресное пространство")?;
+        let end = off
+            .checked_add(len)
+            .filter(|&end| end <= payload.len())
+            .ok_or("rANS: длина подпотока вне payload")?;
+        stream_payloads.push(&payload[off..end]);
+        off = end;
+    }
+    // Legacy modes 0/1 round-robin; mode 2 хранит непрерывные четверти.
+    let mut lane_starts = Vec::with_capacity(n_streams);
+    let mut sub_lens = Vec::with_capacity(n_streams);
+    for lane in 0..n_streams {
+        if contiguous {
+            let (start, len) = contiguous_substream_range(orig_len, n_streams, lane);
+            lane_starts.push(start);
+            sub_lens.push(len);
+        } else {
+            lane_starts.push(lane);
+            sub_lens.push((orig_len - lane).div_ceil(n_streams));
+        }
+    }
+    let max_sub_len = sub_lens.iter().copied().max().unwrap_or(0);
 
-    // подпотоки → декодирование (параллельно на больших объёмах)
-    let mut parts: Vec<Option<Vec<u8>>> = (0..n_streams).map(|_| None).collect();
-    let big = orig_len >= PARALLEL_THRESHOLD;
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        let mut off = pos;
-        for j in 0..n_streams {
-            let pay = &payload[off..off + lens[j] as usize];
-            off += lens[j] as usize;
-            if big {
-                let tables = &tables;
-                let st = states[j];
-                let sub_n = sub_len(j);
-                let init = init_ctx[j];
-                handles.push(s.spawn(move || {
-                    decode_substream(tables, st, pay, sub_n, init, order1)
-                }));
-            } else {
-                parts[j] = Some(decode_substream(
+    // Каждая позиция результата заполняется прямо из соответствующего
+    // состояния; не создаём 4 промежуточных Vec и не запускаем OS-потоки.
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| "rANS: не удалось выделить память для результата")?;
+    out.resize(orig_len, 0);
+    let mut payload_positions = vec![0usize; n_streams];
+    let mut contexts: Vec<usize> = init_ctx.iter().map(|&ctx| ctx as usize).collect();
+
+    // Макрос явно разворачивает до четырёх независимых шагов на один round.
+    // Это оставляет четыре state-dependency chains доступными для ILP.
+    macro_rules! decode_lane {
+        ($lane:expr, $round:expr) => {
+            if n_streams > $lane && $round < sub_lens[$lane] {
+                let output_index = if contiguous {
+                    lane_starts[$lane] + $round
+                } else {
+                    $lane + N * $round
+                };
+                out[output_index] = decode_symbol_step(
                     &tables,
-                    states[j],
-                    pay,
-                    sub_len(j),
-                    init_ctx[j],
-                    order1,
-                )?);
+                    &mut states[$lane],
+                    stream_payloads[$lane],
+                    &mut payload_positions[$lane],
+                    &mut contexts[$lane],
+                    context_shift,
+                )?;
             }
-        }
-        for (j, h) in handles.into_iter().enumerate() {
-            parts[j] = Some(h.join().map_err(|_| "rANS: поток декодирования прерван")??);
-        }
-        Ok::<(), String>(())
-    })?;
+        };
+    }
+    for k in 0..max_sub_len {
+        decode_lane!(0, k);
+        decode_lane!(1, k);
+        decode_lane!(2, k);
+        decode_lane!(3, k);
+    }
 
-    // интерливинг: out[j + N*k] = sub_j[k]
-    let mut out = vec![0u8; orig_len];
     for j in 0..n_streams {
-        let part = parts[j].take().ok_or("rANS: подпоток потерян")?;
-        if part.len() != sub_len(j) {
-            return Err(format!("rANS: подпоток {j}: длина {} ≠ {}", part.len(), sub_len(j)));
-        }
-        for (k, &b) in part.iter().enumerate() {
-            out[j + N * k] = b;
+        if payload_positions[j] != stream_payloads[j].len() {
+            return Err("rANS: подпоток не исчерпан".into());
         }
     }
     Ok(out)
@@ -426,7 +553,11 @@ mod tests {
             b"abc".to_vec(),
             b"abcabcabcXXXXXabcabcabc".to_vec(),
             vec![0u8; 1 << 20],
-            (0..256u32).cycle().take(300_000).flat_map(|b| b.to_le_bytes()).collect(),
+            (0..256u32)
+                .cycle()
+                .take(300_000)
+                .flat_map(|b| b.to_le_bytes())
+                .collect(),
             synthetic_code(1 << 20),
         ];
         for order1 in [false, true] {
@@ -465,6 +596,100 @@ mod tests {
             let payload = encode(&data, order1);
             assert_eq!(decode(&payload, data.len()).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn malformed_stream_count_larger_than_output_is_rejected() {
+        let encoded = encode(&[7], false);
+        let table_end = 2 + 512;
+        let mut payload = encoded[..table_end].to_vec();
+        payload[1] = 4;
+        payload.extend_from_slice(&encoded[table_end..table_end + 4]); // stream 0 state
+        payload.extend_from_slice(&L.to_le_bytes());
+        payload.extend_from_slice(&L.to_le_bytes());
+        payload.extend_from_slice(&L.to_le_bytes());
+        payload.extend_from_slice(&encoded[table_end + 4..table_end + 8]); // stream 0 len
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&encoded[table_end + 8..]); // stream 0 bytes
+        assert!(decode(&payload, 1).is_err());
+    }
+
+    fn append_constant_table(payload: &mut Vec<u8>, symbol: u8) {
+        for index in 0..256 {
+            let frequency = if index == symbol as usize { M as u16 } else { 0 };
+            payload.extend_from_slice(&frequency.to_le_bytes());
+        }
+    }
+
+    fn deterministic_order1_payload(
+        mode: u8,
+        table_symbols: &[u8],
+        initial_contexts: &[u8],
+    ) -> Vec<u8> {
+        let mut payload = vec![mode, initial_contexts.len() as u8];
+        for &symbol in table_symbols {
+            append_constant_table(&mut payload, symbol);
+        }
+        payload.extend_from_slice(initial_contexts);
+        for _ in initial_contexts {
+            payload.extend_from_slice(&L.to_le_bytes());
+        }
+        for _ in initial_contexts {
+            payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        payload
+    }
+
+    #[test]
+    fn legacy_order1_payload_keeps_round_robin_layout() {
+        // Старый mode 1: stream 0 выдаёт два символа, остальные — по одному.
+        let mut symbols = vec![0u8; 16];
+        symbols[0] = 0x10;
+        symbols[1] = 0x11;
+        symbols[2] = 0x20;
+        symbols[3] = 0x30;
+        symbols[4] = 0x40;
+        let payload = deterministic_order1_payload(1, &symbols, &[0, 2, 3, 4]);
+        assert_eq!(decode(&payload, 5).unwrap(), [0x10, 0x20, 0x30, 0x40, 0x11]);
+    }
+
+    #[test]
+    fn six_bit_order1_uses_contiguous_quarters_and_boundary_contexts() {
+        let mut symbols = vec![0u8; 64];
+        symbols[0] = 0x04; // context 0 → 1
+        symbols[1] = 0x09; // context 1 → 2
+        symbols[2] = 0x0C; // boundary context of lane 1 → 3
+        symbols[3] = 0x10; // boundary context of lane 2 → 4
+        let payload = deterministic_order1_payload(2, &symbols, &[0, 1, 2, 3]);
+        assert_eq!(decode(&payload, 5).unwrap(), [0x04, 0x09, 0x09, 0x0C, 0x10]);
+
+        let encoded_data = vec![b'X'; ORDER1_6BIT_HEADER_LEN + 1];
+        let encoded = encode(&encoded_data, true);
+        assert_eq!(encoded[0], MODE_ORDER1_6BIT);
+        assert_eq!(decode(&encoded, encoded_data.len()).unwrap(), encoded_data);
+    }
+
+    #[test]
+    fn invalid_order1_initial_context_is_rejected() {
+        let data = vec![b'a'; ORDER1_6BIT_HEADER_LEN + 1];
+        let mut payload = encode(&data, true);
+        payload[2 + ORDER1_CONTEXT_COUNT * 512] = ORDER1_CONTEXT_COUNT as u8;
+        assert!(decode(&payload, 1).is_err());
+    }
+
+    #[test]
+    fn malformed_mode_and_empty_payload_are_rejected() {
+        let mut payload = encode(b"a", false);
+        payload[0] = 3;
+        assert!(decode(&payload, 1).is_err());
+        assert!(decode(&[0, 0, 0], 0).is_err());
+    }
+
+    #[test]
+    fn impossible_output_length_is_rejected_before_allocation() {
+        assert!(decode(&[0, 1], MAX_DECODE_LEN + 1).is_err());
     }
 
     #[test]

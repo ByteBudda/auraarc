@@ -15,6 +15,24 @@
 
 /// Максимум шардов всего (k + m ≤ 255 — предел GF(2^8)).
 pub const MAX_SHARDS: usize = 255;
+/// Верхняя граница памяти одной операции FEC decode/encode.
+const MAX_FEC_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
+
+fn allocate_zeroed(len: usize, what: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| format!("fec: не удалось выделить память для {what}"))?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+fn try_clone_bytes(bytes: &[u8], what: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len())
+        .map_err(|_| format!("fec: не удалось выделить память для {what}"))?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
 
 // ---------------------------------------------------------------------
 // GF(2^8), полином x^8 + x^4 + x^3 + x^2 + 1 (0x11D)
@@ -90,7 +108,11 @@ struct Matrix {
 
 impl Matrix {
     fn new(rows: usize, cols: usize) -> Self {
-        Self { rows, cols, data: vec![0; rows * cols] }
+        Self {
+            rows,
+            cols,
+            data: vec![0; rows * cols],
+        }
     }
 
     #[inline]
@@ -173,7 +195,11 @@ impl Matrix {
                 }
             }
         }
-        Some(Matrix { rows: n, cols: n, data: inv })
+        Some(Matrix {
+            rows: n,
+            cols: n,
+            data: inv,
+        })
     }
 }
 
@@ -207,28 +233,32 @@ pub fn encode(data: &[u8], k: usize, m: usize) -> Result<(usize, Vec<Vec<u8>>), 
     if k == 0 || m == 0 {
         return Err("fec: k и m должны быть больше нуля".into());
     }
-    if k + m > MAX_SHARDS {
-        return Err(format!("fec: k+m = {} > {MAX_SHARDS}", k + m));
-    }
+    let total_shards = k
+        .checked_add(m)
+        .filter(|&total| total <= MAX_SHARDS)
+        .ok_or_else(|| format!("fec: k+m превышает {MAX_SHARDS}"))?;
     if data.is_empty() {
         return Ok((0, Vec::new()));
     }
     let shard_len = data.len().div_ceil(k);
-    let mut shards = Vec::with_capacity(k + m);
+    let _total_bytes = shard_len
+        .checked_mul(total_shards)
+        .filter(|&bytes| bytes <= MAX_FEC_BUFFER_BYTES)
+        .ok_or("fec: объём шардов превышает лимит памяти")?;
+    let mut shards = Vec::with_capacity(total_shards);
     for i in 0..k {
         let start = i * shard_len;
-        let end = (start + shard_len).min(data.len());
-        let mut s = Vec::with_capacity(shard_len);
+        let end = start.saturating_add(shard_len).min(data.len());
+        let mut s = allocate_zeroed(shard_len, "шарда данных")?;
         if start < data.len() {
-            s.extend_from_slice(&data[start..end]);
+            s[..end - start].copy_from_slice(&data[start..end]);
         }
-        s.resize(shard_len, 0);
         shards.push(s);
     }
     // чётность: parity_j[x] = Σ_i data_i[x] · g[j][i]
     let matrix = coding_matrix(k, m);
     for j in 0..m {
-        let mut p = vec![0u8; shard_len];
+        let mut p = allocate_zeroed(shard_len, "шарда чётности")?;
         for i in 0..k {
             let g = matrix.at(j, i);
             if g == 0 {
@@ -264,39 +294,80 @@ pub fn decode(
     k: usize,
     m: usize,
 ) -> Result<Vec<Vec<u8>>, String> {
-    if shards.len() != k + m {
-        return Err(format!("fec: ожидалось {} шардов, получено {}", k + m, shards.len()));
+    if k == 0 || m == 0 {
+        return Err("fec: k и m должны быть больше нуля".into());
     }
-    let missing: Vec<usize> = (0..k + m).filter(|&i| shards[i].is_none()).collect();
-    if missing.is_empty() {
-        return Ok(shards.iter().map(|s| s.clone().unwrap()).collect());
-    }
-    if missing.len() > m {
-        return Err(format!("fec: потеряно {} шардов, максимум восстановления {m}", missing.len()));
+    let total_shards = k
+        .checked_add(m)
+        .filter(|&total| total <= MAX_SHARDS)
+        .ok_or_else(|| format!("fec: k+m превышает {MAX_SHARDS}"))?;
+    if shards.len() != total_shards {
+        return Err(format!(
+            "fec: ожидалось {total_shards} шардов, получено {}",
+            shards.len()
+        ));
     }
     if shard_len == 0 {
         return Err("fec: нулевая длина шарда".into());
     }
-    // длина каждого присутствующего шарда должна совпадать
-    for (i, s) in shards.iter().enumerate() {
-        if let Some(s) = s {
-            if s.len() != shard_len {
-                return Err(format!("fec: шард {i} длиной {}, ожидалось {shard_len}", s.len()));
+    let _total_bytes = shard_len
+        .checked_mul(total_shards)
+        .filter(|&bytes| bytes <= MAX_FEC_BUFFER_BYTES)
+        .ok_or("fec: объём шардов превышает лимит памяти")?;
+
+    // Проверяем длины до fast path: иначе полный набор с коротким шардом
+    // обходил валидацию и принимался как успешное восстановление.
+    for (i, shard) in shards.iter().enumerate() {
+        if let Some(shard) = shard {
+            if shard.len() != shard_len {
+                return Err(format!(
+                    "fec: шард {i} длиной {}, ожидалось {shard_len}",
+                    shard.len()
+                ));
             }
         }
     }
-    // для восстановления достаточно ровно k шардов: берём первые k
-    // присутствующих (лишние не нужны)
-    let present: Vec<usize> = (0..k + m).filter(|&i| shards[i].is_some()).take(k).collect();
+    let missing: Vec<usize> = (0..total_shards).filter(|&i| shards[i].is_none()).collect();
+    if missing.is_empty() {
+        let mut out = Vec::new();
+        out.try_reserve_exact(total_shards)
+            .map_err(|_| "fec: не удалось выделить таблицу шардов")?;
+        for (i, shard) in shards.iter().enumerate() {
+            let shard = shard
+                .as_deref()
+                .ok_or_else(|| format!("fec: шард {i} неожиданно отсутствует"))?;
+            out.push(try_clone_bytes(shard, "копии шарда")?);
+        }
+        return Ok(out);
+    }
+    if missing.len() > m {
+        return Err(format!(
+            "fec: потеряно {} шардов, максимум восстановления {m}",
+            missing.len()
+        ));
+    }
+    // Для восстановления достаточно ровно k шардов: берём первые k
+    // присутствующих (лишние не нужны).
+    let present: Vec<usize> = (0..total_shards)
+        .filter(|&i| shards[i].is_some())
+        .take(k)
+        .collect();
+    if present.len() != k {
+        return Err("fec: недостаточно шардов для восстановления".into());
+    }
 
-    // подматрица строк кодирующей матрицы, соответствующая присутствующим
-    // шардам, инвертируется; умножение на неё даёт все исходные k шардов
+    // Подматрица строк кодирующей матрицы, соответствующая присутствующим
+    // шардам, инвертируется; умножение на неё даёт все исходные k шардов.
     let full = coding_matrix(k, m);
     let mut sub = Matrix::new(k, k);
     for (r, &src) in present.iter().enumerate() {
         for c in 0..k {
             let v = if src < k {
-                if src == c { 1 } else { 0 }
+                if src == c {
+                    1
+                } else {
+                    0
+                }
             } else {
                 full.at(src - k, c)
             };
@@ -305,60 +376,72 @@ pub fn decode(
     }
     let inv = sub.invert().ok_or("fec: вырожденная подматрица")?;
 
-    let mut recovered: Vec<Vec<u8>> = shards.iter().map(|s| s.clone().unwrap_or_default()).collect();
-    // новые данные: d = inv × surviving
-    let mut data_shards: Vec<Vec<u8>> = Vec::with_capacity(k);
+    let mut recovered = Vec::new();
+    recovered
+        .try_reserve_exact(total_shards)
+        .map_err(|_| "fec: не удалось выделить таблицу восстановленных шардов")?;
+    for shard in shards {
+        recovered.push(match shard {
+            Some(shard) => try_clone_bytes(shard, "копии шарда")?,
+            None => Vec::new(),
+        });
+    }
+
+    // Восстановить все исходные данные; результаты сразу записываются в
+    // recovered, чтобы не держать вторую копию набора data shards.
     for di in 0..k {
-        let mut d = vec![0u8; shard_len];
+        let mut data = allocate_zeroed(shard_len, "восстановленного шарда")?;
         for (r, &src) in present.iter().enumerate() {
             let coef = inv.at(di, r);
             if coef == 0 {
                 continue;
             }
-            let s = shards[src].as_ref().unwrap();
+            let shard = shards[src]
+                .as_ref()
+                .ok_or("fec: выбранный шард отсутствует")?;
             if coef == 1 {
                 for x in 0..shard_len {
-                    d[x] ^= s[x];
+                    data[x] ^= shard[x];
                 }
             } else {
                 let lg = GF.log[coef as usize] as usize;
                 for x in 0..shard_len {
-                    if s[x] != 0 {
-                        d[x] ^= GF.exp[lg + GF.log[s[x] as usize] as usize];
+                    if shard[x] != 0 {
+                        data[x] ^= GF.exp[lg + GF.log[shard[x] as usize] as usize];
                     }
                 }
             }
         }
-        data_shards.push(d.clone());
-        recovered[di] = d;
+        recovered[di] = data;
     }
-    // недостающая чётность пересчитывается из восстановленных данных
+
+    // Недостающая чётность пересчитывается из восстановленных данных.
     for &mi in &missing {
         if mi < k {
             continue;
         }
         let j = mi - k;
-        let mut p = vec![0u8; shard_len];
+        let mut parity = allocate_zeroed(shard_len, "восстановленного шарда чётности")?;
         for i in 0..k {
             let g = full.at(j, i);
             if g == 0 {
                 continue;
             }
-            let d = &data_shards[i];
+            let data = &recovered[i];
             if g == 1 {
                 for x in 0..shard_len {
-                    p[x] ^= d[x];
+                    parity[x] ^= data[x];
                 }
             } else {
                 let lg = GF.log[g as usize] as usize;
                 for x in 0..shard_len {
-                    if d[x] != 0 {
-                        p[x] ^= GF.exp[lg + GF.log[d[x] as usize] as usize];
+                    if data[x] != 0 {
+                        parity[x] ^= GF.exp[lg + GF.log[data[x] as usize] as usize];
                     }
                 }
             }
         }
-        recovered[mi] = p;
+        recovered[mi] = parity;
     }
     Ok(recovered)
 }
@@ -384,12 +467,28 @@ impl ParityBuilder {
         if k == 0 || m == 0 {
             return Err("fec: k и m должны быть больше нуля".into());
         }
-        if k + m > MAX_SHARDS {
-            return Err(format!("fec: k+m = {} > {MAX_SHARDS}", k + m));
+        k.checked_add(m)
+            .filter(|&total| total <= MAX_SHARDS)
+            .ok_or_else(|| format!("fec: k+m превышает {MAX_SHARDS}"))?;
+        if shard_len == 0 {
+            return Err("fec: нулевая длина шарда".into());
         }
+        m.checked_mul(shard_len)
+            .filter(|&bytes| bytes <= MAX_FEC_BUFFER_BYTES)
+            .ok_or("fec: объём шардов чётности превышает лимит памяти")?;
         let matrix = coding_matrix(k, m);
-        let acc = (0..m).map(|_| vec![0u8; shard_len]).collect();
-        Ok(Self { k, m, shard_len, matrix, fed: 0, acc })
+        let mut acc = Vec::with_capacity(m);
+        for _ in 0..m {
+            acc.push(allocate_zeroed(shard_len, "шарда чётности")?);
+        }
+        Ok(Self {
+            k,
+            m,
+            shard_len,
+            matrix,
+            fed: 0,
+            acc,
+        })
     }
 
     /// Добавить шард данных i (i == счётчик вызовов). Длина должна быть
@@ -435,22 +534,37 @@ impl ParityBuilder {
 /// Урезанные данные из шардов: склейка первых k шардов и обрезка до
 /// исходной длины. Восстановление всей полезной нагрузки:
 /// `decode` → `shards_to_data(shard_len, k)`.
-pub fn shards_to_data(shard_len: usize, shards: &[Vec<u8>], orig_len: usize) -> Result<Vec<u8>, String> {
-    if orig_len > shard_len.saturating_mul(shards.len()) {
+pub fn shards_to_data(
+    shard_len: usize,
+    shards: &[Vec<u8>],
+    orig_len: usize,
+) -> Result<Vec<u8>, String> {
+    if orig_len > MAX_FEC_BUFFER_BYTES {
+        return Err("fec: длина исходных данных превышает лимит памяти".into());
+    }
+    if orig_len == 0 {
+        return Ok(Vec::new());
+    }
+    if shard_len == 0 {
+        return Err("fec: нулевая длина шарда".into());
+    }
+    let required_shards = orig_len.div_ceil(shard_len);
+    if required_shards > shards.len() {
         return Err("fec: orig_len больше суммарной ёмкости шардов".into());
     }
-    let mut out = Vec::with_capacity(orig_len);
-    for s in shards.iter() {
-        if out.len() >= orig_len {
-            break;
-        }
-        let take = (orig_len - out.len()).min(shard_len);
-        if s.len() < shard_len {
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| "fec: не удалось выделить память для исходных данных")?;
+    for shard in shards.iter().take(required_shards) {
+        if shard.len() < shard_len {
             return Err("fec: шард короче shard_len".into());
         }
-        out.extend_from_slice(&s[..take]);
+        let take = (orig_len - out.len()).min(shard_len);
+        out.extend_from_slice(&shard[..take]);
     }
-    debug_assert_eq!(out.len(), orig_len);
+    if out.len() != orig_len {
+        return Err("fec: восстановленные данные короче orig_len".into());
+    }
     Ok(out)
 }
 
@@ -466,7 +580,9 @@ mod tests {
         let mut seed = 0xFEC0_FEEu64;
         (0..len)
             .map(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (seed >> 33) as u8
             })
             .collect()
@@ -539,6 +655,21 @@ mod tests {
         input[1] = None;
         input[2] = None; // 3 > m=2
         assert!(decode(shard_len, &input, 4, 2).is_err());
+    }
+
+    #[test]
+    fn malformed_dimensions_and_present_shard_lengths_are_rejected() {
+        assert!(decode(1, &[], usize::MAX, 1).is_err());
+        assert!(decode(1, &[], 1, 0).is_err());
+        assert!(decode(3, &[Some(vec![7, 8]), Some(vec![9, 10])], 1, 1).is_err());
+        assert!(decode(0, &[Some(Vec::new()), Some(Vec::new())], 1, 1).is_err());
+    }
+
+    #[test]
+    fn fec_output_budget_is_checked_before_allocation() {
+        let oversized_shard = MAX_FEC_BUFFER_BYTES / 2 + 1;
+        assert!(decode(oversized_shard, &[Some(Vec::new()), Some(Vec::new())], 1, 1).is_err());
+        assert!(ParityBuilder::new(1, 1, MAX_FEC_BUFFER_BYTES + 1).is_err());
     }
 
     #[test]
@@ -634,7 +765,9 @@ mod tests {
             rows.push((0..k).map(|c| full.at(j, c)).collect());
         }
         // все C(7,4) подмножества
-        let total = (0..1usize << (k + m)).filter(|b| b.count_ones() == k as u32).count();
+        let total = (0..1usize << (k + m))
+            .filter(|b| b.count_ones() == k as u32)
+            .count();
         let mut checked = 0;
         for mask in 0..1usize << (k + m) {
             if mask.count_ones() != k as u32 {
@@ -650,7 +783,10 @@ mod tests {
                     r += 1;
                 }
             }
-            assert!(sub.invert().is_some(), "невырожденность нарушена, маска {mask:#b}");
+            assert!(
+                sub.invert().is_some(),
+                "невырожденность нарушена, маска {mask:#b}"
+            );
             checked += 1;
         }
         assert_eq!(checked, total);

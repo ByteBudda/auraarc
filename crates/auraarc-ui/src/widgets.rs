@@ -1,167 +1,137 @@
-//! Общие визуальные элементы AuraArc: фон-«свечение», стеклянные панели,
-//! кнопки тулбара с иконкой над подписью (как в референсе), плитки файлов.
+//! Общие визуальные элементы AuraArc: поверхности, контекстные кнопки,
+//! типовые состояния и плитки файлов.
 
 use gpui::{
-    div, linear_color_stop, linear_gradient, px, AnyElement, ClickEvent, Div, SharedString,
-    InteractiveElement, IntoElement, ParentElement, Stateful, StatefulInteractiveElement, Styled,
+    div, px, AnyElement, ClickEvent, Div, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable};
+use gpui_kit_assets::IconName as AssetIconName;
 
-use crate::theme::{glass, rgb_h, tint, CYAN, TEXT, TEXT_DIM, TEXT_FAINT};
+use crate::theme::{
+    card_line, glass, rgb_h, tint, ACCENT, ACCENT_HOVER, ACCENT_TEXT, BG, CYAN, MUTED, PANEL,
+    RAISED, SUB, TEXT, TEXT_DIM, TEXT_FAINT,
+};
 
-/// Фон окна: диагональный градиент «глубокое стекло» + тонкая линия сверху.
-/// Раньше это был пустой div — «стеклу» было нечего просвечивать, и панели
-/// сливались с фоном (контраст 1.12:1).
+/// Оконный фон использует базовый токен напрямую; страницы рисуют свои surfaces.
 pub fn background_layer() -> Div {
-    // в светлой теме тот же приём, но светлыми тонами
-    let (top, bottom) = if crate::theme::is_dark() {
-        (0x121D36, 0x070C16)
-    } else {
-        (0xF7FAFF, 0xE3EAF7)
-    };
-    div()
-        .absolute()
-        .inset_0()
-        .bg(linear_gradient(
-            160.0,
-            linear_color_stop(rgb_h(top), 0.0),
-            linear_color_stop(rgb_h(bottom), 1.0),
-        ))
-        .border_t_1()
-        .border_color(glass(0.06))
+    div().absolute().inset_0().bg(rgb_h(BG))
 }
 
-/// Стеклянная панель (скруглённая, полупрозрачная, с тонкой рамкой).
+/// Surface карточки: сплошной panel и семантическая рамка.
 pub fn glass_panel() -> Div {
     div()
         .rounded(px(10.0))
-        .bg(glass(0.045))
+        .bg(rgb_h(PANEL))
         .border_1()
-        .border_color(glass(0.09))
+        .border_color(card_line())
 }
 
-/// Кнопка тулбара: иконка сверху, подпись снизу (раскладка референса).
+/// Компактная контекстная кнопка тулбара Browse; `primary` отмечает главное действие.
 pub fn toolbar_button(
     id: &'static str,
     icon: impl Into<Icon>,
     label: &'static str,
     enabled: bool,
-    active: bool,
+    primary: bool,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let base = h_flex()
         .id(id)
-        .flex_col()
-        .justify_center()
         .items_center()
-        .h(px(46.0))
-        .min_w(px(76.0))
-        .px(px(8.0))
-        .rounded(px(10.0))
-        .gap(px(4.0))
-        // рамка рисуется ВСЕГДА (у обычной — прозрачная): иначе при выборе
-        // кнопка «вырастает» на 2px и весь тулбар дёргается
+        .justify_center()
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .gap(px(7.0))
         .border_1()
         .border_color(glass(0.0));
 
     if !enabled {
-        // раунд 8: неактивная кнопка не выглядит И не является кликабельной —
-        // on_click НЕ навешивается (клик по «отключённой» кнопке вызывал действие)
-        // двойного затемнения нет: opacity(0.4) поверх glass(0.55) давал
-        // 2.04:1 — подпись не читалась; теперь только мягкий TEXT_FAINT
-        base.hover(|s| s.bg(glass(0.0)))
-            .child(
-                Icon::new(icon)
-                    .with_size(gpui_component::Size::Medium)
-                    .text_color(rgb_h(TEXT_FAINT)),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb_h(TEXT_FAINT))
-                    .child(label.to_string()),
-            )
-    } else if active {
+        base.child(
+            Icon::new(icon)
+                .with_size(gpui_component::Size::Small)
+                .text_color(rgb_h(MUTED)),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb_h(MUTED))
+                .child(label.to_string()),
+        )
+    } else if primary {
         base.cursor_pointer()
             .on_click(on_click)
-            .bg(glass(0.10))
-            .border_color(tint(CYAN, 0.55))
+            .bg(rgb_h(ACCENT))
+            .border_color(rgb_h(ACCENT))
+            .hover(|style| {
+                style
+                    .bg(rgb_h(ACCENT_HOVER))
+                    .border_color(rgb_h(ACCENT_HOVER))
+            })
             .child(
                 Icon::new(icon)
-                    .with_size(gpui_component::Size::Medium)
-                    .text_color(rgb_h(CYAN)),
+                    .with_size(gpui_component::Size::Small)
+                    .text_color(rgb_h(ACCENT_TEXT)),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(rgb_h(TEXT))
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb_h(ACCENT_TEXT))
                     .child(label.to_string()),
             )
     } else {
         base.cursor_pointer()
             .on_click(on_click)
-            .hover(|s| s.bg(glass(0.07)))
-            .active(|s| s.bg(glass(0.11)))
+            .hover(|style| style.bg(rgb_h(RAISED)).border_color(tint(ACCENT, 0.22)))
+            .active(|style| style.bg(rgb_h(PANEL)))
             .child(
                 Icon::new(icon)
-                    .with_size(gpui_component::Size::Medium)
-                    .text_color(rgb_h(TEXT_DIM)),
+                    .with_size(gpui_component::Size::Small)
+                    .text_color(rgb_h(SUB)),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(rgb_h(TEXT_DIM))
+                    .text_size(px(12.0))
+                    .text_color(rgb_h(SUB))
                     .child(label.to_string()),
             )
     }
 }
 
-/// Плита-иконка файла с цветом по расширению (как в референсе).
+/// Компактный файл-бейдж: пиктограмма по типу файла и мягкий цветовой акцент.
 pub fn file_badge(path: &str, is_dir: bool) -> AnyElement {
     let color = crate::fmt::badge_color(path, is_dir);
-    let size = px(26.0);
-    if is_dir {
-        return h_flex()
-            .justify_center()
-            .size(size)
-            .rounded(px(7.0))
-            .bg(tint(color, 0.16))
-            .border_1()
-            .border_color(tint(color, 0.45))
-            .child(
-                Icon::new(IconName::FolderClosed)
-                    .text_color(tint(color, 0.95))
-                    .with_size(gpui_component::Size::Small),
-            )
-            .into_any_element();
-    }
-    let ext = crate::fmt::ext_of(path)
-        .map(|e| {
-            // считаем символы, а не байты: кириллическое «.док» — 3 символа,
-            // но 6 байт UTF-8 и раньше заменялось на «файл».
-            // UI-02: длинные расширения ОБРЕЗАЕМ до 4 символов в верхнем
-            // регистре (TORR, YAML, LOCK) вместо обезличенного «файл»
-            let e = e.to_uppercase();
-            if e.chars().count() > 4 {
-                e.chars().take(4).collect()
-            } else {
-                e
-            }
-        })
-        .unwrap_or_else(|| "ФАЙЛ".into());
+    let icon = if is_dir {
+        AssetIconName::FolderClosed
+    } else {
+        match crate::fmt::file_icon_kind(path) {
+            crate::fmt::FileIconKind::Archive => AssetIconName::FileArchive,
+            crate::fmt::FileIconKind::Code => AssetIconName::FileCode,
+            crate::fmt::FileIconKind::Document => AssetIconName::FileText,
+            crate::fmt::FileIconKind::Spreadsheet => AssetIconName::FileSpreadsheet,
+            crate::fmt::FileIconKind::Image => AssetIconName::FileImage,
+            crate::fmt::FileIconKind::Audio => AssetIconName::FileMusic,
+            crate::fmt::FileIconKind::Video => AssetIconName::FileVideoCamera,
+            crate::fmt::FileIconKind::Application => AssetIconName::FileCog,
+            crate::fmt::FileIconKind::Generic => AssetIconName::File,
+        }
+    };
+
     h_flex()
+        .items_center()
         .justify_center()
-        .size(size)
+        .w(px(24.0))
+        .h(px(25.0))
         .rounded(px(7.0))
-        .bg(tint(color, 0.16))
+        .bg(tint(color, 0.13))
         .border_1()
-        .border_color(tint(color, 0.45))
+        .border_color(tint(color, 0.34))
         .child(
-            div()
-                .text_size(px(8.5))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(tint(color, 0.98))
-                .child(ext),
+            Icon::new(icon)
+                .text_color(tint(color, 0.96))
+                .with_size(gpui_component::Size::Small),
         )
         .into_any_element()
 }
@@ -172,7 +142,7 @@ pub fn page_title(title: &str, subtitle: &str) -> Div {
         .gap(px(2.0))
         .child(
             div()
-                .text_size(px(20.0))
+                .text_size(px(19.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb_h(TEXT))
                 .child(title.to_string()),
@@ -257,25 +227,15 @@ pub fn seg_button(
         .cursor_pointer()
         .on_click(on_click)
         .child(label.to_string());
-    // UI-02: цвет текста активной вкладки зависит от темы
-    // (тёмный текст на циане читается только в тёмной теме)
     if selected {
-        let active_text = if crate::theme::is_dark() {
-            gpui::rgb(0x062A44)
-        } else {
-            gpui::rgb(0x0B3A5C)
-        };
-        // hover выбранной вкладки — чуть светлее (primary_hover), а не
-        // полупрозрачный циан: tint(CYAN, 0.9) поверх циана делал её бледнее
-        let hover = if crate::theme::is_dark() { 0x5CD2FA } else { 0x2FB4E8 };
-        base.bg(rgb_h(CYAN))
-            .text_color(<gpui::Hsla as From<gpui::Rgba>>::from(active_text))
+        base.bg(rgb_h(ACCENT))
+            .text_color(rgb_h(ACCENT_TEXT))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .hover(move |s| s.bg(rgb_h(hover)))
+            .hover(|style| style.bg(rgb_h(ACCENT_HOVER)))
     } else {
-        base.bg(glass(0.06))
+        base.bg(rgb_h(PANEL))
             .text_color(rgb_h(TEXT_DIM))
-            .hover(|s| s.bg(glass(0.10)))
+            .hover(|style| style.bg(rgb_h(RAISED)))
     }
 }
 
@@ -321,10 +281,7 @@ pub fn action_card(
         .border_1()
         .border_color(glass(0.09))
         .cursor_pointer()
-        .hover(|s| {
-            s.bg(glass(0.09))
-                .border_color(tint(accent, 0.45))
-        })
+        .hover(|s| s.bg(glass(0.09)).border_color(tint(accent, 0.45)))
         .active(|s| s.bg(glass(0.12)))
         .on_click(on_click)
         .child(

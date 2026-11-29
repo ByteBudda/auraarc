@@ -1,4 +1,3 @@
-use std::fs::create_dir_all;
 use std::io::Read;
 use std::{
     fs::File,
@@ -9,7 +8,7 @@ use crate::{Error, Result};
 use lzma_rust2::XzReader;
 use tar::Archive;
 
-use crate::extractor::{Entries, Entry as ToteEntry, ToteExtractor};
+use crate::extractor::{Entries, Entry as ToteEntry, SafeDir, ToteExtractor, safe_relative};
 
 /// TAR format extractor implementation.
 pub(super) struct Extractor {}
@@ -126,6 +125,7 @@ where
 }
 
 fn extract_tar<R: Read>(mut archive: tar::Archive<R>, base: PathBuf) -> Result<()> {
+    let root = SafeDir::open(&base).map_err(Error::IO)?;
     for entry in archive.entries().map_err(Error::IO)? {
         let mut entry = entry.map_err(Error::IO)?;
         let path = entry.header().path().map_err(Error::IO)?.into_owned();
@@ -137,21 +137,26 @@ fn extract_tar<R: Read>(mut archive: tar::Archive<R>, base: PathBuf) -> Result<(
         let pdisplay = path.to_string_lossy().into_owned();
         crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), false);
 
-        let Some(dest) = crate::extractor::safe_dest(&base, &path.to_string_lossy()) else {
+        let Some(relative) = safe_relative(&path.to_string_lossy()) else {
             continue;
         };
-            if entry.header().entry_type().is_dir() {
-                // каталог без потока (в т.ч. пустой): создаём, иначе пустые
-                // папки пропадают при извлечении
-                create_dir_all(&dest).map_err(Error::IO)?;
-                crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
-            } else if entry.header().entry_type().is_file() {
-                if let Some(parent) = dest.parent() {
-                    create_dir_all(parent).map_err(Error::IO)?;
-                }
-                entry.unpack(dest).map_err(Error::IO)?;
-                crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
-            }
+        if entry.header().entry_type().is_dir() {
+            // каталог без потока (в т.ч. пустой): создаём, иначе пустые
+            // папки пропадают при извлечении
+            root.create_dir_all(&relative).map_err(Error::IO)?;
+            crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
+        } else if entry.header().entry_type().is_file() {
+            let mut output = root.create_file(&relative).map_err(Error::IO)?;
+            let mut progress_reader = crate::progress::ProgressReader::new(
+                &mut entry,
+                pdisplay.clone(),
+                "Извлечение",
+                Some(size),
+            );
+            std::io::copy(&mut progress_reader, &mut output).map_err(Error::IO)?;
+            output.commit().map_err(Error::IO)?;
+            crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
+        }
     }
     Ok(())
 }

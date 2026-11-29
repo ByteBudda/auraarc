@@ -21,8 +21,10 @@ pub struct ProgressMsg {
     pub index: u64,
     /// Суммарный объём завершённых записей, байт.
     pub bytes_done: u64,
-    /// Размер текущей записи, если известен.
+    /// Полный размер текущей записи, если известен.
     pub file_size: Option<u64>,
+    /// Фактически обработанные байты текущей записи.
+    pub file_bytes_done: u64,
     /// Запись завершена (done=true) — только начатые записи имеют
     /// частичный размер для внутрифайловой интерполяции (раунд 52).
     pub done: bool,
@@ -37,77 +39,106 @@ pub enum OpEvent {
     Progress(ProgressMsg),
 }
 
+pub type CancelToken = Arc<std::sync::atomic::AtomicBool>;
+pub type PauseToken = Arc<std::sync::atomic::AtomicBool>;
+
 pub struct OpHandle {
     pub rx: mpsc::Receiver<OpEvent>,
-    /// Слот политики чистки при отмене (заполняется воркером перед работой;
-    /// gui_open передаёт его же в окно прогресса).
+    /// Слот политики чистки при отмене (заполняется воркером перед работой).
     pub cleanup: crate::cliwin::CancelSlot,
+    /// Отдельный для этой операции токен отмены.
+    pub cancel: CancelToken,
+    /// Пауза конкретной операции (отдельно для параллельных окон).
+    pub pause: PauseToken,
 }
 
-fn spawn_job<F>(job: F) -> OpHandle
+pub(crate) fn spawn_job<F>(job: F) -> OpHandle
 where
-    F: FnOnce(&mpsc::Sender<OpEvent>, &crate::cliwin::CancelSlot) + Send + 'static,
+    F: FnOnce(&mpsc::Sender<OpEvent>, &crate::cliwin::CancelSlot, &CancelToken, &PauseToken)
+        + Send
+        + 'static,
 {
     let (tx, rx) = mpsc::channel::<OpEvent>();
     let cleanup = crate::cliwin::new_cancel_slot();
     let slot = cleanup.clone();
-    std::thread::spawn(move || job(&tx, &slot));
-    OpHandle { rx, cleanup }
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_job = cancel.clone();
+    let pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause_job = pause.clone();
+    std::thread::spawn(move || job(&tx, &slot, &cancel_job, &pause_job));
+    OpHandle {
+        rx,
+        cleanup,
+        cancel,
+        pause,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Прогресс: хук aura-arc → события канала
 // ---------------------------------------------------------------------------
 
-pub(crate) struct ProgressGuard;
-impl Drop for ProgressGuard {
-    fn drop(&mut self) {
-        aura_arc::progress::set_progress_handler(None);
-    }
+pub(crate) struct ProgressGuard {
+    _scope: aura_arc::progress::ProgressScope,
 }
 
-/// Установить хук прогресса aura-arc, пересылающий события в `tx`.
-/// Возвращает guard: при drop хук снимается.
+/// Установить независимую для текущего потока сессию прогресса.
+/// Параллельные операции получают собственные обработчики и счётчики.
 pub(crate) fn install_progress(
     tx: mpsc::Sender<OpEvent>,
-    stage: &'static str,
+    _stage: &'static str,
     bytes_total: Option<u64>,
     entries_total: Option<u64>,
+    cancel: &CancelToken,
+    pause: &PauseToken,
 ) -> ProgressGuard {
-    // троттлинг: не чаще ~8 раз в секунду, чтобы не заваливать UI
     let last = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    let cancel = cancel.clone();
+    let pause = pause.clone();
+    let cancel_check: aura_arc::progress::CancelCheck = Arc::new(move || {
+        while pause.load(std::sync::atomic::Ordering::SeqCst) {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        cancel.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let handler_cancel_check = cancel_check.clone();
     let handler: aura_arc::progress::ProgressHandler = Arc::new(move |info| {
-        // Хук GUI-окна прогресса: обновление окна, пауза, отмена.
-        // Работает и для CLI-окна (там нейтрален — у него свой хендлер).
-        crate::cliwin::progress_hook(info);
-        let mut ok = false;
-        if let Ok(mut t) = last.lock() {
-            if t.elapsed() >= Duration::from_millis(120) {
-                *t = Instant::now();
-                ok = true;
+        // Пауза/отмена также доступны внутренним worker-потокам через
+        // ProgressReporter; при отмене callback прерывает синхронные readers.
+        if handler_cancel_check() {
+            panic!("AuraArc: операция отменена пользователем");
+        }
+        let mut send = false;
+        if let Ok(mut last_sent) = last.lock() {
+            if last_sent.elapsed() >= Duration::from_millis(100) {
+                *last_sent = Instant::now();
+                send = true;
             }
         }
-        if ok || info.done {
+        if send || info.done {
             let _ = tx.send(OpEvent::Progress(ProgressMsg {
                 stage: info.stage.clone(),
                 file: info.file.clone(),
                 index: info.index,
                 bytes_done: info.bytes_done,
                 file_size: info.file_size,
+                file_bytes_done: info.file_bytes_done,
                 done: info.done,
                 bytes_total,
                 entries_total,
             }));
         }
     });
-    // stage для aura-arc-хуков — их собственные строки («Извлечение», «Упаковка»),
-    // поэтому формальный параметр здесь не используется; он нужен для ручных
-    // Progress-событий конкретной операции.
-    let _ = stage;
-    aura_arc::progress::set_progress_handler(Some(handler));
-    // итоги для GUI-окна прогресса (если открыто)
-    crate::cliwin::gui_set_totals(bytes_total, entries_total);
-    ProgressGuard
+    let session = aura_arc::progress::ProgressSession::with_cancel_check(
+        handler,
+        Some(cancel_check),
+    );
+    ProgressGuard {
+        _scope: session.enter(),
+    }
 }
 
 /// Суммарный объём источников: (байты, число файлов). Каталоги — рекурсивно.
@@ -121,27 +152,192 @@ pub(crate) fn is_reparse(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn source_totals(files: &[PathBuf]) -> (u64, u64) {
-    fn walk(p: &Path, bytes: &mut u64, count: &mut u64, depth: u32) {
+pub(crate) fn source_totals(
+    files: &[PathBuf],
+    cancel: &CancelToken,
+    pause: &PauseToken,
+) -> Result<(u64, u64), String> {
+    fn walk(
+        p: &Path,
+        bytes: &mut u64,
+        count: &mut u64,
+        depth: u32,
+        cancel: &CancelToken,
+        pause: &PauseToken,
+    ) -> Result<(), String> {
+        check_cancel_pause(cancel, pause)?;
         // reparse-точки не разворачиваем + ограничение глубины — защита от
         // вечного обхода на junction-циклах
         if p.is_dir() && !is_reparse(p) && depth < 64 {
             if let Ok(rd) = std::fs::read_dir(p) {
-                for e in rd.flatten() {
-                    walk(&e.path(), bytes, count, depth + 1);
+                for entry in rd.flatten() {
+                    check_cancel_pause(cancel, pause)?;
+                    walk(&entry.path(), bytes, count, depth + 1, cancel, pause)?;
                 }
             }
-        } else if let Ok(m) = std::fs::metadata(p) {
-            *bytes += m.len();
+        } else if let Ok(metadata) = std::fs::metadata(p) {
+            *bytes += metadata.len();
             *count += 1;
         }
+        Ok(())
     }
     let mut bytes = 0;
     let mut count = 0;
-    for f in files {
-        walk(f, &mut bytes, &mut count, 0);
+    for file in files {
+        walk(file, &mut bytes, &mut count, 0, cancel, pause)?;
     }
-    (bytes, count)
+    Ok((bytes, count))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        if !matches!(component, std::path::Component::CurDir) {
+            normalized.push(component.as_os_str());
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+/// Unique sibling path for an intermediate/backup output. Preserving the
+/// requested extension keeps format sniffers and native archive writers happy.
+pub(crate) fn unique_sibling_path(target: &Path, role: &str, extension: Option<&str>) -> PathBuf {
+    use std::ffi::{OsStr, OsString};
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let base = target.file_name().unwrap_or(OsStr::new("archive"));
+    loop {
+        let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = OsString::from(base);
+        name.push(format!(".{role}.{}.{}", std::process::id(), sequence));
+        if let Some(extension) = extension.filter(|extension| !extension.is_empty()) {
+            name.push(".");
+            name.push(extension);
+        }
+        let candidate = normalize_path(&parent.join(name));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+}
+
+/// Atomic, rollback-capable replacement of a set of sibling files. The old
+/// versions remain in unique backups until the caller confirms the operation
+/// was not cancelled; `CancelCleanup::ReplaceFiles` can restore mid-commit.
+pub(crate) fn commit_file_set(
+    slot: &crate::cliwin::CancelSlot,
+    temporary: Vec<PathBuf>,
+    writes: &[(PathBuf, PathBuf)],
+    retire: &[PathBuf],
+) -> Result<Vec<crate::cliwin::FileReplacement>, String> {
+    let mut targets = Vec::new();
+    for target in retire.iter().chain(writes.iter().map(|(_, target)| target)) {
+        let target = normalize_path(target);
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+
+    let mut replacements = Vec::with_capacity(targets.len());
+    for target in targets {
+        let had_original = match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                return Err(format!(
+                    "Путь назначения является каталогом: {}",
+                    target.display()
+                ));
+            }
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(format!(
+                    "Не удалось проверить {}: {error}",
+                    target.display()
+                ));
+            }
+        };
+        replacements.push(crate::cliwin::FileReplacement {
+            backup: unique_sibling_path(&target, "backup", None),
+            target,
+            had_original,
+        });
+    }
+
+    *slot.lock().unwrap() = crate::cliwin::CancelCleanup::ReplaceFiles {
+        temporary: temporary.clone(),
+        replacements: replacements.clone(),
+    };
+
+    // Move every existing output aside before installing the new set. This
+    // also preserves stale high-numbered volumes until the new set is complete.
+    for replacement in replacements
+        .iter()
+        .filter(|replacement| replacement.had_original)
+    {
+        if let Err(error) = std::fs::rename(&replacement.target, &replacement.backup) {
+            crate::cliwin::run_slot_cleanup(slot);
+            return Err(format!(
+                "Не удалось сохранить прежний файл {}: {error}",
+                replacement.target.display()
+            ));
+        }
+    }
+    for (source, target) in writes {
+        if let Err(error) = std::fs::rename(source, target) {
+            crate::cliwin::run_slot_cleanup(slot);
+            return Err(format!(
+                "Не удалось установить {}: {error}",
+                target.display()
+            ));
+        }
+    }
+    Ok(replacements)
+}
+
+/// Volume filenames emitted by aura-arc for a given base output.
+pub(crate) fn volume_output_path(base: &Path, index: u32) -> PathBuf {
+    let stem = if base.extension().and_then(|extension| extension.to_str()) == Some("aura") {
+        base.with_extension("")
+    } else {
+        base.to_path_buf()
+    };
+    normalize_path(&auraarc_core::volumes::volume_path(&stem, index))
+}
+
+/// Find every existing volume belonging to `base`, including non-contiguous
+/// leftovers from an older, larger set.
+pub(crate) fn existing_volume_paths(base: &Path) -> Vec<PathBuf> {
+    let parent = base
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let expected = if base.extension().and_then(|extension| extension.to_str()) == Some("aura") {
+        base.to_path_buf()
+    } else {
+        let mut name = base.file_name().unwrap_or_default().to_os_string();
+        name.push(".aura");
+        parent.join(name)
+    };
+    let expected = normalize_path(&expected);
+    let mut found = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = normalize_path(&entry.path());
+            let (stem, index) = auraarc_core::volumes::parse_volume_name(&path)?;
+            (normalize_path(&stem) == expected).then_some((index, path))
+        })
+        .collect::<Vec<_>>();
+    found.sort_by_key(|(index, _)| *index);
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -151,24 +347,106 @@ pub(crate) fn source_totals(files: &[PathBuf]) -> (u64, u64) {
 /// Выполнить работу с учётом отмены: паника отмены перехватывается, после
 /// развёртывания чистка выполняется повторно (воркер мог успеть создать
 /// файлы после первой чистки в потоке окна).
-fn run_tracked<F>(slot: &crate::cliwin::CancelSlot, work: F) -> Result<String, String>
+pub(crate) fn run_tracked<F>(
+    cancel: &CancelToken,
+    slot: &crate::cliwin::CancelSlot,
+    work: F,
+) -> Result<String, String>
 where
     F: FnOnce() -> Result<String, String>,
 {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        crate::cliwin::run_slot_cleanup(slot);
+        return Ok("Операция отменена".into());
+    }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-    if crate::cliwin::window_cancelled() {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         crate::cliwin::run_slot_cleanup(slot);
         return Ok("Операция отменена".into());
     }
     match res {
-        Ok(r) => r,
-        Err(_) => Err("Фоновая операция завершилась аварийно".into()),
+        Ok(result) => result,
+        Err(_) => {
+            crate::cliwin::run_slot_cleanup(slot);
+            Err("Фоновая операция завершилась аварийно".into())
+        }
     }
+}
+
+fn check_cancel_pause(cancel: &CancelToken, pause: &PauseToken) -> Result<(), String> {
+    while pause.load(std::sync::atomic::Ordering::SeqCst) {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Операция отменена".into());
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        Err("Операция отменена".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn write_output_with_progress(
+    tx: &mpsc::Sender<OpEvent>,
+    path: &Path,
+    display_path: &Path,
+    bytes: &[u8],
+    cancel: &CancelToken,
+    pause: &PauseToken,
+) -> Result<(), String> {
+    use std::io::Write;
+    let total = bytes.len() as u64;
+    let name = display_path.to_string_lossy().to_string();
+    let mut output = std::fs::File::create(path)
+        .map_err(|error| format!("Не удалось создать {}: {error}", path.display()))?;
+    let mut offset = 0usize;
+    let mut last_reported = Instant::now() - Duration::from_secs(1);
+    const CHUNK: usize = 1024 * 1024;
+    while offset < bytes.len() {
+        check_cancel_pause(cancel, pause)?;
+        let end = offset.saturating_add(CHUNK).min(bytes.len());
+        output
+            .write_all(&bytes[offset..end])
+            .map_err(|error| format!("Не удалось записать {}: {error}", path.display()))?;
+        offset = end;
+        if last_reported.elapsed() >= Duration::from_millis(100) {
+            last_reported = Instant::now();
+            let _ = tx.send(OpEvent::Progress(ProgressMsg {
+                stage: "Сборка".into(),
+                file: name.clone(),
+                index: 0,
+                bytes_done: 0,
+                file_size: Some(total),
+                file_bytes_done: offset as u64,
+                done: false,
+                bytes_total: Some(total),
+                entries_total: Some(1),
+            }));
+        }
+    }
+    output.flush().map_err(|error| error.to_string())?;
+    output.sync_all().map_err(|error| error.to_string())?;
+    drop(output);
+    let _ = tx.send(OpEvent::Progress(ProgressMsg {
+        stage: "Сборка".into(),
+        file: name,
+        index: 1,
+        bytes_done: total,
+        file_size: Some(total),
+        file_bytes_done: total,
+        done: true,
+        bytes_total: Some(total),
+        entries_total: Some(1),
+    }));
+    Ok(())
 }
 
 fn run_extract_job(
     tx: &mpsc::Sender<OpEvent>,
     slot: &crate::cliwin::CancelSlot,
+    cancel: &CancelToken,
+    pause: &PauseToken,
     path: PathBuf,
     dir: PathBuf,
     password: Option<String>,
@@ -176,13 +454,20 @@ fn run_extract_job(
 ) {
     // общий объём для процентов (если список читается без пароля — и с ним)
     let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-    let _guard = install_progress(tx.clone(), "Извлечение", totals.map(|t| t.0), totals.map(|t| t.1));
+    let _guard = install_progress(
+        tx.clone(),
+        "Извлечение",
+        totals.map(|t| t.0),
+        totals.map(|t| t.1),
+        cancel,
+        pause,
+    );
     // политика отмены: снапшот назначения — удаляем только созданное
     *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
         dir: dir.clone(),
         keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
     };
-    let res = run_tracked(slot, || {
+    let res = run_tracked(cancel, slot, || {
         match password {
             Some(p) => auraarc_core::archives::extract_with_password(&path, &dir, Some(&p)),
             None => auraarc_core::archives::extract(&path, &dir),
@@ -194,17 +479,28 @@ fn run_extract_job(
 
 /// Извлечение всего архива в каталог.
 pub fn run_extract(path: PathBuf, dir: PathBuf) -> OpHandle {
-    spawn_job(move |tx, slot| {
-        run_extract_job(&tx, &slot, path, dir, None, "Готово".to_string());
+    spawn_job(move |tx, slot, cancel, pause| {
+        run_extract_job(
+            &tx,
+            &slot,
+            &cancel,
+            &pause,
+            path,
+            dir,
+            None,
+            "Готово".to_string(),
+        );
     })
 }
 
 /// Извлечение с паролем.
 pub fn run_extract_pw(path: PathBuf, dir: PathBuf, password: String) -> OpHandle {
-    spawn_job(move |tx, slot| {
+    spawn_job(move |tx, slot, cancel, pause| {
         run_extract_job(
             &tx,
             &slot,
+            &cancel,
+            &pause,
             path,
             dir,
             Some(password),
@@ -223,26 +519,40 @@ pub fn run_extract_selected_ex(
     flat: bool,
     overwrite: bool,
 ) -> OpHandle {
-    spawn_job(move |tx, slot| {
+    spawn_job(move |tx, slot, cancel, pause| {
         let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-        let _guard = install_progress(tx.clone(), "Извлечение", totals.map(|t| t.0), totals.map(|t| t.1));
+        let _guard = install_progress(
+            tx.clone(),
+            "Извлечение",
+            totals.map(|t| t.0),
+            totals.map(|t| t.1),
+            cancel,
+            pause,
+        );
         let n = indices.len();
         // политика отмены: снапшот назначения — удаляем только созданное
         *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
         };
-        let res = run_tracked(&slot, || {
+        let res = run_tracked(cancel, slot, || {
             match (&password, flat) {
                 (None, false) => auraarc_core::archives::extract_selected(&path, &dir, &indices),
                 (None, true) => auraarc_core::archives::extract_selected_flat_ex(
                     &path, &dir, &indices, None, overwrite,
                 ),
-                (Some(p), false) => {
-                    auraarc_core::archives::extract_selected_with_password(&path, &dir, &indices, Some(p))
-                }
+                (Some(p), false) => auraarc_core::archives::extract_selected_with_password(
+                    &path,
+                    &dir,
+                    &indices,
+                    Some(p),
+                ),
                 (Some(p), true) => auraarc_core::archives::extract_selected_flat_ex(
-                    &path, &dir, &indices, Some(p), overwrite,
+                    &path,
+                    &dir,
+                    &indices,
+                    Some(p),
+                    overwrite,
                 ),
             }
             .map(|_| format!("Извлечено записей: {} → {}", n, dir.display()))
@@ -260,16 +570,23 @@ pub fn run_extract_rename(
     password: Option<String>,
     flat: bool,
 ) -> OpHandle {
-    spawn_job(move |tx, slot| {
+    spawn_job(move |tx, slot, cancel, pause| {
         let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-        let _guard = install_progress(tx.clone(), "Извлечение", totals.map(|t| t.0), totals.map(|t| t.1));
+        let _guard = install_progress(
+            tx.clone(),
+            "Извлечение",
+            totals.map(|t| t.0),
+            totals.map(|t| t.1),
+            cancel,
+            pause,
+        );
         let n = indices.len();
         // политика отмены: снапшот назначения — удаляем только созданное
         *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
         };
-        let res = run_tracked(&slot, || {
+        let res = run_tracked(cancel, slot, || {
             match (&password, flat) {
                 (None, true) | (Some(_), true) => auraarc_core::archives::extract_selected_flat_ex(
                     &path,
@@ -297,13 +614,22 @@ pub fn run_extract_rename(
 fn run_test_job(
     tx: &mpsc::Sender<OpEvent>,
     slot: &crate::cliwin::CancelSlot,
+    cancel: &CancelToken,
+    pause: &PauseToken,
     path: PathBuf,
     password: Option<String>,
 ) {
     let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-    let _guard = install_progress(tx.clone(), "Проверка", totals.map(|t| t.0), totals.map(|t| t.1));
+    let _guard = install_progress(
+        tx.clone(),
+        "Проверка",
+        totals.map(|t| t.0),
+        totals.map(|t| t.1),
+        cancel,
+        pause,
+    );
     // проверка идёт во временный каталог tempfile (самочистится при панике)
-    let res = run_tracked(slot, || {
+    let res = run_tracked(cancel, slot, || {
         match password {
             Some(p) => auraarc_core::archives::test_archive_with_password(&path, Some(&p)),
             None => auraarc_core::archives::test_archive(&path),
@@ -314,27 +640,126 @@ fn run_test_job(
 }
 
 pub fn run_test(path: PathBuf) -> OpHandle {
-    spawn_job(move |tx, slot| run_test_job(&tx, &slot, path, None))
+    spawn_job(move |tx, slot, cancel, pause| run_test_job(&tx, &slot, &cancel, &pause, path, None))
 }
 
 /// Проверка целостности с паролем.
 pub fn run_test_pw(path: PathBuf, password: String) -> OpHandle {
-    spawn_job(move |tx, slot| run_test_job(&tx, &slot, path, Some(password)))
+    spawn_job(move |tx, slot, cancel, pause| {
+        run_test_job(&tx, &slot, &cancel, &pause, path, Some(password))
+    })
 }
 
 pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) -> OpHandle {
-    spawn_job(move |tx, slot| {
-        // частичный вывод удаляется при отмене целиком (это НЕ каталог
-        // назначения и не прежние данные пользователя)
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![out.clone()]);
-        let (bytes, count) = source_totals(&files);
-        let _guard = install_progress(tx.clone(), "Упаковка", Some(bytes), Some(count));
-        let res = run_tracked(&slot, || {
-            auraarc_core::archives::compress(&files, &out, &opts)
-                .map(|_| format!("Создан архив: {}", out.display()))
+    spawn_job(move |tx, slot, cancel, pause| {
+        let (bytes, count) = match source_totals(&files, cancel, pause) {
+            Ok(totals) => totals,
+            Err(error) => {
+                let result = if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok("Операция отменена".into())
+                } else {
+                    Err(error)
+                };
+                let _ = tx.send(OpEvent::Done(result));
+                return;
+            }
+        };
+        let _guard = install_progress(
+            tx.clone(),
+            "Упаковка",
+            Some(bytes),
+            Some(count),
+            cancel,
+            pause,
+        );
+
+        if opts.format == auraarc_core::archives::Format::Aura && opts.volume_size.is_some() {
+            // Многотомник сначала собирается в изолированном каталоге рядом
+            // с назначением. Только готовый набор заменяет старые тома.
+            let stage_dir = unique_sibling_path(&out, "stage", None);
+            let file_name = out
+                .file_name()
+                .map(|name| name.to_os_string())
+                .unwrap_or_else(|| std::ffi::OsString::from("archive.aura"));
+            let stage_base = stage_dir.join(file_name);
+            *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![stage_dir.clone()]);
+            let mut backups = Vec::new();
+            let res = run_tracked(cancel, slot, || {
+                std::fs::create_dir(&stage_dir)
+                    .map_err(|error| format!("Не удалось создать временный каталог: {error}"))?;
+                let volume_count = auraarc_core::aura::compress_aura_volumes_m(
+                    &files,
+                    &stage_base,
+                    opts.level,
+                    opts.password.as_deref(),
+                    opts.method,
+                    opts.dedup,
+                    opts.volume_size.unwrap(),
+                )?;
+                let writes = (1..=volume_count)
+                    .map(|index| {
+                        (
+                            volume_output_path(&stage_base, index),
+                            volume_output_path(&out, index),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut old_outputs = existing_volume_paths(&out);
+                if out.exists() {
+                    old_outputs.push(out.clone());
+                }
+                backups = commit_file_set(slot, vec![stage_dir.clone()], &writes, &old_outputs)?;
+                Ok(format!(
+                    "Создан многотомный архив ({volume_count} томов): {}",
+                    out.display()
+                ))
+            });
+            if res.is_ok() && !is_cancelled_result(&res) {
+                remove_replacement_backups(&backups);
+            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            let _ = tx.send(OpEvent::Done(res));
+            return;
+        }
+
+        // Пишем рядом с назначением, затем заменяем его атомарно: отмена или
+        // ошибка упаковки никогда не удалит прежний архив пользователя.
+        let temporary = unique_sibling_path(&out, "partial", Some(opts.format.ext()));
+        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![temporary.clone()]);
+        let mut backups = Vec::new();
+        let res = run_tracked(cancel, slot, || {
+            auraarc_core::archives::compress(&files, &temporary, &opts)?;
+            let old_volumes = if opts.format == auraarc_core::archives::Format::Aura {
+                existing_volume_paths(&out)
+            } else {
+                Vec::new()
+            };
+            backups = commit_file_set(
+                slot,
+                vec![temporary.clone()],
+                &[(temporary.clone(), out.clone())],
+                &old_volumes,
+            )?;
+            Ok(format!("Создан архив: {}", out.display()))
         });
+        if res.is_ok() && !is_cancelled_result(&res) {
+            remove_replacement_backups(&backups);
+        }
+        let _ = std::fs::remove_file(&temporary);
         let _ = tx.send(OpEvent::Done(res));
     })
+}
+
+fn is_cancelled_result(result: &Result<String, String>) -> bool {
+    matches!(result, Ok(message) if message == "Операция отменена")
+}
+
+pub(crate) fn remove_replacement_backups(replacements: &[crate::cliwin::FileReplacement]) {
+    for replacement in replacements {
+        if replacement.had_original {
+            let _ = std::fs::remove_file(&replacement.backup);
+        }
+    }
 }
 
 /// Сборка SFX-установщика: архив в памяти + заглушка + конфиг + трейлер.
@@ -353,59 +778,83 @@ pub fn run_build_sfx(
     cfg: SfxConfig,
     ico: Vec<u8>,
 ) -> OpHandle {
-    spawn_job(move |tx, slot| {
-        let res = run_tracked(&slot, || (|| -> Result<String, String> {
-            let (bytes, count) = source_totals(&files);
-            let archive = {
-                let _guard =
-                    install_progress(tx.clone(), "Упаковка", Some(bytes), Some(count));
-                auraarc_core::archives::compress_to_bytes(&files, &opts)?
-            };
-            let _ = tx.send(OpEvent::Progress(ProgressMsg {
-                stage: "Сборка".into(),
-                file: out_path.display().to_string(),
-                index: 0,
-                bytes_done: 0,
-                file_size: None,
-                done: true,
-                bytes_total: None,
-                entries_total: None,
-            }));
-            let stub = std::fs::read(&stub_path).map_err(|e| {
-                format!("Не удалось прочитать заглушку {}: {e}", stub_path.display())
-            })?;
-            // Раунд 57: своя иконка exe (UpdateResourceW) — в копию заглушки
-            // ДО сборки (см. док-комментарий run_build_sfx). Негодный .ico —
-            // не ошибка сборки: ставим без иконки, честное предупреждение.
-            let mut note = String::new();
-            let stub = if ico.is_empty() {
-                stub
-            } else {
-                let tmp_stub = std::env::temp_dir()
-                    .join(format!("AuraArcSfxStub_{}.exe", std::process::id()));
-                let embedded = (|| -> Result<Vec<u8>, String> {
-                    std::fs::write(&tmp_stub, &stub)
-                        .map_err(|e| format!("{}: {e}", tmp_stub.display()))?;
-                    auraarc_sfx::embed::embed_icon_in_exe(&tmp_stub, &ico)?;
-                    std::fs::read(&tmp_stub)
-                        .map_err(|e| format!("{}: {e}", tmp_stub.display()))
-                })();
-                let _ = std::fs::remove_file(&tmp_stub);
-                match embedded {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let msg = format!("иконка не вставлена ({e})");
-                        let _ = crate::startup::log(&format!("SFX-иконка: {msg}"));
-                        note = format!(" ({msg})");
-                        stub
+    spawn_job(move |tx, slot, cancel, pause| {
+        let extension = out_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("exe");
+        let temporary = unique_sibling_path(&out_path, "partial", Some(extension));
+        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![temporary.clone()]);
+        let mut backups = Vec::new();
+        let res = run_tracked(cancel, slot, || {
+            (|| -> Result<String, String> {
+                let (bytes, count) = source_totals(&files, cancel, pause)?;
+                let archive = {
+                    let _guard = install_progress(
+                        tx.clone(),
+                        "Упаковка",
+                        Some(bytes),
+                        Some(count),
+                        cancel,
+                        pause,
+                    );
+                    auraarc_core::archives::compress_to_bytes(&files, &opts)?
+                };
+                let _ = tx.send(OpEvent::Progress(ProgressMsg {
+                    stage: "Сборка".into(),
+                    file: out_path.display().to_string(),
+                    index: 0,
+                    bytes_done: 0,
+                    file_size: None,
+                    file_bytes_done: 0,
+                    done: false,
+                    bytes_total: None,
+                    entries_total: None,
+                }));
+                let stub = std::fs::read(&stub_path).map_err(|e| {
+                    format!("Не удалось прочитать заглушку {}: {e}", stub_path.display())
+                })?;
+                // Раунд 57: своя иконка exe (UpdateResourceW) — в копию заглушки
+                // ДО сборки (см. док-комментарий run_build_sfx). Негодный .ico —
+                // не ошибка сборки: ставим без иконки, честное предупреждение.
+                let mut note = String::new();
+                let stub = if ico.is_empty() {
+                    stub
+                } else {
+                    let tmp_stub = std::env::temp_dir()
+                        .join(format!("AuraArcSfxStub_{}.exe", std::process::id()));
+                    let embedded = (|| -> Result<Vec<u8>, String> {
+                        std::fs::write(&tmp_stub, &stub)
+                            .map_err(|e| format!("{}: {e}", tmp_stub.display()))?;
+                        auraarc_sfx::embed::embed_icon_in_exe(&tmp_stub, &ico)?;
+                        std::fs::read(&tmp_stub).map_err(|e| format!("{}: {e}", tmp_stub.display()))
+                    })();
+                    let _ = std::fs::remove_file(&tmp_stub);
+                    match embedded {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let msg = format!("иконка не вставлена ({e})");
+                            let _ = crate::startup::log(&format!("SFX-иконка: {msg}"));
+                            note = format!(" ({msg})");
+                            stub
+                        }
                     }
-                }
-            };
-            let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None);
-            std::fs::write(&out_path, &installer)
-                .map_err(|e| format!("Не удалось записать {}: {e}", out_path.display()))?;
-            Ok(format!("Установщик собран: {}{note}", out_path.display()))
-        })());
+                };
+                let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None);
+                write_output_with_progress(&tx, &temporary, &out_path, &installer, cancel, pause)?;
+                backups = commit_file_set(
+                    slot,
+                    vec![temporary.clone()],
+                    &[(temporary.clone(), out_path.clone())],
+                    &[],
+                )?;
+                Ok(format!("Установщик собран: {}{note}", out_path.display()))
+            })()
+        });
+        if res.is_ok() && !is_cancelled_result(&res) {
+            remove_replacement_backups(&backups);
+        }
+        let _ = std::fs::remove_file(&temporary);
         let _ = tx.send(OpEvent::Done(res));
     })
 }
@@ -430,7 +879,7 @@ mod progress_tests {
                 p
             })
             .collect();
-        let mut handle = run_compress(
+        let handle = run_compress(
             srcs.clone(),
             d.join("p.aura"),
             core::archives::CompressOptions {
@@ -447,7 +896,10 @@ mod progress_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut done = false;
         while !done && std::time::Instant::now() < deadline {
-            match handle.rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            match handle
+                .rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+            {
                 Ok(OpEvent::Progress(m)) => {
                     max_done = max_done.max(m.bytes_done);
                     if m.bytes_total.unwrap_or(0) > 0 {
@@ -466,5 +918,59 @@ mod progress_tests {
             "bytes_done ни разу не вырос — оверлей показывает 0%"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tracked_worker_distinguishes_cancellation_from_unexpected_panic() {
+        let slot = crate::cliwin::new_cancel_slot();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let panic_result = run_tracked(&cancel, &slot, || -> Result<String, String> {
+            panic!("unexpected worker panic");
+        });
+        assert_eq!(
+            panic_result.unwrap_err(),
+            "Фоновая операция завершилась аварийно"
+        );
+
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cancel_result = run_tracked(&cancel, &slot, || -> Result<String, String> {
+            panic!("cancelled work must not start");
+        });
+        assert_eq!(cancel_result.unwrap(), "Операция отменена");
+    }
+
+    #[test]
+    fn cancellation_cleanup_runs_on_the_background_operation_worker() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "aura_cancel_worker_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let partial = d.join("partial.out");
+        std::fs::write(&partial, b"partial output").unwrap();
+
+        let slot = crate::cliwin::new_cancel_slot();
+        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![partial.clone()]);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let result = std::thread::spawn(move || {
+            run_tracked(&worker_cancel, &slot, || {
+                worker_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("Операция отменена".into())
+            })
+        })
+        .join()
+        .unwrap();
+
+        let cancellation = result.unwrap();
+        let partial_exists = partial.exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(cancellation, "Операция отменена");
+        assert!(!partial_exists, "worker cleanup should remove partial output");
     }
 }

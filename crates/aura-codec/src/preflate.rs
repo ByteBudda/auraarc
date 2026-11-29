@@ -40,39 +40,63 @@ impl<'a> BitReader<'a> {
 
 impl BitSource for BitReader<'_> {
     fn next_bit(&mut self) -> Result<u32, String> {
-        let byte = self.pos >> 3;
-        if byte >= self.data.len() {
-            return Err("deflate: обрыв потока".into());
-        }
-        let b = (self.data[byte] >> (self.pos & 7)) & 1;
-        self.pos += 1;
-        Ok(b as u32)
+        self.next_bits(1)
     }
     fn next_bits(&mut self, n: u32) -> Result<u32, String> {
-        let mut v = 0u32;
-        for i in 0..n {
-            v |= self.next_bit()? << i;
+        if n > 32 {
+            return Err("deflate: слишком длинное поле битов".into());
         }
-        Ok(v)
+        let total_bits = self
+            .data
+            .len()
+            .checked_mul(8)
+            .ok_or("deflate: длина потока переполнена")?;
+        let end = self
+            .pos
+            .checked_add(n as usize)
+            .filter(|&end| end <= total_bits)
+            .ok_or("deflate: обрыв потока")?;
+        let value = self.peek_bits(n)?;
+        self.pos = end;
+        Ok(value)
     }
     fn peek_bits(&mut self, n: u32) -> Result<u32, String> {
-        let mut v = 0u32;
-        for i in 0..n {
-            let byte = (self.pos + i as usize) >> 3;
-            let b = if byte < self.data.len() {
-                (self.data[byte] >> ((self.pos + i as usize) & 7)) & 1
-            } else {
-                0
-            };
-            v |= (b as u32) << i;
+        if n > 32 {
+            return Err("deflate: слишком длинное поле битов".into());
         }
-        Ok(v)
+        if n == 0 {
+            return Ok(0);
+        }
+        // Собираем максимум пять соседних байтов в 64-битное окно. Нули за
+        // концом ввода сохраняют старую peek-семантику; следующий skip/next
+        // всё равно проверит, что реальные биты присутствуют.
+        let byte_pos = self.pos >> 3;
+        let bit_offset = (self.pos & 7) as u32;
+        let needed = ((bit_offset + n + 7) / 8) as usize;
+        let available = self.data.len().saturating_sub(byte_pos).min(needed);
+        let mut word = 0u64;
+        for index in 0..available {
+            word |= (self.data[byte_pos + index] as u64) << (index * 8);
+        }
+        let mask = if n == 32 {
+            u32::MAX as u64
+        } else {
+            (1u64 << n) - 1
+        };
+        Ok(((word >> bit_offset) & mask) as u32)
     }
     fn skip(&mut self, n: u32) -> Result<(), String> {
-        if self.pos + n as usize > self.data.len() * 8 {
-            return Err("deflate: обрыв потока".into());
-        }
-        self.pos += n as usize;
+        let total_bits = self
+            .data
+            .len()
+            .checked_mul(8)
+            .ok_or("deflate: длина потока переполнена")?;
+        let end = self
+            .pos
+            .checked_add(n as usize)
+            .filter(|&end| end <= total_bits)
+            .ok_or("deflate: обрыв потока")?;
+        self.pos = end;
         Ok(())
     }
 }
@@ -94,40 +118,71 @@ struct BitWriter {
     out: Vec<u8>,
     buf: u64,
     cnt: u32,
+    max_len: usize,
 }
 
 impl BitWriter {
-    fn new() -> Self {
-        BitWriter { out: Vec::new(), buf: 0, cnt: 0 }
+    fn new(max_len: usize) -> Self {
+        BitWriter {
+            out: Vec::new(),
+            buf: 0,
+            cnt: 0,
+            max_len,
+        }
     }
-    fn bits(&mut self, v: u32, n: u32) {
+    fn bits(&mut self, v: u32, n: u32) -> Result<(), String> {
+        if n > 32 || self.cnt.checked_add(n).is_none_or(|cnt| cnt > 64) {
+            return Err("preflate: недопустимая длина битовой записи".into());
+        }
         self.buf |= (v as u64) << self.cnt;
         self.cnt += n;
         while self.cnt >= 8 {
+            if self.out.len() >= self.max_len {
+                return Err("preflate: восстановленный DEFLATE превышает лимит".into());
+            }
+            if self.out.len() == self.out.capacity() {
+                self.out
+                    .try_reserve(1)
+                    .map_err(|_| "preflate: не удалось выделить память для DEFLATE")?;
+            }
             self.out.push((self.buf & 0xFF) as u8);
             self.buf >>= 8;
             self.cnt -= 8;
         }
+        Ok(())
     }
-    fn align(&mut self) {
+    fn align(&mut self) -> Result<(), String> {
         if self.cnt > 0 {
-            self.bits(0, 8 - self.cnt);
+            self.bits(0, 8 - self.cnt)?;
         }
+        Ok(())
     }
-    /// Код Хаффмана: старший бит кода — первым (RFC 1951).
-    fn code(&mut self, code: u16, len: u8) {
-        for i in (0..len).rev() {
-            self.bits(((code >> i) & 1) as u32, 1);
+    /// Код Хаффмана: старший бит кода — первым (RFC 1951). Разворачиваем
+    /// порядок один раз и записываем целое поле в аккумулятор вместо цикла
+    /// с отдельным вызовом `bits` на каждый разряд.
+    fn code(&mut self, code: u16, len: u8) -> Result<(), String> {
+        let mut reversed = 0u32;
+        for bit in 0..len {
+            reversed = (reversed << 1) | ((code >> bit) & 1) as u32;
         }
+        self.bits(reversed, len as u32)
     }
-    fn finish(mut self, pad: (u8, u8)) -> Vec<u8> {
+    fn finish(mut self, pad: (u8, u8)) -> Result<Vec<u8>, String> {
         for i in 0..pad.0 {
-            self.bits(((pad.1 >> i) & 1) as u32, 1);
+            self.bits(((pad.1 >> i) & 1) as u32, 1)?;
         }
         if self.cnt > 0 {
+            if self.out.len() >= self.max_len {
+                return Err("preflate: восстановленный DEFLATE превышает лимит".into());
+            }
+            if self.out.len() == self.out.capacity() {
+                self.out
+                    .try_reserve(1)
+                    .map_err(|_| "preflate: не удалось выделить память для DEFLATE")?;
+            }
             self.out.push((self.buf & 0xFF) as u8);
         }
-        self.out
+        Ok(self.out)
     }
 }
 
@@ -146,9 +201,17 @@ struct Huff {
 }
 
 const ROOT_BITS: u32 = 9;
+/// Preflate применяется только к контейнерам до 256 МиБ; держим те же
+/// пределы на распакованный поток и журнал при обработке недоверенных данных.
+const MAX_PREFLATE_OUTPUT: usize = 256 * 1024 * 1024;
+const MAX_PREFLATE_JOURNAL: usize = 512 * 1024 * 1024;
+const MAX_PREFLATE_BLOCKS: usize = 1_000_000;
 
 impl Huff {
     fn from_lengths(lens: &[u8], allow_incomplete: bool) -> Result<Huff, String> {
+        if lens.iter().any(|&len| len > 15) {
+            return Err("deflate: длина кода Хаффмана больше 15".into());
+        }
         let mut enc = vec![(0u8, 0u16); lens.len()];
         let max_len = *lens.iter().max().unwrap_or(&0);
         if max_len == 0 {
@@ -200,7 +263,12 @@ impl Huff {
                 long.insert((l, c), sym as u16);
             }
         }
-        Ok(Huff { enc, root, long, max_len })
+        Ok(Huff {
+            enc,
+            root,
+            long,
+            max_len,
+        })
     }
 
     /// Декодировать символ: окно 9 бит (старший бит потока — в старшем
@@ -270,8 +338,7 @@ impl Huff {
             .copied()
             .filter(|&(l, _)| l > 0)
             .ok_or_else(|| "deflate: символ вне таблицы".to_string())?;
-        w.code(c, l);
-        Ok(())
+        w.code(c, l)
     }
 }
 
@@ -296,23 +363,23 @@ fn fixed_dist() -> Huff {
 // === Таблицы len/dist (RFC 1951, §3.2.5) ===
 
 const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67,
-    83, 99, 115, 131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LEN_EXTRA: [u8; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5,
-    5, 5, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
 const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513,
-    769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11,
-    11, 12, 12, 13, 13,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
 ];
-const CLC_ORDER: [usize; 19] =
-    [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+const CLC_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
 
 fn len_code(len: u16) -> usize {
     for (i, &b) in LEN_BASE.iter().enumerate().rev() {
@@ -346,24 +413,62 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-pub(crate) fn get_varint(data: &[u8], pos: &mut usize) -> Result<u64, String> {
-    let mut x = 0u64;
-    let mut shift = 0;
+fn append_journal(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let end = out
+        .len()
+        .checked_add(bytes.len())
+        .filter(|&end| end <= MAX_PREFLATE_JOURNAL)
+        .ok_or("preflate: журнал превышает лимит")?;
+    if end > out.capacity() {
+        out.try_reserve(bytes.len())
+            .map_err(|_| "preflate: не удалось выделить память для журнала")?;
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn push_journal(out: &mut Vec<u8>, byte: u8) -> Result<(), String> {
+    append_journal(out, &[byte])
+}
+
+fn put_varint_journal(out: &mut Vec<u8>, mut value: u64) -> Result<(), String> {
+    let mut bytes = [0u8; 10];
+    let mut len = 0usize;
     loop {
-        if *pos >= data.len() {
-            return Err("preflate: обрыв varint".into());
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
         }
-        let b = data[*pos];
-        *pos += 1;
-        x |= ((b & 0x7F) as u64) << shift;
-        if b & 0x80 == 0 {
-            return Ok(x);
-        }
-        shift += 7;
-        if shift > 63 {
-            return Err("preflate: слишком длинный varint".into());
+        bytes[len] = byte;
+        len += 1;
+        if value == 0 {
+            break;
         }
     }
+    append_journal(out, &bytes[..len])
+}
+
+pub(crate) fn get_varint(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut value = 0u64;
+    for byte_index in 0..10 {
+        let byte = *data.get(*pos).ok_or("preflate: обрыв varint")?;
+        *pos = pos
+            .checked_add(1)
+            .ok_or("preflate: позиция varint переполнена")?;
+        let payload = (byte & 0x7F) as u64;
+        if byte_index == 9 && (byte & 0x80 != 0 || payload > 1) {
+            return Err("preflate: переполнение varint".into());
+        }
+        value |= payload << (byte_index * 7);
+        if byte & 0x80 == 0 {
+            if byte_index > 0 && payload == 0 {
+                return Err("preflate: неканонический varint".into());
+            }
+            return Ok(value);
+        }
+    }
+    Err("preflate: слишком длинный varint".into())
 }
 
 // === Динамическая таблица ===
@@ -442,9 +547,25 @@ fn decode_tokens<S: BitSource>(
     loop {
         let sym = lit.decode(s)?;
         if sym < 256 {
+            let new_len = out
+                .len()
+                .checked_add(1)
+                .filter(|&len| len <= MAX_PREFLATE_OUTPUT)
+                .ok_or("preflate: распакованный поток превышает лимит")?;
+            if new_len > out.capacity() {
+                out.try_reserve(1)
+                    .map_err(|_| "preflate: не удалось выделить память для данных")?;
+            }
+            if lit_bytes.len() == lit_bytes.capacity() {
+                lit_bytes
+                    .try_reserve(1)
+                    .map_err(|_| "preflate: не удалось выделить память для литералов")?;
+            }
             out.push(sym as u8);
             lit_bytes.push(sym as u8);
         } else if sym == 256 {
+            toks.try_reserve(1)
+                .map_err(|_| "preflate: не удалось выделить память для токенов")?;
             toks.push(Tok::Lits(std::mem::take(&mut lit_bytes)));
             return Ok((toks, (out.len() - before) as u64));
         } else {
@@ -464,6 +585,17 @@ fn decode_tokens<S: BitSource>(
             if d == 0 || d as usize > out.len() {
                 return Err("deflate: дистанция за пределами окна".into());
             }
+            let new_len = out
+                .len()
+                .checked_add(len as usize)
+                .filter(|&len| len <= MAX_PREFLATE_OUTPUT)
+                .ok_or("preflate: распакованный поток превышает лимит")?;
+            if new_len > out.capacity() {
+                out.try_reserve(len as usize)
+                    .map_err(|_| "preflate: не удалось выделить память для данных")?;
+            }
+            toks.try_reserve(2)
+                .map_err(|_| "preflate: не удалось выделить память для токенов")?;
             for _ in 0..len {
                 let b = out[out.len() - d as usize];
                 out.push(b);
@@ -478,26 +610,40 @@ fn decode_tokens<S: BitSource>(
 
 /// Сжатие токенов: (varint lit_run, varint len−3, varint dist)* —
 /// самозавершается: после последней записи литералов emitted == raw_len.
-fn put_tokens(out: &mut Vec<u8>, toks: &[Tok], raw_len: u64) {
-    let mut emitted: u64 = 0;
-    for t in toks {
-        match t {
+fn put_tokens(out: &mut Vec<u8>, toks: &[Tok], raw_len: u64) -> Result<(), String> {
+    let mut emitted = 0u64;
+    for token in toks {
+        match token {
             Tok::Lits(bytes) => {
-                put_varint(out, bytes.len() as u64);
-                out.extend_from_slice(bytes);
-                emitted += bytes.len() as u64;
+                put_varint_journal(
+                    out,
+                    u64::try_from(bytes.len())
+                        .map_err(|_| "preflate: длина литералов не помещается в varint")?,
+                )?;
+                append_journal(out, bytes)?;
+                emitted = emitted
+                    .checked_add(bytes.len() as u64)
+                    .ok_or("preflate: длина токенов переполнена")?;
             }
-            Tok::Match(len, d, alt) => {
-                put_varint(out, (*len - 3) as u64);
-                put_varint(out, *d as u64);
-                if *len == 258 {
-                    put_varint(out, *alt as u64);
+            Tok::Match(len, dist, alt) => {
+                if !(3..=258).contains(len) || *dist == 0 || *dist > 32768 {
+                    return Err("preflate: некорректный внутренний токен".into());
                 }
-                emitted += *len as u64;
+                put_varint_journal(out, (*len - 3) as u64)?;
+                put_varint_journal(out, *dist as u64)?;
+                if *len == 258 {
+                    put_varint_journal(out, u64::from(*alt))?;
+                }
+                emitted = emitted
+                    .checked_add(*len as u64)
+                    .ok_or("preflate: длина токенов переполнена")?;
             }
         }
     }
-    debug_assert_eq!(emitted, raw_len, "токены не покрывают блок");
+    if emitted != raw_len {
+        return Err("preflate: токены не покрывают длину блока".into());
+    }
+    Ok(())
 }
 
 struct TokenCursor<'a> {
@@ -516,16 +662,25 @@ impl<'a> TokenCursor<'a> {
             return Ok(None);
         }
         if self.want_lit {
-            let n = get_varint(self.data, &mut self.pos)? as usize;
-            if self.pos + n > self.data.len() {
-                return Err("preflate: обрыв литералов журнала".into());
-            }
-            let bytes = self.data[self.pos..self.pos + n].to_vec();
-            self.pos += n;
-            self.emitted += n as u64;
-            if self.emitted > self.raw_len {
-                return Err("preflate: литералы превышают блок".into());
-            }
+            let n = usize::try_from(get_varint(self.data, &mut self.pos)?)
+                .map_err(|_| "preflate: длина литералов вне адресного пространства")?;
+            let end = self
+                .pos
+                .checked_add(n)
+                .filter(|&end| end <= self.data.len())
+                .ok_or("preflate: обрыв литералов журнала")?;
+            let emitted = self
+                .emitted
+                .checked_add(n as u64)
+                .filter(|&count| count <= self.raw_len)
+                .ok_or("preflate: литералы превышают блок")?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(n)
+                .map_err(|_| "preflate: не удалось выделить память для литералов")?;
+            bytes.extend_from_slice(&self.data[self.pos..end]);
+            self.pos = end;
+            self.emitted = emitted;
             if self.emitted == self.raw_len {
                 self.done = true;
             } else {
@@ -533,19 +688,32 @@ impl<'a> TokenCursor<'a> {
             }
             Ok(Some(Tok::Lits(bytes)))
         } else {
-            let len = 3 + get_varint(self.data, &mut self.pos)? as u16;
-            let d = get_varint(self.data, &mut self.pos)? as u16;
+            let length_extra = get_varint(self.data, &mut self.pos)?;
+            if length_extra > 255 {
+                return Err("preflate: длина совпадения вне диапазона".into());
+            }
+            let len = 3 + length_extra as u16;
+            let distance = get_varint(self.data, &mut self.pos)?;
+            if !(1..=32768).contains(&distance) {
+                return Err("preflate: дистанция вне диапазона".into());
+            }
             let alt = if len == 258 {
-                get_varint(self.data, &mut self.pos)? != 0
+                match get_varint(self.data, &mut self.pos)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("preflate: некорректный alt-флаг".into()),
+                }
             } else {
                 false
             };
-            self.emitted += len as u64;
-            if self.emitted > self.raw_len {
-                return Err("preflate: матч превышает блок".into());
-            }
+            let emitted = self
+                .emitted
+                .checked_add(len as u64)
+                .filter(|&count| count <= self.raw_len)
+                .ok_or("preflate: матч превышает блок")?;
+            self.emitted = emitted;
             self.want_lit = true;
-            Ok(Some(Tok::Match(len, d, alt)))
+            Ok(Some(Tok::Match(len, distance as u16, alt)))
         }
     }
 }
@@ -579,7 +747,12 @@ pub struct Split {
 
 /// Разобрать deflate-поток. Поток должен исчерпать ввод (с точностью до
 /// хвостовых бит последнего байта).
-fn dtok(lit: &Huff, dist: &Huff, r: &mut BitReader, raw: &mut Vec<u8>) -> Result<(Vec<Tok>, u64), String> {
+fn dtok(
+    lit: &Huff,
+    dist: &Huff,
+    r: &mut BitReader,
+    raw: &mut Vec<u8>,
+) -> Result<(Vec<Tok>, u64), String> {
     decode_tokens(r, lit, dist, raw)
 }
 
@@ -587,8 +760,13 @@ pub fn split(deflate: &[u8]) -> Result<Split, String> {
     if deflate.is_empty() {
         return Err("preflate: пустой поток".into());
     }
+    if deflate.len() > MAX_PREFLATE_JOURNAL || deflate.len().checked_mul(8).is_none() {
+        return Err("preflate: входной DEFLATE-поток превышает лимит".into());
+    }
     let mut r = BitReader::new(deflate);
-    let mut raw: Vec<u8> = Vec::with_capacity(deflate.len() * 3);
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(deflate.len().min(1 << 20))
+        .map_err(|_| "preflate: не удалось выделить буфер распаковки")?;
     let mut blocks: Vec<BlockRec> = Vec::new();
     loop {
         let block_start = r.consumed();
@@ -614,11 +792,21 @@ pub fn split(deflate: &[u8]) -> Result<Split, String> {
                     return Err("deflate: LEN/NLEN не совпали".into());
                 }
                 let byte_pos = r.consumed() / 8;
-                if byte_pos + l1 > deflate.len() {
-                    return Err("deflate: обрыв stored-блока".into());
+                let byte_end = byte_pos
+                    .checked_add(l1)
+                    .filter(|&end| end <= deflate.len())
+                    .ok_or("deflate: обрыв stored-блока")?;
+                let raw_end = raw
+                    .len()
+                    .checked_add(l1)
+                    .filter(|&end| end <= MAX_PREFLATE_OUTPUT)
+                    .ok_or("preflate: распакованный поток превышает лимит")?;
+                if raw_end > raw.capacity() {
+                    raw.try_reserve(l1)
+                        .map_err(|_| "preflate: не удалось выделить память для stored-блока")?;
                 }
-                raw.extend_from_slice(&deflate[byte_pos..byte_pos + l1]);
-                r.pos += l1 * 8;
+                raw.extend_from_slice(&deflate[byte_pos..byte_end]);
+                r.skip((l1 as u32) * 8)?;
                 (Vec::new(), l1 as u64)
             }
             1 => {
@@ -637,7 +825,18 @@ pub fn split(deflate: &[u8]) -> Result<Split, String> {
                 dtok(&lit, &dist, &mut r, &mut raw)?
             }
         };
-        blocks.push(BlockRec { kind, raw_len, hdr_bits, toks });
+        if blocks.len() >= MAX_PREFLATE_BLOCKS {
+            return Err("preflate: слишком много DEFLATE-блоков".into());
+        }
+        blocks
+            .try_reserve(1)
+            .map_err(|_| "preflate: не удалось выделить таблицу блоков")?;
+        blocks.push(BlockRec {
+            kind,
+            raw_len,
+            hdr_bits,
+            toks,
+        });
         if final_bit == 1 {
             break;
         }
@@ -647,18 +846,20 @@ pub fn split(deflate: &[u8]) -> Result<Split, String> {
         return Err("preflate: мусор после конца потока".into());
     }
     let pad = tail_bits(deflate, consumed);
-    let mut rec = Vec::with_capacity(deflate.len() / 4 + 64);
-    rec.extend_from_slice(b"PRF1");
-    rec.push(pad.0);
-    rec.push(pad.1);
-    put_varint(&mut rec, blocks.len() as u64);
-    for b in &blocks {
-        rec.push(b.kind);
-        put_varint(&mut rec, b.raw_len);
-        put_varint(&mut rec, b.hdr_bits.len() as u64);
-        rec.extend_from_slice(&pack_bits(&b.hdr_bits));
-        if b.kind != 0 {
-            put_tokens(&mut rec, &b.toks, b.raw_len);
+    let mut rec = Vec::new();
+    rec.try_reserve_exact(deflate.len().min(1 << 20))
+        .map_err(|_| "preflate: не удалось выделить журнал")?;
+    append_journal(&mut rec, b"PRF1")?;
+    push_journal(&mut rec, pad.0)?;
+    push_journal(&mut rec, pad.1)?;
+    put_varint_journal(&mut rec, blocks.len() as u64)?;
+    for block in &blocks {
+        push_journal(&mut rec, block.kind)?;
+        put_varint_journal(&mut rec, block.raw_len)?;
+        put_varint_journal(&mut rec, block.hdr_bits.len() as u64)?;
+        append_journal(&mut rec, &pack_bits(&block.hdr_bits))?;
+        if block.kind != 0 {
+            put_tokens(&mut rec, &block.toks, block.raw_len)?;
         }
     }
     Ok(Split { raw, rec })
@@ -677,72 +878,115 @@ pub fn split_checked(deflate: &[u8]) -> Option<Split> {
 
 /// Восстановить deflate-поток байт-в-байт из (raw, rec).
 pub fn recombine(raw: &[u8], rec: &[u8]) -> Result<Vec<u8>, String> {
-    if rec.len() < 6 || &rec[..4] != b"PRF1" {
-        return Err("preflate: неверный журнал".into());
+    if rec.len() < 6 || rec.len() > MAX_PREFLATE_JOURNAL || &rec[..4] != b"PRF1" {
+        return Err("preflate: неверный или слишком большой журнал".into());
+    }
+    if raw.len() > MAX_PREFLATE_OUTPUT {
+        return Err("preflate: распакованные данные превышают лимит".into());
     }
     let mut pos = 4usize;
     let pad = (rec[pos], rec[pos + 1]);
     pos += 2;
-    let n_blocks = get_varint(rec, &mut pos)?;
-    let mut w = BitWriter::new();
-    let mut out: Vec<u8> = Vec::with_capacity(raw.len()); // общий выход (окно сквозное)
+    if pad.0 > 7 || (pad.0 == 0 && pad.1 != 0) || (pad.0 > 0 && pad.1 >= (1u8 << pad.0)) {
+        return Err("preflate: некорректные хвостовые биты".into());
+    }
+    let n_blocks = usize::try_from(get_varint(rec, &mut pos)?)
+        .map_err(|_| "preflate: число блоков вне адресного пространства")?;
+    let remaining = rec.len().saturating_sub(pos);
+    if n_blocks == 0 || n_blocks > MAX_PREFLATE_BLOCKS || n_blocks > remaining / 3 {
+        return Err("preflate: некорректное число блоков".into());
+    }
+    let mut w = BitWriter::new(MAX_PREFLATE_JOURNAL);
+    let mut out = Vec::new(); // общий выход (окно сквозное)
+    out.try_reserve_exact(raw.len())
+        .map_err(|_| "preflate: не удалось выделить буфер результата")?;
     for _ in 0..n_blocks {
         let kind = *rec.get(pos).ok_or("preflate: обрыв журнала")?;
         pos += 1;
-        let block_raw_len = get_varint(rec, &mut pos)? as usize;
-        let bit_len = get_varint(rec, &mut pos)? as usize;
-        let nbytes = (bit_len + 7) / 8;
-        if pos + nbytes > rec.len() {
-            return Err("preflate: обрыв заголовка блока".into());
+        let block_raw_len = usize::try_from(get_varint(rec, &mut pos)?)
+            .map_err(|_| "preflate: длина блока вне адресного пространства")?;
+        if block_raw_len > MAX_PREFLATE_OUTPUT {
+            return Err("preflate: длина блока превышает лимит".into());
         }
-        let hdr = &rec[pos..pos + nbytes];
-        pos += nbytes;
+        let block_end = out
+            .len()
+            .checked_add(block_raw_len)
+            .filter(|&end| end <= raw.len())
+            .ok_or("preflate: raw короче блока")?;
+        let bit_len = usize::try_from(get_varint(rec, &mut pos)?)
+            .map_err(|_| "preflate: длина заголовка вне адресного пространства")?;
+        let max_header_bits = match kind {
+            0 => 10,
+            1 => 3,
+            2 => 8192,
+            _ => return Err("preflate: неизвестный тип блока".into()),
+        };
+        if bit_len < 3 || bit_len > max_header_bits || (kind == 1 && bit_len != 3) {
+            return Err("preflate: некорректная длина заголовка блока".into());
+        }
+        if kind == 0 && block_raw_len > u16::MAX as usize {
+            return Err("preflate: stored-блок длиннее 65535 байт".into());
+        }
+        let nbytes = bit_len
+            .checked_add(7)
+            .ok_or("preflate: длина заголовка переполнена")?
+            / 8;
+        let hdr_end = pos
+            .checked_add(nbytes)
+            .filter(|&end| end <= rec.len())
+            .ok_or("preflate: обрыв заголовка блока")?;
+        let hdr = &rec[pos..hdr_end];
+        pos = hdr_end;
         let get = |j: usize| -> u32 { ((hdr[j >> 3] >> (j & 7)) & 1) as u32 };
         match kind {
             0 => {
-                // байты stored-блока лежат в raw на позиции, равной объёму
-                // уже восстановленного выхода (литералы динамических блоков
-                // идут из журнала, raw для них не расходуется)
+                // Байты stored-блока лежат в raw на позиции уже собранного выхода.
                 for j in 0..bit_len {
-                    w.bits(get(j), 1);
+                    w.bits(get(j), 1)?;
                 }
-                w.align();
-                w.bits(block_raw_len as u32, 16);
-                w.bits(!(block_raw_len as u32) & 0xFFFF, 16);
-                w.align();
-                let sp = out.len();
-                if sp + block_raw_len > raw.len() {
-                    return Err("preflate: raw короче блока".into());
-                }
-                for k in 0..block_raw_len {
-                    w.bits(raw[sp + k] as u32, 8);
-                    out.push(raw[sp + k]);
+                w.align()?;
+                w.bits(block_raw_len as u32, 16)?;
+                w.bits(!(block_raw_len as u32) & 0xFFFF, 16)?;
+                w.align()?;
+                let start = out.len();
+                for &byte in &raw[start..block_end] {
+                    w.bits(byte as u32, 8)?;
+                    out.push(byte);
                 }
             }
             1 | 2 => {
                 for j in 0..bit_len {
-                    w.bits(get(j), 1);
+                    w.bits(get(j), 1)?;
                 }
                 let (lit, dist) = if kind == 1 {
                     (fixed_lit(), fixed_dist())
                 } else {
-                    // пере-разбор таблиц из заголовка (те же биты)
-                    let mut bits_vec = Vec::with_capacity(bit_len);
+                    // Пере-разбор таблиц из заголовка (те же биты).
+                    let mut bits_vec = Vec::new();
+                    bits_vec
+                        .try_reserve_exact(bit_len)
+                        .map_err(|_| "preflate: не удалось выделить заголовок Хаффмана")?;
                     for j in 0..bit_len {
                         bits_vec.push(get(j) as u8);
                     }
-                    let mut hr = HdrBits { bits: bits_vec, pos: 3 };
-                    let t = read_dyn_tables(&mut hr)?;
-                    t
+                    let mut hr = HdrBits {
+                        bits: bits_vec,
+                        pos: 3,
+                    };
+                    read_dyn_tables(&mut hr)?
                 };
-                emit_tokens(
-                    &mut w, rec, &mut pos, &lit, &dist, &mut out, block_raw_len,
-                )?;
+                emit_tokens(&mut w, rec, &mut pos, &lit, &dist, &mut out, block_raw_len)?;
             }
             _ => return Err("preflate: неизвестный тип блока".into()),
         }
+        if out.len() != block_end {
+            return Err("preflate: длина блока не совпала".into());
+        }
     }
-    Ok(w.finish(pad))
+    if out.len() != raw.len() || pos != rec.len() {
+        return Err("preflate: журнал не исчерпан или raw использован не полностью".into());
+    }
+    w.finish(pad)
 }
 
 /// Битовый источник поверх вектора битов (для пере-разбора заголовка).
@@ -794,6 +1038,11 @@ fn emit_tokens(
     out: &mut Vec<u8>,
     block_raw_len: usize,
 ) -> Result<(), String> {
+    let block_end = out
+        .len()
+        .checked_add(block_raw_len)
+        .filter(|&end| end <= MAX_PREFLATE_OUTPUT)
+        .ok_or("preflate: восстановленный блок превышает лимит")?;
     let mut emitted = 0usize;
     let mut tc = TokenCursor {
         data: rec,
@@ -806,6 +1055,15 @@ fn emit_tokens(
     while let Some(tok) = tc.next()? {
         match tok {
             Tok::Lits(bytes) => {
+                let end = out
+                    .len()
+                    .checked_add(bytes.len())
+                    .filter(|&end| end <= block_end)
+                    .ok_or("preflate: литералы превышают длину блока")?;
+                if end > out.capacity() {
+                    out.try_reserve(bytes.len())
+                        .map_err(|_| "preflate: не удалось выделить память для результата")?;
+                }
                 for b in bytes {
                     out.push(b);
                     lit.encode(w, b as u16)?;
@@ -813,15 +1071,24 @@ fn emit_tokens(
                 }
             }
             Tok::Match(len, d, alt) => {
-                if d as usize > out.len() {
-                    return Err("preflate: журнал нарушен (дистанция)".into());
+                if d == 0 || d > 32768 || d as usize > out.len() || !(3..=258).contains(&len) {
+                    return Err("preflate: журнал нарушен (длина или дистанция)".into());
+                }
+                let new_end = out
+                    .len()
+                    .checked_add(len as usize)
+                    .filter(|&end| end <= block_end)
+                    .ok_or("preflate: совпадение превышает длину блока")?;
+                if new_end > out.capacity() {
+                    out.try_reserve(len as usize)
+                        .map_err(|_| "preflate: не удалось выделить память для результата")?;
                 }
                 let lc = if len == 258 && alt { 27 } else { len_code(len) };
                 lit.encode(w, (257 + lc) as u16)?;
-                w.bits((len - LEN_BASE[lc]) as u32, LEN_EXTRA[lc] as u32);
+                w.bits((len - LEN_BASE[lc]) as u32, LEN_EXTRA[lc] as u32)?;
                 let dc = dist_code(d);
                 dist.encode(w, dc as u16)?;
-                w.bits((d - DIST_BASE[dc]) as u32, DIST_EXTRA[dc] as u32);
+                w.bits((d - DIST_BASE[dc]) as u32, DIST_EXTRA[dc] as u32)?;
                 for _ in 0..len {
                     let b = out[out.len() - d as usize];
                     out.push(b);
@@ -848,7 +1115,11 @@ const fn build_crc_table() -> [u32; 256] {
         let mut c = i as u32;
         let mut k = 0;
         while k < 8 {
-            c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB88320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
             k += 1;
         }
         table[i] = c;
@@ -905,12 +1176,14 @@ pub fn unpack_aspl(blob: &[u8]) -> Result<(u8, u64, &[u8], &[u8]), String> {
     }
     let kind = blob[5];
     let orig_len = u64::from_le_bytes(blob[6..14].try_into().unwrap());
-    let rec_len = u64::from_le_bytes(blob[14..22].try_into().unwrap()) as usize;
-    if 22 + rec_len > blob.len() {
-        return Err("preflate: обрыв ASPL".into());
-    }
-    let rec = &blob[22..22 + rec_len];
-    let raw = &blob[22 + rec_len..];
+    let rec_len = usize::try_from(u64::from_le_bytes(blob[14..22].try_into().unwrap()))
+        .map_err(|_| "preflate: длина журнала ASPL вне адресного пространства")?;
+    let rec_end = 22usize
+        .checked_add(rec_len)
+        .filter(|&end| end <= blob.len())
+        .ok_or("preflate: обрыв ASPL")?;
+    let rec = &blob[22..rec_end];
+    let raw = &blob[rec_end..];
     Ok((kind, orig_len, rec, raw))
 }
 
@@ -925,31 +1198,45 @@ fn png_chunks(data: &[u8]) -> Result<Vec<PngChunkRef>, String> {
     if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("png: неверная сигнатура".into());
     }
+    if data.len() > MAX_PREFLATE_JOURNAL {
+        return Err("png: файл превышает лимит preflate".into());
+    }
     let mut pos = 8usize;
     let mut out = Vec::new();
-    while pos + 8 <= data.len() {
-        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        if pos + 12 + len > data.len() {
-            return Err("png: обрыв чанка".into());
+    let mut saw_iend = false;
+    while pos.checked_add(8).is_some_and(|end| end <= data.len()) {
+        if out.len() >= MAX_PREFLATE_BLOCKS {
+            return Err("png: слишком много чанков".into());
         }
-        let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
-        let crc = u32::from_be_bytes(
-            data[pos + 8 + len..pos + 12 + len].try_into().unwrap(),
-        );
-        if crc32(&data[pos + 4..pos + 8 + len]) != crc {
+        let len = usize::try_from(u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()))
+            .map_err(|_| "png: длина чанка вне адресного пространства")?;
+        let data_start = pos.checked_add(8).ok_or("png: позиция чанка переполнена")?;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or("png: длина чанка переполнена")?;
+        let chunk_end = data_end
+            .checked_add(4)
+            .filter(|&end| end <= data.len())
+            .ok_or("png: обрыв чанка")?;
+        let kind: [u8; 4] = data[pos + 4..data_start].try_into().unwrap();
+        let crc = u32::from_be_bytes(data[data_end..chunk_end].try_into().unwrap());
+        if crc32(&data[pos + 4..data_end]) != crc {
             return Err("png: CRC чанка не совпал".into());
         }
+        out.try_reserve(1)
+            .map_err(|_| "png: не удалось выделить таблицу чанков")?;
         out.push(PngChunkRef {
             kind,
-            data: (pos + 8, pos + 8 + len),
+            data: (data_start, data_end),
         });
-        pos += 12 + len;
+        pos = chunk_end;
         if kind == *b"IEND" {
+            saw_iend = true;
             break;
         }
     }
-    if pos != data.len() {
-        return Err("png: данные после IEND".into());
+    if !saw_iend || pos != data.len() {
+        return Err("png: отсутствует IEND или есть данные после него".into());
     }
     Ok(out)
 }
@@ -979,7 +1266,14 @@ pub fn png_split(file: &[u8]) -> Result<Split, String> {
     if last - first + 1 != idat.len() {
         return Err("png: IDAT не подряд".into());
     }
+    let z_len = idat.iter().try_fold(0usize, |sum, (i, _)| {
+        let (start, end) = chunks[*i].data;
+        sum.checked_add(end - start)
+            .ok_or("png: длина zlib-потока переполнена")
+    })?;
     let mut z = Vec::new();
+    z.try_reserve_exact(z_len)
+        .map_err(|_| "png: не удалось выделить zlib-поток")?;
     for (i, _) in &idat {
         let (a, b) = chunks[*i].data;
         z.extend_from_slice(&file[a..b]);
@@ -996,28 +1290,28 @@ pub fn png_split(file: &[u8]) -> Result<Split, String> {
     if adler32(&s.raw) != stored_adler {
         return Err("png: adler32 не совпал".into());
     }
-    let mut rec = Vec::with_capacity(s.rec.len() + 64);
-    rec.extend_from_slice(b"PNG1");
-    rec.extend_from_slice(&z[..2]);
-    put_varint(&mut rec, s.rec.len() as u64);
-    rec.extend_from_slice(&s.rec);
-    rec.extend_from_slice(&stored_adler.to_be_bytes());
-    put_varint(&mut rec, idat.len() as u64);
-    for (_, l) in &idat {
-        put_varint(&mut rec, *l as u64);
+    let mut rec = Vec::new();
+    append_journal(&mut rec, b"PNG1")?;
+    append_journal(&mut rec, &z[..2])?;
+    put_varint_journal(&mut rec, s.rec.len() as u64)?;
+    append_journal(&mut rec, &s.rec)?;
+    append_journal(&mut rec, &stored_adler.to_be_bytes())?;
+    put_varint_journal(&mut rec, idat.len() as u64)?;
+    for (_, len) in &idat {
+        put_varint_journal(&mut rec, *len as u64)?;
     }
-    // скелет: все чанки по порядку; IDAT → маркер 0, остальные verbatim
-    rec.extend_from_slice(b"SKEL");
-    put_varint(&mut rec, chunks.len() as u64);
-    for ch in &chunks {
-        if ch.kind == *b"IDAT" {
-            rec.push(0);
+    // Скелет: все чанки по порядку; IDAT → маркер 0, остальные verbatim.
+    append_journal(&mut rec, b"SKEL")?;
+    put_varint_journal(&mut rec, chunks.len() as u64)?;
+    for chunk in &chunks {
+        if chunk.kind == *b"IDAT" {
+            push_journal(&mut rec, 0)?;
         } else {
-            rec.push(1);
-            rec.extend_from_slice(&ch.kind);
-            let (a, b) = ch.data;
-            put_varint(&mut rec, (b - a) as u64);
-            rec.extend_from_slice(&file[a..b]);
+            push_journal(&mut rec, 1)?;
+            append_journal(&mut rec, &chunk.kind)?;
+            let (start, end) = chunk.data;
+            put_varint_journal(&mut rec, (end - start) as u64)?;
+            append_journal(&mut rec, &file[start..end])?;
         }
     }
     Ok(Split { raw: s.raw, rec })
@@ -1036,80 +1330,168 @@ pub fn png_split_checked(file: &[u8]) -> Option<Split> {
 
 /// Собрать PNG байт-в-байт из (raw, rec).
 pub fn png_recombine(raw: &[u8], rec: &[u8]) -> Result<Vec<u8>, String> {
-    if rec.len() < 8 || &rec[..4] != b"PNG1" {
-        return Err("preflate: неверный PNG-журнал".into());
+    if rec.len() < 8 || rec.len() > MAX_PREFLATE_JOURNAL || &rec[..4] != b"PNG1" {
+        return Err("preflate: неверный или слишком большой PNG-журнал".into());
+    }
+    if raw.len() > MAX_PREFLATE_OUTPUT {
+        return Err("preflate: распакованные PNG-данные превышают лимит".into());
     }
     let mut pos = 4usize;
     let zhdr = [rec[pos], rec[pos + 1]];
     pos += 2;
-    let defl_len = get_varint(rec, &mut pos)? as usize;
-    if pos + defl_len + 4 > rec.len() {
-        return Err("preflate: обрыв PNG-журнала".into());
+    let defl_len = usize::try_from(get_varint(rec, &mut pos)?)
+        .map_err(|_| "preflate: длина DEFLATE-журнала вне адресного пространства")?;
+    let defl_end = pos
+        .checked_add(defl_len)
+        .filter(|&end| {
+            end.checked_add(4)
+                .is_some_and(|with_adler| with_adler <= rec.len())
+        })
+        .ok_or("preflate: обрыв PNG-журнала")?;
+    let defl_rec = &rec[pos..defl_end];
+    pos = defl_end;
+    let adler_end = pos
+        .checked_add(4)
+        .ok_or("preflate: позиция PNG переполнена")?;
+    let adler = u32::from_be_bytes(rec[pos..adler_end].try_into().unwrap());
+    pos = adler_end;
+    let n_idat = usize::try_from(get_varint(rec, &mut pos)?)
+        .map_err(|_| "preflate: число IDAT вне адресного пространства")?;
+    if n_idat == 0 || n_idat > MAX_PREFLATE_BLOCKS || n_idat > rec.len().saturating_sub(pos) {
+        return Err("preflate: некорректное число IDAT".into());
     }
-    let defl_rec = &rec[pos..pos + defl_len];
-    pos += defl_len;
-    let adler = u32::from_be_bytes(rec[pos..pos + 4].try_into().unwrap());
-    pos += 4;
-    let n_idat = get_varint(rec, &mut pos)? as usize;
-    let mut idat_lens = Vec::with_capacity(n_idat);
+    let mut idat_lens = Vec::new();
+    idat_lens
+        .try_reserve_exact(n_idat)
+        .map_err(|_| "preflate: не удалось выделить таблицу IDAT")?;
     for _ in 0..n_idat {
-        idat_lens.push(get_varint(rec, &mut pos)? as usize);
+        let len = usize::try_from(get_varint(rec, &mut pos)?)
+            .map_err(|_| "preflate: длина IDAT вне адресного пространства")?;
+        if len > u32::MAX as usize {
+            return Err("preflate: длина IDAT превышает формат PNG".into());
+        }
+        idat_lens.push(len);
     }
-    // deflate байт-в-байт
+    let idat_total = idat_lens.iter().try_fold(0usize, |sum, &len| {
+        sum.checked_add(len)
+            .ok_or("preflate: сумма длин IDAT переполнена")
+    })?;
+
+    // DEFLATE восстанавливается байт-в-байт из журнала.
     let deflate = recombine(raw, defl_rec)?;
     if adler32(raw) != adler {
         return Err("png: adler32 восстановления не совпал".into());
     }
-    let mut z = Vec::with_capacity(2 + deflate.len() + 4);
+    let z_len = deflate
+        .len()
+        .checked_add(6)
+        .filter(|&len| len <= MAX_PREFLATE_JOURNAL)
+        .ok_or("preflate: восстановленный zlib-поток превышает лимит")?;
+    let mut z = Vec::new();
+    z.try_reserve_exact(z_len)
+        .map_err(|_| "preflate: не удалось выделить zlib-поток")?;
     z.extend_from_slice(&zhdr);
     z.extend_from_slice(&deflate);
     z.extend_from_slice(&adler.to_be_bytes());
-    if z.len() != idat_lens.iter().sum::<usize>() {
+    if z.len() != idat_total {
         return Err("png: длины IDAT не сходятся".into());
     }
-    // скелет
-    if rec.len() < pos + 4 || &rec[pos..pos + 4] != b"SKEL" {
+
+    // Скелет PNG.
+    let skel_end = pos
+        .checked_add(4)
+        .filter(|&end| end <= rec.len())
+        .ok_or("preflate: нет скелета PNG")?;
+    if &rec[pos..skel_end] != b"SKEL" {
         return Err("preflate: нет скелета PNG".into());
     }
-    pos += 4;
-    let n_chunks = get_varint(rec, &mut pos)? as usize;
-    let mut out = Vec::with_capacity(raw.len() + 256);
+    pos = skel_end;
+    let n_chunks = usize::try_from(get_varint(rec, &mut pos)?)
+        .map_err(|_| "preflate: число PNG-чанков вне адресного пространства")?;
+    if n_chunks == 0
+        || n_chunks > MAX_PREFLATE_BLOCKS
+        || n_chunks > rec.len().saturating_sub(pos) / 2
+    {
+        return Err("preflate: некорректное число PNG-чанков".into());
+    }
+    let mut out = Vec::new();
+    out.try_reserve(8)
+        .map_err(|_| "preflate: не удалось выделить PNG".to_string())?;
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut idat_used = 0usize;
+    let mut zpos = 0usize;
     for _ in 0..n_chunks {
         let tag = *rec.get(pos).ok_or("preflate: обрыв скелета")?;
         pos += 1;
         if tag == 0 {
-            // IDAT: длина из журнала, данные из zlib-потока по порядку
-            let l = idat_lens
+            let len = *idat_lens
                 .get(idat_used)
-                .copied()
                 .ok_or("preflate: IDAT в скелете больше журнала")?;
-            idat_used += 1;
-            if idat_used > n_idat {
-                return Err("preflate: слишком много IDAT".into());
+            let data_end = zpos
+                .checked_add(len)
+                .filter(|&end| end <= z.len())
+                .ok_or("preflate: IDAT выходит за zlib-поток")?;
+            let chunk_len = len
+                .checked_add(12)
+                .ok_or("preflate: размер PNG-чанка переполнен")?;
+            let out_end = out
+                .len()
+                .checked_add(chunk_len)
+                .filter(|&end| end <= MAX_PREFLATE_JOURNAL)
+                .ok_or("preflate: восстановленный PNG превышает лимит")?;
+            if out_end > out.capacity() {
+                out.try_reserve(chunk_len)
+                    .map_err(|_| "preflate: не удалось выделить PNG-чанк")?;
             }
-            let start = idat_lens[..idat_used - 1].iter().sum::<usize>();
-            out.extend_from_slice(&(l as u32).to_be_bytes());
+            let chunk_start = out.len();
+            out.extend_from_slice(&(len as u32).to_be_bytes());
             out.extend_from_slice(b"IDAT");
-            out.extend_from_slice(&z[start..start + l]);
-            out.extend_from_slice(&crc32(&out[out.len() - 4 - l..]).to_be_bytes());
-        } else {
-            if pos + 4 > rec.len() {
-                return Err("preflate: обрыв скелета".into());
+            out.extend_from_slice(&z[zpos..data_end]);
+            let crc = crc32(&out[chunk_start + 4..chunk_start + 8 + len]);
+            out.extend_from_slice(&crc.to_be_bytes());
+            idat_used += 1;
+            zpos = data_end;
+        } else if tag == 1 {
+            let kind_end = pos
+                .checked_add(4)
+                .filter(|&end| end <= rec.len())
+                .ok_or("preflate: обрыв скелета")?;
+            let kind: [u8; 4] = rec[pos..kind_end].try_into().unwrap();
+            pos = kind_end;
+            let len = usize::try_from(get_varint(rec, &mut pos)?)
+                .map_err(|_| "preflate: длина PNG-чанка вне адресного пространства")?;
+            if len > u32::MAX as usize {
+                return Err("preflate: длина PNG-чанка превышает формат".into());
             }
-            let kind: [u8; 4] = rec[pos..pos + 4].try_into().unwrap();
-            pos += 4;
-            let l = get_varint(rec, &mut pos)? as usize;
-            if pos + l > rec.len() {
-                return Err("preflate: обрыв скелета".into());
+            let data_end = pos
+                .checked_add(len)
+                .filter(|&end| end <= rec.len())
+                .ok_or("preflate: обрыв данных PNG-чанка")?;
+            let chunk_len = len
+                .checked_add(12)
+                .ok_or("preflate: размер PNG-чанка переполнен")?;
+            let out_end = out
+                .len()
+                .checked_add(chunk_len)
+                .filter(|&end| end <= MAX_PREFLATE_JOURNAL)
+                .ok_or("preflate: восстановленный PNG превышает лимит")?;
+            if out_end > out.capacity() {
+                out.try_reserve(chunk_len)
+                    .map_err(|_| "preflate: не удалось выделить PNG-чанк")?;
             }
-            out.extend_from_slice(&(l as u32).to_be_bytes());
+            let chunk_start = out.len();
+            out.extend_from_slice(&(len as u32).to_be_bytes());
             out.extend_from_slice(&kind);
-            out.extend_from_slice(&rec[pos..pos + l]);
-            out.extend_from_slice(&crc32(&out[out.len() - 4 - l..]).to_be_bytes());
-            pos += l;
+            out.extend_from_slice(&rec[pos..data_end]);
+            let crc = crc32(&out[chunk_start + 4..chunk_start + 8 + len]);
+            out.extend_from_slice(&crc.to_be_bytes());
+            pos = data_end;
+        } else {
+            return Err("preflate: неизвестный маркер PNG".into());
         }
+    }
+    if idat_used != n_idat || zpos != z.len() || pos != rec.len() {
+        return Err("preflate: PNG-журнал не исчерпан".into());
     }
     Ok(out)
 }
@@ -1121,13 +1503,17 @@ struct ZipEntry {
     flags: u16,
     method: u16,
     crc: u32,
-    comp: u32,
-    uncomp: u32,
-    local_off: u32,
+    comp: u64,
+    uncomp: u64,
+    local_off: u64,
 }
 
 const CD_SIG: u32 = 0x0201_4b50;
 const EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EXTRA_ID: u16 = 0x0001;
+const MAX_ZIP_ENTRIES: usize = 1_000_000;
 
 fn u16le(d: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(d[o..o + 2].try_into().unwrap())
@@ -1137,89 +1523,306 @@ fn u32le(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(d[o..o + 4].try_into().unwrap())
 }
 
+fn u64le_checked(data: &[u8], offset: usize) -> Result<u64, String> {
+    let end = offset
+        .checked_add(8)
+        .ok_or("zip: смещение u64 переполнено")?;
+    let bytes = data.get(offset..end).ok_or("zip: обрыв поля u64")?;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+}
+
 /// Найти EOCD (последние 64 КиБ + комментарий) и разобрать центральный
-/// каталог. Zip64 не поддерживается (jar/apk/docx в него не попадают).
+/// каталог, включая ZIP64 locator и 64-битные размеры/смещения.
 fn zip_entries(file: &[u8]) -> Result<Vec<ZipEntry>, String> {
-    if file.len() < 22 {
-        return Err("zip: слишком короткий".into());
+    if file.len() < 22 || file.len() > MAX_PREFLATE_JOURNAL {
+        return Err("zip: неверный размер файла".into());
     }
     let search = file.len().saturating_sub(22 + 0xFFFF);
     let eocd = file[search..]
         .windows(4)
-        .rposition(|w| u32le(w, 0) == EOCD_SIG)
-        .map(|p| search + p)
+        .enumerate()
+        .filter_map(|(relative, signature)| {
+            if u32le(signature, 0) != EOCD_SIG {
+                return None;
+            }
+            let offset = search + relative;
+            let base_end = offset.checked_add(22)?;
+            if base_end > file.len() {
+                return None;
+            }
+            let full_end = base_end.checked_add(u16le(file, offset + 20) as usize)?;
+            (full_end == file.len()).then_some(offset)
+        })
+        .last()
         .ok_or("zip: EOCD не найден")?;
-    if eocd + 22 > file.len() {
-        return Err("zip: обрыв EOCD".into());
+    let eocd_end = eocd
+        .checked_add(22)
+        .filter(|&end| end <= file.len())
+        .ok_or("zip: обрыв EOCD")?;
+    let disk_number = u16le(file, eocd + 4);
+    let cd_disk = u16le(file, eocd + 6);
+    let entries_on_disk16 = u16le(file, eocd + 8);
+    let total_entries16 = u16le(file, eocd + 10);
+    let cd_size32 = u32le(file, eocd + 12);
+    let cd_offset32 = u32le(file, eocd + 16);
+    if disk_number != 0 || cd_disk != 0 {
+        return Err("zip: многотомный ZIP не поддерживается".into());
     }
-    let total = u16le(file, eocd + 10) as usize;
-    let cd_off = u32le(file, eocd + 16) as usize;
-    let cd_size = u32le(file, eocd + 12) as usize;
-    if total == 0xFFFF || cd_off == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
-        return Err("zip: zip64 не поддерживается".into());
+
+    let locator_offset = eocd.checked_sub(20).filter(|&offset| {
+        u32le(&file[offset..offset + 4], 0) == ZIP64_LOCATOR_SIG
+    });
+    let (total_entries, cd_size_u64, cd_offset_u64, cd_limit) =
+        if let Some(locator) = locator_offset {
+            let locator_disk = u32le(file, locator + 4);
+            let record_offset = usize::try_from(u64le_checked(file, locator + 8)?)
+                .map_err(|_| "zip: смещение ZIP64 EOCD вне адресного пространства")?;
+            let disk_count = u32le(file, locator + 16);
+            if locator_disk != 0 || disk_count != 1 || record_offset >= locator {
+                return Err("zip: некорректный ZIP64 locator".into());
+            }
+            let record_prefix_end = record_offset
+                .checked_add(12)
+                .filter(|&end| end <= locator)
+                .ok_or("zip: обрыв ZIP64 EOCD".to_string())?;
+            if u32le(file, record_offset) != ZIP64_EOCD_SIG {
+                return Err("zip: неверная сигнатура ZIP64 EOCD".into());
+            }
+            let record_size = usize::try_from(u64le_checked(file, record_offset + 4)?)
+                .map_err(|_| "zip: размер ZIP64 EOCD вне адресного пространства")?;
+            if record_size < 44 {
+                return Err("zip: короткая запись ZIP64 EOCD".into());
+            }
+            let record_end = record_prefix_end
+                .checked_add(record_size)
+                .filter(|&end| end <= locator)
+                .ok_or("zip: ZIP64 EOCD за locator".to_string())?;
+            let fixed_end = record_offset
+                .checked_add(56)
+                .filter(|&end| end <= record_end)
+                .ok_or("zip: обрыв полей ZIP64 EOCD".to_string())?;
+            let disk64 = u32le(file, record_offset + 16);
+            let cd_disk64 = u32le(file, record_offset + 20);
+            let entries_on_disk64 = u64le_checked(file, record_offset + 24)?;
+            let total_entries64 = u64le_checked(file, record_offset + 32)?;
+            let cd_size64 = u64le_checked(file, record_offset + 40)?;
+            let cd_offset64 = u64le_checked(file, record_offset + 48)?;
+            if fixed_end > record_end
+                || disk64 != 0
+                || cd_disk64 != 0
+                || entries_on_disk64 != total_entries64
+                || (entries_on_disk16 != u16::MAX
+                    && entries_on_disk16 as u64 != entries_on_disk64)
+                || (total_entries16 != u16::MAX
+                    && total_entries16 as u64 != total_entries64)
+                || (cd_size32 != u32::MAX && cd_size32 as u64 != cd_size64)
+                || (cd_offset32 != u32::MAX && cd_offset32 as u64 != cd_offset64)
+            {
+                return Err("zip: противоречивые поля ZIP64 EOCD".into());
+            }
+            (total_entries64, cd_size64, cd_offset64, record_offset)
+        } else {
+            if entries_on_disk16 != total_entries16
+                || entries_on_disk16 == u16::MAX
+                || total_entries16 == u16::MAX
+                || cd_size32 == u32::MAX
+                || cd_offset32 == u32::MAX
+            {
+                return Err("zip: ZIP64 locator отсутствует или ZIP64 не поддержан".into());
+            }
+            (
+                total_entries16 as u64,
+                cd_size32 as u64,
+                cd_offset32 as u64,
+                eocd,
+            )
+        };
+    let comment_len = u16le(file, eocd + 20) as usize;
+    if eocd_end.checked_add(comment_len) != Some(file.len()) {
+        return Err("zip: некорректная длина комментария EOCD".into());
     }
-    if cd_off + cd_size > eocd {
-        return Err("zip: центральный каталог за EOCD".into());
+    let total = usize::try_from(total_entries)
+        .map_err(|_| "zip: число записей вне адресного пространства")?;
+    let cd_off = usize::try_from(cd_offset_u64)
+        .map_err(|_| "zip: смещение каталога вне адресного пространства")?;
+    let cd_size = usize::try_from(cd_size_u64)
+        .map_err(|_| "zip: размер каталога вне адресного пространства")?;
+    if total > MAX_ZIP_ENTRIES || total > cd_size / 46 {
+        return Err("zip: число записей превышает размер каталога или лимит".into());
     }
-    let mut entries = Vec::with_capacity(total);
+    let cd_end = cd_off
+        .checked_add(cd_size)
+        .filter(|&end| end <= cd_limit)
+        .ok_or("zip: центральный каталог за EOCD".to_string())?;
+
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(total)
+        .map_err(|_| "zip: не удалось выделить таблицу записей")?;
     let mut p = cd_off;
     for _ in 0..total {
-        if p + 46 > file.len() || u32le(file, p) != CD_SIG {
-            return Err("zip: обрыв центрального каталога".into());
+        let header_end = p
+            .checked_add(46)
+            .filter(|&end| end <= cd_end)
+            .ok_or("zip: обрыв центрального каталога")?;
+        if u32le(file, p) != CD_SIG {
+            return Err("zip: неверная сигнатура центрального каталога".into());
         }
         let flags = u16le(file, p + 8);
         let method = u16le(file, p + 10);
         let crc = u32le(file, p + 16);
-        let comp = u32le(file, p + 20);
-        let uncomp = u32le(file, p + 24);
+        let comp32 = u32le(file, p + 20);
+        let uncomp32 = u32le(file, p + 24);
         let nlen = u16le(file, p + 28) as usize;
         let elen = u16le(file, p + 30) as usize;
         let clen = u16le(file, p + 32) as usize;
-        let local_off = u32le(file, p + 42);
-        entries.push(ZipEntry { flags, method, crc, comp, uncomp, local_off });
-        p += 46 + nlen + elen + clen;
+        let disk_start16 = u16le(file, p + 34);
+        let local_off32 = u32le(file, p + 42);
+        let variable_len = nlen
+            .checked_add(elen)
+            .and_then(|len| len.checked_add(clen))
+            .ok_or("zip: длина записи каталога переполнена")?;
+        let record_end = header_end
+            .checked_add(variable_len)
+            .filter(|&end| end <= cd_end)
+            .ok_or("zip: обрыв имени/поля центрального каталога")?;
+        let extra_start = header_end
+            .checked_add(nlen)
+            .ok_or("zip: смещение extra-поля переполнено")?;
+        let extra_end = extra_start
+            .checked_add(elen)
+            .ok_or("zip: длина extra-поля переполнена")?;
+
+        let mut comp = comp32 as u64;
+        let mut uncomp = uncomp32 as u64;
+        let mut local_off = local_off32 as u64;
+        let needs_zip64 = comp32 == u32::MAX
+            || uncomp32 == u32::MAX
+            || local_off32 == u32::MAX
+            || disk_start16 == u16::MAX;
+        if disk_start16 != 0 && disk_start16 != u16::MAX {
+            return Err("zip: запись относится к другому тому".into());
+        }
+        if needs_zip64 {
+            let mut extra_pos = extra_start;
+            let mut zip64_extra = None;
+            while extra_pos < extra_end {
+                let field_header_end = extra_pos
+                    .checked_add(4)
+                    .filter(|&end| end <= extra_end)
+                    .ok_or("zip: обрыв заголовка extra-поля".to_string())?;
+                let field_id = u16le(file, extra_pos);
+                let field_len = u16le(file, extra_pos + 2) as usize;
+                let field_end = field_header_end
+                    .checked_add(field_len)
+                    .filter(|&end| end <= extra_end)
+                    .ok_or("zip: обрыв данных extra-поля".to_string())?;
+                if field_id == ZIP64_EXTRA_ID {
+                    zip64_extra = Some((field_header_end, field_end));
+                    break;
+                }
+                extra_pos = field_end;
+            }
+            let (mut value_pos, value_end) =
+                zip64_extra.ok_or("zip: обязательное ZIP64 extra-поле отсутствует")?;
+            let mut read_zip64_u64 = |label: &str| -> Result<u64, String> {
+                let next = value_pos
+                    .checked_add(8)
+                    .filter(|&end| end <= value_end)
+                    .ok_or_else(|| format!("zip: обрыв ZIP64 {label}"))?;
+                let value = u64le_checked(file, value_pos)?;
+                value_pos = next;
+                Ok(value)
+            };
+            if uncomp32 == u32::MAX {
+                uncomp = read_zip64_u64("uncompressed size")?;
+            }
+            if comp32 == u32::MAX {
+                comp = read_zip64_u64("compressed size")?;
+            }
+            if local_off32 == u32::MAX {
+                local_off = read_zip64_u64("local header offset")?;
+            }
+            if disk_start16 == u16::MAX {
+                let disk_end = value_pos
+                    .checked_add(4)
+                    .filter(|&end| end <= value_end)
+                    .ok_or("zip: обрыв ZIP64 disk number".to_string())?;
+                if u32le(file, value_pos) != 0 {
+                    return Err("zip: запись относится к другому тому".into());
+                }
+                value_pos = disk_end;
+            }
+            if value_pos != value_end {
+                return Err("zip: некорректная длина ZIP64 extra-поля".into());
+            }
+        }
+        p = record_end;
+        entries.push(ZipEntry {
+            flags,
+            method,
+            crc,
+            comp,
+            uncomp,
+            local_off,
+        });
     }
-    if p != cd_off + cd_size {
+    if p != cd_end {
         return Err("zip: размер каталога не сходится".into());
     }
     Ok(entries)
 }
 
-/// Разобрать deflate-записи zip: позиции данных в файле + распакованные
-/// данные (с проверкой CRC32). Прочие методы и шифрованные — пропускаются.
-fn zip_deflate_entries(file: &[u8], entries: &[ZipEntry]) -> Result<Vec<(usize, usize, Vec<u8>)>, String> {
+/// Найти DEFLATE-диапазоны в ZIP без предварительного inflate. `split()` ниже
+/// одновременно строит raw-поток и проверяет размер/CRC, поэтому каждую запись
+/// распаковываем ровно один раз. Прочие методы и шифрованные — пропускаются.
+fn zip_deflate_entries(
+    file: &[u8],
+    entries: &[ZipEntry],
+) -> Result<Vec<(usize, usize, usize, u32)>, String> {
     let mut out = Vec::new();
+    let mut raw_total = 0usize;
     for e in entries {
         if e.method != 8 || e.flags & 0x1 != 0 || e.comp == 0 {
             continue;
         }
-        // локальный заголовок: сигнатура, имя, extra — данные сразу после
-        if e.local_off as usize + 30 > file.len() || u32le(file, e.local_off as usize) != 0x0403_4b50 {
-            return Err("zip: локальный заголовок не найден".into());
+        let lo = usize::try_from(e.local_off)
+            .map_err(|_| "zip: смещение локального заголовка вне адресного пространства")?;
+        let local_end = lo
+            .checked_add(30)
+            .filter(|&end| end <= file.len())
+            .ok_or("zip: локальный заголовок не найден")?;
+        if u32le(file, lo) != 0x0403_4b50 {
+            return Err("zip: неверная сигнатура локального заголовка".into());
         }
-        let lo = e.local_off as usize;
         let nlen = u16le(file, lo + 26) as usize;
         let elen = u16le(file, lo + 28) as usize;
-        let data_off = lo + 30 + nlen + elen;
-        if data_off + e.comp as usize > file.len() {
-            return Err("zip: данные записи за файлом".into());
+        let data_off = local_end
+            .checked_add(nlen)
+            .and_then(|off| off.checked_add(elen))
+            .ok_or("zip: смещение данных переполнено")?;
+        let comp_len =
+            usize::try_from(e.comp).map_err(|_| "zip: длина DEFLATE вне адресного пространства")?;
+        let _data_end = data_off
+            .checked_add(comp_len)
+            .filter(|&end| end <= file.len())
+            .ok_or("zip: данные записи за файлом")?;
+        let uncomp_len = usize::try_from(e.uncomp)
+            .map_err(|_| "zip: длина записи вне адресного пространства")?;
+        if uncomp_len > MAX_PREFLATE_OUTPUT {
+            return Err("zip: распакованная запись превышает лимит".into());
         }
-        let comp_data = &file[data_off..data_off + e.comp as usize];
-        use std::io::Read as _;
-        let mut rd = flate2::read::DeflateDecoder::new(comp_data);
-        let mut raw = Vec::with_capacity(e.uncomp as usize);
-        rd.read_to_end(&mut raw).map_err(|_: std::io::Error| "zip: inflate не удался")?;
-        if raw.len() != e.uncomp as usize {
-            return Err("zip: размер после inflate не совпал".into());
-        }
-        if crc32(&raw) != e.crc {
-            return Err("zip: CRC32 записи не совпал".into());
-        }
-        out.push((data_off, e.comp as usize, raw));
+        raw_total = raw_total
+            .checked_add(uncomp_len)
+            .filter(|&total| total <= MAX_PREFLATE_OUTPUT)
+            .ok_or("zip: суммарный распакованный размер превышает лимит")?;
+        out.try_reserve(1)
+            .map_err(|_| "zip: не удалось выделить таблицу записей")?;
+        out.push((data_off, comp_len, uncomp_len, e.crc));
     }
     // порядок локальных заголовков в файле может отличаться от порядка
     // центрального каталога — выравниваем по смещению данных
-    out.sort_by_key(|(off, _, _)| *off);
+    out.sort_by_key(|(off, _, _, _)| *off);
     Ok(out)
 }
 
@@ -1235,43 +1838,67 @@ pub fn zip_split(file: &[u8]) -> Result<Split, String> {
     if defs.is_empty() {
         return Err("zip: нет deflate-записей".into());
     }
-    let mut rec = Vec::with_capacity(file.len() / 4 + 64);
-    rec.extend_from_slice(b"ZIP1");
-    put_varint(&mut rec, defs.len() as u64);
-    let mut raw = Vec::with_capacity(file.len() / 2);
-    for (off, clen, data) in &defs {
-        let defl = &file[*off..*off + *clen];
-        let s = split(defl)?;
-        if s.raw.len() != data.len() {
+    let mut rec = Vec::new();
+    append_journal(&mut rec, b"ZIP1")?;
+    put_varint_journal(&mut rec, defs.len() as u64)?;
+    let mut raw = Vec::new();
+    for &(off, clen, uncomp_len, expected_crc) in &defs {
+        let end = off
+            .checked_add(clen)
+            .filter(|&end| end <= file.len())
+            .ok_or("zip: DEFLATE-диапазон вне файла")?;
+        let defl = &file[off..end];
+        let mut split = split(defl)?;
+        let split_raw_len = split.raw.len();
+        if split_raw_len != uncomp_len {
             return Err("zip: размер deflate/inflate не сходится".into());
         }
-        put_varint(&mut rec, *clen as u64);
-        put_varint(&mut rec, s.raw.len() as u64);
-        put_varint(&mut rec, s.rec.len() as u64);
-        rec.extend_from_slice(&s.rec);
-        raw.extend_from_slice(data);
+        if crc32(&split.raw) != expected_crc {
+            return Err("zip: CRC32 записи не совпал".into());
+        }
+        let raw_end = raw
+            .len()
+            .checked_add(split_raw_len)
+            .filter(|&len| len <= MAX_PREFLATE_OUTPUT)
+            .ok_or("zip: распакованные записи превышают лимит")?;
+        if raw_end > raw.capacity() {
+            raw.try_reserve(split_raw_len)
+                .map_err(|_| "zip: не удалось собрать распакованные записи")?;
+        }
+        raw.append(&mut split.raw);
+        put_varint_journal(&mut rec, clen as u64)?;
+        put_varint_journal(&mut rec, split_raw_len as u64)?;
+        put_varint_journal(&mut rec, split.rec.len() as u64)?;
+        append_journal(&mut rec, &split.rec)?;
     }
-    // скелет: непрерывный проход по файлу, deflate-записи — маркеры;
-    // записи уже упорядочены по смещению данных
-    rec.extend_from_slice(b"SKEL");
+    // Скелет: непрерывный проход по файлу, DEFLATE-записи — маркеры.
     let mut segs = Vec::new();
+    segs.try_reserve(defs.len().saturating_mul(2).saturating_add(1))
+        .map_err(|_| "zip: не удалось выделить таблицу сегментов")?;
     let mut pos = 0usize;
-    for (off, clen, _) in &defs {
-        if *off > pos {
+    for &(off, clen, _, _) in &defs {
+        if off > pos {
             segs.push((0u8, pos, off - pos));
         }
-        segs.push((1, *off, *clen));
-        pos = off + clen;
+        segs.push((1, off, clen));
+        pos = off
+            .checked_add(clen)
+            .ok_or("zip: конец записи переполнен")?;
     }
     if pos < file.len() {
         segs.push((0, pos, file.len() - pos));
     }
-    put_varint(&mut rec, segs.len() as u64);
+    append_journal(&mut rec, b"SKEL")?;
+    put_varint_journal(&mut rec, segs.len() as u64)?;
     for (tag, off, len) in &segs {
-        rec.push(*tag);
-        put_varint(&mut rec, *len as u64);
+        push_journal(&mut rec, *tag)?;
+        put_varint_journal(&mut rec, *len as u64)?;
         if *tag == 0 {
-            rec.extend_from_slice(&file[*off..*off + *len]);
+            let end = off
+                .checked_add(*len)
+                .filter(|&end| end <= file.len())
+                .ok_or("zip: сегмент вне файла")?;
+            append_journal(&mut rec, &file[*off..end])?;
         }
     }
     Ok(Split { raw, rec })
@@ -1279,61 +1906,109 @@ pub fn zip_split(file: &[u8]) -> Result<Split, String> {
 
 /// Собрать zip байт-в-байт из (raw, rec).
 pub fn zip_recombine(raw: &[u8], rec: &[u8]) -> Result<Vec<u8>, String> {
-    if rec.len() < 4 || &rec[..4] != b"ZIP1" {
-        return Err("preflate: неверный ZIP-журнал".into());
+    if rec.len() < 4 || rec.len() > MAX_PREFLATE_JOURNAL || &rec[..4] != b"ZIP1" {
+        return Err("preflate: неверный или слишком большой ZIP-журнал".into());
+    }
+    if raw.len() > MAX_PREFLATE_OUTPUT {
+        return Err("preflate: распакованные ZIP-данные превышают лимит".into());
     }
     let mut pos = 4usize;
-    let n = get_varint(rec, &mut pos)? as usize;
-    let mut defls = Vec::with_capacity(n);
+    let n = usize::try_from(get_varint(rec, &mut pos)?)
+        .map_err(|_| "preflate: число ZIP-записей вне адресного пространства")?;
+    if n == 0 || n > MAX_PREFLATE_BLOCKS || n > rec.len().saturating_sub(pos) / 3 {
+        return Err("preflate: некорректное число ZIP-записей".into());
+    }
+    let mut defls = Vec::new();
+    defls
+        .try_reserve_exact(n)
+        .map_err(|_| "preflate: не удалось выделить таблицу ZIP-записей")?;
     let mut rpos = 0usize;
+    let mut deflate_total = 0usize;
     for _ in 0..n {
-        let clen = get_varint(rec, &mut pos)? as usize;
-        let ulen = get_varint(rec, &mut pos)? as usize;
-        let prf_len = get_varint(rec, &mut pos)? as usize;
-        if pos + prf_len > rec.len() {
-            return Err("preflate: обрыв ZIP-журнала".into());
+        let clen = usize::try_from(get_varint(rec, &mut pos)?)
+            .map_err(|_| "preflate: длина DEFLATE-записи вне адресного пространства")?;
+        let ulen = usize::try_from(get_varint(rec, &mut pos)?)
+            .map_err(|_| "preflate: длина распакованной записи вне адресного пространства")?;
+        let prf_len = usize::try_from(get_varint(rec, &mut pos)?)
+            .map_err(|_| "preflate: длина журнала записи вне адресного пространства")?;
+        if clen > MAX_PREFLATE_JOURNAL || ulen > MAX_PREFLATE_OUTPUT {
+            return Err("preflate: размер ZIP-записи превышает лимит".into());
         }
-        let prf = &rec[pos..pos + prf_len];
-        pos += prf_len;
-        if rpos + ulen > raw.len() {
-            return Err("preflate: raw короче ZIP-записи".into());
-        }
-        let defl = recombine(&raw[rpos..rpos + ulen], prf)?;
-        if defl.len() != clen {
+        let prf_end = pos
+            .checked_add(prf_len)
+            .filter(|&end| end <= rec.len())
+            .ok_or("preflate: обрыв ZIP-журнала")?;
+        let raw_end = rpos
+            .checked_add(ulen)
+            .filter(|&end| end <= raw.len())
+            .ok_or("preflate: raw короче ZIP-записи")?;
+        let deflate = recombine(&raw[rpos..raw_end], &rec[pos..prf_end])?;
+        if deflate.len() != clen {
             return Err("preflate: длина deflate-записи не совпала".into());
         }
-        rpos += ulen;
-        defls.push(defl);
+        deflate_total = deflate_total
+            .checked_add(deflate.len())
+            .filter(|&total| total <= MAX_PREFLATE_JOURNAL)
+            .ok_or("preflate: сумма DEFLATE-записей превышает лимит")?;
+        rpos = raw_end;
+        pos = prf_end;
+        defls.push(deflate);
     }
-    if rec.len() < pos + 4 || &rec[pos..pos + 4] != b"SKEL" {
+    let skel_end = pos
+        .checked_add(4)
+        .filter(|&end| end <= rec.len())
+        .ok_or("preflate: нет скелета ZIP")?;
+    if &rec[pos..skel_end] != b"SKEL" {
         return Err("preflate: нет скелета ZIP".into());
     }
-    pos += 4;
-    let nsegs = get_varint(rec, &mut pos)? as usize;
-    let mut out = Vec::with_capacity(raw.len() * 2);
+    pos = skel_end;
+    let nsegs = usize::try_from(get_varint(rec, &mut pos)?)
+        .map_err(|_| "preflate: число сегментов ZIP вне адресного пространства")?;
+    if nsegs == 0 || nsegs > MAX_PREFLATE_BLOCKS || nsegs > rec.len().saturating_sub(pos) / 2 {
+        return Err("preflate: некорректное число сегментов ZIP".into());
+    }
+    let mut out = Vec::new();
     let mut di = 0usize;
     for _ in 0..nsegs {
         let tag = *rec.get(pos).ok_or("preflate: обрыв скелета ZIP")?;
         pos += 1;
-        let l = get_varint(rec, &mut pos)? as usize;
-        match tag {
+        let len = usize::try_from(get_varint(rec, &mut pos)?)
+            .map_err(|_| "preflate: длина сегмента ZIP вне адресного пространства")?;
+        let segment: &[u8] = match tag {
             0 => {
-                if pos + l > rec.len() {
-                    return Err("preflate: обрыв скелета ZIP".into());
-                }
-                out.extend_from_slice(&rec[pos..pos + l]);
-                pos += l;
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&end| end <= rec.len())
+                    .ok_or("preflate: обрыв скелета ZIP")?;
+                let bytes = &rec[pos..end];
+                pos = end;
+                bytes
             }
             1 => {
-                let d = defls.get(di).ok_or("preflate: deflate-записей меньше маркеров")?;
-                if d.len() != l {
+                let bytes = defls
+                    .get(di)
+                    .ok_or("preflate: deflate-записей меньше маркеров")?;
+                if bytes.len() != len {
                     return Err("preflate: длина маркера не совпала".into());
                 }
-                out.extend_from_slice(d);
                 di += 1;
+                bytes
             }
             _ => return Err("preflate: неизвестный сегмент ZIP".into()),
+        };
+        let out_end = out
+            .len()
+            .checked_add(segment.len())
+            .filter(|&end| end <= MAX_PREFLATE_JOURNAL)
+            .ok_or("preflate: восстановленный ZIP превышает лимит")?;
+        if out_end > out.capacity() {
+            out.try_reserve(segment.len())
+                .map_err(|_| "preflate: не удалось выделить сегмент ZIP")?;
         }
+        out.extend_from_slice(segment);
+    }
+    if di != defls.len() || rpos != raw.len() || pos != rec.len() {
+        return Err("preflate: ZIP-журнал не исчерпан".into());
     }
     Ok(out)
 }
@@ -1356,20 +2031,78 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
+    #[test]
+    fn bit_reader_accumulator_matches_lsb_reference_at_all_offsets() {
+        let data = [0x96, 0x3A, 0xC5, 0x7F, 0x02];
+        let total_bits = data.len() * 8;
+        for start in 0..=total_bits {
+            for width in 0..=32u32 {
+                let mut expected = 0u32;
+                for bit in 0..width as usize {
+                    let pos = start + bit;
+                    if pos < total_bits {
+                        expected |= (((data[pos >> 3] >> (pos & 7)) & 1) as u32) << bit;
+                    }
+                }
+
+                let mut peek = BitReader::new(&data);
+                peek.skip(start as u32).unwrap();
+                assert_eq!(peek.peek_bits(width).unwrap(), expected, "start={start}, width={width}");
+                assert_eq!(peek.consumed(), start);
+
+                let mut next = BitReader::new(&data);
+                next.skip(start as u32).unwrap();
+                if start + width as usize <= total_bits {
+                    assert_eq!(next.next_bits(width).unwrap(), expected);
+                    assert_eq!(next.consumed(), start + width as usize);
+                } else {
+                    assert!(next.next_bits(width).is_err());
+                    assert_eq!(next.consumed(), start);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huffman_code_writes_one_reversed_field() {
+        let mut writer = BitWriter::new(8);
+        writer.code(0b110, 3).unwrap();
+        assert_eq!(writer.finish((0, 0)).unwrap(), [0b0000_0011]);
+    }
+
+    #[test]
+    fn leb128_rejects_overflow_and_noncanonical_forms() {
+        let mut pos = 0;
+        assert!(get_varint(
+            &[0x80; 9].into_iter().chain([0x02]).collect::<Vec<_>>(),
+            &mut pos
+        )
+        .is_err());
+
+        let mut pos = 0;
+        let ten_byte_continuation = [0x80; 10];
+        assert!(get_varint(&ten_byte_continuation, &mut pos).is_err());
+
+        for bytes in [&[0x80, 0x00][..], &[0x81, 0x00][..]] {
+            let mut pos = 0;
+            assert!(get_varint(bytes, &mut pos).is_err(), "accepted {bytes:?}");
+        }
+
+        let mut encoded = Vec::new();
+        put_varint(&mut encoded, u64::MAX);
+        let mut pos = 0;
+        assert_eq!(get_varint(&encoded, &mut pos).unwrap(), u64::MAX);
+        assert_eq!(pos, encoded.len());
+    }
+
     fn deflate_of(data: &[u8], level: u32) -> Vec<u8> {
-        let mut e = flate2::write::DeflateEncoder::new(
-            Vec::new(),
-            flate2::Compression::new(level),
-        );
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
         e.write_all(data).unwrap();
         e.finish().unwrap()
     }
 
     fn zlib_of(data: &[u8], level: u32) -> Vec<u8> {
-        let mut e = flate2::write::ZlibEncoder::new(
-            Vec::new(),
-            flate2::Compression::new(level),
-        );
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
         e.write_all(data).unwrap();
         e.finish().unwrap()
     }
@@ -1380,7 +2113,9 @@ mod tests {
         v.push((seed >> 33) as u8);
         // смесь случайных байтов и повторов — чтобы были матчи всех видов
         while v.len() < n {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             match (s >> 33) % 4 {
                 0..=1 => v.push((s >> 40) as u8),
                 2 => {
@@ -1407,6 +2142,35 @@ mod tests {
     }
 
     #[test]
+    fn stored_deflate_roundtrip_without_external_compressor() {
+        let deflate = [0x01, 0x03, 0x00, 0xFC, 0xFF, b'a', b'b', b'c'];
+        let split = split(&deflate).unwrap();
+        assert_eq!(split.raw, b"abc");
+        assert_eq!(recombine(&split.raw, &split.rec).unwrap(), deflate);
+    }
+
+    #[test]
+    fn malformed_reconstruction_seed_corpus_never_panics() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut seed = 0xA11C_E55u64;
+        for case in 0..128usize {
+            let len = case % 97;
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                bytes.push((seed >> 33) as u8);
+            }
+            let raw = &bytes[..bytes.len() / 2];
+            assert!(catch_unwind(AssertUnwindSafe(|| recombine(raw, &bytes))).is_ok());
+            assert!(catch_unwind(AssertUnwindSafe(|| png_recombine(raw, &bytes))).is_ok());
+            assert!(catch_unwind(AssertUnwindSafe(|| zip_recombine(raw, &bytes))).is_ok());
+            assert!(catch_unwind(AssertUnwindSafe(|| zip_entries(&bytes))).is_ok());
+        }
+    }
+
+    #[test]
     fn split_recombine_various_levels() {
         for level in [0u32, 1, 6, 9] {
             let data = corpus(1 << 20, 11);
@@ -1423,7 +2187,10 @@ mod tests {
         let data = corpus(256 * 1024, 12);
         let defl = deflate_of(&data, 9);
         assert!(split_checked(&defl).is_some());
-        assert!(split_checked(&data).is_none(), "не-deflate не должен разбираться");
+        assert!(
+            split_checked(&data).is_none(),
+            "не-deflate не должен разбираться"
+        );
         let mut broken = defl.clone();
         let m = broken.len() / 2;
         broken[m] ^= 0xFF;
@@ -1453,7 +2220,9 @@ mod tests {
         for _ in 0..h {
             raw_img.push(0); // фильтр none
             for _ in 0..w {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 raw_img.push((s >> 33) as u8);
                 raw_img.push((s >> 41) as u8);
                 raw_img.push((s >> 49) as u8);
@@ -1492,8 +2261,9 @@ mod tests {
         for level in [1u32, 6, 9] {
             for split_idat in [false, true] {
                 let png = make_png(split_idat, level);
-                let s = png_split_checked(&png)
-                    .unwrap_or_else(|| panic!("png_split_checked (level {level}, split {split_idat})"));
+                let s = png_split_checked(&png).unwrap_or_else(|| {
+                    panic!("png_split_checked (level {level}, split {split_idat})")
+                });
                 let back = png_recombine(&s.raw, &s.rec).expect("png_recombine");
                 assert_eq!(back, png, "PNG не собрался байт-в-байт");
             }
@@ -1517,53 +2287,73 @@ mod tests {
         let mut file = Vec::new();
         let mut cd = Vec::new();
         let mut cd_count = 0u16;
-        let mut entry = |file: &mut Vec<u8>, cd: &mut Vec<u8>, name: &[u8], method: u16, data: &[u8]| {
-            let off = file.len() as u32;
-            let (comp, crc, method, comp_data) = if method == 8 {
-                let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(9));
-                e.write_all(data).unwrap();
-                let c = e.finish().unwrap();
-                (c.len() as u32, crc32(data), 8u16, c)
-            } else {
-                (data.len() as u32, crc32(data), 0u16, data.to_vec())
+        let mut entry =
+            |file: &mut Vec<u8>, cd: &mut Vec<u8>, name: &[u8], method: u16, data: &[u8]| {
+                let off = file.len() as u32;
+                let (comp, crc, method, comp_data) = if method == 8 {
+                    let mut e =
+                        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(9));
+                    e.write_all(data).unwrap();
+                    let c = e.finish().unwrap();
+                    (c.len() as u32, crc32(data), 8u16, c)
+                } else {
+                    (data.len() as u32, crc32(data), 0u16, data.to_vec())
+                };
+                file.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                file.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                file.extend_from_slice(&0u16.to_le_bytes()); // flags
+                file.extend_from_slice(&method.to_le_bytes());
+                file.extend_from_slice(&0u16.to_le_bytes()); // time
+                file.extend_from_slice(&0u16.to_le_bytes()); // date
+                file.extend_from_slice(&crc.to_le_bytes());
+                file.extend_from_slice(&comp.to_le_bytes());
+                file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                file.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                file.extend_from_slice(&0u16.to_le_bytes()); // extra len
+                file.extend_from_slice(name);
+                file.extend_from_slice(&comp_data);
+                // центральный каталог
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes()); // version made
+                cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+                cd.extend_from_slice(&method.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes()); // time
+                cd.extend_from_slice(&0u16.to_le_bytes()); // date
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&comp.to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+                cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+                cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+                cd.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+                cd.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+                cd.extend_from_slice(&off.to_le_bytes());
+                cd.extend_from_slice(name);
+                cd_count += 1;
             };
-            file.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            file.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            file.extend_from_slice(&0u16.to_le_bytes()); // flags
-            file.extend_from_slice(&method.to_le_bytes());
-            file.extend_from_slice(&0u16.to_le_bytes()); // time
-            file.extend_from_slice(&0u16.to_le_bytes()); // date
-            file.extend_from_slice(&crc.to_le_bytes());
-            file.extend_from_slice(&comp.to_le_bytes());
-            file.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            file.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            file.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            file.extend_from_slice(name);
-            file.extend_from_slice(&comp_data);
-            // центральный каталог
-            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            cd.extend_from_slice(&20u16.to_le_bytes()); // version made
-            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
-            cd.extend_from_slice(&method.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes()); // time
-            cd.extend_from_slice(&0u16.to_le_bytes()); // date
-            cd.extend_from_slice(&crc.to_le_bytes());
-            cd.extend_from_slice(&comp.to_le_bytes());
-            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes()); // extra
-            cd.extend_from_slice(&0u16.to_le_bytes()); // comment
-            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
-            cd.extend_from_slice(&0u16.to_le_bytes()); // int attrs
-            cd.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
-            cd.extend_from_slice(&off.to_le_bytes());
-            cd.extend_from_slice(name);
-            cd_count += 1;
-        };
-        entry(&mut file, &mut cd, b"a.txt", 8, &b"repeating text repeating text ".repeat(3000));
-        entry(&mut file, &mut cd, b"lib/payload.bin", 0, &b"PK\x03\x04 fake sig inside stored entry ".repeat(2000));
-        entry(&mut file, &mut cd, b"b.txt", 8, &b"other content other content ".repeat(4000));
+        entry(
+            &mut file,
+            &mut cd,
+            b"a.txt",
+            8,
+            &b"repeating text repeating text ".repeat(3000),
+        );
+        entry(
+            &mut file,
+            &mut cd,
+            b"lib/payload.bin",
+            0,
+            &b"PK\x03\x04 fake sig inside stored entry ".repeat(2000),
+        );
+        entry(
+            &mut file,
+            &mut cd,
+            b"b.txt",
+            8,
+            &b"other content other content ".repeat(4000),
+        );
         let cd_off = file.len() as u32;
         let cd_size = cd.len() as u32;
         file.extend_from_slice(&cd);
@@ -1578,11 +2368,182 @@ mod tests {
         file
     }
 
+    fn zip64_extra_sizes(uncompressed: u64, compressed: u64) -> Vec<u8> {
+        let mut extra = Vec::with_capacity(20);
+        extra.extend_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+        extra.extend_from_slice(&16u16.to_le_bytes());
+        extra.extend_from_slice(&uncompressed.to_le_bytes());
+        extra.extend_from_slice(&compressed.to_le_bytes());
+        extra
+    }
+
+    fn zip64_extra_with_offset(uncompressed: u64, compressed: u64, local_offset: u64) -> Vec<u8> {
+        let mut extra = Vec::with_capacity(28);
+        extra.extend_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+        extra.extend_from_slice(&24u16.to_le_bytes());
+        extra.extend_from_slice(&uncompressed.to_le_bytes());
+        extra.extend_from_slice(&compressed.to_le_bytes());
+        extra.extend_from_slice(&local_offset.to_le_bytes());
+        extra
+    }
+
+    fn make_zip64() -> (Vec<u8>, Vec<u8>) {
+        let plain = b"Zip64 locator and 64-bit central-directory sizes. ".repeat(100);
+        let compressed = deflate_of(&plain, 6);
+        let checksum = crc32(&plain);
+        let name = b"entry.txt";
+        let local_extra = zip64_extra_sizes(plain.len() as u64, compressed.len() as u64);
+        let central_extra = zip64_extra_with_offset(plain.len() as u64, compressed.len() as u64, 0);
+        let mut zip = Vec::new();
+
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&45u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&checksum.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&local_extra);
+        zip.extend_from_slice(&compressed);
+
+        let cd_offset = zip.len() as u64;
+        let mut central = Vec::new();
+        central.extend_from_slice(&CD_SIG.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&45u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&8u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&checksum.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(&u32::MAX.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&(central_extra.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+        central.extend_from_slice(&u32::MAX.to_le_bytes()); // Zip64 local header offset
+        central.extend_from_slice(name);
+        central.extend_from_slice(&central_extra);
+        let cd_size = central.len() as u64;
+        zip.extend_from_slice(&central);
+
+        let zip64_eocd_offset = zip.len() as u64;
+        zip.extend_from_slice(&ZIP64_EOCD_SIG.to_le_bytes());
+        zip.extend_from_slice(&44u64.to_le_bytes()); // fixed Zip64 EOCD payload size
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u32.to_le_bytes()); // disk number
+        zip.extend_from_slice(&0u32.to_le_bytes()); // central-directory disk
+        zip.extend_from_slice(&1u64.to_le_bytes()); // entries on disk
+        zip.extend_from_slice(&1u64.to_le_bytes()); // total entries
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&ZIP64_LOCATOR_SIG.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // disk with Zip64 EOCD
+        zip.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        zip.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&u16::MAX.to_le_bytes());
+        zip.extend_from_slice(&u16::MAX.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&u32::MAX.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment length
+        (zip, plain)
+    }
+
+    #[test]
+    fn zip64_locator_and_extra_sizes_roundtrip() {
+        let (zip, plain) = make_zip64();
+        let entries = zip_entries(&zip).expect("Zip64 entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].uncomp, plain.len() as u64);
+        assert_eq!(entries[0].comp as usize, deflate_of(&plain, 6).len());
+        assert_eq!(entries[0].local_off, 0);
+
+        let split = zip_split_checked(&zip).expect("Zip64 zip_split_checked");
+        assert_eq!(split.raw, plain);
+        assert_eq!(zip_recombine(&split.raw, &split.rec).unwrap(), zip);
+    }
+
+    #[test]
+    fn malformed_zip64_metadata_is_rejected_without_panics() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        fn signature(bytes: &[u8], sig: u32) -> usize {
+            bytes
+                .windows(4)
+                .position(|window| u32le(window, 0) == sig)
+                .expect("fixture signature")
+        }
+        fn patch<const N: usize>(bytes: &mut [u8], offset: usize, value: [u8; N]) {
+            bytes[offset..offset + N].copy_from_slice(&value);
+        }
+
+        let (good, _) = make_zip64();
+        let eocd = signature(&good, EOCD_SIG);
+        let locator = signature(&good, ZIP64_LOCATOR_SIG);
+        let record = signature(&good, ZIP64_EOCD_SIG);
+        let central = signature(&good, CD_SIG);
+        let extra = central + 46 + u16le(&good, central + 28) as usize;
+        let mut malformed = Vec::new();
+
+        let mut bad = good.clone();
+        patch(&mut bad, locator, 0u32.to_le_bytes()); // missing locator
+        malformed.push(("missing locator", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, locator + 8, u64::MAX.to_le_bytes());
+        malformed.push(("locator offset overflow", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, locator + 16, 2u32.to_le_bytes());
+        malformed.push(("multiple disks", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, record + 4, 43u64.to_le_bytes());
+        malformed.push(("short Zip64 EOCD", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, record + 4, u64::MAX.to_le_bytes());
+        malformed.push(("Zip64 EOCD size overflow", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, eocd + 10, 2u16.to_le_bytes());
+        malformed.push(("EOCD entry count mismatch", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, central + 42, 1u32.to_le_bytes());
+        malformed.push(("conflicting 32-bit local offset", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, extra, 0xCAFEu16.to_le_bytes());
+        malformed.push(("missing ZIP64 extra field", bad));
+
+        let mut bad = good.clone();
+        patch(&mut bad, extra + 2, 15u16.to_le_bytes());
+        malformed.push(("truncated ZIP64 values", bad));
+
+        for (label, bytes) in malformed {
+            let outcome = catch_unwind(AssertUnwindSafe(|| zip_entries(&bytes)));
+            assert!(outcome.is_ok(), "panic for {label}");
+            assert!(outcome.unwrap().is_err(), "accepted {label}");
+        }
+    }
+
     #[test]
     fn zip_split_recombine_bit_exact() {
         let zip = make_zip();
-        let s = zip_split_checked(&zip)
-            .unwrap_or_else(|| panic!("zip_split_checked"));
+        let s = zip_split_checked(&zip).unwrap_or_else(|| panic!("zip_split_checked"));
         let back = zip_recombine(&s.raw, &s.rec).expect("zip_recombine");
         assert_eq!(back, zip, "zip не собрался байт-в-байт");
         // stored-запись содержала PK-сигнатуры — сканер не должен на них ловиться

@@ -2,11 +2,11 @@
 
 use gpui::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled,
+    SharedString, Styled,
 };
 use gpui_component::{
-    button::Button,
-    h_flex, switch::Switch, v_flex, Disableable, IconName, Sizable, StyledExt as _,
+    button::Button, h_flex, scroll::ScrollableElement, switch::Switch, v_flex, Disableable,
+    IconName, Sizable, StyledExt as _,
 };
 
 use crate::state::AuraApp;
@@ -25,7 +25,7 @@ impl AuraApp {
             .id("page-settings")
             .size_full()
             .items_center()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .p(px(20.0))
             .child(
                 v_flex()
@@ -48,7 +48,7 @@ impl AuraApp {
                                         div()
                                             .text_size(px(13.0))
                                             .text_color(rgb_h(TEXT_DIM))
-                                            .child("Тёмная тема"),
+                                            .child("Тёмная тема · Material Indigo"),
                                     )
                                     .child(
                                         Switch::new("dark-theme")

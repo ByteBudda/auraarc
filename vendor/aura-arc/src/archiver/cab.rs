@@ -56,11 +56,23 @@ fn compression_type(level: u8) -> cab::CompressionType {
 }
 
 fn write_entry(writer: &mut CabinetWriter<File>, path: &Path) -> Result<()> {
+    let name = path.to_string_lossy().into_owned();
+    let size = std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    crate::progress::report_progress(&name, "Упаковка", Some(size), false);
     match (File::open(path), writer.next_file()) {
-        (Ok(mut reader), Ok(Some(mut w))) => match std::io::copy(&mut reader, &mut w) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(Error::IO(e)),
-        },
+        (Ok(reader), Ok(Some(mut w))) => {
+            let mut progress_reader =
+                crate::progress::ProgressReader::new(reader, name.clone(), "Упаковка", Some(size));
+            match std::io::copy(&mut progress_reader, &mut w) {
+                Ok(_) => {
+                    crate::progress::report_progress(&name, "Упаковка", Some(size), true);
+                    Ok(())
+                }
+                Err(error) => Err(Error::IO(error)),
+            }
+        }
         (_, Ok(None)) => Err(Error::Archiver("cab writer error".to_string())),
         (Err(e1), Err(e2)) => Err(Error::Array(vec![
             Error::IO(e1),

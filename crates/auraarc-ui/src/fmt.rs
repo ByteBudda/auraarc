@@ -25,7 +25,11 @@ pub const FORMAT_LIST: [(&str, &str, Format); 8] = [
 /// Верхняя граница шкалы уровня сжатия для формата: .aura — 0..=22
 /// (чанковый Zstd), остальные — 0..=9 (шкала 7z/zip).
 pub fn max_level_for(fmt: Format) -> u32 {
-    if fmt == Format::Aura { 22 } else { 9 }
+    if fmt == Format::Aura {
+        22
+    } else {
+        9
+    }
 }
 
 /// Форматы, поддерживающие пароль: 7z — AES-256, zip — ZipCrypto/AES-256,
@@ -43,7 +47,6 @@ pub fn password_hint(fmt: Format) -> &'static str {
         _ => "tar-семейство не шифрует",
     }
 }
-
 
 /// Форматирование размера («12,4 КБ», «4,2 МБ»).
 pub fn fmt_size(v: u64) -> String {
@@ -90,7 +93,10 @@ pub fn level_name(level: u32) -> &'static str {
 }
 
 pub fn ext_str(path: &str) -> Option<&str> {
-    let name = path.rsplit([char::from(47), char::from(92)]).next().unwrap_or(path);
+    let name = path
+        .rsplit([char::from(47), char::from(92)])
+        .next()
+        .unwrap_or(path);
     let dot = name.rfind('.')?;
     // dotfiles (.env, .gitignore) — не расширение
     if dot == 0 {
@@ -104,48 +110,134 @@ pub fn ext_of(path: &str) -> Option<String> {
 }
 
 pub fn is_doc(path: &str) -> bool {
-    const EXT: [&str; 11] = ["txt", "doc", "docx", "pdf", "xls", "xlsx", "ppt", "pptx", "md", "rtf", "odt"];
-    ext_str(path).map(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e))).unwrap_or(false)
+    const EXT: [&str; 11] = [
+        "txt", "doc", "docx", "pdf", "xls", "xlsx", "ppt", "pptx", "md", "rtf", "odt",
+    ];
+    ext_str(path)
+        .map(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
 }
 
 pub fn is_media(path: &str) -> bool {
-    const EXT: [&str; 12] = ["mp3", "wav", "flac", "ogg", "mp4", "mkv", "avi", "mov", "jpg", "jpeg", "png", "gif"];
-    ext_str(path).map(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e))).unwrap_or(false)
+    const EXT: [&str; 12] = [
+        "mp3", "wav", "flac", "ogg", "mp4", "mkv", "avi", "mov", "jpg", "jpeg", "png", "gif",
+    ];
+    ext_str(path)
+        .map(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
 }
 
 pub fn is_archive(path: &str) -> bool {
     const EXT: [&str; 19] = [
-        "aura", "zip", "jar", "war", "ear", "7z", "rar", "tar", "tgz", "tbz2", "txz", "tzst", "gz", "xz",
-        "bz2", "zst", "cab", "cpio", "lzh",
+        "aura", "zip", "jar", "war", "ear", "7z", "rar", "tar", "tgz", "tbz2", "txz", "tzst", "gz",
+        "xz", "bz2", "zst", "cab", "cpio", "lzh",
     ];
-    ext_str(path).map(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e))).unwrap_or(false)
+    ext_str(path)
+        .map(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
 }
 
 /// Архивы, которые приложение открывает двойным кликом / перетаскиванием,
 /// определяются движком (aura-arc): core::archives::is_openable_archive.
 /// Здесь — только быстрые проверки классов для таблиц/плиток.
 
+/// Семейство пиктограмм для файловых строк и списка источников.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileIconKind {
+    Archive,
+    Code,
+    Document,
+    Spreadsheet,
+    Image,
+    Audio,
+    Video,
+    Application,
+    Generic,
+}
+
+/// Выбирает пиктограмму по типу файла, не помещая расширение текстом внутрь значка.
+pub fn file_icon_kind(path: &str) -> FileIconKind {
+    let Some(ext) = ext_str(path) else {
+        return FileIconKind::Generic;
+    };
+    let ext = ext.to_ascii_lowercase();
+    match ext.as_str() {
+        "aura" | "zip" | "jar" | "war" | "ear" | "7z" | "rar" | "tar" | "tgz" | "tbz2" | "txz"
+        | "tzst" | "gz" | "xz" | "bz2" | "zst" | "zstd" | "cab" | "cpio" | "lzh" | "lha" | "ar"
+        | "lz" | "lzma" | "br" | "deb" | "rpm" => FileIconKind::Archive,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" | "tif"
+        | "tiff" | "heic" | "psd" | "raw" => FileIconKind::Image,
+        "mp3" | "wav" | "flac" | "ogg" | "opus" | "aac" | "m4a" | "wma" | "mid" | "midi" => {
+            FileIconKind::Audio
+        }
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "wmv" | "mpg" | "mpeg" | "3gp" => {
+            FileIconKind::Video
+        }
+        "xls" | "xlsx" | "csv" | "ods" | "tsv" => FileIconKind::Spreadsheet,
+        "txt" | "md" | "markdown" | "doc" | "docx" | "pdf" | "ppt" | "pptx" | "rtf" | "odt"
+        | "epub" | "tex" => FileIconKind::Document,
+        "exe" | "dll" | "msi" | "app" | "apk" => FileIconKind::Application,
+        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "rs" | "c" | "h" | "cc" | "cpp" | "hpp"
+        | "hh" | "go" | "py" | "pyw" | "java" | "kt" | "kts" | "cs" | "php" | "rb" | "swift"
+        | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "lua" | "pl" | "sql"
+        | "graphql" | "gql" | "proto" | "html" | "htm" | "css" | "scss" | "sass" | "less"
+        | "vue" | "svelte" | "xml" | "json" | "jsonc" | "ndjson" | "yml" | "yaml" | "toml"
+        | "ini" | "cfg" | "conf" | "env" | "gradle" | "lock" => FileIconKind::Code,
+        _ => FileIconKind::Generic,
+    }
+}
+
 /// Цвет плитки-иконки по расширению (как в референсе: JS — жёлтая, JSON — красная…).
 pub fn badge_color(path: &str, is_dir: bool) -> u32 {
     if is_dir {
         return 0x4FA3FF;
     }
-    let Some(ext) = ext_str(path) else { return 0x7E8DB0 };
+    let Some(ext) = ext_str(path) else {
+        return 0x7E8DB0;
+    };
     // расширения сравниваем без учёта регистра (строчные паттерны)
     let ext = ext.to_ascii_lowercase();
     match ext.as_str() {
         "js" | "mjs" | "cjs" => 0xF7DF1E,
         "ts" | "tsx" | "jsx" => 0x4FA3FF,
         "json" => 0xF97263,
-        "md" | "txt" | "doc" | "docx" | "rtf" | "odt" | "pdf" | "xls" | "xlsx" | "ppt" | "pptx" => 0x5B9DFF,
+        "md" | "txt" | "doc" | "docx" | "rtf" | "odt" | "pdf" | "xls" | "xlsx" | "ppt" | "pptx" => {
+            0x5B9DFF
+        }
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" => 0xA78BFA,
         "mp3" | "wav" | "flac" | "ogg" | "mp4" | "mkv" | "avi" | "mov" | "webm" => 0xF472B6,
-        "aura" | "zip" | "jar" | "7z" | "rar" | "tar" | "tgz" | "gz" | "xz" | "bz2" | "zst" | "cab"
-        | "cpio" | "lzh" => 0xFB923C,
+        "aura" | "zip" | "jar" | "7z" | "rar" | "tar" | "tgz" | "gz" | "xz" | "bz2" | "zst"
+        | "cab" | "cpio" | "lzh" => 0xFB923C,
         "exe" | "dll" | "msi" | "bat" | "cmd" | "ps1" => 0x3ADFA0,
-        "rs" | "c" | "h" | "cpp" | "hpp" | "go" | "py" | "java" | "kt" | "cs" | "php" | "rb" => 0xE06C75,
+        "rs" | "c" | "h" | "cpp" | "hpp" | "go" | "py" | "java" | "kt" | "cs" | "php" | "rb" => {
+            0xE06C75
+        }
         "html" | "htm" | "css" | "scss" | "vue" => 0x38C8F8,
         "xml" | "yml" | "yaml" | "toml" | "ini" | "cfg" | "conf" => 0x94A3B8,
         _ => 0x8291B5,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_icon_kind, FileIconKind};
+
+    #[test]
+    fn categorizes_common_file_icons_case_insensitively() {
+        assert_eq!(file_icon_kind(r"C:\media\Poster.PNG"), FileIconKind::Image);
+        assert_eq!(file_icon_kind("notes.md"), FileIconKind::Document);
+        assert_eq!(file_icon_kind("table.xlsx"), FileIconKind::Spreadsheet);
+        assert_eq!(file_icon_kind("music.flac"), FileIconKind::Audio);
+        assert_eq!(file_icon_kind("movie.mkv"), FileIconKind::Video);
+        assert_eq!(file_icon_kind("main.rs"), FileIconKind::Code);
+        assert_eq!(file_icon_kind("AuraArc.exe"), FileIconKind::Application);
+    }
+
+    #[test]
+    fn recognizes_archive_extensions_and_defaults_cleanly() {
+        assert_eq!(file_icon_kind("backup.tar.zst"), FileIconKind::Archive);
+        assert_eq!(file_icon_kind("project.aura"), FileIconKind::Archive);
+        assert_eq!(file_icon_kind(".gitignore"), FileIconKind::Generic);
+        assert_eq!(file_icon_kind("README"), FileIconKind::Generic);
     }
 }

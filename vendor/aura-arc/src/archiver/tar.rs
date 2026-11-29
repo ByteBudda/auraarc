@@ -212,10 +212,19 @@ fn process_file<W: Write>(
     dest_path: &PathBuf,
 ) -> Result<()> {
     let name = dest_path.to_string_lossy().into_owned();
-    let size = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+    let metadata = std::fs::metadata(target).map_err(Error::IO)?;
+    let size = metadata.len();
     crate::progress::report_progress(&name, "Упаковка", Some(size), false);
-    if let Err(e) = builder.append_path_with_name(target, dest_path) {
-        Err(Error::Archiver(e.to_string()))
+    let source = File::open(target).map_err(Error::IO)?;
+    let mut progress_reader =
+        crate::progress::ProgressReader::new(source, name.clone(), "Упаковка", Some(size));
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(&metadata);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(size);
+    header.set_cksum();
+    if let Err(error) = builder.append_data(&mut header, dest_path, &mut progress_reader) {
+        Err(Error::Archiver(error.to_string()))
     } else {
         crate::progress::report_progress(&name, "Упаковка", Some(size), true);
         Ok(())

@@ -858,7 +858,8 @@ struct CardButton {
 struct CardState {
     title: String,
     body: Vec<String>,        // абзацы (каждый переносится отдельно)
-    path: Option<String>,     // показываемый каталог установки
+    path: Option<String>,     // показываемый путь назначения
+    path_label: String,       // подпись над полем пути
     buttons: Vec<CardButton>, // последняя кнопка — «отмена/закрыть»
     hover: isize,
     pressed: isize,
@@ -1311,7 +1312,7 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let old_font = SelectObject(hdc, HGDIOBJ(f_small.0));
                     draw_text_at(
                         hdc,
-                        "Каталог установки:",
+                        &state.path_label,
                         &windows::Win32::Foundation::RECT {
                             left: pad,
                             top: label_top,
@@ -1611,11 +1612,13 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 /// последняя — отмена/закрытие (Esc). Возвращает индекс нажатой кнопки
 /// (None — окно закрыто через заголовок).
 /// edit — многострочный read-only текст (README/лицензия); browse — кнопка
-/// «Обзор…» рядом с каталогом установки; image — фоновая картинка (BMP).
+/// «Обзор…» рядом с путём назначения; path_label — подпись поля пути;
+/// image — фоновая картинка (BMP).
 fn card_dialog(
     title: &str,
     body: &[String],
     path: Option<&str>,
+    path_label: &str,
     buttons: &[(&str, bool)],
     light: bool,
     edit: Option<&str>,
@@ -1706,6 +1709,7 @@ fn card_dialog(
             title: title.to_string(),
             body: body.to_vec(),
             path: path.map(|p| p.to_string()),
+            path_label: path_label.to_string(),
             buttons: buttons
                 .iter()
                 .map(|(label, primary)| CardButton {
@@ -1902,6 +1906,7 @@ pub fn ask_install(
         title,
         &body,
         Some(install_path),
+        "Каталог установки:",
         &[("Установить", true), ("Отмена", false)],
         light,
         None,
@@ -1913,10 +1918,46 @@ pub fn ask_install(
     }
 }
 
+/// Стилизованный запрос каталога для Lite SFX.
+/// Использует ту же карточку, что установщик, но с терминологией распаковки.
+pub fn ask_extract(
+    title: &str,
+    prompt: &str,
+    destination: &str,
+    light: bool,
+    image: &[u8],
+) -> Option<String> {
+    let body = vec![prompt.to_string()];
+    match card_dialog(
+        title,
+        &body,
+        Some(destination),
+        "Распаковать в:",
+        &[("Распаковать", true), ("Отмена", false)],
+        light,
+        None,
+        true,
+        image,
+    ) {
+        Some((0, path)) => Some(path.unwrap_or_else(|| destination.to_string())),
+        _ => None,
+    }
+}
+
 /// Стилизованное финальное окно (замена info_box).
 pub fn finish_card(title: &str, message: &str, light: bool, image: &[u8]) {
     let body = vec![message.to_string()];
-    let _ = card_dialog(title, &body, None, &[("Готово", true)], light, None, false, image);
+    let _ = card_dialog(
+        title,
+        &body,
+        None,
+        "",
+        &[("Готово", true)],
+        light,
+        None,
+        false,
+        image,
+    );
 }
 
 /// Карточка лицензии перед установкой (read-only текст + «Принимаю/Отклоняю»).
@@ -1928,6 +1969,7 @@ pub fn license_card(title: &str, text: &str, light: bool, image: &[u8]) -> bool 
         title,
         &body,
         None,
+        "",
         &[("Принимаю", true), ("Отклоняю", false)],
         light,
         Some(text),
@@ -1946,6 +1988,7 @@ pub fn readme_card(title: &str, text: &str, light: bool, image: &[u8]) {
         title,
         &body,
         None,
+        "",
         &[("Готово", true)],
         light,
         Some(text),

@@ -31,8 +31,10 @@ impl Archiver {
         if let Err(e) = zw.start_file(name.clone(), opts) {
             Err(Error::Fatal(Box::new(e)))
         } else {
-            let mut file = BufReader::new(File::open(target).map_err(Error::IO)?);
-            match std::io::copy(&mut file, zw) {
+            let file = BufReader::new(File::open(target).map_err(Error::IO)?);
+            let mut progress_reader =
+                crate::progress::ProgressReader::new(file, name.clone(), "Упаковка", Some(size));
+            match std::io::copy(&mut progress_reader, zw) {
                 Ok(_) => {
                     crate::progress::report_progress(&name, "Упаковка", Some(size), true);
                     Ok(())
@@ -80,7 +82,12 @@ impl ToteArchiver for Archiver {
                 {
                     errs.push(e);
                 } else if path.is_dir()
-                    && let Err(e) = self.process_dir(&mut zw, &path, config.path_in_archive(&path), config.level)
+                    && let Err(e) = self.process_dir(
+                        &mut zw,
+                        &path,
+                        config.path_in_archive(&path),
+                        config.level,
+                    )
                 {
                     errs.push(e);
                 }

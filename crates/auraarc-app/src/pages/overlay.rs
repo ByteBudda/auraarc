@@ -1,8 +1,8 @@
 //! Оверлеи: операция в фоне и подсказка при перетаскивании файлов.
 
 use gpui::{
-    div, px, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled,
-    StatefulInteractiveElement,
+    div, px, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 use gpui_component::{h_flex, v_flex, StyledExt as _};
 
@@ -11,14 +11,36 @@ use auraarc_ui::widgets::glass_panel;
 
 use crate::state::AuraApp;
 
+/// ETA опирается на общий прогресс, включая байты текущего файла.
+/// Если формат ещё не сообщил ни одного байта или общий размер неизвестен,
+/// оценку не показываем.
+fn estimate_eta_seconds(
+    bytes_total: Option<u64>,
+    estimated_done: u64,
+    elapsed_seconds: f32,
+    done: bool,
+) -> Option<f64> {
+    if done || elapsed_seconds <= 0.5 {
+        return None;
+    }
+    let total = bytes_total.filter(|total| *total > 0)?;
+    if estimated_done == 0 {
+        return None;
+    }
+    let speed = estimated_done as f64 / elapsed_seconds as f64;
+    Some(total.saturating_sub(estimated_done) as f64 / speed)
+}
+
 impl AuraApp {
     /// Оверлей ввода пароля зашифрованного архива.
     pub fn render_password_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         use gpui::MouseButton;
-        use gpui_component::input::Input;
         use gpui_component::button::{Button, ButtonVariants};
+        use gpui_component::input::Input;
         use gpui_component::{Disableable as _, Sizable as _};
-        let Some(pw) = &self.pw else { return div().into_any_element() };
+        let Some(pw) = &self.pw else {
+            return div().into_any_element();
+        };
         let busy = self.pw_busy;
         let title = match pw.mode {
             crate::state::PwMode::Extract => "Архив защищён паролем",
@@ -84,11 +106,7 @@ impl AuraApp {
                             .text_color(rgb_h(TEXT_FAINT))
                             .child(note),
                     )
-                    .child(
-                        Input::new(&self.pw_entry)
-                            .mask_toggle()
-                            .disabled(busy),
-                    )
+                    .child(Input::new(&self.pw_entry).mask_toggle().disabled(busy))
                     .child(
                         h_flex()
                             .justify_end()
@@ -126,7 +144,9 @@ impl AuraApp {
     pub fn render_ow_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         use gpui_component::button::{Button, ButtonVariants};
         use gpui_component::Sizable as _;
-        let Some(ow) = &self.ow else { return div().into_any_element() };
+        let Some(ow) = &self.ow else {
+            return div().into_any_element();
+        };
         let desc = format!(
             "В каталоге\n{}\nуже есть {} из {} распаковываемых файлов.\nЗаменить их, пропустить, извлечь новые рядом с номером «(2)» или отменить?",
             ow.dir.display(),
@@ -168,22 +188,16 @@ impl AuraApp {
                             .justify_end()
                             .flex_wrap()
                             .gap(px(8.0))
-                            .child(
-                                Button::new("ow-cancel")
-                                    .label("Отмена")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ow_cancel(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("ow-skip")
-                                    .label("Пропустить")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ow_skip(cx);
-                                    })),
-                            )
+                            .child(Button::new("ow-cancel").label("Отмена").small().on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.ow_cancel(cx);
+                                }),
+                            ))
+                            .child(Button::new("ow-skip").label("Пропустить").small().on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.ow_skip(cx);
+                                }),
+                            ))
                             .child(
                                 Button::new("ow-rename")
                                     .label("Переименовать")
@@ -206,138 +220,118 @@ impl AuraApp {
             .into_any_element()
     }
 
-    /// Оверлей фоновой операции: затемнение + карточка с прогрессом.
-    /// Если у операции открыто отдельное окно прогресса (как у контекстного
-    /// меню) — оверлей не нужен.
-    pub fn render_op_overlay(&self, _cx: &mut gpui::Context<Self>) -> AnyElement {
-        if self.op.as_ref().map(|o| o.window.is_some()).unwrap_or(false) {
+    /// Оверлей подробностей операции. Для отдельного окна он открывается
+    /// по нажатию на progress в статус-баре и может быть скрыт обратно.
+    pub fn render_op_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        let Some(id) = self.op_details_open else {
             return div().into_any_element();
-        }
-        use std::time::Instant;
-        let (label, started, stage, file, index, bytes_done, file_size, done, bytes_total, entries_total) = self
-            .op
-            .as_ref()
-            .map(|op| {
-                (
-                    op.label.clone(),
-                    op.started,
-                    op.stage.clone(),
-                    op.file.clone(),
-                    op.index,
-                    op.bytes_done,
-                    op.file_size,
-                    op.done,
-                    op.bytes_total,
-                    op.entries_total,
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    "Работа…".into(),
-                    Instant::now(),
-                    String::new(),
-                    String::new(),
-                    0,
-                    0,
-                    None,
-                    true,
-                    None,
-                    None,
-                )
-            });
-        let elapsed = started.elapsed().as_secs_f32();
+        };
+        let Some(op) = self.operations.get(&id) else {
+            return div().into_any_element();
+        };
+        let elapsed = op.started.elapsed().as_secs_f32();
         let elapsed_text = if elapsed < 60.0 {
             format!("{:.0} с", elapsed)
         } else {
             format!("{}:{:02}", (elapsed / 60.0) as u32, (elapsed % 60.0) as u32)
         };
-
-        // раунд 52: внутрифайловая интерполяция — пока текущая запись не
-        // завершена, её частичный объём (file_size при done=false) добавляется
-        // к завершённым байтам: на одно-двух больших файлах больше нет 0%
-        // и «время неизвестно» до конца первого файла.
-        let intra = if !done { file_size.unwrap_or(0) } else { 0 };
-        let mut effective_done = bytes_done + intra;
-        // 11.5 (раунд 56): прочитанный файл ещё КОДИРУЕТСЯ — не показываем
-        // 100% до done=true (одиночный большой файл долетал до 100% сразу
-        // после чтения и «висел» на 100% всю фазу кодирования)
-        if !done {
-            if let Some(t) = bytes_total.filter(|t| *t > 0) {
-                effective_done = effective_done.min(t * 97 / 100);
-            }
-        }
-
-        let speed = if elapsed > 0.5 { effective_done as f64 / elapsed as f64 } else { 0.0 };
-        // 11.5: ETA считаем только по РЕАЛЬНО завершённым байтам — скорость
-        // от интерполированного объёма фиктивна (одиночный файл: 0 завершено,
-        // ETA честно «неизвестно» до первого реально завершённого файла)
-        let eta = if bytes_done > 0 && speed > 0.0 {
-            bytes_total.map(|t| (t.saturating_sub(effective_done)) as f64 / speed)
+        let has_total = op.bytes_total.is_some_and(|total| total > 0);
+        let current_bytes = op.file_bytes_done;
+        let operation_partial = if op.done { 0 } else { current_bytes };
+        let estimated_done = op.bytes_done.saturating_add(operation_partial);
+        let total_percent = if has_total {
+            Some(
+                (estimated_done.min(op.bytes_total.unwrap_or(1)) as f64 * 100.0
+                    / op.bytes_total.unwrap_or(1) as f64)
+                    .min(99.0) as f32,
+            )
         } else {
-            None
+            op.entries_total
+                .filter(|total| *total > 0)
+                .map(|total| (op.index.min(total) as f32 * 100.0 / total as f32).min(99.0))
         };
-        let eta_text = eta.map(|s| {
-            if s < 60.0 {
-                format!("~{:.0} с", s)
+        let file_percent = op.file_size.filter(|size| *size > 0).map(|size| {
+            if op.done {
+                100.0
             } else {
-                format!("~{}:{:02}", (s / 60.0) as u32, (s % 60.0) as u32)
+                (current_bytes.min(size) as f64 * 100.0 / size as f64).min(99.0) as f32
             }
         });
 
-        // строка статуса: этап/файл и объёмы
-        let file_short = if file.is_empty() {
-            String::new()
-        } else {
-            format_file(&file, 46)
-        };
-        let mut detail = String::new();
-        if !stage.is_empty() {
-            detail.push_str(&stage);
-            if !file_short.is_empty() {
-                detail.push_str(": ");
-                detail.push_str(&file_short);
-            }
-        } else if !file_short.is_empty() {
-            detail.push_str(&file_short);
-        }
-        let has_totals = bytes_total.is_some() && bytes_total.unwrap_or(0) > 0;
-        let percent = if has_totals {
-            (effective_done as f32 / bytes_total.unwrap_or(1) as f32 * 100.0).clamp(0.0, 100.0)
+        let speed = if elapsed > 0.5 {
+            estimated_done as f64 / elapsed as f64
         } else {
             0.0
         };
-        let counts = match entries_total {
-            Some(t) if t > 0 => format!("{} / {} файлов", index.min(t), t),
-            _ if index > 0 => format!("{} файлов", index),
-            _ => String::new(),
-        };
-        let mut volume = if has_totals {
-            format!(
-                "{} из {}",
-                fmt_bytes(effective_done),
-                fmt_bytes(bytes_total.unwrap_or(0))
-            )
-        } else if effective_done > 0 {
-            fmt_bytes(effective_done)
-        } else {
+        let eta = estimate_eta_seconds(op.bytes_total, estimated_done, elapsed, op.done);
+        let eta_text = eta.map(|seconds| {
+            if seconds < 60.0 {
+                format!("~{:.0} с", seconds)
+            } else {
+                format!(
+                    "~{}:{:02}",
+                    (seconds / 60.0) as u32,
+                    (seconds % 60.0) as u32
+                )
+            }
+        });
+
+        let file_short = if op.file.is_empty() {
             String::new()
+        } else {
+            format_file(&op.file, 46)
+        };
+        let detail = if op.stage.is_empty() {
+            file_short.clone()
+        } else if file_short.is_empty() {
+            op.stage.clone()
+        } else {
+            format!("{}: {}", op.stage, file_short)
+        };
+        let mut overall_text = match op.bytes_total.filter(|total| *total > 0) {
+            Some(total) => format!(
+                "{} из {}",
+                fmt_bytes(estimated_done.min(total)),
+                fmt_bytes(total)
+            ),
+            None => op
+                .entries_total
+                .filter(|total| *total > 0)
+                .map(|total| format!("{} / {} файлов", op.index.min(total), total))
+                .unwrap_or_default(),
         };
         if speed > 1.0 {
-            volume.push_str(&format!(" · {:.1} МБ/с", speed / 1024.0 / 1024.0));
+            overall_text.push_str(&format!(" · {:.1} МБ/с", speed / 1024.0 / 1024.0));
         }
-        if let Some(eta) = &eta_text {
-            volume.push_str(&format!(" · осталось {}", eta));
+        if let Some(eta) = eta_text {
+            overall_text.push_str(&format!(" · осталось {}", eta));
         }
-
-        // полоса: точный процент, а пока 0% (например, единственный большой
-        // файл ещё пишется) — ползущая анимация неопределённого прогресса
-        let bar = if has_totals && percent > 0.0 {
-            gpui_component::progress::Progress::new("op-progress").value(percent)
-        } else {
-            gpui_component::progress::Progress::new("op-progress").loading(true)
+        let file_text = match (file_percent, op.file_size) {
+            (Some(percent), Some(size)) => format!(
+                "Текущий файл · {}% · {} / {}",
+                percent.round() as u32,
+                fmt_bytes(current_bytes.min(size)),
+                fmt_bytes(size)
+            ),
+            _ => "Текущий файл · обработка…".to_string(),
         };
+        let overall_progress = match total_percent {
+            Some(percent) if percent > 0.0 => {
+                gpui_component::progress::Progress::new("op-overall-progress").value(percent)
+            }
+            _ => gpui_component::progress::Progress::new("op-overall-progress").loading(true),
+        };
+        let file_progress = match file_percent {
+            Some(percent) => {
+                gpui_component::progress::Progress::new("op-file-progress").value(percent)
+            }
+            None => gpui_component::progress::Progress::new("op-file-progress").loading(true),
+        };
+        let paused = op.pause.load(std::sync::atomic::Ordering::SeqCst);
+        let cancelling = op.cancel.load(std::sync::atomic::Ordering::SeqCst);
+        let label = op.label.clone();
+        let can_pause = !cancelling;
 
-        // Поглощаем клики, чтобы под оверлеем ничего не нажималось
         div()
             .id("op-overlay")
             .absolute()
@@ -353,7 +347,7 @@ impl AuraApp {
                 glass_panel()
                     .w(px(560.0))
                     .p(px(22.0))
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .bg(tint(BG_DEEP, 0.95))
                     .v_flex()
                     .child(
@@ -368,13 +362,52 @@ impl AuraApp {
                                     .child(label),
                             )
                             .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb_h(TEXT_FAINT))
-                                    .child(elapsed_text),
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb_h(TEXT_FAINT))
+                                            .child(elapsed_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("op-details-hide")
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb_h(CYAN))
+                                            .hover(|style| style.text_color(rgb_h(TEXT)))
+                                            .child("Скрыть")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.op_details_open = None;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
-                    .child(bar)
+                    .child(
+                        v_flex()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb_h(TEXT_FAINT))
+                                    .child(file_text),
+                            )
+                            .child(file_progress),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb_h(TEXT_FAINT))
+                                    .child("Операция целиком"),
+                            )
+                            .child(overall_progress),
+                    )
                     .child(
                         v_flex()
                             .gap(px(3.0))
@@ -384,20 +417,57 @@ impl AuraApp {
                                     .text_color(rgb_h(TEXT_DIM))
                                     .child(detail)
                             }))
-                            .children((!counts.is_empty() || !volume.is_empty()).then(|| {
+                            .children((!overall_text.is_empty()).then(|| {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb_h(TEXT_FAINT))
-                                    .child(
-                                        if counts.is_empty() {
-                                            volume.clone()
-                                        } else if volume.is_empty() {
-                                            counts.clone()
-                                        } else {
-                                            format!("{} · {}", counts, volume)
-                                        },
-                                    )
+                                    .child(std::mem::take(&mut overall_text))
                             })),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("op-pause")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(tint(CYAN, 0.12))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb_h(CYAN))
+                                    .child(if paused {
+                                        "Продолжить"
+                                    } else {
+                                        "Пауза"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if can_pause {
+                                            this.toggle_pause_operation(id, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("op-cancel")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(tint(CYAN, 0.12))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb_h(CYAN))
+                                    .child(if cancelling {
+                                        "Отмена…"
+                                    } else {
+                                        "Отменить операцию"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cancel_operation(id, cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -406,7 +476,7 @@ impl AuraApp {
                     .bottom(px(14.0))
                     .text_size(px(11.5))
                     .text_color(rgb_h(TEXT_FAINT))
-                    .child("Идёт работа — окно закроется только после завершения"),
+                    .child("Операция выполняется отдельно — окно можно скрыть"),
             )
             .into_any_element()
     }
@@ -476,4 +546,26 @@ pub fn drop_overlay() -> AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod eta_tests {
+    use super::estimate_eta_seconds;
+
+    #[test]
+    fn one_large_file_has_eta_before_any_file_is_completed() {
+        // bytes_done файлов = 0, но текущий файл уже отчитался о 250/1000 байт.
+        assert_eq!(
+            estimate_eta_seconds(Some(1_000), 250, 10.0, false),
+            Some(30.0)
+        );
+    }
+
+    #[test]
+    fn eta_is_omitted_without_rate_or_for_completed_work() {
+        assert_eq!(estimate_eta_seconds(Some(1_000), 0, 10.0, false), None);
+        assert_eq!(estimate_eta_seconds(None, 250, 10.0, false), None);
+        assert_eq!(estimate_eta_seconds(Some(1_000), 250, 0.5, false), None);
+        assert_eq!(estimate_eta_seconds(Some(1_000), 1_000, 10.0, true), None);
+    }
 }

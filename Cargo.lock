@@ -439,6 +439,7 @@ dependencies = [
  "infer",
  "log",
  "lzma-rust2 0.18.1",
+ "rustix",
  "ruzstd",
  "sevenz-rust2",
  "tar",
@@ -446,6 +447,7 @@ dependencies = [
  "time",
  "typed-builder",
  "unrar",
+ "windows-sys 0.61.2",
  "zip",
  "zstd 0.13.6",
 ]
@@ -526,6 +528,7 @@ version = "0.3.0"
 dependencies = [
  "auraarc-core",
  "gpui-component",
+ "gpui-kit-assets",
  "gpui-pre",
 ]
 

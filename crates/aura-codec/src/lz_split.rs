@@ -10,15 +10,15 @@
 //!                 младший — код длины совпадения (0..15, 15 = extra)
 //! offset_slots  — по байту: bit_length(offset-1); 0 = offset 1
 //! extra_lens    — LEB128-переменные для кодов 15 (сначала lit, потом match)
-//! offset_bits   — младшие (slot-1) бит offset-1, сырые LSB-first
-//!                 (этап 03+ НЕ энтропийно кодируются — «сырой BitWriter»)
+//! offset_bits   — младшие (slot-1) бит offset-1, упакованные LSB-first;
+//!                 контейнер пробует rANS O0 и оставляет RAW, если тот длиннее
 //! ```
 //! Декодер `join` строго обратен энкодеру; сумма потоков бит-в-бит
 //! восстанавливает вход.
 //!
-//! Скоростная часть: 4-way бакетизация — блок делится на бакеты по
-//! BUCKET_SIZE (4 МиБ), под каждый — своя пара однослотовых хеш-таблиц
-//! (hash4/hash8), так что горячий рабочий набор ≈ 1 МиБ (умещается в L3).
+//! Скоростная часть: бакетизация — блок делится на бакеты по BUCKET_SIZE
+//! (4 МиБ), под каждый — парные hash4/hash8 таблицы. L1 использует по одному
+//! кандидату, L5/L9 — 4-way set-associative строки по 16 байт.
 //! Поиск совпадений ограничен окном max_window (до 512 МиБ; LDM-хук:
 //! на больших блоках поиск ведётся и по дальним бакетам).
 //! Уровни HYBR 1..9 управляют глубиной (lazy с 3, шаг вставки, размер
@@ -29,7 +29,12 @@ pub const BUCKET_SIZE: usize = 4 * 1024 * 1024;
 /// Максимальное окно поиска (LDM до 512 МиБ — этап 02, контракт).
 pub const MAX_WINDOW: usize = 512 * 1024 * 1024;
 pub const MAX_BLOCK: usize = 1024 * 1024 * 1024; // защита декодера от переполнения
+const MAX_OFFSET_SLOT: u32 = usize::BITS - (MAX_WINDOW - 1).leading_zeros();
 const SENTINEL: u32 = u32::MAX;
+// Индексы ограничены размерами таблиц; `usize::MAX` — маркер отсутствующего хеша.
+const NO_HASH: usize = usize::MAX;
+const NO_POSITION_HASH: u32 = u32::MAX;
+const SET_ASSOC_WAYS: usize = 4;
 
 /// Уровневые параметры HYBR (этап 07.1).
 ///
@@ -93,7 +98,7 @@ pub const L9: HybrLevel = HybrLevel {
     lazy2: true,
     lazy_max_len: 128,
     insert_step: 1,
-    max_tables: 4,
+    max_tables: 8,
     good_len: 1024,
     ldm_chains: true,
     optimal: true,
@@ -111,15 +116,10 @@ pub fn hybr_level_cfg(level: u32) -> HybrLevel {
     }
 }
 
-/// Проверка: окупается ли совпадение длиной len на дистанции offset
-/// с учётом цены записи (token 1Б + slot 1Б + slot-1 бит офсета).
-#[inline(always)]
 /// Хеш LDM (8 байт, независимый множитель — не коллидирует со scroll
-/// hash8 основной таблицы).
-fn hash8_ldm(p: &[u8]) -> usize {
-    let v = u64::from_le_bytes([
-        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
-    ]);
+/// hash8 основной таблицы). Принимает уже загруженное слово.
+#[inline(always)]
+fn hash8_ldm_value(v: u64) -> usize {
     (v.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) >> (64 - LDM_BITS)) as usize
 }
 
@@ -127,7 +127,57 @@ fn hash8_ldm(p: &[u8]) -> usize {
 const LDM_BITS: u32 = 21;
 /// Глубина обхода цепи LDM.
 const LDM_DEPTH: usize = 16;
+/// Первые 256 КиБ дают достаточно данных, чтобы оценить полезность дальнего
+/// хеш-цепочечного поиска, но стоят ничтожно мало на фоне solid-блока.
+const LDM_PROBE_BYTES: usize = 256 * 1024;
+/// При покрытии совпадениями меньше 2% LDM переходит на глубину L1;
+/// редкие rescue-пробы сохраняют шанс найти дальний повтор позже в блоке.
+const LDM_PROBE_MIN_MATCH_BYTES: usize = LDM_PROBE_BYTES / 50;
+const LDM_RESCUE_INTERVAL: usize = 256;
+const LDM_REENABLE_MATCH: usize = 128;
 
+#[derive(Default)]
+struct LdmPrefixProbe {
+    enabled: bool,
+    checked: bool,
+    matched_bytes: usize,
+    sparse_prefix: bool,
+}
+
+impl LdmPrefixProbe {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn observe_match(&mut self, pos: usize, len: usize) {
+        if self.enabled && !self.checked && pos < LDM_PROBE_BYTES {
+            self.matched_bytes += len.min(LDM_PROBE_BYTES - pos);
+        }
+    }
+
+    #[inline]
+    fn maybe_reduce_depth(&mut self, pos: usize, ldm_depth: &mut usize) {
+        if self.enabled && !self.checked && pos >= LDM_PROBE_BYTES {
+            self.checked = true;
+            if self.matched_bytes < LDM_PROBE_MIN_MATCH_BYTES {
+                *ldm_depth = 1;
+                self.sparse_prefix = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn should_rescue(&self, pos: usize) -> bool {
+        self.sparse_prefix && pos % LDM_RESCUE_INTERVAL == 0
+    }
+}
+
+/// Проверка: окупается ли совпадение длиной `len` на дистанции `offset`
+/// с учётом цены токена, слота и битов смещения.
 fn is_profitable_match(len: usize, offset: usize) -> bool {
     match len {
         0..=3 => false,
@@ -156,7 +206,12 @@ impl Default for LzWorkspace {
 
 impl LzWorkspace {
     pub fn new() -> Self {
-        Self { tables: Vec::new(), ldm_head: Vec::new(), ldm_chain: Vec::new(), ldm_on: false }
+        Self {
+            tables: Vec::new(),
+            ldm_head: Vec::new(),
+            ldm_chain: Vec::new(),
+            ldm_on: false,
+        }
     }
 
     /// Подготовить под блок из n_buckets бакетов (заполнение нулями
@@ -167,12 +222,17 @@ impl LzWorkspace {
     fn reset_for(&mut self, n_buckets: usize, bits: u32, max_tables: usize, n: usize, ldm: bool) {
         let need = n_buckets.clamp(1, max_tables);
         let want = 1usize << bits;
-        if self.tables.len() != need || self.tables[0].h4.len() != want {
-            self.tables = (0..need).map(|_| TablePair::new(bits)).collect();
+        // Keep L1's original one-way footprint; the larger L5/L9 tables use
+        // four candidates per hash (one 16-byte cache-line set).
+        let ways = if max_tables >= 4 { SET_ASSOC_WAYS } else { 1 };
+        if self.tables.len() != need
+            || self.tables[0].ways != ways
+            || self.tables[0].h4e.len() != want * ways
+        {
+            self.tables = (0..need).map(|_| TablePair::new(bits, ways)).collect();
         } else {
             for t in &mut self.tables {
-                t.h4.fill(SENTINEL);
-                t.h8.fill(SENTINEL);
+                t.reset();
             }
         }
         self.ldm_on = ldm;
@@ -206,6 +266,43 @@ impl SplitStreams {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LzSplitTiming {
+    pub(crate) greedy_ns: u64,
+    pub(crate) prices_ns: u64,
+    pub(crate) dp_ns: u64,
+    pub(crate) score_ns: u64,
+    pub(crate) dp_trials: u64,
+    pub(crate) dp_wins: u64,
+    pub(crate) dp_saved_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+enum LzSplitPhase {
+    Greedy,
+    Prices,
+    Dp,
+    Score,
+}
+
+fn add_lz_split_phase_time(
+    timing: &mut Option<&mut LzSplitTiming>,
+    started: Option<std::time::Instant>,
+    phase: LzSplitPhase,
+) {
+    let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) else {
+        return;
+    };
+    let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let counter = match phase {
+        LzSplitPhase::Greedy => &mut timing.greedy_ns,
+        LzSplitPhase::Prices => &mut timing.prices_ns,
+        LzSplitPhase::Dp => &mut timing.dp_ns,
+        LzSplitPhase::Score => &mut timing.score_ns,
+    };
+    *counter = (*counter).saturating_add(elapsed);
+}
+
 // ---------------------------------------------------------------------
 // Битовый писатель/читатель (LSB-first)
 // ---------------------------------------------------------------------
@@ -219,7 +316,12 @@ struct BitWriter {
 
 impl BitWriter {
     fn new() -> Self {
-        Self { out: Vec::new(), acc: 0, nbits: 0, count: 0 }
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            nbits: 0,
+            count: 0,
+        }
     }
     fn write_bits(&mut self, val: u32, n: u32) {
         if n == 0 {
@@ -246,13 +348,17 @@ impl BitWriter {
 
 struct BitReader<'a> {
     data: &'a [u8],
-    pos: usize,  // байт
-    bit: u32,    // бит в текущем байте
+    pos: usize, // байт
+    bit: u32,   // бит в текущем байте
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, bit: 0 }
+        Self {
+            data,
+            pos: 0,
+            bit: 0,
+        }
     }
     fn read_bits(&mut self, n: u32) -> Result<u32, String> {
         if n == 0 {
@@ -288,17 +394,13 @@ impl<'a> BitReader<'a> {
 // ---------------------------------------------------------------------
 
 #[inline]
-fn hash4(p: &[u8], bits: u32) -> usize {
-    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-    (v.wrapping_mul(2654435761) >> (32 - bits)) as usize
+fn hash4_value(v: u32, bits: u32) -> u32 {
+    v.wrapping_mul(2654435761) >> (32 - bits)
 }
 
 #[inline]
-fn hash8(p: &[u8], bits: u32) -> usize {
-    let v = u64::from_le_bytes([
-        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
-    ]);
-    (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize
+fn hash8_value(v: u64, bits: u32) -> u32 {
+    (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as u32
 }
 
 /// Длина совпадения от (cand, i) вперёд (лимит — конец данных).
@@ -315,109 +417,285 @@ fn match_len(data: &[u8], cand: usize, i: usize, cap: usize) -> usize {
     l
 }
 
-/// Подать позицию в таблицы (4-way: таблица выбирается по бакету).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PositionHashes {
+    word: u64, // исходное 8-байтовое слово для отложенного LDM-хеша
+    h4: u32,
+    h8: u32, // NO_POSITION_HASH, если осталось меньше 8 байт
+}
+
 #[inline]
-fn insert_pos(
-    tables: &mut [TablePair],
-    data: &[u8],
-    pos: usize,
-    bits4: u32,
-    bits8: u32,
-) {
-    let b = pos / BUCKET_SIZE;
-    let t = &mut tables[b % tables.len()];
-    if pos + MIN_MATCH <= data.len() {
-        t.h4[hash4(&data[pos..], bits4)] = pos as u32;
-    }
+fn position_hashes(data: &[u8], pos: usize, bits4: u32, bits8: u32) -> PositionHashes {
     if pos + 8 <= data.len() {
-        t.h8[hash8(&data[pos..], bits8)] = pos as u32;
+        let word = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        PositionHashes {
+            word,
+            h4: hash4_value(word as u32, bits4),
+            h8: hash8_value(word, bits8),
+        }
+    } else {
+        let word4 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        PositionHashes {
+            word: 0,
+            h4: hash4_value(word4, bits4),
+            h8: NO_POSITION_HASH,
+        }
     }
+}
+
+#[inline]
+fn bucket_table_index(bucket: usize, table_count: usize) -> usize {
+    if table_count.is_power_of_two() {
+        bucket & (table_count - 1)
+    } else {
+        bucket % table_count
+    }
+}
+
+/// Подать позицию с уже вычисленными хешами в таблицу своего бакета.
+#[inline]
+fn insert_pos_hashed(tables: &mut [TablePair], pos: usize, hashes: PositionHashes, data: &[u8]) {
+    let bucket = pos / BUCKET_SIZE;
+    let table_index = bucket_table_index(bucket, tables.len());
+    tables[table_index].insert(hashes, pos as u32, data);
 }
 
 struct TablePair {
-    h4: Box<[u32]>,
-    h8: Box<[u32]>,
+    // Раунд 58: кандидат хранится одним u64 = (тег_префикса << 32) | позиция.
+    // На гладких литерально-тяжёлых данных (дельта-PCM) почти каждое
+    // попадание по хешу — коллизия; тег отсекает кандидата без обращения к
+    // data[cand] (случайный кэш-промах). Позиция и тег в одном слове — одна
+    // кэш-линия на набор кандидатов, как раньше.
+    // h4e: тег = 4 байта data[pos..pos+4]; h8e: тег = старшие 4 байта слова.
+    h4e: Box<[u64]>,
+    h8e: Box<[u64]>,
+    next_h4: Box<[u8]>,
+    next_h8: Box<[u8]>,
+    ways: usize,
+}
+
+const SENTINEL64: u64 = u64::MAX;
+
+#[inline]
+fn entry_pos(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF) as u32
+}
+
+#[inline]
+fn entry_tag4(v: u64) -> u32 {
+    (v >> 32) as u32
 }
 
 impl TablePair {
-    fn new(bits: u32) -> Self {
+    fn new(bits: u32, ways: usize) -> Self {
+        let count = 1usize << bits;
         Self {
-            h4: vec![SENTINEL; 1 << bits].into_boxed_slice(),
-            h8: vec![SENTINEL; 1 << bits].into_boxed_slice(),
+            h4e: vec![SENTINEL64; count * ways].into_boxed_slice(),
+            h8e: vec![SENTINEL64; count * ways].into_boxed_slice(),
+            next_h4: vec![0; count].into_boxed_slice(),
+            next_h8: vec![0; count].into_boxed_slice(),
+            ways,
         }
+    }
+
+    fn reset(&mut self) {
+        self.h4e.fill(SENTINEL64);
+        self.h8e.fill(SENTINEL64);
+        self.next_h4.fill(0);
+        self.next_h8.fill(0);
+    }
+
+    #[inline]
+    fn insert_one(values: &mut [u64], next: &mut [u8], ways: usize, hash: usize, entry: u64) {
+        let slot = next[hash] as usize;
+        values[hash * ways + slot] = entry;
+        next[hash] = ((slot + 1) % ways) as u8;
+    }
+
+    #[inline]
+    fn insert(&mut self, hashes: PositionHashes, pos: u32, data: &[u8]) {
+        let ways = self.ways;
+        let pu = pos as usize;
+        let tag4 = u32::from_le_bytes(data[pu..pu + MIN_MATCH].try_into().unwrap());
+        Self::insert_one(
+            &mut self.h4e,
+            &mut self.next_h4,
+            ways,
+            hashes.h4 as usize,
+            ((tag4 as u64) << 32) | pos as u64,
+        );
+        if hashes.h8 != NO_POSITION_HASH && pu + 8 <= data.len() {
+            let word = u64::from_le_bytes(data[pu..pu + 8].try_into().unwrap());
+            Self::insert_one(
+                &mut self.h8e,
+                &mut self.next_h8,
+                ways,
+                hashes.h8 as usize,
+                ((word >> 32) << 32) | pos as u64,
+            );
+        }
+    }
+
+    #[inline]
+    fn candidates<'a>(&'a self, values: &'a [u64], hash: usize) -> &'a [u64] {
+        let start = hash * self.ways;
+        &values[start..start + self.ways]
+    }
+}
+
+#[inline(always)]
+fn consider_candidate(
+    data: &[u8],
+    i: usize,
+    candidate: usize,
+    match_cap: usize,
+    min_len: usize,
+    best: &mut (usize, usize),
+) {
+    if candidate == SENTINEL as usize {
+        return;
+    }
+    if candidate >= i {
+        return;
+    }
+    let len = match_len(data, candidate, i, match_cap);
+    let offset = i - candidate;
+    if len >= min_len && len > best.1 && is_profitable_match(len, offset) {
+        *best = (offset, len);
     }
 }
 
 /// Поиск лучшего совпадения в позиции i (без вставки позиций).
-/// 4-way: сначала таблица текущего бакета, затем (LDM-хук) дальние
-/// таблицы, если окно превышает размер бакета.
+/// Сначала проверяются наборы текущего бакета, затем более дальние бакеты.
+/// `try_h8` — пробовать ли hash8-кандидатов (отключается на длинной серии
+/// промахов: на литерально-тяжёлых данных — дельта-PCM, медиа — это половина
+/// всех обращений к таблицам при почти нулевой отдаче).
 fn find_match(
     tables: &[TablePair],
     data: &[u8],
     i: usize,
-    bits4: u32,
-    bits8: u32,
+    hashes: PositionHashes,
     min_len: usize,
     good_len: usize,
     cap_len: usize,
+    try_h8: bool,
+    try_far: bool,
+    try_all_ways: bool,
 ) -> (usize, usize) {
     // (offset, len); cap_len — потолок длины кандидата (DP: сегментируем
     // длинные совпадения, чтобы не получать квадратику на повторах)
-    let mut best_len = 0usize;
-    let mut best_off = 0usize;
+    let mut best = (0usize, 0usize);
     let n = data.len();
-    if i + MIN_MATCH > n {
-        return (0, 0);
+    if i + MIN_MATCH > n || tables.is_empty() {
+        return best;
     }
     let cur_bucket = i / BUCKET_SIZE;
-    // порядок: текущий бакет, затем предыдущие (дальше — длинные совпадения
-    // найдёт hash8; до 512 МиБ, как в контракте LDM)
-    let tb = tables.len();
-    for k in 0..tb {
-        let b = (cur_bucket + tb - k) % tb;
-        let t = &tables[b];
-        // hash4
-        let c4 = t.h4[hash4(&data[i..], bits4)];
-        if c4 != SENTINEL {
-            let c = c4 as usize;
-            if c < i {
-                let l = match_len(data, c, i, cap_len.min(n - i));
-                if l >= min_len && l > best_len && is_profitable_match(l, i - c) {
-                    best_len = l;
-                    best_off = i - c;
+    let match_cap = cap_len.min(n - i);
+    // Тег текущей позиции: кандидат сначала проверяется по тегу (одна
+    // кэш-горячая загрузка), и только при совпадении — по данным.
+    let expect4 = u32::from_le_bytes(data[i..i + MIN_MATCH].try_into().unwrap());
+    let expect8 = if hashes.h8 != NO_POSITION_HASH && i + 8 <= n {
+        u64::from_le_bytes(data[i..i + 8].try_into().unwrap())
+    } else {
+        0
+    };
+    // Хеши рассчитаны вызывающим кодом, чтобы их же использовать при вставке.
+    let tb = if try_far { tables.len() } else { 1 };
+    let mut table_index = bucket_table_index(cur_bucket, tb);
+    // Раунд 58 (3): на длинной серии промахов (литерально-тяжёлые гладкие
+    // данные) L5/L9-конфиги с 4 способами на хеш находят лишь малополезные
+    // матчи (по замеру — хуже и по ratio, и в 5–30 раз по скорости). В этом
+    // режиме проверяем только MRU-кандидата (свежайшая вставка) —
+    // эквивалент L1-поведения без пересоздания таблиц.
+    for _ in 0..tb {
+        let t = &tables[table_index];
+        let h4_base = hashes.h4 as usize * t.ways;
+        if try_all_ways {
+            let c4s = t.candidates(&t.h4e, hashes.h4 as usize);
+            for &entry in c4s {
+                // Тег = 4 байта префикса кандидата: коллизия отсекается без
+                // обращения к data[cand].
+                if entry_tag4(entry) != expect4 {
+                    continue;
                 }
+                consider_candidate(
+                    data,
+                    i,
+                    entry_pos(entry) as usize,
+                    match_cap,
+                    min_len,
+                    &mut best,
+                );
             }
-        }
-        // hash8 — обычно длиннее
-        if i + 8 <= n {
-            let c8 = t.h8[hash8(&data[i..], bits8)];
-            if c8 != SENTINEL {
-                let c = c8 as usize;
-                if c < i {
-                    let l = match_len(data, c, i, cap_len.min(n - i));
-                    if l >= min_len && l > best_len && is_profitable_match(l, i - c) {
-                        best_len = l;
-                        best_off = i - c;
+            // hash8 обычно быстрее приводит к длинному совпадению; пропускаем
+            // кандидатов, уже проверенных в hash4 того же бакета.
+            if try_h8 && hashes.h8 != NO_POSITION_HASH && i + 8 <= n {
+                let expect8_hi = (expect8 >> 32) as u32;
+                let c8s = t.candidates(&t.h8e, hashes.h8 as usize);
+                for &entry in c8s {
+                    if entry_tag4(entry) != expect8_hi {
+                        continue;
+                    }
+                    let candidate = entry_pos(entry) as usize;
+                    if !c4s.contains(&((candidate as u64) & 0xFFFF_FFFF)) {
+                        consider_candidate(
+                            data,
+                            i,
+                            candidate,
+                            match_cap,
+                            min_len,
+                            &mut best,
+                        );
                     }
                 }
             }
+        } else {
+            // MRU-кандидат: следующий перезапишет слот next, значит свежайшая
+            // вставка — прямо перед ним.
+            let mru4 = (t.next_h4[hashes.h4 as usize] as usize + t.ways - 1) % t.ways;
+            let entry = t.h4e[h4_base + mru4];
+            if entry_tag4(entry) == expect4 {
+                consider_candidate(
+                    data,
+                    i,
+                    entry_pos(entry) as usize,
+                    match_cap,
+                    min_len,
+                    &mut best,
+                );
+            }
+            if try_h8 && hashes.h8 != NO_POSITION_HASH && i + 8 <= n {
+                let expect8_hi = (expect8 >> 32) as u32;
+                let mru8 = (t.next_h8[hashes.h8 as usize] as usize + t.ways - 1) % t.ways;
+                let entry = t.h8e[hashes.h8 as usize * t.ways + mru8];
+                if entry_tag4(entry) == expect8_hi {
+                    consider_candidate(
+                        data,
+                        i,
+                        entry_pos(entry) as usize,
+                        match_cap,
+                        min_len,
+                        &mut best,
+                    );
+                }
+            }
         }
-        if best_len >= good_len {
+        if best.1 >= good_len {
             break; // достаточно длинно — не тратим время на дальние таблицы
         }
+        table_index = if table_index == 0 {
+            tb - 1
+        } else {
+            table_index - 1
+        };
     }
-    (best_off, best_len)
+    best
 }
 
 /// Записать длину кодом+extra (LEB128) в потоки энкодера.
 #[inline]
-fn push_len_code(
-    val: usize,
-    base: usize,
-    tok: &mut u8,
-    nibble_hi: bool,
-    extra: &mut Vec<u8>,
-) {
+fn push_len_code(val: usize, base: usize, tok: &mut u8, nibble_hi: bool, extra: &mut Vec<u8>) {
     let v = val - base;
     let code = v.min(15) as u8;
     if nibble_hi {
@@ -442,15 +720,14 @@ fn push_len_code(
     }
 }
 
-/// Вставить позицию в цепи LDM (вызывается на тех же позициях, что и
-/// insert_pos). Цепь не сбрасывается между блоками — валидность
+/// Вставить позицию в цепи LDM (вызывается вместе с insert_pos_hashed).
+/// Цепь не сбрасывается между блоками — валидность
 /// обеспечивается тем, что head обнуляется, а ссылки ведут только на
 /// позиции, вставленные в текущем блоке.
 #[inline]
-fn ldm_insert(head: &mut [u32], chain: &mut [u32], data: &[u8], pos: usize) {
-    let h = hash8_ldm(&data[pos..]);
-    chain[pos] = head[h];
-    head[h] = pos as u32;
+fn ldm_insert_hashed(head: &mut [u32], chain: &mut [u32], pos: usize, hash: usize) {
+    chain[pos] = head[hash];
+    head[hash] = pos as u32;
 }
 
 /// Поиск дальнего совпадения по цепям LDM. Возвращает лучшую пару из
@@ -460,7 +737,9 @@ fn ldm_find(
     chain: &[u32],
     data: &[u8],
     i: usize,
+    hash: usize,
     max_off: usize,
+    depth_limit: usize,
     best: (usize, usize),
     cap_len: usize,
 ) -> (usize, usize) {
@@ -468,10 +747,9 @@ fn ldm_find(
     if i + 8 > n {
         return best;
     }
-    let h = hash8_ldm(&data[i..]);
-    let mut c = head[h] as usize;
+    let mut c = head[hash] as usize;
     let (mut b_off, mut b_len) = best;
-    let mut depth = LDM_DEPTH;
+    let mut depth = depth_limit.min(LDM_DEPTH);
     while c != SENTINEL as usize && depth > 0 {
         if c >= i {
             c = chain[c] as usize;
@@ -508,6 +786,8 @@ const OPT_SEG: usize = 4 * 1024 * 1024;
 /// Потолок длины кандидата в DP: длинные совпадения режутся на куски
 /// (потеря ~0.05% на 64 КиБ-совпадении, зато нет квадратики на повторах).
 const OPT_CAP: usize = 64 * 1024;
+/// Run the expensive DP only if the greedy parse saves at least 3% versus raw.
+const OPT_MIN_GREEDY_GAIN_PERCENT: u128 = 3;
 /// Сколько коротких длин перебирать помимо полной (окно 256 — иначе DP
 /// не может выравниваться под период данных и фрагментирует парсинг).
 const OPT_LEN_WINDOW: usize = 256;
@@ -521,6 +801,191 @@ const OPT_LEN_WINDOW: usize = 256;
 fn opt_len_extra(len: usize, extra_avg: u32) -> i64 {
     let v = len.saturating_sub(MIN_MATCH + 15);
     (v / 127 + usize::from(v > 0)) as i64 * extra_avg as i64
+}
+
+/// Для длинных совпадений цена длины постоянна внутри каждой полосы —
+/// одна range-min запись заменяет до 257 обычных релаксаций.
+const OPT_LEN_DIRECT_LIMIT: usize = MIN_MATCH + 15;
+const OPT_LEN_RANGES: [(usize, usize); 3] = [
+    (MIN_MATCH, MIN_MATCH + 15),
+    (MIN_MATCH + 16, MIN_MATCH + 141),
+    (MIN_MATCH + 142, MIN_MATCH + OPT_LEN_WINDOW),
+];
+// Кольцо больше максимальной длины совпадения: слот source/band не
+// переиспользуется, пока прежний интервал активен.
+const OPT_RANGE_SLOT_RING: usize = MIN_MATCH + OPT_LEN_WINDOW + 1;
+// Период больше максимального срока жизни expiry-события.
+const OPT_RANGE_EXPIRY_RING: usize = OPT_RANGE_SLOT_RING + 1;
+const OPT_RANGE_HEAP_REBUILD_LIMIT: usize = 1024;
+
+type OptRangeHeap =
+    std::collections::BinaryHeap<std::cmp::Reverse<(i64, usize, usize, u64)>>;
+
+#[derive(Clone, Copy)]
+struct PendingOptRange {
+    start: usize,
+    end: usize,
+    source: usize,
+    cost: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActiveOptRange {
+    generation: u64,
+    source: usize,
+    cost: i64,
+    active: bool,
+}
+
+fn schedule_opt_ranges(
+    pending: &mut [Vec<Option<PendingOptRange>>; 3],
+    source: usize,
+    match_len: usize,
+    base_cost: i64,
+    extra_avg: u32,
+) {
+    for (band, (min_len, max_len)) in OPT_LEN_RANGES.iter().copied().enumerate() {
+        if match_len < min_len {
+            continue;
+        }
+        let start = source + min_len;
+        let end = source + match_len.min(max_len);
+        let ring = &mut pending[band];
+        let slot = start % ring.len();
+        debug_assert!(ring[slot].is_none());
+        ring[slot] = Some(PendingOptRange {
+            start,
+            end,
+            source,
+            cost: base_cost + opt_len_extra(min_len, extra_avg),
+        });
+    }
+}
+
+fn relax_opt_lengths(
+    cost: &mut [i64],
+    choice: &mut [u32],
+    pending: &mut [Vec<Option<PendingOptRange>>; 3],
+    source: usize,
+    match_len: usize,
+    base_cost: i64,
+    extra_avg: u32,
+) {
+    if match_len <= OPT_LEN_DIRECT_LIMIT {
+        for len in MIN_MATCH..=match_len {
+            let to = source + len;
+            let candidate_cost = base_cost + opt_len_extra(len, extra_avg);
+            if candidate_cost < cost[to] {
+                cost[to] = candidate_cost;
+                choice[to] = len as u32;
+            }
+        }
+    } else {
+        schedule_opt_ranges(pending, source, match_len, base_cost, extra_avg);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_opt_range_updates(
+    position: usize,
+    cost: &mut [i64],
+    choice: &mut [u32],
+    pending: &mut [Vec<Option<PendingOptRange>>; 3],
+    expirations: &mut [Vec<(usize, u64)>],
+    active: &mut [ActiveOptRange],
+    heap: &mut OptRangeHeap,
+    generation: &mut u64,
+) {
+    let expiry_bucket = position % expirations.len();
+    if heap.is_empty()
+        && expirations[expiry_bucket].is_empty()
+        && pending
+            .iter()
+            .all(|ring| ring[position % ring.len()].is_none())
+    {
+        return;
+    }
+    for &(slot, candidate_generation) in &expirations[expiry_bucket] {
+        let state = &mut active[slot];
+        if state.active && state.generation == candidate_generation {
+            state.active = false;
+        }
+    }
+    expirations[expiry_bucket].clear();
+
+    for (band, (min_len, _)) in OPT_LEN_RANGES.iter().copied().enumerate() {
+        let ring = &mut pending[band];
+        let slot_in_ring = position % ring.len();
+        let Some(candidate) = ring[slot_in_ring].take() else {
+            continue;
+        };
+        debug_assert_eq!(candidate.start, position);
+
+        let slot = (candidate.source % OPT_RANGE_SLOT_RING) * OPT_LEN_RANGES.len() + band;
+        debug_assert!(!active[slot].active);
+        *generation = (*generation).wrapping_add(1);
+        active[slot] = ActiveOptRange {
+            generation: *generation,
+            source: candidate.source,
+            cost: candidate.cost,
+            active: true,
+        };
+        heap.push(std::cmp::Reverse((
+            candidate.cost,
+            candidate.source,
+            slot,
+            *generation,
+        )));
+
+        let expires_at = candidate.end + 1;
+        let expiry_slot = expires_at % expirations.len();
+        expirations[expiry_slot].push((slot, *generation));
+        debug_assert!(position >= candidate.source + min_len);
+    }
+
+    // Lazy expiration keeps the common update O(log active_ranges). Bound
+    // stale heap entries so a long-lived cheap range cannot grow it with n.
+    if heap.len() > OPT_RANGE_HEAP_REBUILD_LIMIT {
+        heap.clear();
+        for (slot, state) in active.iter().enumerate() {
+            if state.active {
+                heap.push(std::cmp::Reverse((
+                    state.cost,
+                    state.source,
+                    slot,
+                    state.generation,
+                )));
+            }
+        }
+    }
+    let best = loop {
+        let Some(std::cmp::Reverse((range_cost, source, slot, candidate_generation))) =
+            heap.peek().copied()
+        else {
+            break None;
+        };
+        let state = active[slot];
+        if state.active && state.generation == candidate_generation {
+            break Some((range_cost, source));
+        }
+        heap.pop();
+    };
+
+    if let Some((range_cost, source)) = best {
+        // При равной цене прежний strict-relaxation сохраняет самый ранний
+        // match-source; match также выигрывает tie у ребра-literal.
+        let old_source = if choice[position] == 0 {
+            position.saturating_sub(1)
+        } else {
+            position.saturating_sub(choice[position] as usize)
+        };
+        if range_cost < cost[position]
+            || (range_cost == cost[position] && source < old_source)
+        {
+            cost[position] = range_cost;
+            choice[position] = position.saturating_sub(source) as u32;
+        }
+    }
 }
 
 /// Цены символов (1/64 бита) из real-гистограммы потока (Laplace +0.5).
@@ -565,13 +1030,37 @@ fn hist_of(data: &[u8]) -> [u32; 256] {
     h
 }
 
-fn split_optimal(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStreams {
+fn split_optimal(
+    data: &[u8],
+    cfg: HybrLevel,
+    ws: &mut LzWorkspace,
+    timing: &mut Option<&mut LzSplitTiming>,
+) -> SplitStreams {
     let bits = cfg.bits;
     let n = data.len();
     let n_buckets = n.div_ceil(BUCKET_SIZE);
-    // Проход 1: жадный парсинг → реальные частоты потоков (цены символов).
+    // Проход 1: жадный парсинг → реальные частоты потоков (цены).
+    let greedy_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    let greedy = split_greedy_core(data, cfg, ws);
+    let (greedy, sparse_prefix) = split_greedy_core(data, cfg, ws);
+    add_lz_split_phase_time(timing, greedy_started, LzSplitPhase::Greedy);
+    // DP не окупается на блоке, где даже L9 не нашёл полезных совпадений
+    // в начальной пробе. Жадный результат уже валиден; поиск цепей снижен
+    // до глубины L1 с редкими rescue-пробами на дальние повторы.
+    if sparse_prefix {
+        return greedy;
+    }
+    // Compare the exact greedy rANS payload cost with the raw input before
+    // building DP prices. If greedy saves under 3%, the expensive parse is
+    // unlikely to repay its CPU cost; callers still compare this result with
+    // their zstd fallback.
+    let score_started = timing.as_ref().map(|_| std::time::Instant::now());
+    let g_cost = coded_total(&greedy);
+    add_lz_split_phase_time(timing, score_started, LzSplitPhase::Score);
+    if greedy_gain_below_dp_threshold(n, g_cost) {
+        return greedy;
+    }
+    let prices_started = timing.as_ref().map(|_| std::time::Instant::now());
     let lit_p = price_table(&hist_of(&greedy.literals));
     let tok_h = hist_of(&greedy.tokens);
     let tok_p = price_table(&tok_h);
@@ -581,14 +1070,27 @@ fn split_optimal(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStre
     let ex_avg = avg_price(&ex_h, &ex_p);
     let sl_h = hist_of(&greedy.offset_slots);
     let slot_p = price_table(&sl_h);
+    add_lz_split_phase_time(timing, prices_started, LzSplitPhase::Prices);
     // Проход 2: DP с ценами из прохода 1.
+    let dp_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
     let dp = dp_parse(data, cfg, ws, &lit_p, tok_avg, ex_avg, &slot_p);
+    add_lz_split_phase_time(timing, dp_started, LzSplitPhase::Dp);
     // Точная закодированная стоимость обоих кандидатов (rANS) — DP не может
     // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
     // решает реальное кодирование.
-    let g_cost = coded_total(&greedy);
+    let score_started = timing.as_ref().map(|_| std::time::Instant::now());
     let d_cost = coded_total(&dp);
+    add_lz_split_phase_time(timing, score_started, LzSplitPhase::Score);
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.dp_trials = timing.dp_trials.saturating_add(1);
+        if d_cost < g_cost {
+            timing.dp_wins = timing.dp_wins.saturating_add(1);
+            timing.dp_saved_bytes = timing
+                .dp_saved_bytes
+                .saturating_add(g_cost.saturating_sub(d_cost));
+        }
+    }
     if std::env::var_os("AURA_OPT_DEBUG").is_some() {
         eprintln!(
             "opt: greedy={} (tok={} lit={}) dp={} (tok={} lit={})",
@@ -607,17 +1109,28 @@ fn split_optimal(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStre
     }
 }
 
-/// Точная закодированная стоимость потоков (rANS O1/O0 + сырые биты).
+/// Whether greedy saves less than the configured percentage against raw input.
+#[inline]
+fn greedy_gain_below_dp_threshold(input_len: usize, greedy_cost: u64) -> bool {
+    let required_saving_percent = 100 - OPT_MIN_GREEDY_GAIN_PERCENT;
+    (greedy_cost as u128) * 100 > (input_len as u128) * required_saving_percent
+}
+
+/// Стоимость потоков после адаптивной rANS/RAW-упаковки.
 fn coded_total(s: &SplitStreams) -> u64 {
     use crate::rans;
-    let mut total = s.offset_bits.len() as u64;
-    if !s.literals.is_empty() {
-        total += rans::encode(&s.literals, true).len() as u64;
-    }
-    for d in [&s.tokens, &s.offset_slots, &s.extra_lens] {
-        if !d.is_empty() {
-            total += rans::encode(d, false).len() as u64;
+    let coded_len = |data: &[u8], order1: bool| -> u64 {
+        if data.is_empty() {
+            0
+        } else if !rans::can_compress(data.len(), order1) {
+            data.len() as u64
+        } else {
+            rans::encode(data, order1).len().min(data.len()) as u64
         }
+    };
+    let mut total = coded_len(&s.literals, true);
+    for data in [&s.tokens, &s.offset_slots, &s.extra_lens, &s.offset_bits] {
+        total += coded_len(data, false);
     }
     total
 }
@@ -637,6 +1150,9 @@ fn dp_parse(
     let n = data.len();
     let mut out = SplitStreams::default();
     let max_off = MAX_WINDOW.min(n);
+    let ldm_enabled = ws.ldm_on;
+    let mut ldm_depth = if ldm_enabled { LDM_DEPTH } else { 0 };
+    let mut ldm_probe = LdmPrefixProbe::new(ldm_enabled);
     let mut bw = BitWriter::new();
     let mut lit_start = 0usize;
     let mut seg_pos = 0usize;
@@ -649,8 +1165,33 @@ fn dp_parse(
         let mut cand_off = vec![0u32; m];
         let mut cand_len = vec![0u16; m];
         cost[0] = 0;
-        for i in 0..m {
+        let mut pending_ranges: [Vec<Option<PendingOptRange>>; 3] = [
+            vec![None; OPT_LEN_RANGES[0].0 + 1],
+            vec![None; OPT_LEN_RANGES[1].0 + 1],
+            vec![None; OPT_LEN_RANGES[2].0 + 1],
+        ];
+        let mut range_expirations: Vec<Vec<(usize, u64)>> =
+            (0..OPT_RANGE_EXPIRY_RING).map(|_| Vec::new()).collect();
+        let mut active_ranges =
+            vec![ActiveOptRange::default(); OPT_RANGE_SLOT_RING * OPT_LEN_RANGES.len()];
+        let mut range_heap = OptRangeHeap::with_capacity(OPT_RANGE_HEAP_REBUILD_LIMIT);
+        let mut range_generation = 0u64;
+        for i in 0..=m {
+            apply_opt_range_updates(
+                i,
+                &mut cost,
+                &mut choice,
+                &mut pending_ranges,
+                &mut range_expirations,
+                &mut active_ranges,
+                &mut range_heap,
+                &mut range_generation,
+            );
+            if i == m {
+                break;
+            }
             let gi = seg_pos + i;
+            ldm_probe.maybe_reduce_depth(gi, &mut ldm_depth);
             let c = cost[i];
             if c >= i64::MAX / 8 {
                 continue;
@@ -663,18 +1204,53 @@ fn dp_parse(
             }
             // переходы: совпадение (кандидат считается один раз)
             if gi + MIN_MATCH <= n {
-                let (off, len0) = find_match(&ws.tables, data, gi, bits, bits, MIN_MATCH, cfg.good_len, OPT_CAP);
-                let (off, len0) = if len0 == 0 && ws.ldm_on && (gi & 3) == 0 {
-                    ldm_find(&ws.ldm_head, &ws.ldm_chain, data, gi, max_off, (off, len0), OPT_CAP)
-                } else {
-                    (off, len0)
-                };
+                let hashes = position_hashes(data, gi, bits, bits);
+                let (mut off, mut len0) = find_match(
+                    &ws.tables,
+                    data,
+                    gi,
+                    hashes,
+                    MIN_MATCH,
+                    cfg.good_len,
+                    OPT_CAP,
+                    true,
+                    true,
+                    true,
+                );
+                let rescue = ldm_probe.should_rescue(gi);
+                let mut ldm_hash = NO_HASH;
+                if ldm_depth > 0
+                    && (gi & 3) == 0
+                    && hashes.h8 != NO_POSITION_HASH
+                    && (len0 == 0 || (rescue && len0 < LDM_REENABLE_MATCH))
+                {
+                    ldm_hash = hash8_ldm_value(hashes.word);
+                    let depth = if rescue { LDM_DEPTH } else { ldm_depth };
+                    (off, len0) = ldm_find(
+                        &ws.ldm_head,
+                        &ws.ldm_chain,
+                        data,
+                        gi,
+                        ldm_hash,
+                        max_off,
+                        depth,
+                        (off, len0),
+                        OPT_CAP,
+                    );
+                    if rescue && len0 >= LDM_REENABLE_MATCH {
+                        ldm_depth = LDM_DEPTH;
+                    }
+                }
+                ldm_probe.observe_match(gi, len0);
                 // вставляем позицию ПОСЛЕ поиска (в кандидаты не попадёт)
-                insert_pos(&mut ws.tables, data, gi, bits, bits);
-                if ws.ldm_on && gi + 8 <= n && len0 < 4096 {
-                    // у длинного кандидата позиция и так попадёт в пак —
-                    // не забиваем LDM-цепь (важно для периодических данных)
-                    ldm_insert(&mut ws.ldm_head, &mut ws.ldm_chain, data, gi);
+                insert_pos_hashed(&mut ws.tables, gi, hashes, data);
+                if ldm_enabled && len0 < 4096 && hashes.h8 != NO_POSITION_HASH {
+                    // У длинного кандидата позиция и так попадёт в пак —
+                    // не забиваем LDM-цепь (важно для периодических данных).
+                    if ldm_hash == NO_HASH {
+                        ldm_hash = hash8_ldm_value(hashes.word);
+                    }
+                    ldm_insert_hashed(&mut ws.ldm_head, &mut ws.ldm_chain, gi, ldm_hash);
                 }
                 if len0 >= MIN_MATCH && off > 0 && gi >= off {
                     let len = len0.min(m - i);
@@ -686,16 +1262,18 @@ fn dp_parse(
                     let slot = (usize::BITS - v.leading_zeros()) as usize;
                     let raw = if slot > 1 { (slot - 1) as i64 * 64 } else { 0 };
                     let base = c + tok_avg as i64 + slot_p[slot.min(255)] as i64 + raw;
-                    // короткие длины (окно 256) целиком + максимальная
+                    // Короткие совпадения дешевле релаксировать напрямую;
+                    // длинные группируются по трём постоянным ценам длины.
                     let lim = len.min(MIN_MATCH + OPT_LEN_WINDOW);
-                    for l in MIN_MATCH..=lim {
-                        let to = i + l;
-                        let nc = base + opt_len_extra(l, ex_avg);
-                        if nc < cost[to] {
-                            cost[to] = nc;
-                            choice[to] = l as u32;
-                        }
-                    }
+                    relax_opt_lengths(
+                        &mut cost,
+                        &mut choice,
+                        &mut pending_ranges,
+                        i,
+                        len,
+                        base,
+                        ex_avg,
+                    );
                     if len > lim {
                         let nc = base + opt_len_extra(len, ex_avg);
                         if nc < cost[i + len] {
@@ -703,12 +1281,6 @@ fn dp_parse(
                             choice[i + len] = len as u32;
                         }
                     }
-                }
-            } else if gi + MIN_MATCH <= n {
-                // без кандидата — позиция всё равно идёт в таблицы
-                insert_pos(&mut ws.tables, data, gi, bits, bits);
-                if ws.ldm_on && gi + 8 <= n {
-                    ldm_insert(&mut ws.ldm_head, &mut ws.ldm_chain, data, gi);
                 }
             }
         }
@@ -782,6 +1354,24 @@ pub fn split(data: &[u8], hybr_level: u32) -> SplitStreams {
 
 /// То же с переиспользуемой памятью матч-файндера (без аллокаций).
 pub fn split_into(data: &[u8], hybr_level: u32, ws: &mut LzWorkspace) -> SplitStreams {
+    split_into_inner(data, hybr_level, ws, None)
+}
+
+pub(crate) fn split_into_profiled(
+    data: &[u8],
+    hybr_level: u32,
+    ws: &mut LzWorkspace,
+    timing: &mut LzSplitTiming,
+) -> SplitStreams {
+    split_into_inner(data, hybr_level, ws, Some(timing))
+}
+
+fn split_into_inner(
+    data: &[u8],
+    hybr_level: u32,
+    ws: &mut LzWorkspace,
+    mut timing: Option<&mut LzSplitTiming>,
+) -> SplitStreams {
     let cfg = hybr_level_cfg(hybr_level);
     let bits = cfg.bits;
     let n = data.len();
@@ -789,21 +1379,25 @@ pub fn split_into(data: &[u8], hybr_level: u32, ws: &mut LzWorkspace) -> SplitSt
         return SplitStreams::default();
     }
     if cfg.optimal && !std::env::var_os("AURA_NO_OPT").is_some() {
-        return split_optimal(data, cfg, ws);
+        return split_optimal(data, cfg, ws, &mut timing);
     }
     let n_buckets = n.div_ceil(BUCKET_SIZE);
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    split_greedy_core(data, cfg, ws)
+    split_greedy_core(data, cfg, ws).0
 }
 
 /// Жадный+ленивый парсинг (тело split_into; ws уже сброшен под параметры).
-fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStreams {
+/// Второй результат — редкий префикс, при котором L9 может отказаться от DP.
+fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (SplitStreams, bool) {
     let bits = cfg.bits;
     let n = data.len();
     let mut out = SplitStreams::default();
+    let ldm_enabled = ws.ldm_on;
+    let mut ldm_depth = if ldm_enabled { LDM_DEPTH } else { 0 };
+    let mut ldm_probe = LdmPrefixProbe::new(ldm_enabled);
     let mut tables = &mut ws.tables;
-    //borrow-check workaround: LDM-поля отдельно от tables
-    let (ldm_head, ldm_chain) = if ws.ldm_on {
+    // borrow-check workaround: LDM-поля отдельно от tables
+    let (ldm_head, ldm_chain) = if ldm_enabled {
         (&mut ws.ldm_head, &mut ws.ldm_chain)
     } else {
         (&mut Vec::new(), &mut Vec::new())
@@ -813,34 +1407,107 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> Split
     let mut i = 0usize;
     let mut lit_start = 0usize;
     let max_off = MAX_WINDOW.min(n);
+    // Раунд 58: адаптивная экономия на литерально-тяжёлых данных. Длинная
+    // серия позиций без совпадений означает, что hash8-кандидаты почти всегда
+    // промахиваются; отключаем их (и дальнюю таблицу на очень длинной серии),
+    // пока снова не найдём совпадение.
+    const MISS_STREAK_H8_OFF: usize = 96;
+    const MISS_STREAK_FAR_OFF: usize = 4096;
+    let mut miss_streak = 0usize;
+    // Раунд 58 (3): кумулятивный триггер «разреженных» данных. На дельта-PCM
+    // L5/L9 находят МАССУ коротких (в среднем < 8 байт) матчей: по замеру
+    // покрытие 74% против 45% у L1, но финальный ratio ХУЖЕ (потоки
+    // токенов/офсетов стоят дороже сэкономленных литералов) и скорость
+    // в 6 раз ниже. Раз в SPARSE_CHECK байт считаем среднюю длину эмитнутого
+    // матча: < 8 → MRU-only режим (семантика L1), > 16 → обратно.
+    const SPARSE_CHECK: usize = 256 * 1024;
+    const SPARSE_ENTER_AVG: usize = 8;
+    const SPARSE_LEAVE_AVG: usize = 16;
+    // Sparse-режим имеет смысл только для 4-way конфигов (L5/L9): L1/L2
+    // уже «разреженные» (1 способ, шаг вставки 2) — им прореживание
+    // только снижает качество.
+    let sparse_capable = cfg.max_tables >= 4;
+    let mut sparse_mode = false;
+    let mut cov_total = 0usize;
+    let mut cov_matched = 0usize;
+    let mut emit_count = 0usize;
 
     while i + MIN_MATCH <= n {
-        let (off1, len1) = find_match(&tables, data, i, bits, bits, MIN_MATCH, cfg.good_len, usize::MAX);
-        let (mut use_off, mut use_len) = if len1 == 0 && ws.ldm_on && (i & 3) == 0 {
-            ldm_find(
+        ldm_probe.maybe_reduce_depth(i, &mut ldm_depth);
+        let hashes = position_hashes(data, i, bits, bits);
+        let streak_hot = miss_streak < MISS_STREAK_H8_OFF;
+        let far_hot = miss_streak < MISS_STREAK_FAR_OFF && !sparse_mode;
+        let (off1, len1) = find_match(
+            &tables,
+            data,
+            i,
+            hashes,
+            MIN_MATCH,
+            cfg.good_len,
+            usize::MAX,
+            streak_hot,
+            far_hot,
+            !sparse_mode,
+        );
+        let rescue = ldm_probe.should_rescue(i);
+        let (mut use_off, mut use_len) = (off1, len1);
+        let mut ldm_hash = NO_HASH;
+        if ldm_depth > 0
+            && (i & 3) == 0
+            && hashes.h8 != NO_POSITION_HASH
+            && (len1 == 0 || (rescue && len1 < LDM_REENABLE_MATCH))
+        {
+            ldm_hash = hash8_ldm_value(hashes.word);
+            let depth = if rescue { LDM_DEPTH } else { ldm_depth };
+            (use_off, use_len) = ldm_find(
                 ldm_head,
                 ldm_chain,
                 data,
                 i,
+                ldm_hash,
                 max_off,
+                depth,
                 (off1, len1),
-                 usize::MAX,
-            )
-        } else {
-            (off1, len1)
-        };
+                usize::MAX,
+            );
+            if rescue && use_len >= LDM_REENABLE_MATCH {
+                ldm_depth = LDM_DEPTH;
+            }
+        }
         if cfg.lazy && use_len > 0 && use_len < cfg.lazy_max_len {
             // ленивое совпадение: если совпадение в i+1 (или i+2 на L9)
             // лучше — пропускаем литерал(ы)
             if i + 1 + MIN_MATCH <= n {
-                let (_, len2) =
-                    find_match(&tables, data, i + 1, bits, bits, MIN_MATCH, cfg.good_len, usize::MAX);
+                let next_hashes = position_hashes(data, i + 1, bits, bits);
+                let (_, len2) = find_match(
+                    &tables,
+                    data,
+                    i + 1,
+                    next_hashes,
+                    MIN_MATCH,
+                    cfg.good_len,
+                    usize::MAX,
+                    streak_hot,
+                    far_hot,
+                        streak_hot,
+                );
                 if len2 > use_len {
                     use_off = 0;
                     use_len = 0;
                 } else if cfg.lazy2 && use_len < 32 && i + 2 + MIN_MATCH <= n {
-                    let (_, len3) =
-                        find_match(&tables, data, i + 2, bits, bits, MIN_MATCH, cfg.good_len, usize::MAX);
+                    let next2_hashes = position_hashes(data, i + 2, bits, bits);
+                    let (_, len3) = find_match(
+                        &tables,
+                        data,
+                        i + 2,
+                        next2_hashes,
+                        MIN_MATCH,
+                        cfg.good_len,
+                        usize::MAX,
+                        streak_hot,
+                        far_hot,
+                            streak_hot,
+                    );
                     if len3 > use_len {
                         use_off = 0;
                         use_len = 0;
@@ -848,10 +1515,38 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> Split
                 }
             }
         }
+        if use_len > 0 {
+            ldm_probe.observe_match(i, use_len);
+            miss_streak = 0;
+            cov_matched = cov_matched.saturating_add(use_len);
+            cov_total = cov_total.saturating_add(use_len);
+            emit_count = emit_count.saturating_add(1);
+        } else {
+            cov_total = cov_total.saturating_add(1);
+            if cov_total >= SPARSE_CHECK && sparse_capable {
+                let avg_len = cov_matched / emit_count.max(1);
+                if !sparse_mode && avg_len < SPARSE_ENTER_AVG {
+                    sparse_mode = true;
+                } else if sparse_mode && avg_len > SPARSE_LEAVE_AVG {
+                    sparse_mode = false;
+                }
+                cov_total = 0;
+                cov_matched = 0;
+                emit_count = 0;
+            }
+        }
         if use_len == 0 {
-            insert_pos(&mut tables, data, i, bits, bits);
-            if ws.ldm_on && i + 8 <= n {
-                ldm_insert(ldm_head, ldm_chain, data, i);
+            miss_streak = miss_streak.saturating_add(1);
+            // Sparse-режим: вставляем каждую 4-ю позицию — вставки в 4 таблицы
+            // (кэш-промахи) здесь дороже пользы от редких матчей.
+            if !sparse_mode || (i & 1) == 0 {
+                insert_pos_hashed(&mut tables, i, hashes, data);
+            }
+            if ldm_enabled && hashes.h8 != NO_POSITION_HASH {
+                if ldm_hash == NO_HASH {
+                    ldm_hash = hash8_ldm_value(hashes.word);
+                }
+                ldm_insert_hashed(ldm_head, ldm_chain, i, ldm_hash);
             }
             i += 1;
             continue;
@@ -876,11 +1571,17 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> Split
         // вставляем покрытые позиции
         let end = i + use_len;
         let mut p = i + 1;
+        let insert_step_eff = if sparse_mode {
+            cfg.insert_step.max(2)
+        } else {
+            cfg.insert_step
+        };
         while p + MIN_MATCH <= n && p < end {
-            if (p - i) % cfg.insert_step == 0 {
-                insert_pos(&mut tables, data, p, bits, bits);
-                if ws.ldm_on && p + 8 <= n {
-                    ldm_insert(ldm_head, ldm_chain, data, p);
+            if (p - i) % insert_step_eff == 0 {
+                let hashes = position_hashes(data, p, bits, bits);
+                insert_pos_hashed(&mut tables, p, hashes, data);
+                if ldm_enabled && hashes.h8 != NO_POSITION_HASH {
+                    ldm_insert_hashed(ldm_head, ldm_chain, p, hash8_ldm_value(hashes.word));
                 }
             }
             p += 1;
@@ -888,48 +1589,69 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> Split
         i = end;
         lit_start = i;
     }
+    ldm_probe.maybe_reduce_depth(i, &mut ldm_depth);
     // хвостовые литералы — без токена
     out.literals.extend_from_slice(&data[lit_start..]);
     let (bits_out, bits_count) = bw.finish();
     out.offset_bits = bits_out;
     out.offset_bits_count = bits_count;
-    out
+    (out, ldm_probe.sparse_prefix)
 }
 
 #[inline]
 fn read_varint(extra: &[u8], ei: &mut usize) -> Result<u32, String> {
-    let mut x: u32 = 0;
+    let mut x = 0u32;
     let mut shift = 0;
-    loop {
+    for byte_index in 0..5 {
         if *ei >= extra.len() {
             return Err("HYBR: обрыв extra_lens".into());
         }
         let b = extra[*ei];
         *ei += 1;
-        x |= ((b & 0x7F) as u32) << shift;
+        let value = (b & 0x7F) as u32;
+        if shift == 28 && (b & 0x80 != 0 || value > 0x0F) {
+            return Err("HYBR: переполнение varint".into());
+        }
+        x |= value << shift;
         if b & 0x80 == 0 {
             return Ok(x);
         }
-        shift += 7;
-        if shift > 28 {
+        if byte_index == 4 {
             return Err("HYBR: слишком длинный varint".into());
         }
+        shift += 7;
     }
+    Err("HYBR: слишком длинный varint".into())
 }
 
 /// Собрать блок обратно из 5 потоков (строго обратен `split`).
 /// Собрать данные из потоков, восстанавливая длину из токенов
 /// (контейнер не хранит исходную длину блока отдельно от суммы потоков).
 pub fn join_auto(s: &SplitStreams) -> Result<Vec<u8>, String> {
-    join_inner(s, None)
+    join_inner(s, None, MAX_BLOCK)
+}
+
+/// Вариант декодера с явным верхним пределом итогового блока.
+/// Используется контейнерными парсерами, у которых есть собственный бюджет.
+pub(crate) fn join_auto_limited(s: &SplitStreams, max_output: usize) -> Result<Vec<u8>, String> {
+    join_inner(s, None, max_output.min(MAX_BLOCK))
 }
 
 pub fn join(s: &SplitStreams, orig_len: usize) -> Result<Vec<u8>, String> {
-    join_inner(s, Some(orig_len))
+    join_inner(s, Some(orig_len), orig_len.min(MAX_BLOCK))
 }
 
-fn join_inner(s: &SplitStreams, orig_len: Option<usize>) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(orig_len.unwrap_or(1 << 20));
+fn join_inner(
+    s: &SplitStreams,
+    orig_len: Option<usize>,
+    max_output: usize,
+) -> Result<Vec<u8>, String> {
+    if orig_len.is_some_and(|len| len > max_output) {
+        return Err("HYBR: ожидаемый блок слишком велик".into());
+    }
+    let mut out = Vec::new();
+    out.try_reserve(orig_len.unwrap_or(1 << 20).min(1 << 20).min(max_output))
+        .map_err(|_| "HYBR: не удалось выделить память для блока")?;
     let mut li = 0usize;
     let mut ti = 0usize;
     let mut oi = 0usize;
@@ -942,43 +1664,81 @@ fn join_inner(s: &SplitStreams, orig_len: Option<usize>) -> Result<Vec<u8>, Stri
         let match_code = (tok & 0x0F) as usize;
         let mut lit_len = lit_code;
         if lit_code == 15 {
-            lit_len += read_varint(&s.extra_lens, &mut ei)? as usize;
+            lit_len = lit_len
+                .checked_add(read_varint(&s.extra_lens, &mut ei)? as usize)
+                .ok_or("HYBR: длина литералов переполнена")?;
         }
-        if li + lit_len > s.literals.len() {
-            return Err("HYBR: обрыв literals".into());
+        let lit_end = li
+            .checked_add(lit_len)
+            .filter(|&end| end <= s.literals.len())
+            .ok_or("HYBR: обрыв literals")?;
+        let after_literals = out
+            .len()
+            .checked_add(lit_len)
+            .filter(|&len| len <= max_output)
+            .ok_or("HYBR: блок слишком велик")?;
+        if after_literals > out.capacity() {
+            out.try_reserve(lit_len)
+                .map_err(|_| "HYBR: не удалось выделить память для блока")?;
         }
-        out.extend_from_slice(&s.literals[li..li + lit_len]);
-        li += lit_len;
+        out.extend_from_slice(&s.literals[li..lit_end]);
+        li = lit_end;
+
         let mut m = MIN_MATCH + match_code;
         if match_code == 15 {
-            m += read_varint(&s.extra_lens, &mut ei)? as usize;
+            m = m
+                .checked_add(read_varint(&s.extra_lens, &mut ei)? as usize)
+                .ok_or("HYBR: длина совпадения переполнена")?;
         }
         if oi >= s.offset_slots.len() {
             return Err("HYBR: обрыв offset_slots".into());
         }
         let slot = s.offset_slots[oi] as u32;
         oi += 1;
-        let v: u64 = if slot == 0 {
+        if slot > MAX_OFFSET_SLOT {
+            return Err(format!(
+                "HYBR: offset slot {slot} превышает допустимый предел"
+            ));
+        }
+        let v = if slot == 0 {
             0
         } else {
-            ((1u64 << (slot - 1)) | ob.read_bits(slot - 1)? as u64) as u64
+            (1u64 << (slot - 1)) | ob.read_bits(slot - 1)? as u64
         };
-        let offset = v as usize + 1;
-        if offset > out.len() {
+        let offset_value = v.checked_add(1).ok_or("HYBR: offset переполнен")?;
+        let offset =
+            usize::try_from(offset_value).map_err(|_| "HYBR: offset вне адресного пространства")?;
+        if offset > MAX_WINDOW || offset > out.len() {
             return Err("HYBR: offset за пределами данных".into());
         }
-        if out.len() + m > MAX_BLOCK {
-            return Err("HYBR: блок слишком велик".into());
+        let after_match = out
+            .len()
+            .checked_add(m)
+            .filter(|&len| len <= max_output)
+            .ok_or("HYBR: блок слишком велик")?;
+        if after_match > out.capacity() {
+            out.try_reserve(m)
+                .map_err(|_| "HYBR: не удалось выделить память для блока")?;
         }
-        out.reserve(m);
-        for _k in 0..m {
+        for _ in 0..m {
             let b = out[out.len() - offset];
             out.push(b);
         }
     }
     // хвостовые литералы
-    if s.literals.len() - li + out.len() > MAX_BLOCK {
-        return Err("HYBR: блок слишком велик".into());
+    let tail_len = s
+        .literals
+        .len()
+        .checked_sub(li)
+        .ok_or("HYBR: некорректная позиция literals")?;
+    let final_len = out
+        .len()
+        .checked_add(tail_len)
+        .filter(|&len| len <= max_output)
+        .ok_or("HYBR: блок слишком велик")?;
+    if final_len > out.capacity() {
+        out.try_reserve(tail_len)
+            .map_err(|_| "HYBR: не удалось выделить память для блока")?;
     }
     out.extend_from_slice(&s.literals[li..]);
     if let Some(orig) = orig_len {
@@ -998,6 +1758,84 @@ fn join_inner(s: &SplitStreams, orig_len: Option<usize>) -> Result<Vec<u8>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_table_index_matches_modulo_for_all_table_counts() {
+        for table_count in 1..=8 {
+            for bucket in 0..257 {
+                assert_eq!(
+                    bucket_table_index(bucket, table_count),
+                    bucket % table_count,
+                    "bucket={bucket}, table_count={table_count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn four_way_hash_sets_preserve_non_mru_match_candidates() {
+        let mut data = vec![b'!'; 40];
+        data[0..8].copy_from_slice(b"ABCDxxxx");
+        data[8..12].copy_from_slice(b"EFGH");
+        data[16..20].copy_from_slice(b"IJKL");
+        data[24..28].copy_from_slice(b"MNOP");
+        data[32..40].copy_from_slice(b"ABCDyyyy");
+        let hashes = PositionHashes {
+            word: 0,
+            h4: 0,
+            h8: NO_POSITION_HASH,
+        };
+
+        let mut four_way = vec![TablePair::new(1, SET_ASSOC_WAYS)];
+        for pos in [0, 8, 16, 24] {
+            insert_pos_hashed(&mut four_way, pos, hashes, &data);
+        }
+        assert_eq!(
+            find_match(&four_way, &data, 32, hashes, 4, usize::MAX, 8, true, true, true),
+            (32, 4),
+            "the useful older candidate should survive three hash collisions"
+        );
+
+        let mut direct_mapped = vec![TablePair::new(1, 1)];
+        for pos in [0, 8, 16, 24] {
+            insert_pos_hashed(&mut direct_mapped, pos, hashes, &data);
+        }
+        assert_eq!(
+            find_match(&direct_mapped, &data, 32, hashes, 4, usize::MAX, 8, true, true, true),
+            (0, 0),
+            "single-slot table is expected to have evicted the match"
+        );
+    }
+
+    #[test]
+    fn position_hashes_are_16_bytes() {
+        assert_eq!(std::mem::size_of::<PositionHashes>(), 16);
+    }
+
+    #[test]
+    fn position_hashes_match_individual_reference_hashes() {
+        let data: Vec<u8> = (0..37).map(|i| (i * 29) as u8).collect();
+        for pos in 0..=data.len() - MIN_MATCH {
+            let hashes = position_hashes(&data, pos, 18, 18);
+            let h4 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            let expected_h4 = (h4.wrapping_mul(2654435761) >> (32 - 18)) as u32;
+            assert_eq!(hashes.h4, expected_h4);
+
+            if pos + 8 <= data.len() {
+                let word8 = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                let expected_h8 =
+                    (word8.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 18)) as u32;
+                let expected_ldm = (word8.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                    >> (64 - LDM_BITS)) as usize;
+                assert_eq!(hashes.word, word8);
+                assert_eq!(hashes.h8, expected_h8);
+                assert_eq!(hash8_ldm_value(hashes.word), expected_ldm);
+            } else {
+                assert_eq!(hashes.h8, NO_POSITION_HASH);
+                assert_eq!(hashes.word, 0);
+            }
+        }
+    }
 
     fn synthetic_code(len: usize) -> Vec<u8> {
         let mut v = Vec::with_capacity(len);
@@ -1043,7 +1881,11 @@ mod tests {
             Vec::new(),
             b"hello hybr hello hybr hello hybr".to_vec(),
             vec![0u8; 1 << 20],
-            (0..256u32).cycle().take(700_000).flat_map(|b| b.to_le_bytes()).collect(),
+            (0..256u32)
+                .cycle()
+                .take(700_000)
+                .flat_map(|b| b.to_le_bytes())
+                .collect(),
             synthetic_code(4 << 20),
             synthetic_pcm(1 << 20),
         ];
@@ -1067,7 +1909,10 @@ mod tests {
         // совпадение через 300К должно быть найдено
         assert!(s.tokens.len() > 0);
         let max_slot = *s.offset_slots.iter().max().unwrap();
-        assert!(max_slot as u32 >= 20, "должен найтись дальний офсет, slot={max_slot}");
+        assert!(
+            max_slot as u32 >= 20,
+            "должен найтись дальний офсет, slot={max_slot}"
+        );
     }
 
     #[test]
@@ -1081,6 +1926,29 @@ mod tests {
     }
 
     #[test]
+    fn malformed_offset_slot_is_rejected_without_shift_panic() {
+        let streams = SplitStreams {
+            tokens: vec![0x0F],
+            offset_slots: vec![65],
+            extra_lens: vec![0],
+            ..SplitStreams::default()
+        };
+        assert!(join_auto(&streams).is_err());
+    }
+
+    #[test]
+    fn extra_length_varint_rejects_overflow_and_accepts_u32_max() {
+        let mut pos = 0;
+        assert!(read_varint(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F], &mut pos).is_err());
+
+        let mut pos = 0;
+        assert_eq!(
+            read_varint(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F], &mut pos).unwrap(),
+            u32::MAX
+        );
+    }
+
+    #[test]
     fn level_roundtrips() {
         let data = synthetic_code(2 << 20);
         for lv in [1u32, 2, 5, 6, 9] {
@@ -1090,6 +1958,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn l9_adapts_search_for_sparse_prefix_but_keeps_dense_matches() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let noise: Vec<u8> = (0..320 * 1024)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 32) as u8
+            })
+            .collect();
+
+        let parse_greedy = |data: &[u8]| {
+            let cfg = hybr_level_cfg(9);
+            let mut ws = LzWorkspace::new();
+            ws.reset_for(
+                data.len().div_ceil(BUCKET_SIZE),
+                cfg.bits,
+                cfg.max_tables,
+                data.len(),
+                cfg.ldm_chains,
+            );
+            split_greedy_core(data, cfg, &mut ws)
+        };
+
+        let (sparse, sparse_prefix) = parse_greedy(&noise);
+        assert!(
+            sparse_prefix,
+            "LDM должен перейти на глубину L1 при <2% совпадений"
+        );
+        assert_eq!(join(&sparse, noise.len()).unwrap(), noise);
+
+        let dense_data = vec![0x5A; 320 * 1024];
+        let (dense, sparse_prefix) = parse_greedy(&dense_data);
+        assert!(!sparse_prefix, "плотные повторы должны сохранить LDM-поиск");
+        assert_eq!(join(&dense, dense_data.len()).unwrap(), dense_data);
+    }
+
     /// Дальнее совпадение сквозь шум: копия блока через 9 МиБ случайных
     /// данных. Однослотовые таблицы вытесняются шумом (λ ≈ 4 попаданий
     /// на слот) — цепи LDM на L9 сохраняют ВСЕ позиции с данным хешем.
@@ -1097,7 +2003,9 @@ mod tests {
     fn far_repeat_through_noise() {
         let mut rnd: u64 = 0x1234_5678;
         let mut next = move || -> u8 {
-            rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rnd = rnd
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (rnd >> 33) as u8
         };
         let r1: Vec<u8> = (0..64 * 1024).map(|_| next()).collect();
@@ -1109,9 +2017,24 @@ mod tests {
         let s9 = split(&data, 9);
         let max_slot5 = *s5.offset_slots.iter().max().unwrap_or(&0);
         let max_slot9 = *s9.offset_slots.iter().max().unwrap_or(&0);
+        let s2 = split(&data, 2);
+        let max_slot2 = *s2.offset_slots.iter().max().unwrap_or(&0);
         assert_eq!(join(&s9, data.len()).unwrap(), data, "раундтрип L9");
-        assert!(max_slot9 as u32 >= 24, "L9 должен найти дальний повтор, slot={max_slot9}");
-        assert!(max_slot9 > max_slot5, "L9 должен быть лучше L5 (L5={max_slot5})");
+        assert!(
+            max_slot9 as u32 >= 24,
+            "L9 должен найти дальний повтор, slot={max_slot9}"
+        );
+        // Раунд 58 (3): после тег-фильтра/спарс-режима L5 тоже добирает дальние
+        // повторы сквозь шум — требуем от L9 неухудшения относительно L5 и
+        // строгого превосходства над однотабличным L2.
+        assert!(
+            max_slot9 >= max_slot5,
+            "L9 не хуже L5 (L5={max_slot5})"
+        );
+        assert!(
+            max_slot9 > max_slot2,
+            "L9 лучше однотабличного L2 (L2={max_slot2})"
+        );
     }
 
     /// Плотность уровней: L9 не хуже L5, L5 не хуже L1
@@ -1122,7 +2045,9 @@ mod tests {
         // коллидируют, ленивость и 2^18 L9 дают лучшие матчи
         let mut rnd: u64 = 0x9E37_79B9;
         let mut next = move || -> u8 {
-            rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rnd = rnd
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (rnd >> 33) as u8
         };
         let mut dict: Vec<Vec<u8>> = Vec::new();
@@ -1137,14 +2062,17 @@ mod tests {
         }
         let size = |lv: u32| -> usize {
             let s = split(&data, lv);
-            let mut total = ((s.offset_bits_count as usize) + 7) / 8;
+            let mut total = 0usize;
             for (p, order1) in [
                 (s.literals.clone(), true),
                 (s.tokens.clone(), false),
                 (s.offset_slots.clone(), false),
                 (s.extra_lens.clone(), false),
+                (s.offset_bits.clone(), false),
             ] {
-                if p.is_empty() { continue; }
+                if p.is_empty() {
+                    continue;
+                }
                 let enc = crate::rans::encode(&p, order1);
                 total += enc.len().min(p.len());
             }
@@ -1176,10 +2104,179 @@ mod opt_price_tests {
     use crate::rans;
 
     fn coded_total(s: &SplitStreams) -> usize {
-        let l1 = if s.literals.is_empty() { 0 } else { rans::encode(&s.literals, true).len() };
-        let o0 = |d: &[u8]| if d.is_empty() { 0 } else { rans::encode(d, false).len() };
-        let raw = s.offset_bits.len();
-        l1 + o0(&s.tokens) + o0(&s.offset_slots) + o0(&s.extra_lens) + raw
+        let l1 = if s.literals.is_empty() {
+            0
+        } else {
+            rans::encode(&s.literals, true).len().min(s.literals.len())
+        };
+        let o0 = |d: &[u8]| {
+            if d.is_empty() {
+                0
+            } else {
+                rans::encode(d, false).len().min(d.len())
+            }
+        };
+        l1
+            + o0(&s.tokens)
+            + o0(&s.offset_slots)
+            + o0(&s.extra_lens)
+            + o0(&s.offset_bits)
+    }
+
+    #[test]
+    fn range_relaxer_matches_naive_length_relaxations() {
+        const N: usize = 2048;
+        const INF: i64 = i64::MAX / 4;
+        let mut cost = vec![INF; N + 1];
+        let mut reference_cost = vec![INF; N + 1];
+        let mut choice = vec![0u32; N + 1];
+        let mut reference_choice = vec![0u32; N + 1];
+        cost[0] = 0;
+        reference_cost[0] = 0;
+
+        let mut pending = [
+            vec![None; OPT_LEN_RANGES[0].0 + 1],
+            vec![None; OPT_LEN_RANGES[1].0 + 1],
+            vec![None; OPT_LEN_RANGES[2].0 + 1],
+        ];
+        let mut expirations: Vec<Vec<(usize, u64)>> =
+            (0..OPT_RANGE_EXPIRY_RING).map(|_| Vec::new()).collect();
+        let mut active =
+            vec![ActiveOptRange::default(); OPT_RANGE_SLOT_RING * OPT_LEN_RANGES.len()];
+        let mut heap = OptRangeHeap::with_capacity(OPT_RANGE_HEAP_REBUILD_LIMIT);
+        let mut generation = 0u64;
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+
+        for i in 0..=N {
+            apply_opt_range_updates(
+                i,
+                &mut cost,
+                &mut choice,
+                &mut pending,
+                &mut expirations,
+                &mut active,
+                &mut heap,
+                &mut generation,
+            );
+            assert_eq!(cost[i], reference_cost[i], "cost at {i}");
+            assert_eq!(choice[i], reference_choice[i], "choice at {i}");
+            if i == N {
+                break;
+            }
+
+            let literal_cost = (next() % 8) as i64;
+            if cost[i] + literal_cost < cost[i + 1] {
+                cost[i + 1] = cost[i] + literal_cost;
+                choice[i + 1] = 0;
+            }
+            if reference_cost[i] + literal_cost < reference_cost[i + 1] {
+                reference_cost[i + 1] = reference_cost[i] + literal_cost;
+                reference_choice[i + 1] = 0;
+            }
+
+            let match_len = (next() % 301).min(N - i);
+            if match_len < MIN_MATCH {
+                continue;
+            }
+            let base = cost[i] + (next() % 8) as i64;
+            let extra_avg = (next() % 8) as u32;
+            relax_opt_lengths(
+                &mut cost,
+                &mut choice,
+                &mut pending,
+                i,
+                match_len,
+                base,
+                extra_avg,
+            );
+
+            let lim = match_len.min(MIN_MATCH + OPT_LEN_WINDOW);
+            for len in MIN_MATCH..=lim {
+                let to = i + len;
+                let candidate_cost = base + opt_len_extra(len, extra_avg);
+                if candidate_cost < reference_cost[to] {
+                    reference_cost[to] = candidate_cost;
+                    reference_choice[to] = len as u32;
+                }
+            }
+            if match_len > lim {
+                let candidate_cost = base + opt_len_extra(match_len, extra_avg);
+                let to = i + match_len;
+                if candidate_cost < cost[to] {
+                    cost[to] = candidate_cost;
+                    choice[to] = match_len as u32;
+                }
+                if candidate_cost < reference_cost[to] {
+                    reference_cost[to] = candidate_cost;
+                    reference_choice[to] = match_len as u32;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_with_under_three_percent_gain_skips_dp() {
+        assert!(greedy_gain_below_dp_threshold(1_000, 971));
+        assert!(!greedy_gain_below_dp_threshold(1_000, 970));
+
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let data: Vec<u8> = (0..32 * 1024)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 32) as u8
+            })
+            .collect();
+        let cfg = hybr_level_cfg(9);
+        let mut ws = LzWorkspace::new();
+        ws.reset_for(
+            data.len().div_ceil(BUCKET_SIZE),
+            cfg.bits,
+            cfg.max_tables,
+            data.len(),
+            cfg.ldm_chains,
+        );
+        let (greedy, sparse_prefix) = split_greedy_core(&data, cfg, &mut ws);
+        assert!(!sparse_prefix, "this case must exercise the 3% gate, not sparse-prefix");
+        assert!(greedy_gain_below_dp_threshold(
+            data.len(),
+            super::coded_total(&greedy),
+        ));
+
+        let mut timing = LzSplitTiming::default();
+        let parsed = {
+            let mut profile = Some(&mut timing);
+            split_optimal(&data, cfg, &mut ws, &mut profile)
+        };
+        assert_eq!(timing.dp_ns, 0, "DP should not run");
+        assert_eq!(timing.prices_ns, 0, "price tables should not be built");
+        assert_eq!(timing.dp_trials, 0);
+        assert!(timing.score_ns > 0, "greedy cost must be measured");
+        assert_eq!(join(&parsed, data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn profiled_optimal_records_subphases() {
+        let data = vec![0xA5; 32 * 1024];
+        let mut ws = LzWorkspace::new();
+        let mut timing = LzSplitTiming::default();
+        {
+            let mut profile = Some(&mut timing);
+            let _ = split_optimal(&data, L9, &mut ws, &mut profile);
+        }
+        assert!(timing.greedy_ns > 0);
+        assert!(timing.prices_ns > 0);
+        assert!(timing.dp_ns > 0);
+        assert!(timing.score_ns > 0);
+        assert_eq!(timing.dp_trials, 1);
+        assert!(timing.dp_wins <= timing.dp_trials);
     }
 
     #[test]
@@ -1200,9 +2297,19 @@ mod opt_price_tests {
         std::env::remove_var("AURA_NO_OPT");
         let ca = coded_total(&a);
         let cb = coded_total(&b);
-        eprintln!("opt coded={} (tok={} lit={}) vs gre coded={} (tok={} lit={})",
-            ca, a.tokens.len(), a.literals.len(), cb, b.tokens.len(), b.literals.len());
-        assert!(ca <= cb + cb / 200, "DP не должен проигрывать жадному больше 0.5%: {ca} vs {cb}");
+        eprintln!(
+            "opt coded={} (tok={} lit={}) vs gre coded={} (tok={} lit={})",
+            ca,
+            a.tokens.len(),
+            a.literals.len(),
+            cb,
+            b.tokens.len(),
+            b.literals.len()
+        );
+        assert!(
+            ca <= cb + cb / 200,
+            "DP не должен проигрывать жадному больше 0.5%: {ca} vs {cb}"
+        );
         assert_eq!(join(&a, data.len()).unwrap(), data);
         assert_eq!(join(&b, data.len()).unwrap(), data);
     }

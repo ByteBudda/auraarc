@@ -1,37 +1,44 @@
-//! Окно прогресса для команд контекстного меню (`--compress`, `--extract`)
-//! в стиле AuraArc: тёмная тема, карточка текущего файла с градиентной
-//! полосой, статистика (обработано/скорость/прошло/осталось), кнопки
-//! «В фоновый режим», «Пауза» и «Отмена» (мгновенная, с чисткой недописанного).
+//! Статус и системные операции для прогресса архивации.
+//! Окна операций приложения и контекстного меню используют GPUI-view из
+//! `progress_window.rs`; старое Win32-окно оставлено только как fallback.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gpui::{
+    px, size, App, AppContext as _, Bounds, Context, Entity, WindowBounds, WindowDecorations,
+    WindowOptions,
+};
+use gpui_component::init as init_ui;
+use gpui_kit_assets::AllAssets;
+use gpui_platform::application;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, SelectObject, SetBkMode, SetTextColor, CreateFontW,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_BOLD,
-    FW_NORMAL, HGDIOBJ, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
-};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, HGDIOBJ,
+    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetClientRect,
-    GetWindowTextLengthW, GetWindowTextW, KillTimer, SendMessageW, WINDOW_EX_STYLE,
-    LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    ShowWindow, TranslateMessage, HCURSOR, HICON, HMENU, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
-    SW_HIDE, SW_SHOW, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
-    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
+    HCURSOR, HICON, HMENU, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+    MB_YESNO, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
-use aura_arc::progress::{set_progress_handler, ProgressInfo, ProgressHandler};
+use aura_arc::progress::{set_progress_handler, ProgressHandler, ProgressInfo};
 
+use crate::progress_window::ProgressView;
 use crate::startup;
 
 // Палитра (как в SFX-установщике). Раунд 54: светлая тема — цвета
@@ -49,37 +56,81 @@ pub(crate) fn ui_is_light() -> bool {
 }
 
 pub(crate) fn c_bg() -> u32 {
-    if ui_is_light() { 0xEFF3FA } else { 0x0A1120 }
+    if ui_is_light() {
+        0xEFF3FA
+    } else {
+        0x0A1120
+    }
 }
 pub(crate) fn c_panel() -> u32 {
-    if ui_is_light() { 0xFFFFFF } else { 0x101B30 }
+    if ui_is_light() {
+        0xFFFFFF
+    } else {
+        0x101B30
+    }
 }
 pub(crate) fn c_field() -> u32 {
-    if ui_is_light() { 0xF7F9FD } else { 0x0D1729 }
+    if ui_is_light() {
+        0xF7F9FD
+    } else {
+        0x0D1729
+    }
 }
 pub(crate) fn c_hover() -> u32 {
-    if ui_is_light() { 0xDCE6F4 } else { 0x1A2745 }
+    if ui_is_light() {
+        0xDCE6F4
+    } else {
+        0x1A2745
+    }
 }
 pub(crate) fn c_border() -> u32 {
-    if ui_is_light() { 0xC7D3E6 } else { 0x223452 }
+    if ui_is_light() {
+        0xC7D3E6
+    } else {
+        0x223452
+    }
 }
 pub(crate) fn c_text() -> u32 {
-    if ui_is_light() { 0x1A2438 } else { 0xECF3FF }
+    if ui_is_light() {
+        0x1A2438
+    } else {
+        0xECF3FF
+    }
 }
 pub(crate) fn c_dim() -> u32 {
-    if ui_is_light() { 0x3D4C6E } else { 0xB9C6E0 }
+    if ui_is_light() {
+        0x3D4C6E
+    } else {
+        0xB9C6E0
+    }
 }
 pub(crate) fn c_faint() -> u32 {
-    if ui_is_light() { 0x556180 } else { 0x8291B5 }
+    if ui_is_light() {
+        0x556180
+    } else {
+        0x8291B5
+    }
 }
 pub(crate) fn c_cyan() -> u32 {
-    if ui_is_light() { 0x0A6E97 } else { 0x38C8F8 }
+    if ui_is_light() {
+        0x0A6E97
+    } else {
+        0x38C8F8
+    }
 }
 pub(crate) fn c_blue() -> u32 {
-    if ui_is_light() { 0x1D5FBF } else { 0x2E7CF6 }
+    if ui_is_light() {
+        0x1D5FBF
+    } else {
+        0x2E7CF6
+    }
 }
 pub(crate) fn c_track() -> u32 {
-    if ui_is_light() { 0xD3DCE9 } else { 0x1B2743 }
+    if ui_is_light() {
+        0xD3DCE9
+    } else {
+        0x1B2743
+    }
 }
 
 pub(crate) fn col(c: u32) -> COLORREF {
@@ -97,15 +148,19 @@ const BTN_CANCEL: i32 = 101;
 
 /// Снимок для отрисовки.
 #[derive(Clone, Default)]
-struct UiState {
-    stage: String,
-    file: String,
-    bytes_done: u64,
-    bytes_total: u64,
-    entries_done: u64,
-    entries_total: u64,
-    done: bool,
-    paused: bool,
+pub(crate) struct UiState {
+    pub(crate) stage: String,
+    pub(crate) file: String,
+    pub(crate) bytes_done: u64,
+    pub(crate) bytes_total: u64,
+    pub(crate) file_size: Option<u64>,
+    pub(crate) file_bytes_done: u64,
+    pub(crate) file_done: bool,
+    pub(crate) entries_done: u64,
+    pub(crate) entries_total: u64,
+    /// Вся операция завершилась, не только текущая запись.
+    pub(crate) done: bool,
+    pub(crate) paused: bool,
 }
 
 /// Политика очистки при отмене операции.
@@ -116,11 +171,24 @@ struct UiState {
 /// передаёт снапшот существовавших путей: удаляются только файлы и
 /// каталоги, СОЗДАННЫЕ операцией (см. delete_untracked).
 #[derive(Clone)]
+pub struct FileReplacement {
+    pub target: PathBuf,
+    pub backup: PathBuf,
+    pub had_original: bool,
+}
+
+#[derive(Clone)]
 pub enum CancelCleanup {
     /// Ничего не удалять (например, проверка во временном каталоге).
     None,
-    /// Явный список частичных файлов/папок (упаковка: временный вывод).
+    /// Явный список частичных файлов/папок.
     Files(Vec<PathBuf>),
+    /// Файлы, созданные рядом с результатом; при отмене удаляются, а
+    /// исходные файлы из backup восстанавливаются.
+    ReplaceFiles {
+        temporary: Vec<PathBuf>,
+        replacements: Vec<FileReplacement>,
+    },
     /// Извлечение: каталог назначения; `keep` — пути, существовавшие
     /// до операции (относительные), они не удаляются никогда.
     Dest {
@@ -141,10 +209,14 @@ pub fn new_cancel_slot() -> CancelSlot {
 pub fn snapshot_dest(dir: &Path) -> std::collections::HashSet<PathBuf> {
     let mut out = std::collections::HashSet::new();
     fn walk(base: &Path, cur: &Path, out: &mut std::collections::HashSet<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(cur) else { return };
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
         for e in rd.flatten() {
             let p = e.path();
-            let Ok(rel) = p.strip_prefix(base) else { continue };
+            let Ok(rel) = p.strip_prefix(base) else {
+                continue;
+            };
             out.insert(rel.to_path_buf());
             let link = p
                 .symlink_metadata()
@@ -162,10 +234,14 @@ pub fn snapshot_dest(dir: &Path) -> std::collections::HashSet<PathBuf> {
 /// Удалить в каталоге только то, чего не было в снапшоте (созданное
 /// операцией). Каталоги удаляются снизу вверх и только пустые.
 fn delete_untracked(base: &Path, dir: &Path, keep: &std::collections::HashSet<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
-        let Ok(rel) = p.strip_prefix(base) else { continue };
+        let Ok(rel) = p.strip_prefix(base) else {
+            continue;
+        };
         let rel_ok = keep.contains(rel);
         let link = p
             .symlink_metadata()
@@ -190,17 +266,40 @@ fn delete_untracked(base: &Path, dir: &Path, keep: &std::collections::HashSet<Pa
     }
 }
 
+fn remove_owned_path(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Выполнить политику очистки.
 fn run_cleanup(plan: &CancelCleanup) {
     match plan {
         CancelCleanup::None => {}
         CancelCleanup::Files(files) => {
-            for p in files {
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(p);
-                } else {
-                    let _ = std::fs::remove_file(p);
+            for path in files {
+                remove_owned_path(path);
+            }
+        }
+        CancelCleanup::ReplaceFiles {
+            temporary,
+            replacements,
+        } => {
+            for replacement in replacements.iter().rev() {
+                if replacement.backup.exists() {
+                    remove_owned_path(&replacement.target);
+                    let _ = std::fs::rename(&replacement.backup, &replacement.target);
+                } else if !replacement.had_original {
+                    remove_owned_path(&replacement.target);
                 }
+            }
+            for path in temporary {
+                remove_owned_path(path);
             }
         }
         CancelCleanup::Dest { dir, keep } => delete_untracked(dir, dir, keep),
@@ -213,296 +312,482 @@ pub fn run_slot_cleanup(slot: &CancelSlot) {
     run_cleanup(&plan);
 }
 
-struct Shared {
+pub(crate) struct Shared {
     ui: Mutex<UiState>,
-    cancel: AtomicBool,
-    pause: AtomicBool,
+    cancel: crate::ops::CancelToken,
+    pause: crate::ops::PauseToken,
     hidden: AtomicBool,
+    // CLI worker's completion claim is set before publishing the final UI state.
+    completion_claimed: AtomicBool,
     paused_at: Mutex<Option<std::time::Instant>>,
     paused_total: Mutex<std::time::Duration>,
-    // текущий файл (для плавной оценки прогресса внутри файла)
+    // Время начала текущего файла используется только для старых форматов,
+    // которые не отчитываются о байтах внутри записи.
     cur_size: Mutex<u64>,
+    cur_file_bytes: Mutex<u64>,
     cur_start: Mutex<std::time::Instant>,
-    // Политика чистки при отмене + маркер «чистка выполняется»:
-    // хук прогресса и главный поток не должны одновременно exit(2)
-    // (иначе один из них убивает процесс посреди чужой чистки)
+    started: std::time::Instant,
     cleanup: std::sync::Mutex<CancelSlot>,
-    cleaning: AtomicBool,
-    // GUI-режим: окно открыто внутри живого приложения (отмена — мягкая,
-    // через развёртывание паники в хуке, а не через exit процесса)
     gui: bool,
+    hover: std::sync::atomic::AtomicI32,
+    last_wh: Mutex<(i32, i32)>,
+    finished_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl Shared {
-    // «Прошло» без учёта времени на паузе
-    fn elapsed_secs(&self) -> u64 {
-        let mut e = LIVE
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|l| l.start.elapsed())
-            .unwrap_or_default();
-        if let Some(t) = &*self.paused_at.lock().unwrap() {
-            e -= t.elapsed();
+    /// Время работы без периодов паузы.
+    pub(crate) fn elapsed(&self) -> std::time::Duration {
+        let mut elapsed = if self.gui {
+            self.started.elapsed()
+        } else {
+            LIVE.lock()
+                .unwrap()
+                .as_ref()
+                .map(|live| live.start.elapsed())
+                .unwrap_or_default()
+        };
+        if let Some(paused_at) = &*self.paused_at.lock().unwrap() {
+            elapsed = elapsed.saturating_sub(paused_at.elapsed());
         }
-        (e - *self.paused_total.lock().unwrap()).as_secs()
+        elapsed.saturating_sub(*self.paused_total.lock().unwrap())
     }
 
-    fn set_paused(&self, p: bool) {
+    pub(crate) fn elapsed_secs(&self) -> u64 {
+        self.elapsed().as_secs()
+    }
+
+    fn set_paused(&self, paused: bool) {
         let mut at = self.paused_at.lock().unwrap();
-        if p {
+        if paused {
             *at = Some(std::time::Instant::now());
-        } else if let Some(t) = at.take() {
-            *self.paused_total.lock().unwrap() += t.elapsed();
+        } else if let Some(started) = at.take() {
+            *self.paused_total.lock().unwrap() += started.elapsed();
         }
     }
 
-    fn new(gui: bool) -> Arc<Self> {
-        Arc::new(Shared {
+    fn with_tokens(
+        gui: bool,
+        cancel: crate::ops::CancelToken,
+        pause: crate::ops::PauseToken,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             ui: Mutex::new(UiState::default()),
-            cancel: AtomicBool::new(false),
-            pause: AtomicBool::new(false),
+            cancel,
+            pause,
             hidden: AtomicBool::new(false),
+            completion_claimed: AtomicBool::new(false),
             paused_at: Mutex::new(None),
             paused_total: Mutex::new(std::time::Duration::ZERO),
             cur_size: Mutex::new(0),
+            cur_file_bytes: Mutex::new(0),
             cur_start: Mutex::new(std::time::Instant::now()),
+            started: std::time::Instant::now(),
             cleanup: std::sync::Mutex::new(new_cancel_slot()),
-            cleaning: AtomicBool::new(false),
             gui,
+            hover: std::sync::atomic::AtomicI32::new(0),
+            last_wh: Mutex::new((0, 0)),
+            finished_at: Mutex::new(None),
         })
     }
 
-    fn snapshot(&self) -> UiState {
+    fn new(gui: bool) -> Arc<Self> {
+        Self::with_tokens(
+            gui,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(crate) fn snapshot(&self) -> UiState {
         self.ui.lock().unwrap().clone()
     }
 
-    fn percent(&self) -> f32 {
-        self.percent_est() as f32
+    /// Применить независимое событие прогресса текущей операции.
+    fn apply_progress(&self, info: &ProgressInfo) {
+        let new_file = {
+            let mut ui = self.ui.lock().unwrap();
+            let new_file = ui.file != info.file;
+            ui.stage = info.stage.clone();
+            ui.file = info.file.clone();
+            ui.bytes_done = info.bytes_done;
+            ui.file_size = info.file_size;
+            ui.file_bytes_done = info.file_bytes_done;
+            ui.file_done = info.done;
+            ui.entries_done = info.index;
+            new_file
+        };
+        if new_file {
+            *self.cur_start.lock().unwrap() = std::time::Instant::now();
+        }
+        *self.cur_size.lock().unwrap() = info.file_size.unwrap_or(0);
+        *self.cur_file_bytes.lock().unwrap() = info.file_bytes_done;
     }
 
-    /// Оценка выполненных байт: реальные байты (на границах файлов) +
-    /// плавная оценка внутри текущего файла — полоса заполняется непрерывно,
-    /// а не прыгает на границах.
-    fn estimate_bytes(&self) -> f64 {
-        let snap = self.ui.lock().unwrap();
-        let mut est = snap.bytes_done as f64;
+    fn apply_message(&self, message: &crate::ops::ProgressMsg) {
+        self.apply_progress(&ProgressInfo {
+            file: message.file.clone(),
+            stage: message.stage.clone(),
+            index: message.index,
+            bytes_done: message.bytes_done,
+            file_size: message.file_size,
+            file_bytes_done: message.file_bytes_done,
+            done: message.done,
+        });
+        let mut ui = self.ui.lock().unwrap();
+        if let Some(total) = message.bytes_total {
+            ui.bytes_total = total;
+        }
+        if let Some(total) = message.entries_total {
+            ui.entries_total = total;
+        }
+    }
+
+    /// Оценка общего объёма: завершённые файлы плюс фактически обработанная
+    /// часть текущего. Остаток интерполируется лишь для форматов без offset.
+    pub(crate) fn estimate_bytes(&self) -> f64 {
+        let snap = self.snapshot();
         if snap.done {
             return snap.bytes_done.max(snap.bytes_total) as f64;
         }
-        let cs = *self.cur_size.lock().unwrap();
-        if cs > 0 {
-            let dt = self.cur_start.lock().unwrap().elapsed().as_secs_f64();
-            // без истории скорости — логистическая кривая, стягивается к 90%
-            let frac = (dt / (dt + 3.0)) * 0.9;
-            est += cs as f64 * frac.min(0.9);
+        let mut estimate = snap.bytes_done as f64;
+        if !snap.file_done {
+            let size = snap.file_size.unwrap_or(*self.cur_size.lock().unwrap());
+            if size > 0 {
+                let actual = snap.file_bytes_done.min(size);
+                let missing = size.saturating_sub(actual);
+                let elapsed = self.cur_start.lock().unwrap().elapsed().as_secs_f64();
+                let fallback = (elapsed / (elapsed + 3.0)) * 0.8;
+                estimate += actual as f64 + missing as f64 * fallback;
+            }
         }
-        let total = if snap.bytes_total > 0 {
-            snap.bytes_total as f64
+        if snap.bytes_total > 0 {
+            estimate.min(snap.bytes_total as f64 * 0.99)
         } else {
-            return est;
-        };
-        est.min(total)
+            estimate
+        }
+    }
+
+    pub(crate) fn percent(&self) -> f32 {
+        self.percent_est() as f32
     }
 
     fn percent_est(&self) -> f64 {
-        let total = self.ui.lock().unwrap().bytes_total;
-        if total > 0 {
-            (self.estimate_bytes() / total as f64 * 100.0).clamp(0.0, 100.0)
-        } else {
-            let e = self.ui.lock().unwrap().entries_total;
-            if e > 0 {
-                (self.ui.lock().unwrap().entries_done as f64 / e as f64 * 100.0).clamp(0.0, 100.0)
+        let snap = self.snapshot();
+        if snap.bytes_total > 0 {
+            let percent = self.estimate_bytes() / snap.bytes_total as f64 * 100.0;
+            if snap.done {
+                percent.clamp(0.0, 100.0)
             } else {
-                0.0
+                percent.clamp(0.0, 99.0)
             }
+        } else if snap.entries_total > 0 {
+            let percent = snap.entries_done as f64 / snap.entries_total as f64 * 100.0;
+            if snap.done {
+                percent.clamp(0.0, 100.0)
+            } else {
+                percent.clamp(0.0, 99.0)
+            }
+        } else {
+            0.0
         }
     }
+
+    pub(crate) fn file_percent(&self) -> f32 {
+        let snap = self.snapshot();
+        if snap.done || snap.file_done {
+            return 100.0;
+        }
+        match snap.file_size.filter(|size| *size > 0) {
+            Some(size) => (snap.file_bytes_done.min(size) as f64 / size as f64 * 100.0)
+                .clamp(0.0, 99.0) as f32,
+            None => 0.0,
+        }
+    }
+
+    pub(crate) fn can_close(&self) -> bool {
+        if !self.snapshot().done {
+            return false;
+        }
+        self.finished_at
+            .lock()
+            .unwrap()
+            .map(|finished| finished.elapsed() >= std::time::Duration::from_secs(3))
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.snapshot().done
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.pause.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_cancelling(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn request_cancel(&self) {
+        let mut ui = self.ui.lock().unwrap();
+        // Serialize close/cancel against worker completion. If completion won,
+        // closing the finished window must not report a spurious cancellation.
+        if ui.done || self.completion_claimed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.cancel.store(true, Ordering::SeqCst);
+        self.pause.store(false, Ordering::SeqCst);
+        ui.paused = false;
+        ui.stage = "Отмена…".to_string();
+    }
+
+    /// Synchronous CLI worker claims completion unless close/cancel won first.
+    fn try_claim_completion(&self) -> bool {
+        let _ui = self.ui.lock().unwrap();
+        if self.cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.completion_claimed.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub(crate) fn mark_hidden(&self) {
+        if !self.gui {
+            self.hidden.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn set_paused_state(&self, paused: bool) {
+        self.pause.store(paused, Ordering::SeqCst);
+        self.set_paused(paused);
+        self.ui.lock().unwrap().paused = paused;
+    }
+}
+
+pub(crate) fn is_finalizing_snapshot(snapshot: &UiState) -> bool {
+    !snapshot.done
+        && matches!(
+            snapshot.stage.as_str(),
+            "Сохранение архива" | "Синхронизация с диском" | "Сохранение томов"
+        )
 }
 
 static SHARED: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 static LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
-static WINDOW_CANCELLED: AtomicBool = AtomicBool::new(false);
-
-fn set_shared(s: Arc<Shared>) {
-    *SHARED.lock().unwrap() = Some(s);
+fn set_shared(shared: Arc<Shared>) {
+    *SHARED.lock().unwrap() = Some(shared);
 }
 
 fn get_shared() -> Option<Arc<Shared>> {
     SHARED.lock().unwrap().clone()
 }
 
-/// Завести Live (таймер «Прошло») для новой операции, если ещё не заведён.
+/// The Win32 CLI loop owns at most one operation per process.
+fn shared_for(_hwnd: HWND) -> Option<Arc<Shared>> {
+    get_shared()
+}
+
+/// Завести Live (таймер «Прошло») для CLI-операции, если ещё не заведён.
 fn set_live() {
-    let mut g = LIVE.lock().unwrap();
-    if g.is_none() {
-        *g = Some(Arc::new(Live {
+    let mut live = LIVE.lock().unwrap();
+    if live.is_none() {
+        *live = Some(Arc::new(Live {
             start: std::time::Instant::now(),
             bytes: Mutex::new(0),
         }));
     }
 }
 
-/// Операция была отменена из GUI-окна прогресса (для сопоставления
-/// «поток воркера умер» и «пользователь нажал Отмену»).
-pub fn window_cancelled() -> bool {
-    WINDOW_CANCELLED.load(Ordering::SeqCst)
-}
-
-/// Мягкая отмена для GUI (внутри живого приложения): чистим частичные
-/// файлы, но НЕ завершаем процесс.
-fn cancel_soft(shared: &Shared) {
-    loop {
-        if shared
-            .cleaning
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            run_slot_cleanup(&shared.cleanup.lock().unwrap().clone());
-            shared.cleaning.store(false, Ordering::SeqCst);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    WINDOW_CANCELLED.store(true, Ordering::SeqCst);
-}
-
-/// Хук, вызываемый из обработчика прогресса фоновых операций GUI
-/// (см. ops::install_progress): обновляет окно, обрабатывает паузу и отмену.
-/// Для CLI-операций (gui=false) — нейтрален: их хук свой.
-pub fn progress_hook(info: &ProgressInfo) {
-    let Some(shared) = get_shared() else { return };
-    if !shared.gui {
-        return;
-    }
-    if shared.cancel.load(Ordering::SeqCst) {
-        cancel_soft(&shared);
-        // Отмена в GUI: работа прерывается развёртыванием паники на
-        // границе файлов (RAII-гарды чистят tmp-файлы); окно уже закрыто.
-        panic!("AuraArc: операция отменена пользователем");
-    }
-    // пауза между файлами: ждём возобновления
-    if shared.pause.load(Ordering::SeqCst) {
-        shared.ui.lock().unwrap().paused = true;
-        while shared.pause.load(Ordering::SeqCst) && !shared.cancel.load(Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-        shared.ui.lock().unwrap().paused = false;
-        if shared.cancel.load(Ordering::SeqCst) {
-            cancel_soft(&shared);
-            panic!("AuraArc: операция отменена пользователем");
-        }
-    }
-    {
-        let mut ui = shared.ui.lock().unwrap();
-        ui.stage = info.stage.clone();
-        ui.file = if info.done {
-            String::new()
-        } else {
-            info.file.clone()
-        };
-        ui.bytes_done = info.bytes_done;
-        ui.entries_done = info.index;
-    }
-    if info.done {
-        *shared.cur_size.lock().unwrap() = 0;
-    } else {
-        *shared.cur_size.lock().unwrap() = info.file_size.unwrap_or(0);
-        *shared.cur_start.lock().unwrap() = std::time::Instant::now();
-    }
-    if let Some(live) = LIVE.lock().unwrap().as_ref() {
-        live.update(info.bytes_done);
-    }
-}
-
-/// Итоговые объёмы для GUI-окна (вызывается из ops::install_progress).
-pub fn gui_set_totals(bytes_total: Option<u64>, entries_total: Option<u64>) {
-    let Some(shared) = get_shared() else { return };
-    if !shared.gui {
-        return;
-    }
-    let mut ui = shared.ui.lock().unwrap();
-    if let Some(t) = bytes_total {
-        ui.bytes_total = t;
-    }
-    if let Some(t) = entries_total {
-        ui.entries_total = t;
-    }
-}
-
-/// Маркер GUI-окна: поток-воркер (job в ops) работает параллельно,
-/// окно-поток только рисует и принимает кнопки.
+/// GPUI-окно прогресса: модель и view принадлежат одной операции.
 #[derive(Clone)]
 pub struct GuiWindow {
     shared: Arc<Shared>,
+    view: Entity<ProgressView>,
 }
 
 impl GuiWindow {
-    /// Операция завершена: окно показывает «Готово»/ошибку и закрывается
-    /// само (по таймеру, как в CLI).
-    pub fn finish(&self, err: Option<&str>) {
-        if self.shared.cancel.load(Ordering::SeqCst) {
-            return; // отменено — окно уже закрывается
-        }
+    pub fn update(
+        &self,
+        message: &crate::ops::ProgressMsg,
+        cx: &mut Context<crate::state::AuraApp>,
+    ) {
+        self.shared.apply_message(message);
+        self.view.update(cx, |_, cx| cx.notify());
+    }
+
+    /// Отмена только устанавливает токен; очистку и остановку выполняет
+    /// worker на ближайшем безопасном callback, не блокируя окно/UI.
+    pub fn request_cancel(&self, cx: &mut Context<crate::state::AuraApp>) {
+        self.shared.request_cancel();
+        self.view.update(cx, |_, cx| cx.notify());
+    }
+
+    /// Синхронизировать паузу операции и обновить её представление.
+    pub fn set_paused(&self, paused: bool, cx: &mut Context<crate::state::AuraApp>) {
+        self.shared.set_paused_state(paused);
+        self.view.update(cx, |_, cx| cx.notify());
+    }
+
+    /// Показать результат ещё несколько секунд, затем окно закроет таймер.
+    pub fn finish(&self, err: Option<&str>, cx: &mut Context<crate::state::AuraApp>) {
         let mut ui = self.shared.ui.lock().unwrap();
         ui.done = true;
-        ui.file.clear();
+        ui.file_done = true;
+        ui.file_bytes_done = ui.file_size.unwrap_or(ui.file_bytes_done);
         ui.stage = match err {
-            Some(e) => format!("Ошибка: {e}"),
+            Some("Операция отменена") => "Отменено".to_string(),
+            Some(error) => format!("Ошибка: {error}"),
             None => "Готово".to_string(),
         };
+        ui.file.clear();
+        drop(ui);
+        *self.shared.finished_at.lock().unwrap() = Some(std::time::Instant::now());
+        self.view.update(cx, |_, cx| cx.notify());
     }
 }
 
-/// Открыть такое же окно прогресса, как у контекстного меню, но внутри
-/// работающего GUI: окно живёт в собственном потоке (со своим циклом
-/// сообщений), работа — в потоке операции (ops). Возвращает None, если
-/// окно создать не удалось — вызывающий код продолжает с оверлеем.
+/// Открыть отдельное окно прогресса для одной операции GUI.
+/// Показать явный итог операции, не блокируя UI-поток. При наличии
+/// каталога результата предлагает открыть его в Проводнике.
+pub fn show_operation_completion(
+    result: std::result::Result<String, String>,
+    result_folder: Option<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        let title = pw("AuraArc");
+        match result {
+            Ok(message) if message == "Операция отменена" => {
+                let body = pw("Операция отменена");
+                unsafe {
+                    let _ = MessageBoxW(
+                        HWND::default(),
+                        PCWSTR::from_raw(body.as_ptr()),
+                        PCWSTR::from_raw(title.as_ptr()),
+                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                    );
+                }
+            }
+            Ok(message) => {
+                let (body, flags) = if result_folder.is_some() {
+                    (
+                        format!("{message}\n\nГотово! Открыть папку с файлами?"),
+                        MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                    )
+                } else {
+                    (
+                        format!("Готово!\n{message}"),
+                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                    )
+                };
+                let body = pw(&body);
+                let answer = unsafe {
+                    MessageBoxW(
+                        HWND::default(),
+                        PCWSTR::from_raw(body.as_ptr()),
+                        PCWSTR::from_raw(title.as_ptr()),
+                        flags,
+                    )
+                };
+                if answer.0 == IDYES.0 {
+                    if let Some(folder) = result_folder {
+                        let _ = std::process::Command::new("explorer").arg(folder).spawn();
+                    }
+                }
+            }
+            Err(error) => {
+                let body = pw(&format!("Операция не выполнена.\n\n{error}"));
+                unsafe {
+                    let _ = MessageBoxW(
+                        HWND::default(),
+                        PCWSTR::from_raw(body.as_ptr()),
+                        PCWSTR::from_raw(title.as_ptr()),
+                        MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                    );
+                }
+            }
+        }
+    });
+}
+
 pub fn gui_open(
     title: &str,
     header: &str,
     subtitle: &str,
-    cancel: CancelSlot,
+    cancel_slot: CancelSlot,
+    cancel: crate::ops::CancelToken,
+    pause: crate::ops::PauseToken,
     dark: bool,
+    cx: &mut Context<crate::state::AuraApp>,
 ) -> Option<GuiWindow> {
-    let shared = Shared::new(true);
-    WINDOW_CANCELLED.store(false, Ordering::SeqCst);
-    set_shared(shared.clone());
-    // слот общий с OpHandle операции: воркер заполнит его перед началом
-    // работы (снапшот/список частичных файлов), отмена прочитает позже
-    *shared.cleanup.lock().unwrap() = cancel;
-    *META.lock().unwrap() = Some(Meta {
-        header: header.to_string(),
-        subtitle: subtitle.to_string(),
-        dark,
-    });
-    set_live();
-    let title_w = pw(title);
-    let shared2 = shared.clone();
-    // сигнал успешного создания окна: window_thread выставляет после
-    // CreateWindowExW; если поток упал — gui_open вернёт None и вызывающий
-    // код продолжит с оверлеем в главном окне
-    let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let created2 = created.clone();
-    std::thread::spawn(move || window_thread(&title_w, shared2, created2));
-    // ждём до 1.5 с: окно либо создалось, либо нет
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(1.5);
-    while std::time::Instant::now() < deadline {
-        if created.load(Ordering::SeqCst) {
+    let shared = Shared::with_tokens(true, cancel, pause);
+    *shared.cleanup.lock().unwrap() = cancel_slot;
+    auraarc_ui::theme::apply_theme(dark, cx);
+
+    let view =
+        cx.new(|_| ProgressView::new(shared.clone(), header.to_string(), subtitle.to_string()));
+    let root_view = view.clone();
+    let close_view = view.clone();
+    let close_shared = shared.clone();
+    let title = title.to_string();
+    let bounds = Bounds::centered(None, size(px(520.0), px(310.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(440.0), px(260.0))),
+        is_resizable: true,
+        is_minimizable: true,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        ..WindowOptions::default()
+    };
+    let window = match cx.open_window(options, move |window, app| {
+        window.set_window_title(&title);
+        window.on_window_should_close(app, move |_, app| {
+            if !close_shared.is_done() {
+                close_shared.request_cancel();
+                close_view.update(app, |_, cx| cx.notify());
+            }
+            // Cancellation continues on the operation worker after the window
+            // is removed; never retain a busy progress window as a modal UI.
+            true
+        });
+        root_view
+    }) {
+        Ok(window) => window,
+        Err(error) => {
+            startup::log(&format!(
+                "cliwin: не удалось открыть GPUI-окно прогресса: {error}"
+            ));
+            startup::log("cliwin: используется оверлей в главном окне");
+            return None;
+        }
+    };
+
+    // Обновлять прошедшее время и закрыть окно через три секунды после итога.
+    let refresh_shared = shared.clone();
+    let refresh_view = view.clone();
+    let task = cx.spawn(async move |_, cx| loop {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(200))
+            .await;
+        let close = refresh_shared.can_close() || refresh_shared.is_cancelling();
+        let _ = cx.update(|app| {
+            refresh_view.update(app, |_, cx| cx.notify());
+            if close {
+                let _ = window.update(app, |_, window, _| window.remove_window());
+            }
+        });
+        if close {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    if created.load(Ordering::SeqCst) {
-        Some(GuiWindow { shared })
-    } else {
-        startup::log("cliwin: окно прогресса не создалось — фолбэк на оверлей");
-        None
-    }
+    });
+    task.detach();
+
+    Some(GuiWindow { shared, view })
 }
 
 fn ensure_class() -> bool {
     static CLASS_OK: AtomicBool = AtomicBool::new(false);
+    static CLASS_LOCK: Mutex<()> = Mutex::new(());
+    let _lock = CLASS_LOCK.lock().unwrap();
     if CLASS_OK.load(Ordering::SeqCst) {
         return true;
     }
@@ -543,7 +828,8 @@ fn create_window_for(title_w: &[u16]) -> HWND {
         bottom: (348.0 * k) as i32,
     };
     unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(&mut wr, style, false, ex);
+        let _ =
+            windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(&mut wr, style, false, ex);
     }
     let cw = wr.right - wr.left;
     let ch = wr.bottom - wr.top;
@@ -564,77 +850,6 @@ fn create_window_for(title_w: &[u16]) -> HWND {
         )
         .unwrap_or_default()
     }
-}
-
-/// Поток GUI-окна прогресса: создать окно, качать сообщения до закрытия.
-/// Работа (job) идёт в потоке ops — этот поток её не ждёт.
-fn window_thread(title_w: &[u16], shared: Arc<Shared>, created: Arc<std::sync::atomic::AtomicBool>) {
-    if !ensure_class() {
-        startup::log("cliwin: RegisterClassW не удался — работа без окна");
-        return;
-    }
-    let hwnd = create_window_for(title_w);
-    if hwnd.is_invalid() {
-        startup::log("cliwin: CreateWindowExW не удался — работа без окна");
-        return;
-    }
-    unsafe {
-        // тема заголовка — по настройкам (кли: флаг в Meta); раньше всегда
-        // тёмная — рассинхрон со светлой темой приложения
-        let dark: u32 = META
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|m| m.dark as u32)
-            .unwrap_or(1);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const u32 as *const core::ffi::c_void,
-            4,
-        );
-        let pref: u32 = 2; // DWMWCP_ROUND
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const u32 as *const core::ffi::c_void,
-            4,
-        );
-        SetTimer(hwnd, 7, 100, None);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-    }
-    // окно живо — говорим gui_open, что фолбэк на оверлей не нужен
-    created.store(true, std::sync::atomic::Ordering::SeqCst);
-    // Цикл сообщений до закрытия окна
-    unsafe {
-        loop {
-            let mut msg = std::mem::zeroed();
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                break;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-    // Отмена: чистим частичные файлы (мягко, без exit)
-    if shared.cancel.load(Ordering::SeqCst) {
-        cancel_soft(&shared);
-    }
-}
-
-/// Единая точка отмены: чистит частичные файлы и завершает процесс.
-/// Вызов безопасен из любого потока: если чистку уже выполняет другой
-/// поток — ждём его (он сам завершит процесс), а не рубим exit раньше.
-fn cancel_exit(shared: &Shared) {
-    // главный поток/хук уже чистит — дожидаемся его выхода
-    while shared.cleaning.load(Ordering::SeqCst) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    if !shared.cleaning.swap(true, Ordering::SeqCst) {
-        run_slot_cleanup(&shared.cleanup.lock().unwrap().clone());
-    }
-    std::process::exit(2);
 }
 
 struct Live {
@@ -679,7 +894,7 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
     let s = shared.clone();
     let handler: ProgressHandler = Arc::new(move |info: &ProgressInfo| {
         if s.cancel.load(Ordering::SeqCst) {
-            cancel_exit(&s);
+            panic!("AuraArc: операция отменена пользователем");
         }
         // пауза между файлами: ждём возобновления
         if s.pause.load(Ordering::SeqCst) {
@@ -689,37 +904,237 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
             }
             s.ui.lock().unwrap().paused = false;
             if s.cancel.load(Ordering::SeqCst) {
-                cancel_exit(&s);
+                panic!("AuraArc: операция отменена пользователем");
             }
         }
-        {
-            let mut ui = s.ui.lock().unwrap();
-            ui.stage = info.stage.clone();
-            ui.file = if info.done {
-                String::new()
-            } else {
-                info.file.clone()
-            };
-            ui.bytes_done = info.bytes_done;
-            ui.entries_done = info.index;
-            ui.done = false;
-        }
-        if info.done {
-            *s.cur_size.lock().unwrap() = 0;
-        } else {
-            *s.cur_size.lock().unwrap() = info.file_size.unwrap_or(0);
-            *s.cur_start.lock().unwrap() = std::time::Instant::now();
-        }
+        s.apply_progress(info);
         live.update(info.bytes_done);
     });
     set_progress_handler(Some(handler));
 }
 
-/// Запустить работу `work` с окном прогресса.
-/// `header` — крупный заголовок («Распаковка архива»), `subtitle` —
-/// строка «файл → путь», `title` — текст в заголовке окна.
-/// `out_for_cancel` — файлы/папки, удаляемые при отмене (частичные).
+/// Запустить контекстную операцию с тем же GPUI-окном прогресса, что и GUI.
+/// Если GPUI не может открыть окно, используем старое Win32-окно как fallback.
 pub fn run_with_progress(
+    title: &str,
+    header: &str,
+    subtitle: &str,
+    bytes_total: u64,
+    entries_total: u64,
+    cleanup: CancelCleanup,
+    work: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> i32 {
+    let work: Box<dyn FnOnce() -> Result<(), String> + Send + 'static> = Box::new(work);
+    let work_slot = Arc::new(Mutex::new(Some(work)));
+    if let Some(code) = run_with_progress_gpui(
+        title,
+        header,
+        subtitle,
+        bytes_total,
+        entries_total,
+        cleanup.clone(),
+        work_slot.clone(),
+    ) {
+        return code;
+    }
+
+    startup::log("cliwin: GPUI-окно недоступно — используется Win32 fallback");
+    let work = work_slot.lock().unwrap().take();
+    match work {
+        Some(work) => run_with_progress_win32(
+            title,
+            header,
+            subtitle,
+            bytes_total,
+            entries_total,
+            cleanup,
+            work,
+        ),
+        None => {
+            startup::fatal("AuraArc", "не удалось запустить окно операции");
+            1
+        }
+    }
+}
+
+fn run_with_progress_gpui(
+    title: &str,
+    header: &str,
+    subtitle: &str,
+    bytes_total: u64,
+    entries_total: u64,
+    cleanup: CancelCleanup,
+    work_slot: Arc<Mutex<Option<Box<dyn FnOnce() -> Result<(), String> + Send>>>>,
+) -> Option<i32> {
+    if let Err(error) = startup::preflight() {
+        startup::log("cliwin: предпусковая проверка GPUI не пройдена; используем Win32 fallback");
+        startup::log(&error);
+        return None;
+    }
+
+    let shared = Shared::new(false);
+    let plan = match &cleanup {
+        CancelCleanup::Dest { dir, .. } => CancelCleanup::Dest {
+            dir: dir.clone(),
+            keep: Arc::new(snapshot_dest(dir)),
+        },
+        other => other.clone(),
+    };
+    let slot = shared.cleanup.lock().unwrap().clone();
+    *slot.lock().unwrap() = plan;
+    shared.ui.lock().unwrap().stage = "Подготовка…".to_string();
+
+    let dark = crate::settings::Settings::load().dark_theme;
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_in_app = opened.clone();
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let shared_in_app = shared.clone();
+    let work_in_app = work_slot.clone();
+    let title = title.to_string();
+    let header = header.to_string();
+    let subtitle = subtitle.to_string();
+
+    application().with_assets(AllAssets).run(move |cx: &mut App| {
+        init_ui(cx);
+        auraarc_ui::theme::apply_theme(dark, cx);
+
+        let bounds = Bounds::centered(None, size(px(520.0), px(310.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(440.0), px(260.0))),
+            is_resizable: true,
+            is_minimizable: true,
+            titlebar: None,
+            window_decorations: Some(WindowDecorations::Client),
+            ..WindowOptions::default()
+        };
+        let view_shared = shared_in_app.clone();
+        let view_header = header.clone();
+        let view_subtitle = subtitle.clone();
+        let view = cx.new(move |_| ProgressView::new(view_shared, view_header, view_subtitle));
+        let root_view = view.clone();
+        let close_shared = shared_in_app.clone();
+        let window_title = title;
+        let window = match cx.open_window(options, move |window, app| {
+            window.set_window_title(&window_title);
+            window.on_window_should_close(app, move |_, _| {
+                match progress_close_action(false, close_shared.is_done()) {
+                    ProgressCloseAction::Close => true,
+                    ProgressCloseAction::CancelAndClose => {
+                        close_shared.request_cancel();
+                        true
+                    }
+                }
+            });
+            root_view
+        }) {
+            Ok(window) => window,
+            Err(error) => {
+                startup::log(&format!(
+                    "cliwin: не удалось открыть GPUI-окно контекстной операции: {error}"
+                ));
+                return;
+            }
+        };
+        opened_in_app.store(true, Ordering::SeqCst);
+
+        let work = work_in_app
+            .lock()
+            .unwrap()
+            .take()
+            .expect("CLI operation work is consumed once");
+        let worker_shared = shared_in_app.clone();
+        let worker = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                attach_progress_handler(&worker_shared, bytes_total, entries_total);
+                work()
+            }))
+            .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
+            set_progress_handler(None);
+            let result = if worker_shared.try_claim_completion() {
+                result
+            } else {
+                // The progress window has already closed. Abort/clean on this
+                // worker thread, then notify the caller that cancellation is done.
+                let cleanup = worker_shared.cleanup.lock().unwrap().clone();
+                run_slot_cleanup(&cleanup);
+                Err("Операция отменена".to_string())
+            };
+
+            let mut ui = worker_shared.ui.lock().unwrap();
+            ui.done = true;
+            ui.file_done = true;
+            match &result {
+                Ok(()) => ui.stage = "Готово".to_string(),
+                Err(_) if worker_shared.cancel.load(Ordering::SeqCst) => {
+                    ui.stage = "Отменено".to_string();
+                    ui.file.clear();
+                }
+                Err(error) => {
+                    ui.stage = format!("Ошибка: {error}");
+                    ui.file.clear();
+                }
+            }
+            drop(ui);
+            *worker_shared.finished_at.lock().unwrap() = Some(std::time::Instant::now());
+            let _ = result_tx.send(result);
+        });
+        drop(worker);
+
+        let refresh_shared = shared_in_app.clone();
+        let refresh_view = view.clone();
+        let task = cx.spawn(async move |cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            let close = refresh_shared.can_close() || refresh_shared.is_cancelling();
+            let _ = cx.update(|app| {
+                refresh_view.update(app, |_, cx| cx.notify());
+                if close {
+                    let _ = window.update(app, |_, window, _| window.remove_window());
+                }
+            });
+            if close {
+                break;
+            }
+        });
+        task.detach();
+    });
+
+    if !opened.load(Ordering::SeqCst) {
+        return None;
+    }
+    let result = result_rx
+        .recv()
+        .unwrap_or_else(|_| Err("поток операции завершился аварийно".into()));
+    if shared.cancel.load(Ordering::SeqCst) {
+        // Очистка завершилась в worker-е до отправки result; окно уже закрыто.
+        return Some(2);
+    }
+    if shared.hidden.load(Ordering::SeqCst) && result.is_ok() {
+        let body = pw("Операция успешно завершена");
+        let title = pw("AuraArc");
+        unsafe {
+            MessageBoxW(
+                HWND::default(),
+                PCWSTR::from_raw(body.as_ptr()),
+                PCWSTR::from_raw(title.as_ptr()),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
+    }
+    match result {
+        Ok(()) => Some(0),
+        Err(error) => {
+            startup::log(&format!("операция не удалась: {error}"));
+            startup::fatal("AuraArc", &error);
+            Some(1)
+        }
+    }
+}
+
+/// Legacy Win32-окно используется только если GPUI не смогло открыть окно.
+fn run_with_progress_win32(
     title: &str,
     header: &str,
     subtitle: &str,
@@ -758,8 +1173,19 @@ pub fn run_with_progress(
     // Рабочий поток: обработчик прогресса + работа
     let shared2 = shared.clone();
     let worker = std::thread::spawn(move || {
-        attach_progress_handler(&shared2, bytes_total, entries_total);
-        let res = work();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            attach_progress_handler(&shared2, bytes_total, entries_total);
+            work()
+        }))
+        .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
+        set_progress_handler(None);
+        let res = if shared2.try_claim_completion() {
+            res
+        } else {
+            let cleanup = shared2.cleanup.lock().unwrap().clone();
+            run_slot_cleanup(&cleanup);
+            Err("Операция отменена".to_string())
+        };
         let mut ui = shared2.ui.lock().unwrap();
         ui.done = true;
         match &res {
@@ -779,13 +1205,13 @@ pub fn run_with_progress(
     let hwnd = create_window_for(&title_w);
     if hwnd.is_invalid() {
         let res = match worker.join() {
-        Ok(r) => r,
-        // паника воркера — не маскируем под успех (код 0 = «успех» для Проводника)
-        Err(_) => {
-            startup::fatal("AuraArc", "внутренняя ошибка операции");
-            return 1;
-        }
-    };
+            Ok(r) => r,
+            // паника воркера — не маскируем под успех (код 0 = «успех» для Проводника)
+            Err(_) => {
+                startup::fatal("AuraArc", "внутренняя ошибка операции");
+                return 1;
+            }
+        };
         return match res {
             Ok(_) => 0,
             Err(e) => {
@@ -819,7 +1245,6 @@ pub fn run_with_progress(
     *META.lock().unwrap() = Some(Meta {
         header: header.to_string(),
         subtitle: subtitle.to_string(),
-        dark: dark != 0,
     });
 
     // Цикл сообщений до закрытия окна
@@ -834,12 +1259,9 @@ pub fn run_with_progress(
         }
     }
 
-    let cancelled = shared.cancel.load(Ordering::SeqCst);
-    if cancelled {
-        // частичные файлы чистим сразу (файлы открыты с FILE_SHARE_DELETE)
-        // и завершаемся немедленно: отмена обязана быть мгновенной
-        cancel_exit(&shared);
-    }
+    // The window is already gone. Cancellation and cleanup run on `worker`;
+    // joining here only keeps this synchronous CLI command alive until cleanup
+    // has completed, without blocking any visible progress UI.
     let res = match worker.join() {
         Ok(r) => r,
         // паника воркера — не маскируем под успех (код 0 = «успех» для Проводника)
@@ -849,6 +1271,9 @@ pub fn run_with_progress(
             return 1;
         }
     };
+    if shared.cancel.load(Ordering::SeqCst) {
+        return 2;
+    }
     let hidden = shared.hidden.load(Ordering::SeqCst);
     if hidden && res.is_ok() {
         unsafe {
@@ -872,28 +1297,46 @@ pub fn run_with_progress(
 struct Meta {
     header: String,
     subtitle: String,
-    /// Тема заголовка окна: true — тёмная (по settings.dark_theme).
-    dark: bool,
 }
 static META: Mutex<Option<Meta>> = Mutex::new(None);
-static HOVER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static LAST_WH: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressCloseAction {
+    Close,
+    CancelAndClose,
+}
+
+fn progress_close_action(_gui: bool, done: bool) -> ProgressCloseAction {
+    if done {
+        ProgressCloseAction::Close
+    } else {
+        ProgressCloseAction::CancelAndClose
+    }
+}
+
+/// В CLI-контексте крестик равен отмене: не оставляем worker без окна.
+fn close_cli_progress_window(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(hwnd, 7);
+        let _ = DestroyWindow(hwnd);
+        PostQuitMessage(0);
+    }
+}
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_ERASEBKGND => LRESULT(1), // всё рисуем в WM_PAINT — без мерцания
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let k = GetDpiForSystem() as f32 / 96.0;
-            // двойная буферизация: рисуем в памяти, затем один BitBlt —
-            // без мерцания при таймере 100 мс
             let mem = windows::Win32::Graphics::Gdi::CreateCompatibleDC(hdc);
-            let bmp = windows::Win32::Graphics::Gdi::CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+            let bmp =
+                windows::Win32::Graphics::Gdi::CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
             let old_bmp: HGDIOBJ = SelectObject(mem, HGDIOBJ(bmp.0));
-            paint(&rc, mem, k);
+            paint(hwnd, &rc, mem, k);
             let _ = windows::Win32::Graphics::Gdi::BitBlt(
                 hdc,
                 0,
@@ -914,15 +1357,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TIMER => {
             if wp.0 == 7 {
                 let _ = InvalidateRect(hwnd, None, false);
-                if let Some(s) = get_shared() {
-                    if s.ui.lock().unwrap().done {
-                        // операция завершена: окно уничтожаем (раньше оно
-                        // навсегда оставалось на экране замороженным —
-                        // PostQuitMessage не разрушает HWND)
-                        let _ = KillTimer(hwnd, 7);
-                        let _ = DestroyWindow(hwnd);
-                        PostQuitMessage(0);
-                    }
+                if shared_for(hwnd).is_some_and(|shared| shared.can_close()) {
+                    let _ = KillTimer(hwnd, 7);
+                    let _ = DestroyWindow(hwnd);
+                    PostQuitMessage(0);
                 }
             }
             LRESULT(0)
@@ -931,10 +1369,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let x = (lp.0 & 0xFFFF) as u16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i32;
             let k = GetDpiForSystem() as f32 / 96.0;
-            let h = hit_button(x, y, k);
-            let old = HOVER.swap(h, Ordering::SeqCst);
-            if old != h {
-                let _ = InvalidateRect(hwnd, None, false);
+            let hit = hit_button(hwnd, x, y, k);
+            if let Some(shared) = shared_for(hwnd) {
+                let old = shared.hover.swap(hit, Ordering::SeqCst);
+                if old != hit {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -942,36 +1382,43 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let x = (lp.0 & 0xFFFF) as u16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i32;
             let k = GetDpiForSystem() as f32 / 96.0;
-            match hit_button(x, y, k) {
-                BTN_CANCEL => {
-                    if let Some(s) = get_shared() {
-                        s.cancel.store(true, Ordering::SeqCst);
+            let hit = hit_button(hwnd, x, y, k);
+            if let Some(shared) = shared_for(hwnd) {
+                match hit {
+                    BTN_CANCEL => {
+                        shared.request_cancel();
+                        close_cli_progress_window(hwnd);
                     }
-                    let _ = KillTimer(hwnd, 7);
-                    let _ = DestroyWindow(hwnd);
-                    PostQuitMessage(0);
-                }
-                BTN_PAUSE => {
-                    if let Some(s) = get_shared() {
-                        if !s.ui.lock().unwrap().done {
-                            let p = !s.pause.load(Ordering::SeqCst);
-                            s.pause.store(p, Ordering::SeqCst);
-                            s.set_paused(p);
-                            // подпись меняется сразу (фактическая пауза —
-                            // на границе файлов в хуке прогресса)
-                            s.ui.lock().unwrap().paused = p;
+                    BTN_PAUSE => {
+                        if !shared.ui.lock().unwrap().done {
+                            let paused = !shared.pause.load(Ordering::SeqCst);
+                            shared.pause.store(paused, Ordering::SeqCst);
+                            shared.set_paused(paused);
+                            shared.ui.lock().unwrap().paused = paused;
                         }
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
-                    let _ = InvalidateRect(hwnd, None, false);
-                }
-                BTN_BG => {
-                    if let Some(s) = get_shared() {
-                        s.hidden.store(true, Ordering::SeqCst);
+                    BTN_BG => {
+                        shared.hidden.store(true, Ordering::SeqCst);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
                     }
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    _ => {}
                 }
-                _ => {}
             }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if let Some(shared) = shared_for(hwnd) {
+                match progress_close_action(shared.gui, shared.is_done()) {
+                    ProgressCloseAction::CancelAndClose => {
+                        shared.request_cancel();
+                        close_cli_progress_window(hwnd);
+                        return LRESULT(0);
+                    }
+                    ProgressCloseAction::Close => {}
+                }
+            }
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -994,13 +1441,19 @@ fn button_rects(w: i32, h: i32, k: f32) -> [(i32, RECT); 3] {
     let wf = w as f32;
     [
         (BTN_BG, bs(24.0, y, 180.0, 38.0)),
-        (BTN_PAUSE, bs(wf - 24.0 - 100.0 * 2.0 - 10.0, y, 100.0, 38.0)),
+        (
+            BTN_PAUSE,
+            bs(wf - 24.0 - 100.0 * 2.0 - 10.0, y, 100.0, 38.0),
+        ),
         (BTN_CANCEL, bs(wf - 24.0 - 100.0, y, 100.0, 38.0)),
     ]
 }
 
-fn hit_button(x: i32, y: i32, k: f32) -> i32 {
-    let (w, h) = *LAST_WH.lock().unwrap();
+fn hit_button(hwnd: HWND, x: i32, y: i32, k: f32) -> i32 {
+    let Some(shared) = shared_for(hwnd) else {
+        return 0;
+    };
+    let (w, h) = *shared.last_wh.lock().unwrap();
     if w == 0 {
         return 0;
     }
@@ -1012,82 +1465,245 @@ fn hit_button(x: i32, y: i32, k: f32) -> i32 {
     0
 }
 
-fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
+fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
     unsafe {
-        let Some(shared) = get_shared() else { return };
-        let Some(meta) = META.lock().unwrap().clone() else { return };
+        let Some(shared) = shared_for(hwnd) else {
+            return;
+        };
+        let meta = META.lock().unwrap().clone();
+        let Some(meta) = meta else { return };
         let snap = shared.snapshot();
-        let percent = shared.percent();
+        let finalizing = is_finalizing_snapshot(&snap);
+        let animation_elapsed = shared.elapsed().as_secs_f32();
+        let overall_percent = shared.percent();
+        let file_percent = shared.file_percent();
         let w = rc.right as f32;
-        let _h = rc.bottom as f32;
-        *LAST_WH.lock().unwrap() = (rc.right, rc.bottom);
+        *shared.last_wh.lock().unwrap() = (rc.right, rc.bottom);
 
-        // фон
         let bg = CreateSolidBrush(col(c_bg()));
         FillRect(hdc, rc, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
-        // заголовок
-        let _ = text(hdc, &meta.header, 24.0 * k, 14.0 * k, w - 48.0 * k, 34.0 * k, c_text(), 17.0, true, DT_LEFT);
-        // подзаголовок «файл → путь»
-        let _ = text(hdc, &meta.subtitle, 24.0 * k, 44.0 * k, w - 48.0 * k, 20.0 * k, c_faint(), 11.0, false, DT_LEFT);
+        let _ = text(
+            hdc,
+            &meta.header,
+            24.0 * k,
+            14.0 * k,
+            w - 48.0 * k,
+            34.0 * k,
+            c_text(),
+            17.0,
+            true,
+            DT_LEFT,
+        );
+        let _ = text(
+            hdc,
+            &meta.subtitle,
+            24.0 * k,
+            44.0 * k,
+            w - 48.0 * k,
+            20.0 * k,
+            c_faint(),
+            11.0,
+            false,
+            DT_LEFT,
+        );
 
-        // карточка прогресса
+        // Общая карточка для распаковки и сжатия: отдельная шкала текущего
+        // файла и отдельная шкала всей операции.
         let cx = 24.0 * k;
         let cw = w - 48.0 * k;
         let cy = 70.0 * k;
-        let chh = 82.0 * k;
-        let card = RECT { left: cx as i32, top: cy as i32, right: (cx + cw) as i32, bottom: (cy + chh) as i32 };
+        let chh = 94.0 * k;
+        let card = RECT {
+            left: cx as i32,
+            top: cy as i32,
+            right: (cx + cw) as i32,
+            bottom: (cy + chh) as i32,
+        };
         rr(hdc, &card, 10, c_panel(), Some(c_border()));
 
-        // строка: «Текущий файл: …» и процент
-        let file_label = if snap.done {
+        let current_label = if snap.done {
             snap.stage.clone()
+        } else if finalizing {
+            format!("{}: {}", snap.stage, snap.file)
         } else if snap.file.is_empty() {
-            "Текущий файл: —".to_string()
+            format!("{} · текущий файл", snap.stage)
         } else {
             format!("Текущий файл: {}", snap.file)
         };
-        let _ = text(hdc, &file_label, cx + 14.0 * k, cy + 11.0 * k, cw - 28.0 * k - 68.0 * k, 18.0 * k, c_dim(), 11.0, false, DT_LEFT | DT_END_ELLIPSIS);
-        let pct = if snap.done { String::new() } else { format!("{:.0}%", percent) };
-        let _ = text(hdc, &pct, cx + cw - 76.0 * k, cy + 10.0 * k, 62.0 * k, 20.0 * k, c_text(), 13.0, true, DT_RIGHT);
-
-        // полоса
+        let current_pct = if finalizing {
+            format!("{} МБ", fmt_mb(snap.file_bytes_done))
+        } else if snap.file_done || snap.done || snap.file_size.unwrap_or(0) > 0 {
+            format!("{file_percent:.0}%")
+        } else {
+            "—".to_string()
+        };
+        let _ = text(
+            hdc,
+            &current_label,
+            cx + 14.0 * k,
+            cy + 8.0 * k,
+            cw - 28.0 * k - 68.0 * k,
+            18.0 * k,
+            c_dim(),
+            11.0,
+            false,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        let _ = text(
+            hdc,
+            &current_pct,
+            cx + cw - 76.0 * k,
+            cy + 7.0 * k,
+            62.0 * k,
+            20.0 * k,
+            c_text(),
+            12.0,
+            true,
+            DT_RIGHT,
+        );
         let bx = cx + 14.0 * k;
         let bw = cw - 28.0 * k;
-        let by = cy + 40.0 * k;
-        let bh = 11.0 * k;
-        let track = RECT { left: bx as i32, top: by as i32, right: (bx + bw) as i32, bottom: (by + bh) as i32 };
-        rr(hdc, &track, (bh / 2.0) as i32, c_track(), None);
-        if percent > 0.0 {
-            let fw = bw * (percent / 100.0).clamp(0.0, 1.0);
-            gradient_bar(hdc, bx, by, fw, bh, bw, c_cyan(), c_blue());
+        let current_y = cy + 29.0 * k;
+        let current_h = 7.0 * k;
+        let current_track = RECT {
+            left: bx as i32,
+            top: current_y as i32,
+            right: (bx + bw) as i32,
+            bottom: (current_y + current_h) as i32,
+        };
+        rr(
+            hdc,
+            &current_track,
+            (current_h / 2.0) as i32,
+            c_track(),
+            None,
+        );
+        if finalizing {
+            indeterminate_bar(hdc, bx, current_y, bw, current_h, animation_elapsed);
+        } else if file_percent > 0.0 {
+            gradient_bar(
+                hdc,
+                bx,
+                current_y,
+                bw * file_percent / 100.0,
+                current_h,
+                bw,
+                c_cyan(),
+                c_blue(),
+            );
         }
 
-        // карточки статистики 2×2
-        let sy = cy + chh + 10.0 * k;
-        let sw = (cw - 10.0 * k) / 2.0;
-        let sh = 60.0 * k;
-        let gap = 10.0 * k;
-        let est = shared.estimate_bytes();
-        let el_np = {
-            let mut e = LIVE
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|l| l.start.elapsed())
-                .unwrap_or_default();
-            if let Some(t) = &*shared.paused_at.lock().unwrap() {
-                e -= t.elapsed();
-            }
-            (e - *shared.paused_total.lock().unwrap()).as_secs_f64()
+        let finalizing_heading = match snap.stage.as_str() {
+            "Сохранение томов" => "Сохранение томов",
+            "Синхронизация с диском" => "Синхронизация архива",
+            _ => "Сохранение архива",
         };
-        let speed = if el_np > 0.5 { est / 1_048_576.0 / el_np } else { 0.0 };
-
-        let mut v_done = if snap.bytes_total > 0 {
-            format!("{} / {} МБ", fmt_mb(est as u64), fmt_mb(snap.bytes_total))
+        let overall_label = if finalizing && snap.entries_total > 0 {
+            format!(
+                "{finalizing_heading} · {} / {} файлов",
+                snap.entries_done.min(snap.entries_total),
+                snap.entries_total
+            )
+        } else if finalizing {
+            finalizing_heading.to_string()
         } else if snap.entries_total > 0 {
-            format!("{} / {} файлов", snap.entries_done, snap.entries_total)
+            format!(
+                "Вся операция · {} / {} файлов",
+                snap.entries_done.min(snap.entries_total),
+                snap.entries_total
+            )
+        } else {
+            "Вся операция".to_string()
+        };
+        let overall_pct = if finalizing {
+            "…".to_string()
+        } else if snap.done || snap.bytes_total > 0 || snap.entries_total > 0 {
+            format!("{overall_percent:.0}%")
+        } else {
+            "—".to_string()
+        };
+        let _ = text(
+            hdc,
+            &overall_label,
+            cx + 14.0 * k,
+            cy + 42.0 * k,
+            cw - 28.0 * k - 68.0 * k,
+            18.0 * k,
+            c_dim(),
+            10.5,
+            false,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        let _ = text(
+            hdc,
+            &overall_pct,
+            cx + cw - 76.0 * k,
+            cy + 41.0 * k,
+            62.0 * k,
+            20.0 * k,
+            c_text(),
+            12.0,
+            true,
+            DT_RIGHT,
+        );
+        let overall_y = cy + 64.0 * k;
+        let overall_h = 9.0 * k;
+        let overall_track = RECT {
+            left: bx as i32,
+            top: overall_y as i32,
+            right: (bx + bw) as i32,
+            bottom: (overall_y + overall_h) as i32,
+        };
+        rr(
+            hdc,
+            &overall_track,
+            (overall_h / 2.0) as i32,
+            c_track(),
+            None,
+        );
+        if finalizing {
+            indeterminate_bar(hdc, bx, overall_y, bw, overall_h, animation_elapsed);
+        } else if overall_percent > 0.0 {
+            gradient_bar(
+                hdc,
+                bx,
+                overall_y,
+                bw * overall_percent / 100.0,
+                overall_h,
+                bw,
+                c_cyan(),
+                c_blue(),
+            );
+        }
+
+        let sy = cy + chh + 8.0 * k;
+        let sw = (cw - 8.0 * k) / 2.0;
+        let sh = 52.0 * k;
+        let gap = 8.0 * k;
+        let estimate = shared.estimate_bytes();
+        let elapsed = shared.elapsed().as_secs_f64();
+        let speed = if elapsed > 0.5 {
+            estimate / 1_048_576.0 / elapsed
+        } else {
+            0.0
+        };
+
+        let mut v_done = if finalizing {
+            format!("{} МБ", fmt_mb(snap.file_bytes_done))
+        } else if snap.bytes_total > 0 {
+            format!(
+                "{} / {} МБ",
+                fmt_mb(estimate as u64),
+                fmt_mb(snap.bytes_total)
+            )
+        } else if snap.entries_total > 0 {
+            format!(
+                "{} / {} файлов",
+                snap.entries_done.min(snap.entries_total),
+                snap.entries_total
+            )
         } else {
             "—".to_string()
         };
@@ -1100,53 +1716,90 @@ fn paint(rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
                 v_done
             };
         }
-        let v_speed = if snap.done || speed <= 0.0 {
+        let v_speed = if finalizing || snap.done || speed <= 0.0 {
             "—".to_string()
         } else {
             format!("{} МБ/с", fmt_speed(speed))
         };
         let v_elapsed = fmt_mmss(shared.elapsed_secs());
-        let v_eta = if snap.done {
+        let v_eta = if finalizing || snap.done {
             "—".to_string()
-        } else if speed > 0.0 && percent > 0.0 && percent < 100.0 && snap.bytes_total > 0 {
-            let remain = (snap.bytes_total as f64 - est).max(0.0);
+        } else if speed > 0.0
+            && overall_percent > 0.0
+            && overall_percent < 100.0
+            && snap.bytes_total > 0
+        {
+            let remain = (snap.bytes_total as f64 - estimate).max(0.0);
             let eta = (remain / (speed * 1_048_576.0)).ceil() as u64;
             format!("~{}", fmt_mmss(eta))
         } else {
             "—".to_string()
         };
 
-        stat_card(hdc, cx, sy, sw, sh, k, "Обработано", &v_done);
+        stat_card(
+            hdc,
+            cx,
+            sy,
+            sw,
+            sh,
+            k,
+            if finalizing { "Записано" } else { "Обработано" },
+            &v_done,
+        );
         stat_card(hdc, cx + sw + gap, sy, sw, sh, k, "Скорость", &v_speed);
         stat_card(hdc, cx, sy + sh + gap, sw, sh, k, "Прошло", &v_elapsed);
-        stat_card(hdc, cx + sw + gap, sy + sh + gap, sw, sh, k, "Осталось", &v_eta);
+        stat_card(
+            hdc,
+            cx + sw + gap,
+            sy + sh + gap,
+            sw,
+            sh,
+            k,
+            "Осталось",
+            &v_eta,
+        );
 
-        // кнопки
         let paused = snap.paused;
-        for (id, r) in button_rects(rc.right, rc.bottom, k) {
-            let hover = HOVER.load(Ordering::SeqCst) == id && !snap.done;
+        let cancelling = shared.cancel.load(Ordering::SeqCst);
+        for (id, rect) in button_rects(rc.right, rc.bottom, k) {
+            let hover = shared.hover.load(Ordering::SeqCst) == id && !snap.done && !cancelling;
             let (label, fill) = match id {
                 BTN_BG => ("В фоновый режим", if hover { c_hover() } else { c_panel() }),
                 BTN_PAUSE => {
-                    if snap.done {
+                    if snap.done || cancelling {
                         continue;
                     }
                     (
-                        if paused { "Продолжить" } else { "Пауза" },
-                        if paused || hover { c_hover() } else { c_panel() },
+                        if paused {
+                            "Продолжить"
+                        } else {
+                            "Пауза"
+                        },
+                        if paused || hover {
+                            c_hover()
+                        } else {
+                            c_panel()
+                        },
                     )
                 }
-                BTN_CANCEL => ("Отмена", if hover { c_hover() } else { c_panel() }),
+                BTN_CANCEL => (
+                    if cancelling {
+                        "Отмена…"
+                    } else {
+                        "Отмена"
+                    },
+                    if hover { c_hover() } else { c_panel() },
+                ),
                 _ => continue,
             };
-            rr(hdc, &r, 8, fill, Some(c_border()));
+            rr(hdc, &rect, 8, fill, Some(c_border()));
             let _ = text(
                 hdc,
                 label,
-                r.left as f32,
-                r.top as f32,
-                (r.right - r.left) as f32,
-                (r.bottom - r.top) as f32,
+                rect.left as f32,
+                rect.top as f32,
+                (rect.right - rect.left) as f32,
+                (rect.bottom - rect.top) as f32,
                 c_text(),
                 12.0,
                 false,
@@ -1183,8 +1836,30 @@ fn stat_card(
             bottom: (y + h) as i32,
         };
         rr(hdc, &r, 10, c_field(), Some(c_border()));
-        let _ = text(hdc, label, x + 12.0 * k, y + 8.0 * k, w - 24.0 * k, 18.0 * k, c_faint(), 10.5, false, DT_LEFT);
-        let _ = text(hdc, value, x + 12.0 * k, y + 24.0 * k, w - 24.0 * k, 28.0 * k, c_text(), 14.0, true, DT_LEFT | DT_END_ELLIPSIS);
+        let _ = text(
+            hdc,
+            label,
+            x + 12.0 * k,
+            y + 8.0 * k,
+            w - 24.0 * k,
+            18.0 * k,
+            c_faint(),
+            10.5,
+            false,
+            DT_LEFT,
+        );
+        let _ = text(
+            hdc,
+            value,
+            x + 12.0 * k,
+            y + 24.0 * k,
+            w - 24.0 * k,
+            28.0 * k,
+            c_text(),
+            14.0,
+            true,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
     }
 }
 
@@ -1243,8 +1918,39 @@ fn gradient_bar(
     }
 }
 
+fn indeterminate_bar(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    x: f32,
+    y: f32,
+    track_w: f32,
+    height: f32,
+    elapsed_secs: f32,
+) {
+    let segment_w = (track_w * 0.28).max(height * 2.0);
+    let cycle = elapsed_secs.rem_euclid(1.6) / 1.6;
+    let sweep = if cycle < 0.5 {
+        cycle * 2.0
+    } else {
+        (1.0 - cycle) * 2.0
+    };
+    let left = x + (track_w - segment_w).max(0.0) * sweep;
+    let segment = RECT {
+        left: left as i32,
+        top: y as i32,
+        right: (left + segment_w.min(track_w)) as i32,
+        bottom: (y + height) as i32,
+    };
+    rr(hdc, &segment, (height / 2.0).max(1.0) as i32, c_cyan(), None);
+}
+
 /// Скруглённый прямоугольник с заливкой и рамкой.
-pub(crate) fn rr(hdc: windows::Win32::Graphics::Gdi::HDC, r: &RECT, radius: i32, fill: u32, border: Option<u32>) {
+pub(crate) fn rr(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    r: &RECT,
+    radius: i32,
+    fill: u32,
+    border: Option<u32>,
+) {
     unsafe {
         use windows::Win32::Graphics::Gdi::RoundRect;
         let brush = CreateSolidBrush(col(fill));
@@ -1278,7 +1984,11 @@ pub(crate) fn text(
 ) -> i32 {
     unsafe {
         let height = -(size * (GetDpiForSystem() as f32 / 96.0) * 96.0 / 72.0) as i32;
-        let weight = if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 };
+        let weight = if bold {
+            FW_BOLD.0 as i32
+        } else {
+            FW_NORMAL.0 as i32
+        };
         let font = CreateFontW(
             height,
             0,
@@ -1412,10 +2122,9 @@ pub fn prompt_password(title: &str, label: &str) -> Option<String> {
     let module = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }
         .unwrap_or_default();
     let class_name = pw("AuraArcPwPrompt");
-    let cursor: HCURSOR = unsafe {
-        LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW)
-    }
-    .unwrap_or_default();
+    let cursor: HCURSOR =
+        unsafe { LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW) }
+            .unwrap_or_default();
     let wc = WNDCLASSW {
         style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0),
         lpfnWndProc: Some(pw_proc),
@@ -1440,9 +2149,8 @@ pub fn prompt_password(title: &str, label: &str) -> Option<String> {
         bottom: (150.0 * k) as i32,
     };
     unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(
-            &mut wr, style, false, ex,
-        );
+        let _ =
+            windows::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(&mut wr, style, false, ex);
     }
     let title_w = pw(title);
     let hwnd = unsafe {
@@ -1525,7 +2233,12 @@ pub fn prompt_password(title: &str, label: &str) -> Option<String> {
         };
         mk("Отмена", 20.0, 100.0, PW_ID_CANCEL, false);
         mk("ОК", 260.0, 100.0, PW_ID_OK, true);
-        let _ = SendMessageW(edit, windows::Win32::UI::WindowsAndMessaging::WM_SETFONT, WPARAM(stock.0 as usize), LPARAM(0));
+        let _ = SendMessageW(
+            edit,
+            windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+            WPARAM(stock.0 as usize),
+            LPARAM(0),
+        );
         // фокус в поле
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(edit);
 
@@ -1560,6 +2273,70 @@ pub fn prompt_password(title: &str, label: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Любое закрытие активного окна прогресса просит отмену и закрывает окно;
+// работа и очистка продолжаются на worker-потоке.
+#[cfg(test)]
+mod progress_close_policy_tests {
+    use super::{progress_close_action, ProgressCloseAction, Shared};
+    use std::sync::Arc;
+
+    #[test]
+    fn cli_close_and_worker_completion_are_linearized() {
+        let completed = Shared::new(false);
+        assert!(completed.try_claim_completion());
+        completed.request_cancel();
+        assert!(!completed.is_cancelling());
+
+        let cancelled = Shared::new(false);
+        cancelled.request_cancel();
+        assert!(cancelled.is_cancelling());
+        assert!(!cancelled.try_claim_completion());
+        assert!(!cancelled.is_done());
+    }
+
+    #[test]
+    fn simultaneous_cli_close_and_completion_have_a_single_winner() {
+        for _ in 0..8 {
+            let shared = Shared::new(false);
+            let start = Arc::new(std::sync::Barrier::new(3));
+
+            let cancel_shared = shared.clone();
+            let cancel_start = start.clone();
+            let cancel_thread = std::thread::spawn(move || {
+                cancel_start.wait();
+                cancel_shared.request_cancel();
+            });
+
+            let complete_shared = shared.clone();
+            let complete_start = start.clone();
+            let complete_thread = std::thread::spawn(move || {
+                complete_start.wait();
+                complete_shared.try_claim_completion()
+            });
+
+            start.wait();
+            cancel_thread.join().unwrap();
+            let claimed = complete_thread.join().unwrap();
+            assert_eq!(claimed, !shared.is_cancelling());
+        }
+    }
+
+    #[test]
+    fn busy_close_requests_cancel_and_closes_immediately() {
+        assert_eq!(
+            progress_close_action(true, false),
+            ProgressCloseAction::CancelAndClose
+        );
+        assert_eq!(
+            progress_close_action(false, false),
+            ProgressCloseAction::CancelAndClose
+        );
+        assert_eq!(progress_close_action(true, true), ProgressCloseAction::Close);
+        assert_eq!(progress_close_action(false, true), ProgressCloseAction::Close);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Тесты политики очистки при отмене (раунд 51: P0 — отмена удаляла папку
 // назначения целиком вместе с архивом и прежними файлами пользователя)
 // ---------------------------------------------------------------------------
@@ -1573,7 +2350,10 @@ mod cancel_cleanup_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let d = std::env::temp_dir().join(format!("AuraArcCancelTest-{tag}-{}-{ms}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "AuraArcCancelTest-{tag}-{}-{ms}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1605,10 +2385,22 @@ mod cancel_cleanup_tests {
 
         // прежнее — на месте, созданное — удалено
         assert!(d.join("my.aura").exists(), "архив должен уцелеть");
-        assert!(d.join("user.txt").exists(), "файлы пользователя должны уцелеть");
-        assert!(d.join("old/nested/data.bin").exists(), "вложенное прежнее должно уцелеть");
-        assert!(!d.join("partial2.bin").exists(), "созданный файл должен быть удалён");
-        assert!(!d.join("new").exists(), "созданный каталог должен быть удалён");
+        assert!(
+            d.join("user.txt").exists(),
+            "файлы пользователя должны уцелеть"
+        );
+        assert!(
+            d.join("old/nested/data.bin").exists(),
+            "вложенное прежнее должно уцелеть"
+        );
+        assert!(
+            !d.join("partial2.bin").exists(),
+            "созданный файл должен быть удалён"
+        );
+        assert!(
+            !d.join("new").exists(),
+            "созданный каталог должен быть удалён"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1627,8 +2419,14 @@ mod cancel_cleanup_tests {
             keep: Arc::new(keep),
         });
 
-        assert!(d.join("docs/note.txt").exists(), "каталог из снапшота не должен удаляться");
-        assert!(!d.join("docs/extracted.txt").exists(), "созданное в существующем каталоге удаляется");
+        assert!(
+            d.join("docs/note.txt").exists(),
+            "каталог из снапшота не должен удаляться"
+        );
+        assert!(
+            !d.join("docs/extracted.txt").exists(),
+            "созданное в существующем каталоге удаляется"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1643,11 +2441,147 @@ mod cancel_cleanup_tests {
     }
 
     #[test]
+    fn replacement_cleanup_restores_old_and_removes_new_outputs() {
+        let d = tmp("replace");
+        let old = d.join("archive.aura");
+        let backup = d.join("archive.aura.backup");
+        let new_output = d.join("archive-2.aura");
+        let partial = d.join("partial.tmp");
+        std::fs::write(&backup, b"old archive").unwrap();
+        std::fs::write(&old, b"new archive").unwrap();
+        std::fs::write(&new_output, b"new second volume").unwrap();
+        std::fs::write(&partial, b"unfinished").unwrap();
+
+        run_cleanup(&CancelCleanup::ReplaceFiles {
+            temporary: vec![partial.clone()],
+            replacements: vec![
+                FileReplacement {
+                    target: old.clone(),
+                    backup: backup.clone(),
+                    had_original: true,
+                },
+                FileReplacement {
+                    target: new_output.clone(),
+                    backup: d.join("unused.backup"),
+                    had_original: false,
+                },
+            ],
+        });
+
+        assert_eq!(std::fs::read(&old).unwrap(), b"old archive");
+        assert!(!backup.exists());
+        assert!(!new_output.exists());
+        assert!(!partial.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn replacement_cleanup_keeps_original_when_backup_was_not_moved() {
+        let d = tmp("replace_before_move");
+        let target = d.join("archive.aura");
+        std::fs::write(&target, b"untouched").unwrap();
+        run_cleanup(&CancelCleanup::ReplaceFiles {
+            temporary: Vec::new(),
+            replacements: vec![FileReplacement {
+                target: target.clone(),
+                backup: d.join("missing.backup"),
+                had_original: true,
+            }],
+        });
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn none_plan_is_noop() {
         let d = tmp("noop");
         std::fs::write(d.join("x.txt"), b"y").unwrap();
         run_cleanup(&CancelCleanup::None);
         assert!(d.join("x.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod progress_estimate_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn progress(file: &str, bytes_done: u64, file_size: u64, done: bool) -> ProgressInfo {
+        ProgressInfo {
+            file: file.into(),
+            stage: "Упаковка".into(),
+            index: 0,
+            bytes_done,
+            file_size: Some(file_size),
+            file_bytes_done: if done { file_size } else { 0 },
+            done,
+        }
+    }
+
+    #[test]
+    fn partial_updates_for_same_file_keep_estimation_clock() {
+        let shared = Shared::new(true);
+        shared.ui.lock().unwrap().bytes_total = 64 * 1024 * 1024;
+
+        shared.apply_progress(&progress("Game.ucas", 0, 4 * 1024 * 1024, false));
+        let anchor = std::time::Instant::now() - Duration::from_secs(2);
+        *shared.cur_start.lock().unwrap() = anchor;
+        let before = shared.estimate_bytes();
+
+        // HYBR emits cumulative partial offsets as `.ucas` is read. An update
+        // must not restart the per-file interpolation at zero every few MiB.
+        shared.apply_progress(&progress("Game.ucas", 0, 8 * 1024 * 1024, false));
+
+        assert_eq!(*shared.cur_start.lock().unwrap(), anchor);
+        assert!(
+            shared.estimate_bytes() >= before,
+            "same-file partial progress regressed"
+        );
+    }
+
+    #[test]
+    fn new_file_starts_a_fresh_estimation_clock_after_completed_bytes() {
+        let shared = Shared::new(true);
+        shared.ui.lock().unwrap().bytes_total = 64 * 1024 * 1024;
+
+        shared.apply_progress(&progress("Game.ucas", 0, 8 * 1024 * 1024, false));
+        let old_anchor = std::time::Instant::now() - Duration::from_secs(10);
+        *shared.cur_start.lock().unwrap() = old_anchor;
+        shared.apply_progress(&progress(
+            "Game.ucas",
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+            true,
+        ));
+        shared.apply_progress(&progress(
+            "Game.pak",
+            8 * 1024 * 1024,
+            4 * 1024 * 1024,
+            false,
+        ));
+
+        assert!(*shared.cur_start.lock().unwrap() > old_anchor);
+        assert!(shared.estimate_bytes() >= (8 * 1024 * 1024) as f64);
+    }
+
+    #[test]
+    fn final_archive_write_stays_in_a_non_completed_phase() {
+        let shared = Shared::new(true);
+        {
+            let mut ui = shared.ui.lock().unwrap();
+            ui.stage = "Синхронизация с диском".into();
+            ui.file = "archive.aura".into();
+            ui.bytes_total = 100;
+            ui.bytes_done = 100;
+            ui.file_bytes_done = 42;
+        }
+
+        assert!(is_finalizing_snapshot(&shared.snapshot()));
+        assert_eq!(shared.percent(), 99.0);
+
+        shared.ui.lock().unwrap().done = true;
+        assert!(!is_finalizing_snapshot(&shared.snapshot()));
+        assert_eq!(shared.percent(), 100.0);
     }
 }
