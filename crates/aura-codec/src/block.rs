@@ -37,6 +37,29 @@ pub const TRANSFORM_DELTA4: u8 = 5;
 /// (calls/jmps/jcc). Декодер: тело → join, боковые → reassemble.
 pub const TRANSFORM_BCJ2: u8 = 6;
 
+/// Подсказка сканера о преобладающем формате данных в solid-блоке.
+///
+/// Это только выбор эвристик кодера: `BlockHint` не сериализуется в HYBR и
+/// не меняет формат/декодирование существующих блоков.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BlockHint {
+    /// Класс неизвестен — сохранить прежние эвристики.
+    #[default]
+    Generic,
+    /// Исполняемый код и библиотеки: допускается BCJ/BCJ2.
+    Code,
+    /// Текст, исходники и конфигурация: не пробовать BCJ.
+    Text,
+    /// PNG/ZIP-подобные данные после необязательного Preflate.
+    Deflate,
+    /// PCM/bitmap-подобные данные: разрешить Delta, но не BCJ.
+    RawMedia,
+    /// Игровой пакет: быстрая энтропийная проба перед HYBR.
+    GamePackage,
+    /// Уже сжатые/высокоэнтропийные данные: хранить RAW без HYBR-поиска.
+    Incompressible,
+}
+
 /// BLAKE3 данных (32 байта) — контроль целостности блока (v2).
 fn blake3(data: &[u8]) -> [u8; 32] {
     *blake3::Hasher::new().update(data).finalize().as_bytes()
@@ -298,17 +321,81 @@ fn raw_probe_decision(data: &[u8]) -> RawProbeDecision {
     let Some(sample) = raw_probe_sample(data) else {
         return RawProbeDecision::default();
     };
-    let entropy = byte_entropy(&sample);
-    if entropy <= RAW_PROBE_ENTROPY && !format_signature {
+    raw_probe_decision_from_sample(&sample, RAW_PROBE_ENTROPY, format_signature, true)
+}
+
+/// Игровые пакеты получают более ранний, но консервативный гейт: высокую
+/// энтропию подтверждаем zstd-1, а delta-сигнал сохраняет шанс на HYBR.
+fn raw_probe_decision_for_hint(data: &[u8], hint: BlockHint) -> RawProbeDecision {
+    match hint {
+        BlockHint::Incompressible => RawProbeDecision {
+            bypass: true,
+            format_bypass: false,
+        },
+        BlockHint::GamePackage => {
+            let Some(sample) = game_package_probe_sample(data) else {
+                return RawProbeDecision::default();
+            };
+            raw_probe_decision_from_sample(&sample, 7.5, false, false)
+        }
+        BlockHint::Deflate => {
+            let format_signature = has_precompressed_signature(data);
+            let Some(sample) = raw_probe_sample(data) else {
+                return RawProbeDecision::default();
+            };
+            raw_probe_decision_from_sample(&sample, 7.85, format_signature, false)
+        }
+        BlockHint::Text | BlockHint::RawMedia => {
+            let format_signature = has_precompressed_signature(data);
+            let Some(sample) = raw_probe_sample(data) else {
+                return RawProbeDecision::default();
+            };
+            raw_probe_decision_from_sample(
+                &sample,
+                RAW_PROBE_ENTROPY,
+                format_signature,
+                false,
+            )
+        }
+        BlockHint::Generic | BlockHint::Code => raw_probe_decision(data),
+    }
+}
+
+fn game_package_probe_sample(data: &[u8]) -> Option<Vec<u8>> {
+    const MIN_SAMPLE: usize = 16 * 1024;
+    if data.len() < MIN_SAMPLE {
+        return None;
+    }
+    if data.len() >= RAW_PROBE_MIN_BLOCK {
+        return raw_probe_sample(data);
+    }
+    let sample_len = (16 * 1024).min(data.len() / RAW_PROBE_SAMPLE_COUNT);
+    let last_start = data.len() - sample_len;
+    let mut sample = Vec::with_capacity(sample_len * RAW_PROBE_SAMPLE_COUNT);
+    for i in 0..RAW_PROBE_SAMPLE_COUNT {
+        let start = last_start * i / (RAW_PROBE_SAMPLE_COUNT - 1);
+        sample.extend_from_slice(&data[start..start + sample_len]);
+    }
+    Some(sample)
+}
+
+fn raw_probe_decision_from_sample(
+    sample: &[u8],
+    entropy_threshold: f64,
+    format_signature: bool,
+    probe_bcj2: bool,
+) -> RawProbeDecision {
+    let entropy = byte_entropy(sample);
+    if entropy <= entropy_threshold && !format_signature {
         return RawProbeDecision::default();
     }
-    let Ok(probe) = zstd::bulk::compress(&sample, 1) else {
+    let Ok(probe) = zstd::bulk::compress(sample, 1) else {
         return RawProbeDecision::default();
     };
     if probe.len() as f64 / sample.len() as f64 <= RAW_PROBE_ZSTD_RATIO {
         return RawProbeDecision::default();
     }
-    if probe_has_delta_signal(&sample, entropy) || probe_has_bcj2_signal(&sample) {
+    if probe_has_delta_signal(sample, entropy) || (probe_bcj2 && probe_has_bcj2_signal(sample)) {
         return RawProbeDecision::default();
     }
     RawProbeDecision {
@@ -408,8 +495,17 @@ fn compress_block_unchecked(
     level: u32,
     src_hash: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
+    compress_block_unchecked_with_hint(data, level, src_hash, BlockHint::Generic)
+}
+
+fn compress_block_unchecked_with_hint(
+    data: &[u8],
+    level: u32,
+    src_hash: &[u8; 32],
+    hint: BlockHint,
+) -> Result<Vec<u8>, String> {
     let level = level.clamp(1, 22);
-    let (transformed, transform) = transform_apply(data);
+    let (transformed, transform) = transform_apply_for_hint(data, hint);
     let orig_len = transformed.len() as u64;
     let (codec, payload) = if transformed.is_empty() {
         (CODEC_RAW, transformed)
@@ -427,6 +523,26 @@ fn compress_block_unchecked(
     Ok(write_container(transform, &descs, &[payload], src_hash))
 }
 
+fn transform_apply_for_hint(data: &[u8], hint: BlockHint) -> (Vec<u8>, u8) {
+    match hint {
+        BlockHint::Generic | BlockHint::Code => transform_apply(data),
+        BlockHint::RawMedia => {
+            if let Some(stride) = best_delta_stride(data) {
+                (
+                    delta_encode(data, stride),
+                    TRANSFORM_DELTA1 + stride as u8 - 1,
+                )
+            } else {
+                (data.to_vec(), TRANSFORM_NONE)
+            }
+        }
+        BlockHint::Text
+        | BlockHint::Deflate
+        | BlockHint::GamePackage
+        | BlockHint::Incompressible => (data.to_vec(), TRANSFORM_NONE),
+    }
+}
+
 /// Сжать блок данных (до ~32 МиБ) в контейнер HYBR.
 /// Перед zstd/трансформами используется энтропийный и пробный гейт;
 /// блоки, уже сжатые видео/архивным кодеком, сразу становятся CODEC_RAW.
@@ -436,6 +552,20 @@ pub fn compress_block(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
     }
     let src_hash = blake3(data);
     compress_block_unchecked(data, level, &src_hash)
+}
+
+/// Сжать блок с подсказкой сканера. Подсказка влияет только на encoder path;
+/// контейнер HYBR и его декодирование остаются прежними.
+pub fn compress_block_with_hint(
+    data: &[u8],
+    level: u32,
+    hint: BlockHint,
+) -> Result<Vec<u8>, String> {
+    if raw_probe_decision_for_hint(data, hint).bypass {
+        return Ok(raw_block_container(data, &blake3(data)));
+    }
+    let src_hash = blake3(data);
+    compress_block_unchecked_with_hint(data, level, &src_hash, hint)
 }
 
 /// Гибридный путь (этапы 02–04): transform/BCJ2 → Split-LZ → rANS-потоки;
@@ -562,6 +692,16 @@ fn transform_apply_simple(data: &[u8]) -> (Vec<u8>, u8) {
     }
 }
 
+fn transform_apply_hybr(data: &[u8], hint: BlockHint) -> (Vec<u8>, u8) {
+    match hint {
+        BlockHint::Generic | BlockHint::Code | BlockHint::RawMedia => transform_apply_simple(data),
+        BlockHint::Text
+        | BlockHint::Deflate
+        | BlockHint::GamePackage
+        | BlockHint::Incompressible => (data.to_vec(), TRANSFORM_NONE),
+    }
+}
+
 #[inline]
 fn encoded_container_len(stream_count: usize, payload_len: u64) -> u64 {
     8u64.saturating_add((stream_count as u64).saturating_mul(17))
@@ -570,11 +710,21 @@ fn encoded_container_len(stream_count: usize, payload_len: u64) -> u64 {
 }
 
 pub fn compress_block_hybr(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
-    if should_bypass_compression(data) {
+    compress_block_hybr_with_hint(data, level, BlockHint::Generic)
+}
+
+/// HYBR-кодирование с подсказкой формата для отключения неподходящих
+/// трансформов и раннего обхода дорогого Split-LZ на игровых/сжатых данных.
+pub fn compress_block_hybr_with_hint(
+    data: &[u8],
+    level: u32,
+    hint: BlockHint,
+) -> Result<Vec<u8>, String> {
+    if raw_probe_decision_for_hint(data, hint).bypass {
         return Ok(raw_block_container(data, &blake3(data)));
     }
     let src_hash = blake3(data);
-    compress_block_hybr_unchecked(data, level, &src_hash, None)
+    compress_block_hybr_unchecked(data, level, &src_hash, None, hint)
 }
 
 /// Для .aura: `None` означает, что лучший вариант — хранить исходный чанк
@@ -690,7 +840,13 @@ fn compress_block_hybr_if_smaller_after_probe(
     level: u32,
     src_hash: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, String> {
-    let packed = compress_block_hybr_unchecked(data, level, src_hash, None)?;
+    let packed = compress_block_hybr_unchecked(
+        data,
+        level,
+        src_hash,
+        None,
+        BlockHint::Generic,
+    )?;
     Ok((packed.len() < data.len()).then_some(packed))
 }
 
@@ -700,7 +856,13 @@ fn compress_block_hybr_if_smaller_after_probe_profiled(
     src_hash: &[u8; 32],
     timing: &mut HybrBlockTiming,
 ) -> Result<Option<Vec<u8>>, String> {
-    let packed = compress_block_hybr_unchecked(data, level, src_hash, Some(timing))?;
+    let packed = compress_block_hybr_unchecked(
+        data,
+        level,
+        src_hash,
+        Some(timing),
+        BlockHint::Generic,
+    )?;
     Ok((packed.len() < data.len()).then_some(packed))
 }
 
@@ -709,6 +871,7 @@ fn compress_block_hybr_unchecked(
     level: u32,
     src_hash: &[u8; 32],
     mut timing: Option<&mut HybrBlockTiming>,
+    hint: BlockHint,
 ) -> Result<Vec<u8>, String> {
     let level = level.clamp(1, 22);
     // Считаем настоящий fallback один раз: раньше сначала полностью
@@ -716,7 +879,7 @@ fn compress_block_hybr_unchecked(
     // zstd в compress_block (уже после transform). Сравниваем готовые
     // контейнеры, включая заголовки, и возвращаем сохранённый fallback.
     let fallback_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let fallback_result = compress_block_unchecked(data, level, src_hash);
+    let fallback_result = compress_block_unchecked_with_hint(data, level, src_hash, hint);
     add_hybr_stage_time(&mut timing, fallback_started, HybrStage::Fallback);
     let fallback = fallback_result?;
     let fallback_len = fallback.len() as u64;
@@ -724,8 +887,14 @@ fn compress_block_hybr_unchecked(
 
     // 1) BCJ2-Split для кодоподобных блоков (этап 04):
     //    тело → Split-LZ (5 потоков), адреса CALL/JMP/Jcc → 3 боковых потока
-    let bcj2_probe_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let has_bcj2_signal = !std::env::var_os("AURA_NO_BCJ").is_some() && code_like(data);
+    let bcj2_allowed = matches!(hint, BlockHint::Generic | BlockHint::Code);
+    let bcj2_probe_started = if bcj2_allowed {
+        timing.as_ref().map(|_| std::time::Instant::now())
+    } else {
+        None
+    };
+    let has_bcj2_signal =
+        bcj2_allowed && !std::env::var_os("AURA_NO_BCJ").is_some() && code_like(data);
     add_hybr_stage_time(&mut timing, bcj2_probe_started, HybrStage::Bcj2Probe);
     if has_bcj2_signal {
         let bcj2_started = timing.as_ref().map(|_| std::time::Instant::now());
@@ -761,7 +930,7 @@ fn compress_block_hybr_unchecked(
 
     // 2) обычный путь: delta-трансформ или без него + Split-LZ (5 потоков)
     let delta_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let (transformed, transform) = transform_apply_simple(data);
+    let (transformed, transform) = transform_apply_hybr(data, hint);
     add_hybr_stage_time(&mut timing, delta_started, HybrStage::DeltaTransform);
     let split_started = timing.as_ref().map(|_| std::time::Instant::now());
     let s = split_ws(&transformed, hybr_level, timing.as_deref_mut());
@@ -1200,6 +1369,49 @@ mod tests {
                 (seed >> 32) as u8
             })
             .collect()
+    }
+
+    fn synthetic_limited_entropy(len: usize, alphabet: u16) -> Vec<u8> {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 32) % alphabet as u64) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn game_package_hint_applies_the_lower_entropy_bypass_threshold() {
+        let data = synthetic_limited_entropy(256 * 1024, 200);
+        let sample = game_package_probe_sample(&data).expect("game probe sample");
+        let entropy = byte_entropy(&sample);
+        assert!(entropy > 7.5 && entropy <= RAW_PROBE_ENTROPY, "entropy={entropy}");
+        let zstd_ratio =
+            zstd::bulk::compress(&sample, 1).unwrap().len() as f64 / sample.len() as f64;
+        assert!(zstd_ratio > RAW_PROBE_ZSTD_RATIO);
+        assert!(!raw_probe_decision(&data).bypass);
+        assert!(raw_probe_decision_for_hint(&data, BlockHint::GamePackage).bypass);
+
+        let packed = compress_block_hybr_with_hint(&data, 9, BlockHint::GamePackage).unwrap();
+        assert_eq!(packed[8], CODEC_RAW);
+        assert_eq!(decompress_block(&packed).unwrap(), data);
+    }
+
+    #[test]
+    fn incompressible_hint_stores_raw_and_raw_media_keeps_delta() {
+        let data = synthetic_noise(64 * 1024);
+        let packed = compress_block_hybr_with_hint(&data, 9, BlockHint::Incompressible).unwrap();
+        assert_eq!(packed[8], CODEC_RAW);
+        assert_eq!(decompress_block(&packed).unwrap(), data);
+
+        let pcm = synthetic_pcm(512 * 1024);
+        let (_, delta_transform) = transform_apply_for_hint(&pcm, BlockHint::RawMedia);
+        assert!((TRANSFORM_DELTA1..=TRANSFORM_DELTA4).contains(&delta_transform));
+        let (_, text_transform) = transform_apply_for_hint(&pcm, BlockHint::Text);
+        assert_eq!(text_transform, TRANSFORM_NONE);
     }
 
     #[test]

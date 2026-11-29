@@ -1945,3 +1945,29 @@ raw — для будущего встраивания в stand.
   corpus/bench-каталогов и файлов >20 МиБ), поэтому влияние на runtime и
   размер после раундов 72–73 не приписывается и не измерялось. `git diff
   --check` проходит.
+
+## Раунд 74 — классификация HYSD-файлов и BlockHint для кодера
+
+- `stand.rs` во время обхода читает только первые 32 КиБ каждого файла,
+  классифицирует его в `Code`, `Text`, `Deflate`, `RawMedia`, `GamePackage`,
+  `Incompressible` или `Generic` по magic bytes, UTF-8/printability, энтропии
+  и delta-сигналу. Распознаются MZ/ELF/Mach-O/ar, PNG/ZIP/GZIP, WAV/BMP/DDS,
+  распространённые уже сжатые сигнатуры и игровые расширения. DDS DXT/BC7
+  направляются в `Incompressible`, RGBA-подобные — в `RawMedia`.
+- Список сортируется детерминированно по `(FileClass, lowercase extension,
+  lowercase relative path)` с исходным путём как tie-breaker. При добавлении
+  первого уникального чанка нового класса текущий solid-блок отправляется
+  раньше, поэтому класс каждого созданного блока однороден; FastCDC и
+  дедупликация между классами сохранены.
+- `block.rs` получил `BlockHint` и совместимые API `compress_block_with_hint` /
+  `compress_block_hybr_with_hint`; подсказка не записывается в HYBR. Code/
+  Generic сохраняют BCJ-эвристики, Text/Deflate/RawMedia не пробуют BCJ2,
+  RawMedia может выбрать Delta, GamePackage получает подтверждённый zstd-1
+  entropy gate с порогом 7,5, а Incompressible сразу хранится RAW без Split-LZ.
+  Для Generic сохранён прежний encoder path.
+- Проверки в изолированной offline-копии `aura-codec`: **69 unit + 11
+  integration, 80 passed, 0 failed** (с Rust 1.100.1 и локальным directory
+  source); добавлены тесты классификации/сортировки, class-boundary roundtrip,
+  GamePackage gate, Incompressible RAW и Delta для RawMedia. Corpus baseline
+  не измерялся; сортировка/маршрутизация пока не бенчмаркировались на целевом
+  корпусе.

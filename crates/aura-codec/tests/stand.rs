@@ -564,4 +564,31 @@ mod tests {
         assert_eq!(report.files_ok, 1);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn solid_blocks_split_at_file_class_boundaries_and_roundtrip() {
+        let root = std::env::temp_dir().join(format!("aura_hysd_classes_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        let mut executable = vec![0u8; 8 * 1024];
+        executable[..2].copy_from_slice(b"MZ");
+        write(&src, "program.exe", &executable);
+        write(
+            &src,
+            "service.txt",
+            "service started: ready\n".repeat(512).as_bytes(),
+        );
+
+        for (name, hybr) in [("classes-hybr.hysd", true), ("classes-zstd.hysd", false)] {
+            let archive = root.join(name);
+            let report = pack_dir(&src, &archive, 5, Arc::new(|_| {}), hybr).expect("pack");
+            assert_eq!(report.blocks, 2, "CODE и TEXT должны быть в разных solid-блоках");
+            let verified = verify_file(&archive, Arc::new(|_| {})).expect("verify");
+            assert!(verified.failed.is_empty(), "провалы: {:?}", verified.failed);
+            assert_eq!(verified.files_ok, 2);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

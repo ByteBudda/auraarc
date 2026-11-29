@@ -26,7 +26,10 @@
 //! PNG из (журнал, raw) и сверяет исходный BLAKE3. При любом расхождении на
 //! упаковке — откат в режим mode=0 (обычные чанки).
 
-use crate::block::{compress_block, compress_block_hybr, decompress_block_limited};
+use crate::block::{
+    compress_block, compress_block_with_hint, compress_block_hybr_with_hint,
+    decompress_block_limited, BlockHint,
+};
 use crate::cdc::cut;
 use crate::cdc::Chunker;
 use crate::preflate::{
@@ -148,8 +151,49 @@ pub struct VerifyReport {
     pub repaired_blocks: u64,
 }
 
-/// Рекурсивный список файлов каталога, детерминированный порядок.
-fn collect_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// Приоритеты одновременно задают детерминированную solid-группировку.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FileClass {
+    Code,
+    Text,
+    Deflate,
+    RawMedia,
+    GamePackage,
+    Incompressible,
+    Generic,
+}
+
+impl FileClass {
+    fn block_hint(self) -> BlockHint {
+        match self {
+            Self::Code => BlockHint::Code,
+            Self::Text => BlockHint::Text,
+            Self::Deflate => BlockHint::Deflate,
+            Self::RawMedia => BlockHint::RawMedia,
+            Self::GamePackage => BlockHint::GamePackage,
+            Self::Incompressible => BlockHint::Incompressible,
+            Self::Generic => BlockHint::Generic,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScannedFile {
+    path: PathBuf,
+    class: FileClass,
+    extension: String,
+    relative_name: String,
+    sort_name: String,
+}
+
+const FILE_CLASS_SAMPLE_BYTES: usize = 32 * 1024;
+const FILE_CLASS_INCOMPRESSIBLE_ENTROPY: f64 = 7.85;
+const FILE_CLASS_CODE_ENTROPY_LIMIT: f64 = 7.8;
+const FILE_CLASS_DELTA_GAIN: f64 = 0.35;
+
+/// Рекурсивный список файлов: классификация читает только префикс, а сортировка
+/// выстраивает однородные группы до FastCDC и solid-сборки.
+fn collect_files(dir: &Path) -> Result<Vec<ScannedFile>, String> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -162,29 +206,245 @@ fn collect_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
             if ft.is_dir() {
                 subdirs.push(p);
             } else if ft.is_file() {
-                out.push(p);
+                let extension = normalized_extension(&p);
+                let sample = read_classification_sample(&p)?;
+                let class = classify_file_sample(&extension, &sample);
+                let relative_name = rel_name(dir, &p);
+                out.try_reserve(1)
+                    .map_err(|_| "Не удалось расширить список файлов".to_string())?;
+                out.push(ScannedFile {
+                    path: p,
+                    class,
+                    extension,
+                    sort_name: relative_name.to_lowercase(),
+                    relative_name,
+                });
             }
         }
         subdirs.sort();
         for s in subdirs {
             stack.push(s);
-            // этап 04: группировка по классам — код (exe/dll/rlib/so/obj) в начало
         }
     }
-    // solid-блоки получаются однородными
-    out.sort_by_key(|p| (file_class(p), p.to_string_lossy().to_lowercase()));
+    sort_scanned_files(&mut out);
     Ok(out)
 }
 
-fn file_class(p: &Path) -> u8 {
-    let ext = p
-        .extension()
+fn sort_scanned_files(files: &mut [ScannedFile]) {
+    files.sort_by(|a, b| {
+        a.class
+            .cmp(&b.class)
+            .then_with(|| a.extension.cmp(&b.extension))
+            .then_with(|| a.sort_name.cmp(&b.sort_name))
+            .then_with(|| a.relative_name.cmp(&b.relative_name))
+    });
+}
+
+fn normalized_extension(p: &Path) -> String {
+    p.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "exe" | "dll" | "rlib" | "so" | "dylib" | "o" | "obj" | "a" | "lib" => 0,
-        _ => 1,
+        .unwrap_or_default()
+}
+
+fn read_classification_sample(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut limited = file.take(FILE_CLASS_SAMPLE_BYTES as u64);
+    let mut sample = Vec::with_capacity(FILE_CLASS_SAMPLE_BYTES);
+    limited
+        .read_to_end(&mut sample)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(sample)
+}
+
+fn classify_file_sample(extension: &str, sample: &[u8]) -> FileClass {
+    let entropy = sample_entropy(sample);
+
+    if let Some(dds_class) = classify_dds(sample) {
+        return dds_class;
     }
+    // Сигнатуры ZIP/PNG/GZIP сильнее расширения, в том числе для SFX ZIP.
+    if has_deflate_signature(sample) {
+        return FileClass::Deflate;
+    }
+    // У игровых контейнеров важен block-level entropy gate: не классифицируем
+    // целый .ucas как incompressible по одному Oodle-сегменту в начале.
+    if is_game_package_extension(extension) {
+        return FileClass::GamePackage;
+    }
+    if has_raw_media_signature(sample) {
+        return FileClass::RawMedia;
+    }
+    if has_precompressed_media_signature(sample) {
+        return FileClass::Incompressible;
+    }
+    if has_code_signature(sample) {
+        return if entropy > FILE_CLASS_CODE_ENTROPY_LIMIT {
+            FileClass::Incompressible
+        } else {
+            FileClass::Code
+        };
+    }
+    if is_printable_utf8(sample) {
+        return FileClass::Text;
+    }
+    if sample.is_empty() && is_text_extension(extension) {
+        return FileClass::Text;
+    }
+    // PCM и TGA не имеют надёжной общей сигнатуры.
+    if matches!(extension, "pcm" | "tga") {
+        return FileClass::RawMedia;
+    }
+    if entropy > FILE_CLASS_INCOMPRESSIBLE_ENTROPY {
+        return if has_delta_signal(sample, entropy) {
+            FileClass::RawMedia
+        } else {
+            FileClass::Incompressible
+        };
+    }
+    FileClass::Generic
+}
+
+fn sample_entropy(sample: &[u8]) -> f64 {
+    if sample.is_empty() {
+        return 0.0;
+    }
+    let mut histogram = [0u64; 256];
+    for &byte in sample {
+        histogram[byte as usize] += 1;
+    }
+    entropy_from_histogram(&histogram, sample.len())
+}
+
+fn entropy_from_histogram(histogram: &[u64; 256], sample_len: usize) -> f64 {
+    if sample_len == 0 {
+        return 0.0;
+    }
+    let total = sample_len as f64;
+    histogram
+        .iter()
+        .filter(|&&count| count != 0)
+        .map(|&count| {
+            let probability = count as f64 / total;
+            -probability * probability.log2()
+        })
+        .sum()
+}
+
+fn has_delta_signal(sample: &[u8], raw_entropy: f64) -> bool {
+    (1..=4).any(|stride| {
+        let mut histogram = [0u64; 256];
+        let prefix = stride.min(sample.len());
+        for &byte in &sample[..prefix] {
+            histogram[byte as usize] += 1;
+        }
+        for index in prefix..sample.len() {
+            let delta = sample[index].wrapping_sub(sample[index - stride]);
+            histogram[delta as usize] += 1;
+        }
+        raw_entropy - entropy_from_histogram(&histogram, sample.len()) >= FILE_CLASS_DELTA_GAIN
+    })
+}
+
+fn is_printable_utf8(sample: &[u8]) -> bool {
+    let text = match std::str::from_utf8(sample) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => {
+            let Ok(text) = std::str::from_utf8(&sample[..error.valid_up_to()]) else {
+                return false;
+            };
+            text
+        }
+        Err(_) => return false,
+    };
+    if text.is_empty() || sample.contains(&0) {
+        return false;
+    }
+    let mut chars = 0usize;
+    let mut printable = 0usize;
+    for ch in text.chars() {
+        chars += 1;
+        if !ch.is_control() || ch.is_whitespace() {
+            printable += 1;
+        }
+    }
+    chars != 0 && printable * 100 >= chars * 85
+}
+
+fn has_deflate_signature(sample: &[u8]) -> bool {
+    sample.starts_with(b"\x89PNG\r\n\x1a\n")
+        || sample
+            .windows(4)
+            .any(|w| w == b"PK\x03\x04" || w == b"PK\x05\x06" || w == b"PK\x07\x08")
+        || sample.starts_with(b"\x1f\x8b")
+}
+
+fn has_raw_media_signature(sample: &[u8]) -> bool {
+    sample.starts_with(b"BM")
+        || (sample.starts_with(b"RIFF") && sample.get(8..12) == Some(&b"WAVE"[..]))
+}
+
+fn classify_dds(sample: &[u8]) -> Option<FileClass> {
+    if !sample.starts_with(b"DDS ") {
+        return None;
+    }
+    let fourcc = sample.get(84..88)?;
+    if fourcc == b"DXT1"
+        || fourcc == b"DXT3"
+        || fourcc == b"DXT5"
+        || fourcc == b"ATI1"
+        || fourcc == b"ATI2"
+        || fourcc == b"BC4U"
+        || fourcc == b"BC5U"
+        || fourcc.starts_with(b"BC")
+    {
+        return Some(FileClass::Incompressible);
+    }
+    if fourcc == b"DX10" {
+        let dxgi = u32::from_le_bytes(sample.get(128..132)?.try_into().ok()?);
+        return Some(if (70..=84).contains(&dxgi) || (94..=99).contains(&dxgi) {
+            FileClass::Incompressible
+        } else {
+            FileClass::RawMedia
+        });
+    }
+    Some(FileClass::RawMedia)
+}
+
+fn has_precompressed_media_signature(sample: &[u8]) -> bool {
+    sample.starts_with(b"\xff\xd8\xff") // JPEG
+        || sample.starts_with(b"7z\xbc\xaf\x27\x1c")
+        || sample.starts_with(b"Rar!\x1a\x07")
+        || sample.starts_with(b"\x28\xb5\x2f\xfd") // Zstandard
+        || sample.starts_with(b"\xfd7zXZ\0") // XZ
+        || sample.starts_with(b"OggS")
+        || sample.starts_with(b"\x1a\x45\xdf\xa3") // WebM/Matroska
+        || sample.get(4..8) == Some(&b"ftyp"[..]) // MP4/MOV
+        || (sample.starts_with(b"RIFF") && sample.get(8..12) == Some(&b"WEBP"[..]))
+        || sample.starts_with(b"ID3") // MP3
+}
+
+fn has_code_signature(sample: &[u8]) -> bool {
+    sample.starts_with(b"MZ")
+        || sample.starts_with(b"\x7fELF")
+        || sample.starts_with(b"!<arch>\n")
+        || sample.starts_with(b"\xfe\xed\xfa\xce")
+        || sample.starts_with(b"\xce\xfa\xed\xfe")
+        || sample.starts_with(b"\xfe\xed\xfa\xcf")
+        || sample.starts_with(b"\xcf\xfa\xed\xfe")
+        || sample.starts_with(b"\xca\xfe\xba\xbe")
+}
+
+fn is_game_package_extension(extension: &str) -> bool {
+    matches!(extension, "pak" | "ucas" | "bundle" | "vpk" | "bsa")
+}
+
+fn is_text_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "log" | "txt" | "json" | "xml" | "yaml" | "yml" | "csv" | "ini" | "lua"
+            | "py" | "rs" | "utoc" | "toml" | "md" | "js" | "ts" | "c" | "h" | "cpp"
+            | "hpp" | "css" | "html" | "sql" | "sh" | "conf" | "cfg"
+    )
 }
 
 fn rel_name(dir: &Path, p: &Path) -> String {
@@ -255,7 +515,8 @@ pub fn pack_dir_fec(
     let n_workers = std::thread::available_parallelism()
         .map(|n| n.get().min(16))
         .unwrap_or(2);
-    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<u8>)>(n_workers * 2);
+    let (job_tx, job_rx) =
+        std::sync::mpsc::sync_channel::<(u32, Vec<u8>, BlockHint)>(n_workers * 2);
     let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
     let (res_tx, res_rx) =
         std::sync::mpsc::sync_channel::<Result<(u32, Vec<u8>), String>>(n_workers * 2);
@@ -271,13 +532,13 @@ pub fn pack_dir_fec(
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
             s.spawn(move || loop {
-                let Ok((idx, data)) = job_rx.lock().unwrap().recv() else {
+                let Ok((idx, data, hint)) = job_rx.lock().unwrap().recv() else {
                     break;
                 };
                 match if hybr {
-                    compress_block_hybr(&data, level)
+                    compress_block_hybr_with_hint(&data, level, hint)
                 } else {
-                    compress_block(&data, level)
+                    compress_block_with_hint(&data, level, hint)
                 } {
                     Ok(p) => {
                         if res_tx.send(Ok((idx, p))).is_err() {
@@ -296,12 +557,11 @@ pub fn pack_dir_fec(
 
         // читатель: файлы → FastCDC → индекс дедупа → блоки в job_tx
         let files_c = files.clone();
-        let dir_c = dir.to_path_buf();
         let files_out = stand_files.clone();
         let raw_c = raw_bytes.clone();
         let progress_c = progress.clone();
         let reader = s.spawn(move || {
-            let send = |cur: &mut Vec<u8>, idx: u32| -> Result<(), String> {
+            let send = |cur: &mut Vec<u8>, idx: u32, hint: BlockHint| -> Result<(), String> {
                 if usize::try_from(idx).map_or(true, |index| index >= MAX_VERIFY_BLOCKS) {
                     return Err("HYSD: число блоков превышает лимит verify".into());
                 }
@@ -311,7 +571,7 @@ pub fn pack_dir_fec(
                 // realloc при чтении следующего гигантского файла.
                 let block = std::mem::replace(cur, Vec::with_capacity(BLOCK_TARGET + (1 << 20)));
                 job_tx
-                    .send((idx, block))
+                    .send((idx, block, hint))
                     .map_err(|_| "Читатель остановлен".to_string())
             };
             let mut chunker = Chunker::new();
@@ -321,6 +581,7 @@ pub fn pack_dir_fec(
             let mut stats = (0u64, 0u64, 0u64); // chunks, dup_chunks, dup_bytes
             let mut cur: Vec<u8> = Vec::with_capacity(BLOCK_TARGET + (1 << 20));
             let mut block_idx = 0u32;
+            let mut current_block_hint = BlockHint::Generic;
             let mut range_total = 0usize;
             // обработка чанка: дедуп + добавление в solid-блок; хеш файла —
             // цепочка BLAKE3-хешей чанков (порядок файла; расположение блоков
@@ -328,7 +589,9 @@ pub fn pack_dir_fec(
             let mut pf_files = 0u64;
             let mut process = |ch: &[u8],
                                ranges: &mut Vec<(u32, u64, u64)>,
-                               fhash: &mut Hasher|
+                               fhash: &mut Hasher,
+                               file_hint: BlockHint,
+                               current_hint: &mut BlockHint|
              -> Result<(), String> {
                 stats.0 += 1;
                 let ch_hash = *Hasher::new().update(ch).finalize().as_bytes();
@@ -341,9 +604,16 @@ pub fn pack_dir_fec(
                     stats.2 += ch.len() as u64;
                     (b, o)
                 } else {
-                    if BLOCK_TARGET - cur.len() < ch.len() {
-                        send(&mut cur, block_idx)?;
+                    if !cur.is_empty() && *current_hint != file_hint {
+                        send(&mut cur, block_idx, *current_hint)?;
                         block_idx += 1;
+                    }
+                    if BLOCK_TARGET - cur.len() < ch.len() {
+                        send(&mut cur, block_idx, *current_hint)?;
+                        block_idx += 1;
+                    }
+                    if cur.is_empty() {
+                        *current_hint = file_hint;
                     }
                     let e = (block_idx, cur.len() as u64);
                     cur.extend_from_slice(ch);
@@ -360,7 +630,9 @@ pub fn pack_dir_fec(
                 Ok(())
             };
             let mut buf = vec![0u8; 4 << 20];
-            for (fi, p) in files_c.iter().enumerate() {
+            for (fi, scanned) in files_c.iter().enumerate() {
+                let p = &scanned.path;
+                let file_hint = scanned.class.block_hint();
                 let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
                 let size = f.metadata().map_err(|e| e.to_string())?.len();
                 raw_c.fetch_add(size, Ordering::Relaxed);
@@ -368,11 +640,8 @@ pub fn pack_dir_fec(
                 // байт-точный раундтрип; при успехе хранится журнал + raw
                 // (откат при несовпадении)
                 let mut pf: Option<(Vec<u8>, [u8; 32])> = None; // (stored, hash оригинала)
-                let ext = p
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if pf_candidate(&ext) && size >= PF_MIN && size <= PF_MAX {
+                let ext = &scanned.extension;
+                if pf_candidate(ext) && size >= PF_MIN && size <= PF_MAX {
                     let mut bytes = Vec::with_capacity(size as usize);
                     f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
                     let sp = if ext == "png" {
@@ -398,10 +667,16 @@ pub fn pack_dir_fec(
                 if let Some((stored, hash)) = pf {
                     pf_files += 1;
                     for (o, l) in cut(&stored) {
-                        process(&stored[o..o + l], &mut ranges, &mut hasher)?;
+                        process(
+                            &stored[o..o + l],
+                            &mut ranges,
+                            &mut hasher,
+                            file_hint,
+                            &mut current_block_hint,
+                        )?;
                     }
                     files_out.lock().unwrap().push(StandFile {
-                        name: rel_name(&dir_c, p),
+                        name: scanned.relative_name.clone(),
                         size,
                         hash,
                         mode: MODE_PREFLATE,
@@ -426,17 +701,29 @@ pub fn pack_dir_fec(
                     let filled = chunker.in_chunk + got;
                     let bounds = chunker.scan(&buf, filled);
                     for (a, b) in &bounds {
-                        process(&buf[*a..*b], &mut ranges, &mut hasher)?;
+                        process(
+                            &buf[*a..*b],
+                            &mut ranges,
+                            &mut hasher,
+                            file_hint,
+                            &mut current_block_hint,
+                        )?;
                     }
                     chunker.rotate(&mut buf, filled);
                     done += got as u64;
                 }
                 if let Some(tail) = chunker.finish() {
-                    process(&buf[..tail], &mut ranges, &mut hasher)?;
+                    process(
+                        &buf[..tail],
+                        &mut ranges,
+                        &mut hasher,
+                        file_hint,
+                        &mut current_block_hint,
+                    )?;
                 }
                 let hash: [u8; 32] = *hasher.finalize().as_bytes();
                 files_out.lock().unwrap().push(StandFile {
-                    name: rel_name(&dir_c, p),
+                    name: scanned.relative_name.clone(),
                     size,
                     hash,
                     mode: MODE_PLAIN,
@@ -447,7 +734,7 @@ pub fn pack_dir_fec(
                 }
             }
             if !cur.is_empty() {
-                send(&mut cur, block_idx)?;
+                send(&mut cur, block_idx, current_block_hint)?;
                 block_idx += 1;
             }
             Ok((block_idx, stats, pf_files))
@@ -1452,4 +1739,133 @@ pub fn verify_file(
         secs: t0.elapsed().as_secs_f64(),
         repaired_blocks: repaired,
     })
+}
+
+#[cfg(test)]
+mod file_class_tests {
+    use super::*;
+
+    fn deterministic_noise(len: usize, alphabet: u16) -> Vec<u8> {
+        let mut seed = 0xA5A5_0123_789B_CDEFu64;
+        (0..len)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 32) % alphabet as u64) as u8
+            })
+            .collect()
+    }
+
+    fn correlated_16bit_noise(len: usize) -> Vec<u8> {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut value = 0u16;
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            value = value.wrapping_add((seed >> 32) as u8 as u16);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    #[test]
+    fn file_classes_use_magic_text_and_entropy_probes() {
+        let mut pe = vec![0u8; FILE_CLASS_SAMPLE_BYTES];
+        pe[..2].copy_from_slice(b"MZ");
+        assert_eq!(classify_file_sample("exe", &pe), FileClass::Code);
+
+        let mut packed_pe = deterministic_noise(FILE_CLASS_SAMPLE_BYTES, 256);
+        packed_pe[..2].copy_from_slice(b"MZ");
+        assert_eq!(
+            classify_file_sample("exe", &packed_pe),
+            FileClass::Incompressible
+        );
+
+        let text = "service started: ready\n".repeat(1200);
+        assert_eq!(
+            classify_file_sample("bin", text.as_bytes()),
+            FileClass::Text
+        );
+        let utf8 = "漢".repeat(12_000).into_bytes();
+        assert_eq!(
+            classify_file_sample("log", &utf8[..FILE_CLASS_SAMPLE_BYTES]),
+            FileClass::Text,
+            "неполный UTF-8 scalar на границе sample не должен менять класс"
+        );
+        assert_eq!(
+            classify_file_sample("pak", &deterministic_noise(FILE_CLASS_SAMPLE_BYTES, 256)),
+            FileClass::GamePackage
+        );
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0; 64]);
+        assert_eq!(classify_file_sample("bin", &png), FileClass::Deflate);
+
+        let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+        wav.extend_from_slice(&[0; 64]);
+        assert_eq!(classify_file_sample("bin", &wav), FileClass::RawMedia);
+
+        let mut dds_dxt1 = vec![0u8; 132];
+        dds_dxt1[..4].copy_from_slice(b"DDS ");
+        dds_dxt1[84..88].copy_from_slice(b"DXT1");
+        assert_eq!(
+            classify_file_sample("dds", &dds_dxt1),
+            FileClass::Incompressible
+        );
+        let mut dds_bc7 = vec![0u8; 132];
+        dds_bc7[..4].copy_from_slice(b"DDS ");
+        dds_bc7[84..88].copy_from_slice(b"DX10");
+        dds_bc7[128..132].copy_from_slice(&98u32.to_le_bytes());
+        assert_eq!(
+            classify_file_sample("dds", &dds_bc7),
+            FileClass::Incompressible
+        );
+
+        let mut dds_rgba = vec![0u8; 132];
+        dds_rgba[..4].copy_from_slice(b"DDS ");
+        dds_rgba[84..88].copy_from_slice(b"DX10");
+        dds_rgba[128..132].copy_from_slice(&28u32.to_le_bytes());
+        assert_eq!(classify_file_sample("dds", &dds_rgba), FileClass::RawMedia);
+
+        assert_eq!(
+            classify_file_sample("bin", &deterministic_noise(FILE_CLASS_SAMPLE_BYTES, 256)),
+            FileClass::Incompressible
+        );
+        let delta_media = correlated_16bit_noise(FILE_CLASS_SAMPLE_BYTES);
+        let raw_entropy = sample_entropy(&delta_media);
+        assert!(raw_entropy > FILE_CLASS_INCOMPRESSIBLE_ENTROPY);
+        assert!(has_delta_signal(&delta_media, raw_entropy));
+        assert_eq!(
+            classify_file_sample("bin", &delta_media),
+            FileClass::RawMedia
+        );
+    }
+
+    #[test]
+    fn scanned_files_sort_by_class_extension_and_relative_name() {
+        let entry = |name: &str, class, extension: &str| ScannedFile {
+            path: PathBuf::from(name),
+            class,
+            extension: extension.to_string(),
+            relative_name: name.to_string(),
+            sort_name: name.to_lowercase(),
+        };
+        let mut files = vec![
+            entry("z.txt", FileClass::Text, "txt"),
+            entry("b.rs", FileClass::Text, "rs"),
+            entry("c.exe", FileClass::Code, "exe"),
+            entry("a.rs", FileClass::Text, "rs"),
+            entry("a.dll", FileClass::Code, "dll"),
+        ];
+        sort_scanned_files(&mut files);
+        let names: Vec<_> = files
+            .iter()
+            .map(|file| file.relative_name.as_str())
+            .collect();
+        assert_eq!(names, ["a.dll", "c.exe", "a.rs", "b.rs", "z.txt"]);
+    }
 }
