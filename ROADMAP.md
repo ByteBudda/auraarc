@@ -595,8 +595,8 @@ P0 не закрывать.
   выполняется на worker-потоке, не удерживая видимое окно. То же для CLI GPUI и
   Win32 fallback; синхронный CLI ждёт завершения worker после закрытия UI.
   «В фоне» остаётся отдельным действием. Добавлены отдельные тесты политики
-  закрытия, worker cleanup и различия cancel/panic; app Rust-тесты/Windows
-  runtime ещё не запускались.
+  закрытия, linearization close/completion, worker cleanup и различия
+  cancel/panic; app Rust-тесты/Windows runtime ещё не запускались.
 - **Ограничение памяти `.aura` в рабочей копии:** solid и CDC-dedup pipeline
   удерживают credit с начала чтения чанка/пака до его ordered write вместе с
   FEC; окно ёмкостью `2 * workers` охватывает задания, результаты и reorder map.

@@ -317,6 +317,8 @@ pub(crate) struct Shared {
     cancel: crate::ops::CancelToken,
     pause: crate::ops::PauseToken,
     hidden: AtomicBool,
+    // CLI worker's completion claim is set before publishing the final UI state.
+    completion_claimed: AtomicBool,
     paused_at: Mutex<Option<std::time::Instant>>,
     paused_total: Mutex<std::time::Duration>,
     // Время начала текущего файла используется только для старых форматов,
@@ -373,6 +375,7 @@ impl Shared {
             cancel,
             pause,
             hidden: AtomicBool::new(false),
+            completion_claimed: AtomicBool::new(false),
             paused_at: Mutex::new(None),
             paused_total: Mutex::new(std::time::Duration::ZERO),
             cur_size: Mutex::new(0),
@@ -525,11 +528,26 @@ impl Shared {
     }
 
     pub(crate) fn request_cancel(&self) {
+        let mut ui = self.ui.lock().unwrap();
+        // Serialize close/cancel against worker completion. If completion won,
+        // closing the finished window must not report a spurious cancellation.
+        if ui.done || self.completion_claimed.load(Ordering::SeqCst) {
+            return;
+        }
         self.cancel.store(true, Ordering::SeqCst);
         self.pause.store(false, Ordering::SeqCst);
-        let mut ui = self.ui.lock().unwrap();
         ui.paused = false;
         ui.stage = "Отмена…".to_string();
+    }
+
+    /// Atomically claim normal completion unless a close/cancel won first.
+    fn try_claim_completion(&self) -> bool {
+        let _ui = self.ui.lock().unwrap();
+        if self.cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.completion_claimed.store(true, Ordering::SeqCst);
+        true
     }
 
     pub(crate) fn mark_hidden(&self) {
@@ -1033,14 +1051,14 @@ fn run_with_progress_gpui(
             }))
             .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
             set_progress_handler(None);
-            let result = if worker_shared.cancel.load(Ordering::SeqCst) {
+            let result = if worker_shared.try_claim_completion() {
+                result
+            } else {
                 // The progress window has already closed. Abort/clean on this
                 // worker thread, then notify the caller that cancellation is done.
                 let cleanup = worker_shared.cleanup.lock().unwrap().clone();
                 run_slot_cleanup(&cleanup);
                 Err("Операция отменена".to_string())
-            } else {
-                result
             };
 
             let mut ui = worker_shared.ui.lock().unwrap();
@@ -1161,12 +1179,12 @@ fn run_with_progress_win32(
         }))
         .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
         set_progress_handler(None);
-        let res = if shared2.cancel.load(Ordering::SeqCst) {
+        let res = if shared2.try_claim_completion() {
+            res
+        } else {
             let cleanup = shared2.cleanup.lock().unwrap().clone();
             run_slot_cleanup(&cleanup);
             Err("Операция отменена".to_string())
-        } else {
-            res
         };
         let mut ui = shared2.ui.lock().unwrap();
         ui.done = true;
@@ -2259,7 +2277,49 @@ pub fn prompt_password(title: &str, label: &str) -> Option<String> {
 // работа и очистка продолжаются на worker-потоке.
 #[cfg(test)]
 mod progress_close_policy_tests {
-    use super::{progress_close_action, ProgressCloseAction};
+    use super::{progress_close_action, ProgressCloseAction, Shared};
+    use std::sync::Arc;
+
+    #[test]
+    fn close_and_worker_completion_are_linearized() {
+        let completed = Shared::new(false);
+        assert!(completed.try_claim_completion());
+        completed.request_cancel();
+        assert!(!completed.is_cancelling());
+
+        let cancelled = Shared::new(false);
+        cancelled.request_cancel();
+        assert!(cancelled.is_cancelling());
+        assert!(!cancelled.try_claim_completion());
+        assert!(!cancelled.is_done());
+    }
+
+    #[test]
+    fn simultaneous_close_and_completion_have_a_single_winner() {
+        for _ in 0..8 {
+            let shared = Shared::new(false);
+            let start = Arc::new(std::sync::Barrier::new(3));
+
+            let cancel_shared = shared.clone();
+            let cancel_start = start.clone();
+            let cancel_thread = std::thread::spawn(move || {
+                cancel_start.wait();
+                cancel_shared.request_cancel();
+            });
+
+            let complete_shared = shared.clone();
+            let complete_start = start.clone();
+            let complete_thread = std::thread::spawn(move || {
+                complete_start.wait();
+                complete_shared.try_claim_completion()
+            });
+
+            start.wait();
+            cancel_thread.join().unwrap();
+            let claimed = complete_thread.join().unwrap();
+            assert_eq!(claimed, !shared.is_cancelling());
+        }
+    }
 
     #[test]
     fn busy_close_requests_cancel_and_closes_immediately() {
