@@ -161,6 +161,8 @@ pub struct RunningOp {
     pub result_folder: Option<PathBuf>,
     /// Успешное изменение текущего архива требует перечитать список.
     pub reload_on_success: bool,
+    /// Упаковка может продолжаться в отдельном окне после закрытия главного.
+    pub allow_main_close: bool,
     /// Отдельное окно прогресса; None — использовать оверлей GPUI.
     pub window: Option<crate::cliwin::GuiWindow>,
 }
@@ -192,6 +194,13 @@ pub struct PwPrompt {
 /// Слабая ссылка на состояние приложения для колбэков без доступа к Entity.
 pub struct AppRef(pub WeakEntity<AuraApp>);
 impl Global for AppRef {}
+
+/// Удерживает модель приложения, пока упаковка живёт после закрытия главного окна.
+pub struct AppRetainer {
+    pub app: Option<Entity<AuraApp>>,
+    pub main_window_closed: bool,
+}
+impl Global for AppRetainer {}
 
 #[derive(Clone, Debug, Default)]
 pub struct SfxFileProperties {
@@ -2514,7 +2523,7 @@ impl AuraApp {
                                     .parent()
                                     .unwrap_or(std::path::Path::new("."))
                                     .to_path_buf();
-                                this.begin_op_result_w("Сжатие…", handle, gw, result_dir, cx);
+                                this.begin_op_result_background_w("Сжатие…", handle, gw, result_dir, cx);
                             });
                         }
                         true
@@ -2538,7 +2547,7 @@ impl AuraApp {
             .parent()
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        self.begin_op_result_w("Сжатие…", handle, gw, result_dir, cx);
+        self.begin_op_result_background_w("Сжатие…", handle, gw, result_dir, cx);
     }
 
     /// Собрать SFX-установщик (страница «SFX»).
@@ -3191,7 +3200,7 @@ impl AuraApp {
         progress_window: Option<crate::cliwin::GuiWindow>,
         cx: &mut Context<Self>,
     ) {
-        self.begin_op_config(label, handle, progress_window, None, false, cx);
+        self.begin_op_config(label, handle, progress_window, None, false, false, cx);
     }
 
     pub fn begin_op_result_w(
@@ -3208,6 +3217,28 @@ impl AuraApp {
             progress_window,
             Some(result_folder),
             false,
+            false,
+            cx,
+        );
+    }
+
+    /// Запустить упаковку архива, которую можно продолжить после закрытия
+    /// главного окна, оставив отдельное окно прогресса открытым.
+    pub fn begin_op_result_background_w(
+        &mut self,
+        label: &str,
+        handle: OpHandle,
+        progress_window: Option<crate::cliwin::GuiWindow>,
+        result_folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_op_config(
+            label,
+            handle,
+            progress_window,
+            Some(result_folder),
+            false,
+            true,
             cx,
         );
     }
@@ -3226,6 +3257,7 @@ impl AuraApp {
             progress_window,
             Some(result_folder),
             true,
+            false,
             cx,
         );
     }
@@ -3237,6 +3269,7 @@ impl AuraApp {
         progress_window: Option<crate::cliwin::GuiWindow>,
         result_folder: Option<PathBuf>,
         reload_on_success: bool,
+        allow_main_close: bool,
         cx: &mut Context<Self>,
     ) {
         self.op_seq = self.op_seq.wrapping_add(1);
@@ -3245,6 +3278,7 @@ impl AuraApp {
         let cancel = handle.cancel;
         let pause = handle.pause;
         let has_progress_window = progress_window.is_some();
+        let allow_main_close = allow_main_close && has_progress_window;
         self.operations.insert(
             id,
             RunningOp {
@@ -3264,9 +3298,17 @@ impl AuraApp {
                 pause,
                 result_folder,
                 reload_on_success,
+                allow_main_close,
                 window: progress_window,
             },
         );
+        if allow_main_close {
+            let app_entity = cx.entity();
+            cx.set_global(AppRetainer {
+                app: Some(app_entity),
+                main_window_closed: false,
+            });
+        }
         self.op_details_open = if has_progress_window { None } else { Some(id) };
         cx.notify();
 
@@ -3296,6 +3338,7 @@ impl AuraApp {
             }
 
             let mut completion: Option<(Option<PathBuf>, bool)> = None;
+            let mut release_app_retainer = false;
             let completed_result = result.as_ref();
             let _ = cx.update(|app| {
                 if let Some(appref) = app.try_global::<AppRef>() {
@@ -3332,6 +3375,11 @@ impl AuraApp {
 
                             if let Some(done_result) = completed_result {
                                 if let Some(operation) = this.operations.remove(&id) {
+                                    let release_retainer = operation.allow_main_close
+                                        && !this
+                                            .operations
+                                            .values()
+                                            .any(|operation| operation.allow_main_close);
                                     if this.op_details_open == Some(id) {
                                         this.op_details_open = this
                                             .operations
@@ -3344,6 +3392,7 @@ impl AuraApp {
                                         if successful { operation.result_folder } else { None },
                                         successful && operation.reload_on_success,
                                     ));
+                                    release_app_retainer = release_retainer;
                                 }
                                 if let Some(Err(error)) = completed_result {
                                     if error.contains("пароль")
@@ -3357,6 +3406,20 @@ impl AuraApp {
                                 cx.notify();
                             }
                         });
+                    }
+                }
+                if release_app_retainer {
+                    let main_window_closed = app
+                        .try_global::<AppRetainer>()
+                        .map(|retainer| retainer.main_window_closed)
+                        .unwrap_or(false);
+                    app.set_global(AppRetainer {
+                        app: None,
+                        main_window_closed: false,
+                    });
+                    if main_window_closed {
+                        // Превью-источники могли понадобиться упаковке до этого момента.
+                        std::thread::spawn(AuraApp::cleanup_own_previews);
                     }
                 }
             });

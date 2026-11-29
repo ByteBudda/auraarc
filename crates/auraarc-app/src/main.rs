@@ -179,14 +179,27 @@ fn main() {
             let window = cx
                 .open_window(options, |window, cx| {
                     let app = cx.new(|cx| AuraApp::new(settings.clone(), window, cx));
-                    // Запрет закрытия окна во время фоновой операции
+                    // Упаковка архива может продолжаться в своём окне прогресса
+                    // после закрытия главного; остальные операции по-прежнему
+                    // требуют оставить приложение открытым.
                     window.on_window_should_close(cx, |window, cx| {
-                        let busy = cx
+                        let (can_close, background_operation_active) = cx
                             .try_global::<state::AppRef>()
-                            .and_then(|r| r.0.upgrade())
-                            .map(|e| !e.read(cx).operations.is_empty())
-                            .unwrap_or(false);
-                        if busy {
+                            .and_then(|appref| appref.0.upgrade())
+                            .map(|entity| {
+                                let state = entity.read(cx);
+                                let can_close = state.operations.is_empty()
+                                    || state.operations.values().all(|operation| {
+                                        operation.allow_main_close && operation.window.is_some()
+                                    });
+                                let background_operation_active = state
+                                    .operations
+                                    .values()
+                                    .any(|operation| operation.allow_main_close);
+                                (can_close, background_operation_active)
+                            })
+                            .unwrap_or((true, false));
+                        if !can_close {
                             if let Some(appref) = cx.try_global::<state::AppRef>() {
                                 if let Some(entity) = appref.0.upgrade() {
                                     entity.update(cx, |this, cx| {
@@ -196,8 +209,21 @@ fn main() {
                             }
                             false
                         } else {
-                            // свои превью-каталоги удаляем при выходе
-                            state::AuraApp::cleanup_own_previews();
+                            if background_operation_active {
+                                let app_entity = cx
+                                    .try_global::<state::AppRef>()
+                                    .and_then(|appref| appref.0.upgrade());
+                                if let Some(app_entity) = app_entity {
+                                    cx.set_global(state::AppRetainer {
+                                        app: Some(app_entity),
+                                        main_window_closed: true,
+                                    });
+                                }
+                            } else {
+                                // Не удаляем превью-каталоги, пока архив упаковывается:
+                                // источники могут находиться в таком каталоге.
+                                state::AuraApp::cleanup_own_previews();
+                            }
                             true
                         }
                     });
