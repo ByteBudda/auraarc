@@ -317,11 +317,11 @@ L3 → 10.7 → 10.8 → 10.9.
 - ✅ Preflate: BitReader собирает биты через 64-bit window, Huffman code
   записывается одним развёрнутым полем; добавлен Zip64 EOCD Locator/record и
   ZIP64 extra parsing с roundtrip-регрессией.
-- **Приёмка ещё открыта:** полный offline `aura-codec` suite после 11.3-правок
-  прошёл в isolated crate: 80 unit + 11 integration tests. Speed/ratio на
-  целевом корпусе не измерены. `zip_entries` сохраняет hard cap 512 MiB на
-  входной файл, поэтому реальный >4-GiB ZIP benchmark/use case не подтверждён;
-  Windows/workspace интеграция также не проверена.
+- **Приёмка ещё открыта:** текущий изолированный offline `cargo test --release`
+  прошёл: 80 unit + 11 integration tests. Это не workspace build.
+  Speed/ratio на целевом корпусе не измерены. `zip_entries` сохраняет hard cap
+  512 MiB на входной файл, поэтому реальный >4-GiB ZIP benchmark/use case не
+  подтверждён; Windows/workspace интеграция также не проверена.
 
 ### 11.3 — Плотность матчинга и BCJ2 (P1)
 - ✅ `lz_split.rs`: L5/L9 теперь используют 4 кандидата на hash-set, L1
@@ -552,8 +552,13 @@ P0 не закрывать.
   regressions out-of-raw range, empty-only archive и split-LZ output bomb.
   `aura.rs` дополнительно ограничивает footer/count/name/ref allocation,
   валидирует footer limits до индексации и propagates `read_dir` entry errors.
-- **Проверка пока ограниченная:** полный offline `aura-codec` suite в isolated
-  crate прошёл 80 unit + 11 integration tests, включая seeded HYBR/HYSD,
+  `read_trailer` отклоняет FEC/dedup flags, недоступные версии v1; parser и
+  decoder отклоняют неизвестные codec/filter IDs вместо неявного fallback на
+  zstd или пропуска фильтра. Регрессии прошли exact-source harness-ы: trailer
+  1/1, footer/parser 5/5 и decoder unknown-ID short-circuit 1/1 (decoder
+  dependencies были заглушками); это не заменяет core build.
+- **Проверка пока ограниченная:** isolated offline `aura-codec` release suite
+  прошёл 80 unit + 11 integration tests, включая seeded HYBR/HYSD,
   range-outside-raw и malformed ZIP64 regressions. `auraarc-core` Cargo test
   остановился до компиляции: доступный offline vendor не содержит `argon2`;
   новые core regressions для footer/KDF/read_dir и PNG archive extraction не
@@ -790,7 +795,10 @@ UI — системный sans: заголовок экрана 19 px, заго�
   append-upgrade зашифрованного v3, а также повторного encrypted append после
   записи незакоммиченного ciphertext; core-тесты пока не запускались. Isolated `rustc --test`
   harness с точными `build_footer`/`parse_footer` и минимальными типами прошёл
-  4/4 contract cases; это не заменяет workspace build.
+  4/4 contract cases; это не заменяет workspace build. `read_trailer` теперь
+  также отклоняет FEC/dedup-флаги в v1 trailer (эти признаки появились с v2);
+  harness точных `build_trailer`/`read_trailer` и регрессия прошли 1/1, core
+  test по-прежнему не запускался.
 - **Append boundary regressions добавлены, core tests pending:**
   `append_recovers_after_backup_footer_and_trailer_write_boundaries` покрывает
   partial/full backup footer, partial trailer и полный backup trailer; после

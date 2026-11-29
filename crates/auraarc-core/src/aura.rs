@@ -553,8 +553,12 @@ pub fn read_trailer(bytes: &[u8]) -> Option<(u64, u64, u64, [u8; 32], u32)> {
     }
     let flags = u32::from_le_bytes(t[12..16].try_into().ok()?);
     if flags & !(FLAG_HAS_RAW_CHUNKS | FLAG_ENCRYPTED | FLAG_HAS_FEC | FLAG_HAS_DEDUP) != 0 {
-        // v1 умеет raw-чанки и шифрование; FEC/дедуп — неизвестные флаги
-        // означают формат, который мы не распакуем
+        // Неизвестные флаги означают формат, который мы не распакуем.
+        return None;
+    }
+    if ver == VERSION_V1 && flags & (FLAG_HAS_FEC | FLAG_HAS_DEDUP) != 0 {
+        // В v1 ещё нет FEC и дедупликации: эти флаги меняют трактовку
+        // записей чанков и ссылок, поэтому v2-формат нельзя угадывать.
         return None;
     }
     let footer_offset = u64::from_le_bytes(t[16..24].try_into().ok()?);
@@ -945,6 +949,9 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         } else {
             CODEC_ZSTD
         };
+        if !packed_codec_is_supported(codec) {
+            return Err("Повреждённый индекс .aura (неподдерживаемый кодек/фильтр)".into());
+        }
         let nonce_index = if ver >= VERSION {
             need!(8);
             let nonce_index = read_u64(footer, &mut p);
@@ -1136,6 +1143,14 @@ fn codec_of(packed: u8) -> u8 {
 }
 fn filter_of(packed: u8) -> u8 {
     packed >> 4
+}
+
+fn packed_codec_is_supported(packed: u8) -> bool {
+    matches!(codec_of(packed), CODEC_ZSTD | CODEC_LZMA2 | CODEC_HYBR)
+        && matches!(
+            filter_of(packed),
+            FILTER_NONE | FILTER_BCJ_X86 | FILTER_DELTA1..=FILTER_DELTA4
+        )
 }
 
 /// Конфиг кодеков для упаковки: zstd-уровень, словарь LZMA2 и метод.
@@ -3917,26 +3932,31 @@ fn restore_precomp_png(blob: &[u8], expected_size: u64) -> Result<Vec<u8>, Strin
 /// Декомпрессия чанка + проверка размера и BLAKE3 (этап 5: выделено,
 /// чтобы можно было вызвать повторно после FEC-восстановления).
 fn decode_chunk_comp(chunk: &AuraChunkInfo, ci: usize, comp: &[u8]) -> Result<Vec<u8>, String> {
+    if !packed_codec_is_supported(chunk.codec) {
+        return Err(format!("Чанк {ci}: неподдерживаемый кодек/фильтр"));
+    }
     // raw-чанк (уровень 0 или несжимаемый блок): длина совпадает с оригиналом
     let data = if comp.len() == chunk.orig_len as usize {
         comp.to_vec()
     } else {
         let packed = chunk.codec;
         let decoded = match codec_of(packed) {
+            CODEC_ZSTD => zstd::bulk::decompress(comp, chunk.orig_len as usize)
+                .map_err(|e| format!("zstd: {e}"))?,
             CODEC_LZMA2 => lzma2_decompress(comp, chunk.orig_len as usize)?,
             CODEC_HYBR => {
                 aura_codec::block::decompress_block_limited(comp, chunk.orig_len as usize)?
             }
-            _ => zstd::bulk::decompress(comp, chunk.orig_len as usize)
-                .map_err(|e| format!("zstd: {e}"))?,
+            _ => return Err(format!("Чанк {ci}: неподдерживаемый кодек")),
         };
         // S3/S3-2: обратный фильтр (кодек отдаёт отфильтрованные данные)
         match filter_of(packed) {
+            FILTER_NONE => decoded,
             FILTER_BCJ_X86 => bcj_x86_decode(decoded)?,
             f if (FILTER_DELTA1..=FILTER_DELTA4).contains(&f) => {
                 delta_decode(decoded, (f - FILTER_DELTA1 + 1) as usize)
             }
-            _ => decoded,
+            _ => return Err(format!("Чанк {ci}: неподдерживаемый фильтр")),
         }
     };
     if data.len() != chunk.orig_len as usize {
@@ -4721,6 +4741,69 @@ mod hostile_tests {
         assert!(read_trailer(&trailer).is_some());
         trailer[72] ^= 1;
         assert!(read_trailer(&trailer).is_none());
+    }
+
+    #[test]
+    fn trailer_v1_rejects_features_added_in_v2() {
+        fn trailer(version: u32, flags: u32) -> [u8; TRAILER_SIZE] {
+            let mut bytes = build_trailer(1, 0, 0, &[0; 32], flags).unwrap();
+            bytes[8..12].copy_from_slice(&version.to_le_bytes());
+            bytes
+        }
+
+        let v1_legacy = trailer(VERSION_V1, FLAG_HAS_RAW_CHUNKS | FLAG_ENCRYPTED);
+        assert!(read_trailer(&v1_legacy).is_some());
+        for feature in [FLAG_HAS_FEC, FLAG_HAS_DEDUP, FLAG_HAS_FEC | FLAG_HAS_DEDUP] {
+            let v1_with_later_feature = trailer(VERSION_V1, feature);
+            assert!(
+                read_trailer(&v1_with_later_feature).is_none(),
+                "v1 trailer accepted unavailable flags {feature:#x}"
+            );
+        }
+        let v2_features = trailer(VERSION_V2, FLAG_HAS_FEC | FLAG_HAS_DEDUP);
+        assert!(read_trailer(&v2_features).is_some());
+    }
+
+    #[test]
+    fn footer_rejects_unknown_codec_and_filter_ids() {
+        fn footer(codec: u8) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(MAGIC_INDEX);
+            bytes.extend_from_slice(&VERSION.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes()); // no files
+            bytes.extend_from_slice(&1u32.to_le_bytes()); // one chunk
+            bytes.extend_from_slice(&1u64.to_le_bytes()); // compressed length
+            bytes.extend_from_slice(&1u32.to_le_bytes()); // original length
+            bytes.extend_from_slice(&[0u8; 32]); // hash
+            bytes.extend_from_slice(&0u64.to_le_bytes()); // chunk offset
+            bytes.extend_from_slice(&0u64.to_le_bytes()); // FEC offset
+            bytes.push(codec);
+            bytes.extend_from_slice(&0u64.to_le_bytes()); // nonce index
+            bytes.extend_from_slice(&0u64.to_le_bytes()); // total original size
+            bytes
+        }
+
+        let supported = [
+            CODEC_ZSTD,
+            CODEC_LZMA2,
+            CODEC_HYBR,
+            (FILTER_BCJ_X86 << 4) | CODEC_ZSTD,
+            (FILTER_DELTA1 << 4) | CODEC_ZSTD,
+            (FILTER_DELTA4 << 4) | CODEC_ZSTD,
+        ];
+        for codec in supported {
+            assert!(
+                parse_footer(&footer(codec), 0, 0).is_ok(),
+                "rejected supported codec/filter byte {codec:#x}"
+            );
+        }
+
+        for codec in [0x03, 0x0f, (6 << 4) | CODEC_ZSTD, (15 << 4) | CODEC_HYBR] {
+            assert!(
+                parse_footer(&footer(codec), 0, 0).is_err(),
+                "accepted unsupported codec/filter byte {codec:#x}"
+            );
+        }
     }
 
     #[test]
