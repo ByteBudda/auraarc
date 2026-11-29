@@ -10,8 +10,8 @@
 //!                 младший — код длины совпадения (0..15, 15 = extra)
 //! offset_slots  — по байту: bit_length(offset-1); 0 = offset 1
 //! extra_lens    — LEB128-переменные для кодов 15 (сначала lit, потом match)
-//! offset_bits   — младшие (slot-1) бит offset-1, сырые LSB-first
-//!                 (этап 03+ НЕ энтропийно кодируются — «сырой BitWriter»)
+//! offset_bits   — младшие (slot-1) бит offset-1, упакованные LSB-first;
+//!                 контейнер пробует rANS O0 и оставляет RAW, если тот длиннее
 //! ```
 //! Декодер `join` строго обратен энкодеру; сумма потоков бит-в-бит
 //! восстанавливает вход.
@@ -919,17 +919,19 @@ fn split_optimal(
     }
 }
 
-/// Точная закодированная стоимость потоков (rANS O1/O0 + сырые биты).
+/// Стоимость потоков после адаптивной rANS/RAW-упаковки.
 fn coded_total(s: &SplitStreams) -> u64 {
     use crate::rans;
-    let mut total = s.offset_bits.len() as u64;
-    if !s.literals.is_empty() {
-        total += rans::encode(&s.literals, true).len() as u64;
-    }
-    for d in [&s.tokens, &s.offset_slots, &s.extra_lens] {
-        if !d.is_empty() {
-            total += rans::encode(d, false).len() as u64;
+    let coded_len = |data: &[u8], order1: bool| -> u64 {
+        if data.is_empty() {
+            0
+        } else {
+            rans::encode(data, order1).len().min(data.len()) as u64
         }
+    };
+    let mut total = coded_len(&s.literals, true);
+    for data in [&s.tokens, &s.offset_slots, &s.extra_lens, &s.offset_bits] {
+        total += coded_len(data, false);
     }
     total
 }
@@ -1691,12 +1693,13 @@ mod tests {
         }
         let size = |lv: u32| -> usize {
             let s = split(&data, lv);
-            let mut total = ((s.offset_bits_count as usize) + 7) / 8;
+            let mut total = 0usize;
             for (p, order1) in [
                 (s.literals.clone(), true),
                 (s.tokens.clone(), false),
                 (s.offset_slots.clone(), false),
                 (s.extra_lens.clone(), false),
+                (s.offset_bits.clone(), false),
             ] {
                 if p.is_empty() {
                     continue;
@@ -1735,17 +1738,20 @@ mod opt_price_tests {
         let l1 = if s.literals.is_empty() {
             0
         } else {
-            rans::encode(&s.literals, true).len()
+            rans::encode(&s.literals, true).len().min(s.literals.len())
         };
         let o0 = |d: &[u8]| {
             if d.is_empty() {
                 0
             } else {
-                rans::encode(d, false).len()
+                rans::encode(d, false).len().min(d.len())
             }
         };
-        let raw = s.offset_bits.len();
-        l1 + o0(&s.tokens) + o0(&s.offset_slots) + o0(&s.extra_lens) + raw
+        l1
+            + o0(&s.tokens)
+            + o0(&s.offset_slots)
+            + o0(&s.extra_lens)
+            + o0(&s.offset_bits)
     }
 
     #[test]

@@ -440,14 +440,12 @@ pub fn compress_block(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
 
 /// Гибридный путь (этапы 02–04): transform/BCJ2 → Split-LZ → rANS-потоки;
 /// результат сравнивается с однопоточным transform+zstd fallback.
-/// Вид кодирования потока контейнера.
+/// Вид контекста rANS для потока; упаковщик сохраняет RAW, если он короче.
 enum StreamKind {
     /// rANS Order-1 (литералы).
     Order1,
-    /// rANS Order-0 (tokens/offset_slots/extra_lens/адреса).
+    /// rANS Order-0 (tokens/offsets/extra lengths/BCJ2 addresses).
     Order0,
-    /// Без энтропийного кодирования (offset_bits — контракт этапа 02).
-    Raw,
 }
 
 /// Переиспользуемая память матч-файндера воркера (без аллокаций между блоками).
@@ -495,26 +493,18 @@ fn pack_streams(
             payloads.push(Vec::new());
             continue;
         }
-        match kind {
-            StreamKind::Raw => {
-                descs.push((CODEC_RAW, p.len() as u64, p.len() as u64));
-                payloads.push(p);
-            }
-            k => {
-                let order1 = matches!(k, StreamKind::Order1);
-                let rans_payload = crate::rans::encode(&p, order1);
-                if rans_payload.len() < p.len() {
-                    descs.push((
-                        if order1 { CODEC_RANS_O1 } else { CODEC_RANS_O0 },
-                        p.len() as u64,
-                        rans_payload.len() as u64,
-                    ));
-                    payloads.push(rans_payload);
-                } else {
-                    descs.push((CODEC_RAW, p.len() as u64, p.len() as u64));
-                    payloads.push(p);
-                }
-            }
+        let order1 = matches!(kind, StreamKind::Order1);
+        let rans_payload = crate::rans::encode(&p, order1);
+        if rans_payload.len() < p.len() {
+            descs.push((
+                if order1 { CODEC_RANS_O1 } else { CODEC_RANS_O0 },
+                p.len() as u64,
+                rans_payload.len() as u64,
+            ));
+            payloads.push(rans_payload);
+        } else {
+            descs.push((CODEC_RAW, p.len() as u64, p.len() as u64));
+            payloads.push(p);
         }
     }
     let total = descs.iter().map(|(_, _, c)| *c).sum();
@@ -741,7 +731,7 @@ fn compress_block_hybr_unchecked(
                     (s.tokens, StreamKind::Order0),
                     (s.offset_slots, StreamKind::Order0),
                     (s.extra_lens, StreamKind::Order0),
-                    (s.offset_bits, StreamKind::Raw),
+                    (s.offset_bits, StreamKind::Order0),
                     (b.calls, StreamKind::Order0),
                     (b.jmps, StreamKind::Order0),
                     (b.jcc, StreamKind::Order0),
@@ -772,7 +762,7 @@ fn compress_block_hybr_unchecked(
             (s.tokens, StreamKind::Order0),
             (s.offset_slots, StreamKind::Order0),
             (s.extra_lens, StreamKind::Order0),
-            (s.offset_bits, StreamKind::Raw),
+            (s.offset_bits, StreamKind::Order0),
         ];
         let rans_started = timing.as_ref().map(|_| std::time::Instant::now());
         let (descs, payloads, total) = pack_streams(entries);
@@ -1142,6 +1132,21 @@ mod tests {
             v.extend_from_slice(&s.to_le_bytes());
         }
         v
+    }
+
+    #[test]
+    fn adaptive_offset_bits_use_rans_only_when_smaller() {
+        let repetitive = vec![0u8; 4096];
+        let (descs, payloads, total) = pack_streams([(repetitive.clone(), StreamKind::Order0)]);
+        assert_eq!(descs[0].0, CODEC_RANS_O0);
+        assert!(payloads[0].len() < repetitive.len());
+        assert_eq!(total, payloads[0].len() as u64);
+
+        let incompressible = synthetic_noise(4096);
+        let (descs, payloads, total) = pack_streams([(incompressible.clone(), StreamKind::Order0)]);
+        assert_eq!(descs[0].0, CODEC_RAW);
+        assert_eq!(payloads[0], incompressible);
+        assert_eq!(total, incompressible.len() as u64);
     }
 
     #[test]
