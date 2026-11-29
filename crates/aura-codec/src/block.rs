@@ -186,6 +186,72 @@ fn raw_probe_sample(data: &[u8]) -> Option<Vec<u8>> {
     Some(sample)
 }
 
+// MPEG-TS payloads occur as 188-byte packets, sometimes with a four-byte
+// prefix or sixteen-byte FEC. Allow two damaged headers in the sync run.
+const MPEG_TS_PACKET_SIZES: [usize; 4] = [188, 192, 204, 208];
+const MPEG_TS_SYNC_CHECK_PACKETS: usize = 24;
+
+fn has_mpeg_ts_framing(sample: &[u8]) -> bool {
+    for packet_size in MPEG_TS_PACKET_SIZES {
+        for phase in 0..packet_size {
+            if sample.get(phase) != Some(&0x47) {
+                continue;
+            }
+            let mut valid = 0usize;
+            for packet_index in 0..MPEG_TS_SYNC_CHECK_PACKETS {
+                let offset = phase + packet_index * packet_size;
+                if offset + 4 > sample.len() {
+                    break;
+                }
+                let header = &sample[offset..offset + 4];
+                if header[0] == 0x47 && header[1] & 0x80 == 0 && header[3] & 0x30 != 0 {
+                    valid += 1;
+                }
+            }
+            if valid + 2 >= MPEG_TS_SYNC_CHECK_PACKETS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_compressed_zip_local_header(sample: &[u8]) -> bool {
+    if sample.len() < 30 {
+        return false;
+    }
+    sample.windows(30).enumerate().any(|(start, header)| {
+        if header[0] != b'P' || header[1] != b'K' || header[2] != 0x03 || header[3] != 0x04 {
+            return false;
+        }
+        let version_needed = u16::from_le_bytes([header[4], header[5]]);
+        let method = u16::from_le_bytes([header[8], header[9]]);
+        let name_len = u16::from_le_bytes([header[26], header[27]]) as usize;
+        let extra_len = u16::from_le_bytes([header[28], header[29]]) as usize;
+        let header_len = 30 + name_len + extra_len;
+        let compressed_method = matches!(method, 1..=10 | 12 | 14 | 18..=20 | 93..=99);
+        (10..=63).contains(&version_needed)
+            && compressed_method
+            && name_len > 0
+            && header_len <= sample.len() - start
+    })
+}
+
+/// A format signature lowers only the entropy floor; zstd and transform probes
+/// still have to show that this particular sample is not usefully compressible.
+fn has_precompressed_signature(data: &[u8]) -> bool {
+    if data.len() < RAW_PROBE_MIN_BLOCK {
+        return false;
+    }
+    let sample_len = RAW_PROBE_SAMPLE_LEN.min(data.len() / RAW_PROBE_SAMPLE_COUNT);
+    let last_start = data.len() - sample_len;
+    (0..RAW_PROBE_SAMPLE_COUNT).any(|i| {
+        let start = last_start * i / (RAW_PROBE_SAMPLE_COUNT - 1);
+        let window = &data[start..start + sample_len];
+        has_mpeg_ts_framing(window) || has_compressed_zip_local_header(window)
+    })
+}
+
 /// Защита от ложного RAW для PCM: высокий энтропийный исходник может
 /// стать хорошо сжимаемым после stride-delta.
 fn probe_has_delta_signal(sample: &[u8], raw_entropy: f64) -> bool {
@@ -220,26 +286,39 @@ fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
         < (sample.len() as f64 * RAW_PROBE_ZSTD_RATIO) as usize
 }
 
-/// Решающий гейт для высокоэнтропийных данных. Энтропии одной мало:
-/// она может быть высокой у PCM и машинного кода, поэтому требуем также
-/// невыигрыш zstd-1 и проверяем дешёвые delta/BCJ2-преобразования. Тогда
-/// уже сжатые видео/контейнеры уходят в RAW до Split-LZ и тяжёлого zstd,
-/// но потенциально сжимаемые данные остаются на обычном пути.
-fn should_bypass_compression(data: &[u8]) -> bool {
+/// Решающий гейт для высокоэнтропийных и распознаваемых уже сжатых данных.
+#[derive(Default)]
+struct RawProbeDecision {
+    bypass: bool,
+    format_bypass: bool,
+}
+
+fn raw_probe_decision(data: &[u8]) -> RawProbeDecision {
+    let format_signature = has_precompressed_signature(data);
     let Some(sample) = raw_probe_sample(data) else {
-        return false;
+        return RawProbeDecision::default();
     };
     let entropy = byte_entropy(&sample);
-    if entropy <= RAW_PROBE_ENTROPY {
-        return false;
+    if entropy <= RAW_PROBE_ENTROPY && !format_signature {
+        return RawProbeDecision::default();
     }
     let Ok(probe) = zstd::bulk::compress(&sample, 1) else {
-        return false;
+        return RawProbeDecision::default();
     };
     if probe.len() as f64 / sample.len() as f64 <= RAW_PROBE_ZSTD_RATIO {
-        return false;
+        return RawProbeDecision::default();
     }
-    !probe_has_delta_signal(&sample, entropy) && !probe_has_bcj2_signal(&sample)
+    if probe_has_delta_signal(&sample, entropy) || probe_has_bcj2_signal(&sample) {
+        return RawProbeDecision::default();
+    }
+    RawProbeDecision {
+        bypass: true,
+        format_bypass: format_signature,
+    }
+}
+
+fn should_bypass_compression(data: &[u8]) -> bool {
+    raw_probe_decision(data).bypass
 }
 
 /// Лучший stride дельты для PCM-подобных данных, если выгода по энтропии
@@ -544,6 +623,7 @@ pub struct HybrBlockTiming {
     pub rans_pack_ns: u64,
     pub container_ns: u64,
     pub fast_bypassed: bool,
+    pub format_bypassed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -588,10 +668,11 @@ pub fn compress_block_hybr_if_smaller_with_hash_profiled(
 ) -> Result<Option<Vec<u8>>, String> {
     *timing = HybrBlockTiming::default();
     let started = std::time::Instant::now();
-    let bypass = should_bypass_compression(data);
+    let decision = raw_probe_decision(data);
     timing.probe_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    timing.fast_bypassed = bypass;
-    if bypass {
+    timing.fast_bypassed = decision.bypass;
+    timing.format_bypassed = decision.format_bypass;
+    if decision.bypass {
         timing.encode_ns = 0;
         return Ok(None);
     }
@@ -1121,6 +1202,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn precompressed_signature_probe_recognizes_ts_and_zip() {
+        for packet_size in MPEG_TS_PACKET_SIZES {
+            let sync_phase = if matches!(packet_size, 192 | 208) { 4 } else { 0 };
+            let mut sample = synthetic_noise(
+                packet_size * MPEG_TS_SYNC_CHECK_PACKETS + sync_phase,
+            );
+            for packet in 0..MPEG_TS_SYNC_CHECK_PACKETS {
+                let offset = packet * packet_size + sync_phase;
+                sample[offset..offset + 4].copy_from_slice(&[0x47, 0x00, 0x00, 0x10]);
+            }
+            assert!(has_mpeg_ts_framing(&sample), "packet size {packet_size}");
+        }
+        assert!(!has_mpeg_ts_framing(&synthetic_noise(16 * 1024)));
+
+        let packet_size = 188;
+        let mut incompressible_ts = synthetic_noise(1 << 20);
+        for packet in incompressible_ts.chunks_exact_mut(packet_size) {
+            packet[0] = 0x47;
+            packet[1] &= 0x7f;
+            packet[3] = (packet[3] & 0xcf) | 0x10;
+        }
+        assert!(has_precompressed_signature(&incompressible_ts));
+        let ts_decision = raw_probe_decision(&incompressible_ts);
+        assert!(ts_decision.bypass);
+        assert!(ts_decision.format_bypass);
+        let mut timing = HybrBlockTiming::default();
+        let ts_hash = blake3(&incompressible_ts);
+        assert!(compress_block_hybr_if_smaller_with_hash_profiled(
+            &incompressible_ts,
+            9,
+            &ts_hash,
+            &mut timing,
+        )
+        .unwrap()
+        .is_none());
+        assert!(timing.fast_bypassed && timing.format_bypassed);
+
+        let mut compressible_ts = vec![0u8; 1 << 20];
+        for packet in compressible_ts.chunks_exact_mut(packet_size) {
+            packet[..4].copy_from_slice(&[0x47, 0x00, 0x00, 0x10]);
+        }
+        assert!(has_precompressed_signature(&compressible_ts));
+        assert!(!should_bypass_compression(&compressible_ts));
+
+        let mut incompressible_zip = synthetic_noise(1 << 20);
+        write_test_compressed_zip_header(&mut incompressible_zip, 0);
+        assert!(has_precompressed_signature(&incompressible_zip));
+        let zip_decision = raw_probe_decision(&incompressible_zip);
+        assert!(zip_decision.bypass);
+        assert!(zip_decision.format_bypass);
+
+        let mut compressible_zip = vec![0u8; 1 << 20];
+        write_test_compressed_zip_header(&mut compressible_zip, 0);
+        assert!(has_precompressed_signature(&compressible_zip));
+        assert!(!should_bypass_compression(&compressible_zip));
+
+        let mut stored_zip = synthetic_noise(1 << 20);
+        write_test_compressed_zip_header(&mut stored_zip, 0);
+        stored_zip[8..10].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!has_compressed_zip_local_header(&stored_zip));
+    }
+
+    fn write_test_compressed_zip_header(data: &mut [u8], start: usize) {
+        data[start..start + 4].copy_from_slice(&[b'P', b'K', 0x03, 0x04]);
+        data[start + 4..start + 6].copy_from_slice(&20u16.to_le_bytes());
+        data[start + 8..start + 10].copy_from_slice(&8u16.to_le_bytes());
+        data[start + 26..start + 28].copy_from_slice(&1u16.to_le_bytes());
+        data[start + 30] = b'x';
     }
 
     #[test]

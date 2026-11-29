@@ -61,6 +61,7 @@ struct PackProfile {
     chunks: std::sync::atomic::AtomicU64,
     raw_chunks: std::sync::atomic::AtomicU64,
     fast_bypass_chunks: std::sync::atomic::AtomicU64,
+    format_bypass_chunks: std::sync::atomic::AtomicU64,
     input_bytes: std::sync::atomic::AtomicU64,
     encoded_bytes: std::sync::atomic::AtomicU64,
     hash_ns: std::sync::atomic::AtomicU64,
@@ -98,6 +99,7 @@ impl PackProfile {
                 chunks: Default::default(),
                 raw_chunks: Default::default(),
                 fast_bypass_chunks: Default::default(),
+                format_bypass_chunks: Default::default(),
                 input_bytes: Default::default(),
                 encoded_bytes: Default::default(),
                 hash_ns: Default::default(),
@@ -147,12 +149,13 @@ impl PackProfile {
             .hybr_level
             .map_or_else(|| "n/a".to_string(), |level| level.to_string());
         let line = format!(
-            "[AURA_PROFILE] mode={} hybr_level={} chunks={} raw={} fast_bypass={} codec_input={} codec_output={} bytes ({}) | worker-sum ms: hash={:.1} probe={:.1} encode={:.1} fallback={:.1} bcj2_probe={:.1} bcj2_transform={:.1} delta_transform={:.1} split_lz={:.1} split_greedy={:.1} split_prices={:.1} split_dp={:.1} split_score={:.1} rans_pack={:.1} container={:.1} | source_read={:.1} ms | writer ms: fec_encode={:.1} write_all={:.1} | sync_all={:.1} ms | wall={:.1} ms",
+            "[AURA_PROFILE] mode={} hybr_level={} chunks={} raw={} fast_bypass={} format_bypass={} codec_input={} codec_output={} bytes ({}) | worker-sum ms: hash={:.1} probe={:.1} encode={:.1} fallback={:.1} bcj2_probe={:.1} bcj2_transform={:.1} delta_transform={:.1} split_lz={:.1} split_greedy={:.1} split_prices={:.1} split_dp={:.1} split_score={:.1} rans_pack={:.1} container={:.1} | source_read={:.1} ms | writer ms: fec_encode={:.1} write_all={:.1} | sync_all={:.1} ms | wall={:.1} ms",
             self.mode,
             hybr_level,
             load(&self.chunks),
             load(&self.raw_chunks),
             load(&self.fast_bypass_chunks),
+            load(&self.format_bypass_chunks),
             input_bytes,
             encoded_bytes,
             ratio,
@@ -1176,6 +1179,12 @@ fn compress_chunk_owned(
                 }
                 if timing.fast_bypassed {
                     profile.fast_bypass_chunks.fetch_add(
+                        1,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                if timing.format_bypassed {
+                    profile.format_bypass_chunks.fetch_add(
                         1,
                         std::sync::atomic::Ordering::Relaxed,
                     );
