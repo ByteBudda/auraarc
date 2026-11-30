@@ -22,7 +22,11 @@ fn main() {
             let level: u32 = args.get(4).map(|v| v.parse().unwrap_or(5)).unwrap_or(5);
             // рекурсивный обход каталога/файла
             let mut files = Vec::new();
-            if a.is_dir() { files.push(a.to_path_buf()); } else { collect(a, &mut files); }
+            if a.is_file() {
+                files.push(a.to_path_buf());
+            } else {
+                collect(a, &mut files);
+            }
             files.sort();
             let total: u64 = files
                 .iter()
@@ -77,10 +81,6 @@ fn main() {
 }
 
 fn collect(p: &Path, out: &mut Vec<std::path::PathBuf>) {
-    if p.is_file() {
-        out.push(p.to_path_buf());
-        return;
-    }
     let Ok(rd) = std::fs::read_dir(p) else { return };
     for e in rd.flatten() {
         let sub = e.path();
