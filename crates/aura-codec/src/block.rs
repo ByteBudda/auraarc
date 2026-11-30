@@ -16,7 +16,9 @@
 //! 1 = BCJ x86, 2..5 = Stride-Delta (сдвиг 1..4 байта на сэмпл).
 
 pub const MAGIC: [u8; 4] = *b"HYBR";
-pub const FORMAT_VERSION: u8 = 2;
+/// Раунд 58 (11): v3 — rep-offsets (слоты 253..255 = MTF последних дистанций).
+/// v2 читается по-прежнему (легаси, без rep-семантики).
+pub const FORMAT_VERSION: u8 = 3;
 
 /// Кодек потока: сырые байты (не сжимались).
 pub const CODEC_RAW: u8 = 0;
@@ -1234,7 +1236,7 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
         return Err("HYBR: неверная сигнатура".into());
     }
     let version = buf[4];
-    if version != 1 && version != FORMAT_VERSION {
+    if !matches!(version, 1 | 2 | FORMAT_VERSION) {
         return Err(format!("HYBR: версия {version} не поддерживается"));
     }
     let transform = buf[5];
@@ -1260,7 +1262,7 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
     // В v2 последние 32 байта — digest, а не payload. Все размеры ниже
     // проверяются относительно этой границы, чтобы таблица потоков не могла
     // захватить или обходить поле целостности.
-    let data_end = if version == FORMAT_VERSION {
+    let data_end = if version >= 2 {
         buf.len()
             .checked_sub(32)
             .ok_or("HYBR: обрыв в поле BLAKE3")?
@@ -1366,7 +1368,7 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        let body = crate::lz_split::join_auto_limited(&s, max_output)?;
+        let body = crate::lz_split::join_auto_limited_versioned(&s, max_output, version)?;
         let side_len = streams[5..side_end].iter().try_fold(0usize, |sum, side| {
             sum.checked_add(side.len())
                 .ok_or("HYBR: длина боковых потоков переполнена")
@@ -1401,7 +1403,7 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        crate::lz_split::join_auto_limited(&s, max_output)?
+        crate::lz_split::join_auto_limited_versioned(&s, max_output, version)?
     } else {
         streams.pop().ok_or("HYBR: поток потерян")?
     };

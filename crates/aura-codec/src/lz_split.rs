@@ -25,6 +25,65 @@
 //! таблиц). Оптимальный парсинг — этап 07.
 
 pub const MIN_MATCH: usize = 4;
+
+// Раунд 58 (11): rep-offsets (v3 контейнера). Слоты 253..255 — маркеры
+// «расстояние равно одному из трёх последних» (MTF), стоят 1 слот-байт и
+// ноль бит смещения вместо 14–17 бит. Конверсия выполняется в эмиттерах
+// (greedy и DP) — парсер не меняется; декодер применяет семантику только
+// для версии ≥ 3, старые архивы v2 читаются как раньше.
+const REP_SLOT0: u8 = 255;
+const REP_SLOT1: u8 = 254;
+const REP_SLOT2: u8 = 253;
+
+/// MTF-состояние rep-offsets; 0 = «пусто» (пока нет использованных дистанций).
+#[derive(Clone, Copy, Default)]
+struct RepState {
+    mtf: [usize; 3],
+}
+
+impl RepState {
+    #[inline]
+    fn marker_for(&self, off: usize) -> Option<u8> {
+        if self.mtf[0] == off {
+            Some(REP_SLOT0)
+        } else if self.mtf[1] == off {
+            Some(REP_SLOT1)
+        } else if self.mtf[2] == off {
+            Some(REP_SLOT2)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, off: usize) {
+        if off == 0 || self.mtf[0] == off {
+            return;
+        }
+        // убрать существующий дубль, затем сдвинуть вниз и вставить наверх
+        if self.mtf[1] == off {
+            self.mtf[1] = self.mtf[2];
+            self.mtf[2] = 0;
+        } else if self.mtf[2] == off {
+            self.mtf[2] = 0;
+        }
+        self.mtf[2] = self.mtf[1];
+        self.mtf[1] = self.mtf[0];
+        self.mtf[0] = off;
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, idx: usize) {
+        let off = self.mtf[idx];
+        if idx == 0 || off == 0 {
+            return;
+        }
+        for i in (0..idx).rev() {
+            self.mtf[i + 1] = self.mtf[i];
+        }
+        self.mtf[0] = off;
+    }
+}
 pub const BUCKET_SIZE: usize = 4 * 1024 * 1024;
 /// Максимальное окно поиска (LDM до 512 МиБ — этап 02, контракт).
 pub const MAX_WINDOW: usize = 512 * 1024 * 1024;
@@ -1160,6 +1219,7 @@ fn dp_parse(
     let mut out = SplitStreams::default();
     let max_off = MAX_WINDOW.min(n);
     let ldm_enabled = ws.ldm_on;
+    let mut rep = RepState::default();
     let mut ldm_depth = if ldm_enabled { LDM_DEPTH } else { 0 };
     let mut ldm_probe = LdmPrefixProbe::new(ldm_enabled);
     let mut bw = BitWriter::new();
@@ -1339,10 +1399,21 @@ fn dp_parse(
             out.tokens.push(tok);
             out.literals.extend_from_slice(&data[lit_start..p]);
             let v = off as usize - 1;
-            let slot = (usize::BITS - v.leading_zeros()) as usize;
-            out.offset_slots.push(slot as u8);
-            if slot > 1 {
-                bw.write_bits((v & ((1usize << (slot - 1)) - 1)) as u32, (slot - 1) as u32);
+            // Раунд 58 (11): rep-offset — дистанция из MTF последних трёх
+            if let Some(marker) = rep.marker_for(off as usize) {
+                out.offset_slots.push(marker);
+                rep.move_to_front(match marker {
+                    REP_SLOT0 => 0,
+                    REP_SLOT1 => 1,
+                    _ => 2,
+                });
+            } else {
+                let slot = (usize::BITS - v.leading_zeros()) as usize;
+                out.offset_slots.push(slot as u8);
+                if slot > 1 {
+                    bw.write_bits((v & ((1usize << (slot - 1)) - 1)) as u32, (slot - 1) as u32);
+                }
+                rep.push(off as usize);
             }
             p += len as usize;
             lit_start = p;
@@ -1412,6 +1483,7 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
         (&mut Vec::new(), &mut Vec::new())
     };
 
+    let mut rep = RepState::default();
     let mut bw = BitWriter::new();
     let mut i = 0usize;
     let mut lit_start = 0usize;
@@ -1460,6 +1532,28 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
         );
         let rescue = ldm_probe.should_rescue(i);
         let (mut use_off, mut use_len) = (off1, len1);
+        // Раунд 58 (11): rep-кандидаты. Матч по последней из трёх дистанций
+        // стоит на ~14+ бит дешевле (один слот-байт против слота+битов),
+        // поэтому реп-совпадение выгоднее даже если оно короче на пару байт.
+        // Считается после find_match: 3 сравнения memcmp вместо обхода таблиц.
+        if rep.mtf.iter().any(|&r| r != 0 && r <= i) {
+            let mut rep_best: (usize, usize) = (0, 0);
+            for &r in &rep.mtf {
+                if r != 0 && r <= i {
+                    let lo = i - r;
+                    let cap = n - i;
+                    let l = match_len(data, lo, i, cap);
+                    if l > rep_best.1 {
+                        rep_best = (r, l);
+                    }
+                }
+            }
+            let (r_off, r_len) = rep_best;
+            if r_len >= MIN_MATCH && r_len + 2 >= use_len.max(MIN_MATCH) && (use_len == 0 || r_off <= max_off) {
+                use_off = r_off;
+                use_len = r_len;
+            }
+        }
         let mut ldm_hash = NO_HASH;
         if ldm_depth > 0
             && (i & 3) == 0
@@ -1572,10 +1666,21 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
         out.tokens.push(tok);
         out.literals.extend_from_slice(&data[lit_start..i]);
         let v = use_off - 1;
-        let slot = (usize::BITS - v.leading_zeros()) as usize; // bit_length(v); v==0 → 0
-        out.offset_slots.push(slot as u8);
-        if slot > 1 {
-            bw.write_bits((v & ((1usize << (slot - 1)) - 1)) as u32, (slot - 1) as u32);
+        // Раунд 58 (11): rep-offset — дистанция из MTF последних трёх
+        if let Some(marker) = rep.marker_for(use_off) {
+            out.offset_slots.push(marker);
+            rep.move_to_front(match marker {
+                REP_SLOT0 => 0,
+                REP_SLOT1 => 1,
+                _ => 2,
+            });
+        } else {
+            let slot = (usize::BITS - v.leading_zeros()) as usize; // bit_length(v); v==0 → 0
+            out.offset_slots.push(slot as u8);
+            if slot > 1 {
+                bw.write_bits((v & ((1usize << (slot - 1)) - 1)) as u32, (slot - 1) as u32);
+            }
+            rep.push(use_off);
         }
         // вставляем покрытые позиции
         let end = i + use_len;
@@ -1637,22 +1742,31 @@ fn read_varint(extra: &[u8], ei: &mut usize) -> Result<u32, String> {
 /// Собрать данные из потоков, восстанавливая длину из токенов
 /// (контейнер не хранит исходную длину блока отдельно от суммы потоков).
 pub fn join_auto(s: &SplitStreams) -> Result<Vec<u8>, String> {
-    join_inner(s, None, MAX_BLOCK)
+    join_inner(s, None, FORMAT_REP_MIN, MAX_BLOCK)
 }
 
 /// Вариант декодера с явным верхним пределом итогового блока.
 /// Используется контейнерными парсерами, у которых есть собственный бюджет.
-pub(crate) fn join_auto_limited(s: &SplitStreams, max_output: usize) -> Result<Vec<u8>, String> {
-    join_inner(s, None, max_output.min(MAX_BLOCK))
+/// `version` — версия контейнера: для v2 rep-маркеров нет (легаси).
+pub(crate) fn join_auto_limited_versioned(
+    s: &SplitStreams,
+    max_output: usize,
+    version: u8,
+) -> Result<Vec<u8>, String> {
+    join_inner(s, None, version, max_output.min(MAX_BLOCK))
 }
 
+/// Контейнерная версия, начиная с которой действуют rep-offsets.
+pub(crate) const FORMAT_REP_MIN: u8 = 3;
+
 pub fn join(s: &SplitStreams, orig_len: usize) -> Result<Vec<u8>, String> {
-    join_inner(s, Some(orig_len), orig_len.min(MAX_BLOCK))
+    join_inner(s, Some(orig_len), FORMAT_REP_MIN, orig_len.min(MAX_BLOCK))
 }
 
 fn join_inner(
     s: &SplitStreams,
     orig_len: Option<usize>,
+    rep_version: u8,
     max_output: usize,
 ) -> Result<Vec<u8>, String> {
     if orig_len.is_some_and(|len| len > max_output) {
@@ -1661,6 +1775,7 @@ fn join_inner(
     let mut out = Vec::new();
     out.try_reserve(orig_len.unwrap_or(1 << 20).min(1 << 20).min(max_output))
         .map_err(|_| "HYBR: не удалось выделить память для блока")?;
+    let mut rep = RepState::default();
     let mut li = 0usize;
     let mut ti = 0usize;
     let mut oi = 0usize;
@@ -1704,6 +1819,17 @@ fn join_inner(
         }
         let slot = s.offset_slots[oi] as u32;
         oi += 1;
+        // Раунд 58 (11): rep-offsets для v3+
+        let offset: usize;
+        if rep_version >= FORMAT_REP_MIN && slot >= 253 {
+            let idx = (255 - slot) as usize;
+            let ro = rep.mtf[idx];
+            if ro == 0 {
+                return Err("HYBR: rep-offset не инициализирован".into());
+            }
+            offset = ro;
+            rep.move_to_front(idx);
+        } else {
         if slot > MAX_OFFSET_SLOT {
             return Err(format!(
                 "HYBR: offset slot {slot} превышает допустимый предел"
@@ -1715,11 +1841,15 @@ fn join_inner(
             (1u64 << (slot - 1)) | ob.read_bits(slot - 1)? as u64
         };
         let offset_value = v.checked_add(1).ok_or("HYBR: offset переполнен")?;
-        let offset =
+        offset =
             usize::try_from(offset_value).map_err(|_| "HYBR: offset вне адресного пространства")?;
         if offset > MAX_WINDOW || offset > out.len() {
             return Err("HYBR: offset за пределами данных".into());
         }
+        if rep_version >= FORMAT_REP_MIN {
+            rep.push(offset);
+        }
+        } // конец ветки не-rep
         let after_match = out
             .len()
             .checked_add(m)
