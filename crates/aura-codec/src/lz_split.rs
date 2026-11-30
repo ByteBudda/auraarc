@@ -163,9 +163,14 @@ impl LdmPrefixProbe {
     fn maybe_reduce_depth(&mut self, pos: usize, ldm_depth: &mut usize) {
         if self.enabled && !self.checked && pos >= LDM_PROBE_BYTES {
             self.checked = true;
+            // Раунд 58 (8): умеренное покрытие (< 8%) — LDM на малую глубину,
+            // а не 16: цепи LDM на 94%-литеральных данных стоили больше
+            // находок. Полное отключение (sparse_prefix) только ниже 2%.
             if self.matched_bytes < LDM_PROBE_MIN_MATCH_BYTES {
                 *ldm_depth = 1;
                 self.sparse_prefix = true;
+            } else if self.matched_bytes < LDM_PROBE_MIN_MATCH_BYTES * 4 {
+                *ldm_depth = 2;
             }
         }
     }
@@ -1425,8 +1430,8 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
     // в 6 раз ниже. Раз в SPARSE_CHECK байт считаем среднюю длину эмитнутого
     // матча: < 8 → MRU-only режим (семантика L1), > 16 → обратно.
     const SPARSE_CHECK: usize = 256 * 1024;
-    const SPARSE_ENTER_AVG: usize = 8;
-    const SPARSE_LEAVE_AVG: usize = 16;
+    const SPARSE_ENTER_AVG: usize = 12;
+    const SPARSE_LEAVE_AVG: usize = 24;
     // Sparse-режим имеет смысл только для 4-way конфигов (L5/L9): L1/L2
     // уже «разреженные» (1 способ, шаг вставки 2) — им прореживание
     // только снижает качество.
