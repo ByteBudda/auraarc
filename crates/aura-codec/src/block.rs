@@ -197,6 +197,9 @@ const HYBR_PROBE_SAMPLE_LEN: usize = 4 * 1024;
 const HYBR_PROBE_SAMPLE_COUNT: usize = 16;
 const HYBR_PROBE_ENTROPY: f64 = 7.85;
 const RAW_PROBE_ZSTD_RATIO: f64 = 0.985;
+// Порог BCJ2-пробы: только заметный выигрыш тела оправдывает сигнал
+// (см. раунд 58 (7)).
+const BCJ2_PROBE_RATIO: f64 = 0.95;
 // Раунд 58 (6): скоростной гейт полного матчера. Если zstd-1 на сэмпле
 // уже даёт больше 85%, дорогой Split-LZ+DP не запускаем (реальные mp3/mp4:
 // полный путь выигрывает у zstd-1 только 0.3–1.8%).
@@ -358,8 +361,12 @@ fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
         .sum::<usize>();
     let stream_count = if split.rip.is_empty() { 8 } else { 9 };
     let probe_container_overhead = 8 + stream_count * 17 + 32;
+    // Раунд 58 (7): 0.985 → 0.95. На телестриме (не-код) повторяющиеся
+    // заголовки пакетов давали zstd-1 лёгкий выигрыш тела и BCJ2-сигнал
+    // срабатывал ложно → полный Split-LZ на 32 МиБ за 30–76 с. Настоящий
+    // x86-код после BCJ2 zstd-1 берёт на 25–50%, порог 0.95 его не режет.
     body.len() + side_len + probe_container_overhead
-        < (sample.len() as f64 * RAW_PROBE_ZSTD_RATIO) as usize
+        < (sample.len() as f64 * BCJ2_PROBE_RATIO) as usize
 }
 
 /// Решающий гейт для высокоэнтропийных и распознаваемых уже сжатых данных.

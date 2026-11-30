@@ -1701,8 +1701,12 @@ fn compress_chunk_owned(
                     && !timing.fast_bypassed
                     && !timing.format_bypassed
                 {
+                    let packed_info = match &result {
+                        Ok(Some(p)) => format!("{:.1}%", p.len() as f64 * 100.0 / data.len() as f64),
+                        _ => "RAW".to_string(),
+                    };
                     eprintln!(
-                        "[CHUNK_DEBUG] len={} encode_ms={} split_lz_ms={} head={:02x?}",
+                        "[CHUNK_DEBUG] len={} encode_ms={} split_lz_ms={} packed={packed_info} head={:02x?}",
                         data.len(),
                         timing.encode_ns / 1_000_000,
                         timing.split_lz_ns / 1_000_000,

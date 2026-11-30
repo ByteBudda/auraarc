@@ -787,7 +787,11 @@ const OPT_SEG: usize = 4 * 1024 * 1024;
 /// (потеря ~0.05% на 64 КиБ-совпадении, зато нет квадратики на повторах).
 const OPT_CAP: usize = 64 * 1024;
 /// Run the expensive DP only if the greedy parse saves at least 3% versus raw.
-const OPT_MIN_GREEDY_GAIN_PERCENT: u128 = 3;
+// Раунд 58 (7): 3% → 6%. На реальных медиа (телестрим) DP при greedy-выигрыше
+// 3.5–5% давал только ~0.3% поверх жадного результата ценой полного второго
+// прохода (DP ≈ 50% времени матчера; 761 с на 2 ГиБ ради 2.4 МиБ). Текст/JSON
+// с выигрышем 30–85% не затронуты.
+const OPT_MIN_GREEDY_GAIN_PERCENT: u128 = 10;
 /// Сколько коротких длин перебирать помимо полной (окно 256 — иначе DP
 /// не может выравниваться под период данных и фрагментирует парсинг).
 const OPT_LEN_WINDOW: usize = 256;
@@ -2221,9 +2225,11 @@ mod opt_price_tests {
     }
 
     #[test]
-    fn greedy_with_under_three_percent_gain_skips_dp() {
-        assert!(greedy_gain_below_dp_threshold(1_000, 971));
-        assert!(!greedy_gain_below_dp_threshold(1_000, 970));
+    fn greedy_with_under_ten_percent_gain_skips_dp() {
+        // Раунд 58 (7): порог 3% → 10% — на реальных медиа DP при
+        // greedy-выигрыше 3.5–5% давал ~0.3% ценой полного второго прохода.
+        assert!(greedy_gain_below_dp_threshold(1_000, 901));
+        assert!(!greedy_gain_below_dp_threshold(1_000, 900));
 
         let mut seed = 0xD1B5_4A32_D192_ED03u64;
         let data: Vec<u8> = (0..32 * 1024)
@@ -2244,7 +2250,7 @@ mod opt_price_tests {
             cfg.ldm_chains,
         );
         let (greedy, sparse_prefix) = split_greedy_core(&data, cfg, &mut ws);
-        assert!(!sparse_prefix, "this case must exercise the 3% gate, not sparse-prefix");
+        assert!(!sparse_prefix, "this case must exercise the 10% gate, not sparse-prefix");
         assert!(greedy_gain_below_dp_threshold(
             data.len(),
             super::coded_total(&greedy),
