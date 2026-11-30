@@ -1225,6 +1225,11 @@ fn dp_parse(
     let mut bw = BitWriter::new();
     let mut lit_start = 0usize;
     let mut seg_pos = 0usize;
+    // Раунд 58 (12): реп-состояние для цен DP — из реконструированных
+    // сегментов (эмиттер ниже ведёт точный MTF, после каждого сегмента
+    // копируем его сюда; внутри сегмента цены слегка устаревшие —
+    // приближение, как у zstd opt).
+    let mut cur_rep = [0usize; 3];
     while seg_pos < n {
         let seg_end = (seg_pos + OPT_SEG).min(n);
         let m = seg_end - seg_pos;
@@ -1321,33 +1326,81 @@ fn dp_parse(
                     }
                     ldm_insert_hashed(&mut ws.ldm_head, &mut ws.ldm_chain, gi, ldm_hash);
                 }
-                if len0 >= MIN_MATCH && off > 0 && gi >= off {
-                    let len = len0.min(m - i);
-                    cand_off[i] = off as u32;
-                    cand_len[i] = len as u16;
-                    // токен+ниблы — средняя цена real-потока; slot — точная
-                    // цена + сырые биты офсета (slot-1)
-                    let v = off - 1;
-                    let slot = (usize::BITS - v.leading_zeros()) as usize;
-                    let raw = if slot > 1 { (slot - 1) as i64 * 64 } else { 0 };
-                    let base = c + tok_avg as i64 + slot_p[slot.min(255)] as i64 + raw;
+                // Раунд 58 (12): реп-кандидат — матч по одной из последних
+                // дистанций стоит tok+слот-маркер (0 сырых бит). Выбираем
+                // лучший из {обычный, реп} по полной стоимости до конца.
+                // Оценка ограничена: префиксная отсечка 4 байта + кап 2 КиБ
+                // (реп даёт ~2 байта экономии, длиннее не нужно) — иначе на
+                // повторяющихся данных match_len даёт квадратику.
+                let mut rep_cand: (usize, usize) = (0, 0);
+
+                let rep_cap = (n - gi).min(m - i).min(256);
+                if rep_cap >= MIN_MATCH {
+                    let expect4r = u32::from_le_bytes(data[gi..gi + 4].try_into().unwrap());
+                    for &r in &cur_rep {
+                        if r != 0 && r <= gi && r <= max_off && r <= i + 1 {
+                            let lo = gi - r;
+                            if u32::from_le_bytes(data[lo..lo + 4].try_into().unwrap()) != expect4r {
+                                continue;
+                            }
+                            let l = match_len(data, lo, gi, rep_cap).min(m - i);
+                            if l > rep_cand.1 {
+                                rep_cand = (r, l);
+                            }
+                        }
+                    }
+                }
+
+                let reg_ok = len0 >= MIN_MATCH && off > 0 && gi >= off;
+                let rep_ok = rep_cand.1 >= MIN_MATCH;
+                if reg_ok || rep_ok {
+                    let reg_total: i64 = if reg_ok {
+                        let len = len0.min(m - i);
+                        let v = off - 1;
+                        let slot = (usize::BITS - v.leading_zeros()) as usize;
+                        let raw = if slot > 1 { (slot - 1) as i64 * 64 } else { 0 };
+                        c
+                            + tok_avg as i64
+                            + slot_p[slot.min(255)] as i64
+                            + raw
+                            + opt_len_extra(len, ex_avg)
+                    } else {
+                        i64::MAX / 8
+                    };
+                    // Цена маркера фиксированная: в greedy-гистограмме маркер
+                    // ещё редкий → цена завышена, а при частом использовании
+                    // rANS O0 стоит ~4–6 бит. 384 ед. = 6/64-бита.
+                    const REP_MARKER_PRICE: i64 = 384;
+                    let rep_total: i64 = if rep_ok {
+                        c + tok_avg as i64 + REP_MARKER_PRICE
+                            + opt_len_extra(rep_cand.1, ex_avg)
+                    } else {
+                        i64::MAX / 8
+                    };
+                    let (use_off, use_len, base) = if rep_total < reg_total {
+                        (rep_cand.0, rep_cand.1, c + tok_avg as i64 + REP_MARKER_PRICE)
+                    } else {
+                        (off as usize, len0.min(m - i), reg_total - opt_len_extra(len0.min(m - i), ex_avg))
+                    };
+                    cand_off[i] = use_off as u32;
+                    cand_len[i] = use_len as u16;
                     // Короткие совпадения дешевле релаксировать напрямую;
                     // длинные группируются по трём постоянным ценам длины.
-                    let lim = len.min(MIN_MATCH + OPT_LEN_WINDOW);
+                    let lim = use_len.min(MIN_MATCH + OPT_LEN_WINDOW);
                     relax_opt_lengths(
                         &mut cost,
                         &mut choice,
                         &mut pending_ranges,
                         i,
-                        len,
+                        use_len,
                         base,
                         ex_avg,
                     );
-                    if len > lim {
-                        let nc = base + opt_len_extra(len, ex_avg);
-                        if nc < cost[i + len] {
-                            cost[i + len] = nc;
-                            choice[i + len] = len as u32;
+                    if use_len > lim {
+                        let nc = base + opt_len_extra(use_len, ex_avg);
+                        if nc < cost[i + use_len] {
+                            cost[i + use_len] = nc;
+                            choice[i + use_len] = use_len as u32;
                         }
                     }
                 }
@@ -1418,6 +1471,8 @@ fn dp_parse(
             p += len as usize;
             lit_start = p;
         }
+        // синхронизация реп-состояния для цен следующего сегмента
+        cur_rep = rep.mtf;
         seg_pos = seg_end;
     }
     out.literals.extend_from_slice(&data[lit_start..]);
@@ -1535,14 +1590,19 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
         // Раунд 58 (11): rep-кандидаты. Матч по последней из трёх дистанций
         // стоит на ~14+ бит дешевле (один слот-байт против слота+битов),
         // поэтому реп-совпадение выгоднее даже если оно короче на пару байт.
-        // Считается после find_match: 3 сравнения memcmp вместо обхода таблиц.
-        if rep.mtf.iter().any(|&r| r != 0 && r <= i) {
+        // Оценка ограничена (префикс 4 байта + кап 2 КиБ) — иначе
+        // match_len на повторяющихся данных даёт квадратику.
+        if i + 4 <= n {
+            let expect4r = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+            let rep_cap = (n - i).min(256);
             let mut rep_best: (usize, usize) = (0, 0);
             for &r in &rep.mtf {
-                if r != 0 && r <= i {
+                if r != 0 && r <= i && r <= max_off {
                     let lo = i - r;
-                    let cap = n - i;
-                    let l = match_len(data, lo, i, cap);
+                    if u32::from_le_bytes(data[lo..lo + 4].try_into().unwrap()) != expect4r {
+                        continue;
+                    }
+                    let l = match_len(data, lo, i, rep_cap);
                     if l > rep_best.1 {
                         rep_best = (r, l);
                     }

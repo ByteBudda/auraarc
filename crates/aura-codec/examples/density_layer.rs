@@ -1,16 +1,28 @@
+//! Диагностика плотности: наш HYBR vs zstd-19/22 на одном блоке.
 use std::path::Path;
-use aura_codec::lz_split;
+use std::time::Instant;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let data = std::fs::read(Path::new(&args[1])).unwrap();
-    let data = &data[..data.len().min(32 * 1024 * 1024)];
-    let mut ws = lz_split::LzWorkspace::new();
-    let s = lz_split::split_into(data, 9, &mut ws);
-    println!("эмиты={} slots[0..12]={:?}", s.tokens.len(), &s.offset_slots[..s.offset_slots.len().min(12)]);
-    let mut counts = [0usize; 256];
-    for &v in &s.offset_slots { counts[v as usize] += 1; }
-    let mut top: Vec<_> = counts.iter().enumerate().filter(|(_, c)| **c > 0).collect();
-    top.sort_by_key(|(_, c)| std::cmp::Reverse(**c));
-    println!("топ слоты: {:?}", &top[..top.len().min(8)]);
-    println!("bits={}", s.offset_bits.len());
+    for file in &args[1..] {
+        let p = Path::new(file);
+        let data = std::fs::read(p).unwrap_or_default();
+        if data.is_empty() || data.len() > 32 * 1024 * 1024 { continue; }
+        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let hash = *blake3::hash(&data).as_bytes();
+        let t = Instant::now();
+        let ours = aura_codec::block::compress_block_hybr_if_smaller_with_hash(&data, 9, &hash).unwrap_or(None);
+        let dt = t.elapsed();
+        let z22 = zstd::bulk::compress(&data, 22).unwrap().len();
+        match ours {
+            Some(pk) => println!(
+                "{name}: наш {:.2}% ({:?}) | zstd-22 {:.2}% | наш к zstd-22 {:+.1}%",
+                pk.len() as f64 * 100.0 / data.len() as f64,
+                dt,
+                z22 as f64 * 100.0 / data.len() as f64,
+                (pk.len() as f64 / z22 as f64 - 1.0) * 100.0
+            ),
+            None => println!("{name}: RAW"),
+        }
+    }
 }

@@ -1115,6 +1115,16 @@ fn compress_block_hybr_unchecked(
     let fallback_result = compress_block_unchecked_with_hint(data, level, src_hash, hint);
     add_hybr_stage_time(&mut timing, fallback_started, HybrStage::Fallback);
     let fallback = fallback_result?;
+    // Раунд 58 (12): на максимальном HYBR-уровне добавляем усиленный
+    // fallback zstd-19: на текстах/БД его парсинг плотнее Split-LZ
+    // (Silesia: наш 28.5% против 27.95% у zstd-19/22). Пользователь на
+    // этом уровне выбрал плотность — цена zstd-19 оправдана.
+    let fallback = if level >= 9 {
+        let z19 = compress_block_unchecked_with_hint(data, 19, src_hash, hint)?;
+        if z19.len() < fallback.len() { z19 } else { fallback }
+    } else {
+        fallback
+    };
     let fallback_len = fallback.len() as u64;
     let hybr_level = level.clamp(1, 9);
 
