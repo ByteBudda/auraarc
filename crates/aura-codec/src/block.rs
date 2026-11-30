@@ -903,6 +903,17 @@ enum StreamKind {
 fn split_ws(
     data: &[u8],
     hybr_level: u32,
+    timing: Option<&mut HybrBlockTiming>,
+) -> crate::lz_split::SplitStreams {
+    split_ws_history(data, 0, hybr_level, timing)
+}
+
+/// Раунд 58 (18): Split-LZ с историей предыдущего чанка — матчи у шва
+/// ссылаются на историю, токены истории не дублируются.
+fn split_ws_history(
+    data: &[u8],
+    start: usize,
+    hybr_level: u32,
     mut timing: Option<&mut HybrBlockTiming>,
 ) -> crate::lz_split::SplitStreams {
     thread_local! {
@@ -912,8 +923,9 @@ fn split_ws(
         let mut ws = ws.borrow_mut();
         if let Some(timing) = timing.as_deref_mut() {
             let mut split_timing = crate::lz_split::LzSplitTiming::default();
-            let streams = crate::lz_split::split_into_profiled(
+            let streams = crate::lz_split::split_into_history_profiled(
                 data,
+                start,
                 hybr_level,
                 &mut ws,
                 &mut split_timing,
@@ -931,7 +943,7 @@ fn split_ws(
                 .saturating_add(split_timing.dp_saved_bytes);
             streams
         } else {
-            crate::lz_split::split_into(data, hybr_level, &mut ws)
+            crate::lz_split::split_into_history(data, start, hybr_level, &mut ws)
         }
     })
 }

@@ -1139,6 +1139,7 @@ fn hist_of(data: &[u8]) -> [u32; 256] {
 
 fn split_optimal(
     data: &[u8],
+    start: usize,
     cfg: HybrLevel,
     ws: &mut LzWorkspace,
     timing: &mut Option<&mut LzSplitTiming>,
@@ -1149,7 +1150,7 @@ fn split_optimal(
     // Проход 1: жадный парсинг → реальные частоты потоков (цены).
     let greedy_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    let (greedy, sparse_prefix) = split_greedy_core(data, cfg, ws);
+    let (greedy, sparse_prefix) = split_greedy_core(data, start, cfg, ws);
     add_lz_split_phase_time(timing, greedy_started, LzSplitPhase::Greedy);
     // DP не окупается на блоке, где даже L9 не нашёл полезных совпадений
     // в начальной пробе. Жадный результат уже валиден; поиск цепей снижен
@@ -1181,7 +1182,7 @@ fn split_optimal(
     // Проход 2: DP с ценами из прохода 1.
     let dp_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    let dp = dp_parse(data, cfg, ws, &lit_o1_p, tok_avg, ex_avg, &slot_p);
+    let dp = dp_parse(data, start, cfg, ws, &lit_o1_p, tok_avg, ex_avg, &slot_p);
     add_lz_split_phase_time(timing, dp_started, LzSplitPhase::Dp);
     // Точная закодированная стоимость обоих кандидатов (rANS) — DP не может
     // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
@@ -1232,7 +1233,7 @@ fn split_optimal(
         add_lz_split_phase_time(timing, prices2_started, LzSplitPhase::Prices);
         let dp2_started = timing.as_ref().map(|_| std::time::Instant::now());
         ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-        let dp2 = dp_parse(data, cfg, ws, &lit_o1_p2, tok_avg2, ex_avg2, &slot_p2);
+        let dp2 = dp_parse(data, start, cfg, ws, &lit_o1_p2, tok_avg2, ex_avg2, &slot_p2);
         add_lz_split_phase_time(timing, dp2_started, LzSplitPhase::Dp);
         let score2_started = timing.as_ref().map(|_| std::time::Instant::now());
         let d2_cost = coded_total(&dp2);
@@ -1294,6 +1295,7 @@ fn coded_total(s: &SplitStreams) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn dp_parse(
     data: &[u8],
+    start: usize,
     cfg: HybrLevel,
     ws: &mut LzWorkspace,
     lit_o1_p: &[u16; 64 * 256],
@@ -1309,9 +1311,10 @@ fn dp_parse(
     let mut rep = RepState::default();
     let mut ldm_depth = if ldm_enabled { LDM_DEPTH } else { 0 };
     let mut ldm_probe = LdmPrefixProbe::new(ldm_enabled);
+    seed_history(data, start, cfg, ws);
     let mut bw = BitWriter::new();
-    let mut lit_start = 0usize;
-    let mut seg_pos = 0usize;
+    let mut lit_start = start;
+    let mut seg_pos = start;
     // Раунд 58 (12): реп-состояние для цен DP — из реконструированных
     // сегментов (эмиттер ниже ведёт точный MTF, после каждого сегмента
     // копируем его сюда; внутри сегмента цены слегка устаревшие —
@@ -1581,20 +1584,36 @@ pub fn split(data: &[u8], hybr_level: u32) -> SplitStreams {
 
 /// То же с переиспользуемой памятью матч-файндера (без аллокаций).
 pub fn split_into(data: &[u8], hybr_level: u32, ws: &mut LzWorkspace) -> SplitStreams {
-    split_into_inner(data, hybr_level, ws, None)
+    split_into_inner(data, 0, hybr_level, ws, None)
 }
 
-pub(crate) fn split_into_profiled(
+/// Раунд 58 (18): парсинг с историей — `data` = история предыдущего чанка +
+/// текущий чанк, `start` = длина истории. Матчи могут ссылаться на историю
+/// (дистанции до start), токены эмитируются только для [start..n) — история
+/// не дублируется в потоках. Декодер строит весь буфер и отрезает историю.
+pub fn split_into_history(
     data: &[u8],
+    start: usize,
+    hybr_level: u32,
+    ws: &mut LzWorkspace,
+) -> SplitStreams {
+    split_into_inner(data, start, hybr_level, ws, None)
+}
+
+/// Раунд 58 (18): профилированная версия split_into_history.
+pub(crate) fn split_into_history_profiled(
+    data: &[u8],
+    start: usize,
     hybr_level: u32,
     ws: &mut LzWorkspace,
     timing: &mut LzSplitTiming,
 ) -> SplitStreams {
-    split_into_inner(data, hybr_level, ws, Some(timing))
+    split_into_inner(data, start, hybr_level, ws, Some(timing))
 }
 
 fn split_into_inner(
     data: &[u8],
+    start: usize,
     hybr_level: u32,
     ws: &mut LzWorkspace,
     mut timing: Option<&mut LzSplitTiming>,
@@ -1602,22 +1621,52 @@ fn split_into_inner(
     let cfg = hybr_level_cfg(hybr_level);
     let bits = cfg.bits;
     let n = data.len();
+    debug_assert!(start <= n);
     if n == 0 {
         return SplitStreams::default();
     }
     if cfg.optimal && !std::env::var_os("AURA_NO_OPT").is_some() {
-        return split_optimal(data, cfg, ws, &mut timing);
+        return split_optimal(data, start, cfg, ws, &mut timing);
     }
     let n_buckets = n.div_ceil(BUCKET_SIZE);
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    split_greedy_core(data, cfg, ws).0
+    split_greedy_core(data, start, cfg, ws).0
+}
+
+/// Раунд 58 (18): seed истории — позиции [0..start) объединённого буфера
+/// (история предыдущего чанка + текущий чанк) вносятся в хеш-таблицы и LDM,
+/// чтобы матчи у шва могли ссылаться на предыдущий чанк.
+fn seed_history(data: &[u8], start: usize, cfg: HybrLevel, ws: &mut LzWorkspace) {
+    if start == 0 {
+        return;
+    }
+    let bits = cfg.bits;
+    let ldm_on = ws.ldm_on;
+    for hp in 0..start {
+        let hashes = position_hashes(data, hp, bits, bits);
+        insert_pos_hashed(&mut ws.tables, hp, hashes, data);
+        if ldm_on && hashes.h8 != NO_POSITION_HASH {
+            ldm_insert_hashed(
+                &mut ws.ldm_head,
+                &mut ws.ldm_chain,
+                hp,
+                hash8_ldm_value(hashes.word),
+            );
+        }
+    }
 }
 
 /// Жадный+ленивый парсинг (тело split_into; ws уже сброшен под параметры).
 /// Второй результат — редкий префикс, при котором L9 может отказаться от DP.
-fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (SplitStreams, bool) {
+fn split_greedy_core(
+    data: &[u8],
+    start: usize,
+    cfg: HybrLevel,
+    ws: &mut LzWorkspace,
+) -> (SplitStreams, bool) {
     let bits = cfg.bits;
     let n = data.len();
+    seed_history(data, start, cfg, ws);
     let mut out = SplitStreams::default();
     let ldm_enabled = ws.ldm_on;
     let mut ldm_depth = if ldm_enabled { LDM_DEPTH } else { 0 };
@@ -1632,8 +1681,8 @@ fn split_greedy_core(data: &[u8], cfg: HybrLevel, ws: &mut LzWorkspace) -> (Spli
 
     let mut rep = RepState::default();
     let mut bw = BitWriter::new();
-    let mut i = 0usize;
-    let mut lit_start = 0usize;
+    let mut i = start;
+    let mut lit_start = start;
     let max_off = MAX_WINDOW.min(n);
     // Раунд 58: адаптивная экономия на литерально-тяжёлых данных. Длинная
     // серия позиций без совпадений означает, что hash8-кандидаты почти всегда
@@ -1915,8 +1964,28 @@ pub fn join(s: &SplitStreams, orig_len: usize) -> Result<Vec<u8>, String> {
     join_inner(s, Some(orig_len), FORMAT_REP_MIN, orig_len.min(MAX_BLOCK))
 }
 
+/// Раунд 58 (18): декодирование с историей — матчи ссылаются на `history`,
+/// итог = history + chunk. `orig_len` — полный размер (история + чанк).
+pub fn join_with_history(
+    s: &SplitStreams,
+    history: &[u8],
+    orig_len: usize,
+) -> Result<Vec<u8>, String> {
+    join_inner_history(s, history, Some(orig_len), FORMAT_REP_MIN, orig_len.min(MAX_BLOCK))
+}
+
 fn join_inner(
     s: &SplitStreams,
+    orig_len: Option<usize>,
+    rep_version: u8,
+    max_output: usize,
+) -> Result<Vec<u8>, String> {
+    join_inner_history(s, &[], orig_len, rep_version, max_output)
+}
+
+fn join_inner_history(
+    s: &SplitStreams,
+    history: &[u8],
     orig_len: Option<usize>,
     rep_version: u8,
     max_output: usize,
@@ -1925,6 +1994,9 @@ fn join_inner(
         return Err("HYBR: ожидаемый блок слишком велик".into());
     }
     let mut out = Vec::new();
+    if !history.is_empty() {
+        out.extend_from_slice(history);
+    }
     out.try_reserve(orig_len.unwrap_or(1 << 20).min(1 << 20).min(max_output))
         .map_err(|_| "HYBR: не удалось выделить память для блока")?;
     let mut rep = RepState::default();
@@ -2049,6 +2121,41 @@ fn join_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Раунд 58 (18): история предыдущего чанка — матчи через шов, история
+    /// не дублируется в потоках.
+    #[test]
+    fn history_start_matches_across_boundary() {
+        let block: Vec<u8> = (0..8192u32).map(|i| (i as u8).wrapping_mul(7)).collect();
+        let mut data = Vec::new();
+        for _ in 0..4 {
+            data.extend_from_slice(&block); // история 32 КиБ
+        }
+        let start = data.len();
+        let chunk_tail: Vec<u8> = (0..4096u32).map(|i| (i as u8) ^ 0x5A).collect();
+        data.extend_from_slice(&block); // точный повтор у шва
+        data.extend_from_slice(&chunk_tail);
+        let n = data.len();
+
+        let mut ws = LzWorkspace::new();
+        let s = split_into_history(&data, start, 9, &mut ws);
+        // полный буфер декодируется обратно (с историей)
+        let joined = join_with_history(&s, &data[..start], n).unwrap();
+        assert_eq!(&joined[..], &data[..], "roundtrip combined");
+        assert_eq!(&joined[start..], &data[start..], "chunk-часть совпадает");
+
+        // база: тот же chunk без истории (самостоятельный парсинг)
+        let mut chunk = data[start..].to_vec();
+        let mut ws2 = LzWorkspace::new();
+        let s0 = split_into(&chunk, 9, &mut ws2);
+        std::mem::take(&mut chunk);
+        assert!(
+            s.literals.len() <= s0.literals.len() / 2,
+            "с историей литералов вдвое меньше: {} vs {}",
+            s.literals.len(),
+            s0.literals.len()
+        );
+    }
 
     #[test]
     fn bucket_table_index_matches_modulo_for_all_table_counts() {
@@ -2271,7 +2378,7 @@ mod tests {
                 data.len(),
                 cfg.ldm_chains,
             );
-            split_greedy_core(data, cfg, &mut ws)
+            split_greedy_core(data, 0, cfg, &mut ws)
         };
 
         let (sparse, sparse_prefix) = parse_greedy(&noise);
@@ -2536,7 +2643,7 @@ mod opt_price_tests {
             data.len(),
             cfg.ldm_chains,
         );
-        let (greedy, sparse_prefix) = split_greedy_core(&data, cfg, &mut ws);
+        let (greedy, sparse_prefix) = split_greedy_core(&data, 0, cfg, &mut ws);
         assert!(!sparse_prefix, "this case must exercise the 10% gate, not sparse-prefix");
         assert!(greedy_gain_below_dp_threshold(
             data.len(),
@@ -2546,7 +2653,7 @@ mod opt_price_tests {
         let mut timing = LzSplitTiming::default();
         let parsed = {
             let mut profile = Some(&mut timing);
-            split_optimal(&data, cfg, &mut ws, &mut profile)
+            split_optimal(&data, 0, cfg, &mut ws, &mut profile)
         };
         assert_eq!(timing.dp_ns, 0, "DP should not run");
         assert_eq!(timing.prices_ns, 0, "price tables should not be built");
@@ -2562,7 +2669,7 @@ mod opt_price_tests {
         let mut timing = LzSplitTiming::default();
         {
             let mut profile = Some(&mut timing);
-            let _ = split_optimal(&data, L9, &mut ws, &mut profile);
+            let _ = split_optimal(&data, 0, L9, &mut ws, &mut profile);
         }
         assert!(timing.greedy_ns > 0);
         assert!(timing.prices_ns > 0);
