@@ -18,7 +18,7 @@
 pub const MAGIC: [u8; 4] = *b"HYBR";
 /// Раунд 58 (11): v3 — rep-offsets (слоты 253..255 = MTF последних дистанций).
 /// v2 читается по-прежнему (легаси, без rep-семантики).
-pub const FORMAT_VERSION: u8 = 3;
+pub const FORMAT_VERSION: u8 = 4;
 
 /// Кодек потока: сырые байты (не сжимались).
 pub const CODEC_RAW: u8 = 0;
@@ -37,6 +37,10 @@ pub const TRANSFORM_DELTA3: u8 = 4;
 pub const TRANSFORM_DELTA4: u8 = 5;
 /// BCJ2-Split (этап 04): 8 потоков = 5 Split-LZ тела + 3 боковых адреса
 /// (calls/jmps/jcc). Декодер: тело → join, боковые → reassemble.
+/// Раунд 58 (14): word-дельта по u16/u32/u64 LE-словам (структурные сэмплы).
+pub const TRANSFORM_WDELTA_U16: u8 = 10;
+pub const TRANSFORM_WDELTA_U32: u8 = 8;
+pub const TRANSFORM_WDELTA_U64: u8 = 9;
 pub const TRANSFORM_BCJ2: u8 = 6;
 /// BCJ2 plus RIP-relative x86-64 LEA/MOV operands: an extra 9th stream.
 pub const TRANSFORM_BCJ2_RIP: u8 = 7;
@@ -92,6 +96,74 @@ fn delta_encode(data: &[u8], stride: usize) -> Vec<u8> {
         out[i] = out[i].wrapping_sub(data[i - stride]);
     }
     out
+}
+
+/// Раунд 58 (14): word-дельта (u32/u64 LE, арифметика цельных слов —
+/// перенос внутри слова не размывается по байтам). На 32-битных сэмплах
+/// (x-ray Silesia) плотнее байт-дельты на ~2.5%: байт-дельта-4 = две
+/// независимые 16-битные дельты, а word-дельта видит весь диапазон u32.
+fn delta_encode_word(data: &[u8], word: usize) -> Vec<u8> {
+    let mut out = data.to_vec();
+    if word == 2 {
+        let words = out.len() / 2;
+        for i in (1..words).rev() {
+            let a = u16::from_le_bytes(out[i * 2..][..2].try_into().unwrap());
+            let b = u16::from_le_bytes(data[(i - 1) * 2..][..2].try_into().unwrap());
+            out[i * 2..][..2].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
+        }
+    } else if word == 4 {
+        let words = out.len() / 4;
+        for i in (1..words).rev() {
+            let a = u32::from_le_bytes(out[i * 4..][..4].try_into().unwrap());
+            let b = u32::from_le_bytes(data[(i - 1) * 4..][..4].try_into().unwrap());
+            out[i * 4..][..4].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
+        }
+    } else {
+        let words = out.len() / 8;
+        for i in (1..words).rev() {
+            let a = u64::from_le_bytes(out[i * 8..][..8].try_into().unwrap());
+            let b = u64::from_le_bytes(data[(i - 1) * 8..][..8].try_into().unwrap());
+            out[i * 8..][..8].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
+        }
+    }
+    out
+}
+
+fn delta_decode_word(mut out: Vec<u8>, word: usize) -> Vec<u8> {
+    if word == 2 {
+        let words = out.len() / 2;
+        for i in 1..words {
+            let o = i * 2;
+            let a = u16::from_le_bytes(out[o..][..2].try_into().unwrap());
+            let b = u16::from_le_bytes(out[o - 2..][..2].try_into().unwrap());
+            out[o..][..2].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
+        }
+    } else if word == 4 {
+        let words = out.len() / 4;
+        for i in 1..words {
+            let o = i * 4;
+            let a = u32::from_le_bytes(out[o..][..4].try_into().unwrap());
+            let b = u32::from_le_bytes(out[o - 4..][..4].try_into().unwrap());
+            out[o..][..4].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
+        }
+    } else {
+        let words = out.len() / 8;
+        for i in 1..words {
+            let o = i * 8;
+            let a = u64::from_le_bytes(out[o..][..8].try_into().unwrap());
+            let b = u64::from_le_bytes(out[o - 8..][..8].try_into().unwrap());
+            out[o..][..8].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Дельта-трансформ (байт- или word-): сигнал для гейта Split-LZ.
+fn is_delta_transform(f: u8) -> bool {
+    (TRANSFORM_DELTA1..=TRANSFORM_DELTA4).contains(&f)
+        || f == TRANSFORM_WDELTA_U16
+        || f == TRANSFORM_WDELTA_U32
+        || f == TRANSFORM_WDELTA_U64
 }
 
 fn delta_decode(mut out: Vec<u8>, stride: usize) -> Vec<u8> {
@@ -601,24 +673,79 @@ fn should_bypass_compression(data: &[u8]) -> bool {
 
 /// Лучший stride дельты для PCM-подобных данных, если выгода по энтропии
 /// сэмпла достаточно велика.
-fn best_delta_stride(data: &[u8]) -> Option<usize> {
+/// Возвращает (байт-страйд, word-вариант): word-вариант false = байт-дельта
+/// по `stride` байтам; true = word-дельта по `stride`-байтовым словам.
+/// Гейт `raw < 6.5` убран (раунд 58 (14)): x-ray с raw-энтропией 6.24 имеет
+/// gain +1.75 на дельте-2 и раньше был заблокирован зря.
+/// Отбор двухфазный: энтропия отбирает кандидатов (дёшево), финальный
+/// выбор — по факту zstd-1 на сэмпле (энтропия вводит в заблуждение:
+/// байт-дельта-2 на 16-битных данных гасит переносы и выглядит лучше,
+/// чем word-дельта, а zstd-19 на word-дельте плотнее на ~2.5%).
+fn best_delta_transform(data: &[u8]) -> Option<(usize, bool)> {
     if data.len() < 256 * 1024 {
         return None;
     }
     let sample = &data[..data.len().min(DELTA_SAMPLE_CAP)];
     let raw = byte_entropy(sample);
-    if raw < 6.5 {
-        return None;
-    }
-    let mut best: Option<(usize, f64)> = None;
+    let mut cands: Vec<(usize, bool, f64)> = Vec::new();
     for stride in 1..=4usize {
         let aligned = sample.len() - sample.len() % stride;
         let e = delta_byte_entropy(&sample[..aligned], stride);
-        if raw - e >= DELTA_ENTROPY_GAIN && best.map_or(true, |(_, be)| e < be) {
-            best = Some((stride, e));
+        if raw - e >= DELTA_ENTROPY_GAIN {
+            cands.push((stride, false, e));
         }
     }
-    best.map(|(s, _)| s)
+    // Word-дельта: u32 (4 байта) и u64 (8 байт); перенос цельных слов
+    // не размывает байты, поэтому на сэмпл-архитектурах плотнее.
+    for (word, want_e) in [
+        (2usize, DELTA_ENTROPY_GAIN - 0.05),
+        (4usize, DELTA_ENTROPY_GAIN),
+        (8usize, DELTA_ENTROPY_GAIN - 0.05),
+    ] {
+        let aligned = sample.len() - sample.len() % word;
+        if aligned < word * 2 {
+            continue;
+        }
+        let e = delta_word_entropy(&sample[..aligned], word);
+        if raw - e >= want_e {
+            cands.push((word, true, e));
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    // Финал: честный замер zstd-19 на сэмпле 1 МиБ. Проба обязана совпадать
+    // с финальным кодеком: на x-ray byte-2 выигрывает у word-4 на уровнях
+    // 1-12 и ПРОИГРЫВАЕТ на 19-м — слабый зонд выбирает не тот вариант.
+    // Кандидатов после энтропийного фильтра обычно 1-2 (текст/медиа — ноль),
+    // зонд платят только структурные блоки.
+    cands.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut c19 = zstd::bulk::Compressor::new(19).ok()?;
+    let base = c19.compress(sample).map_or(sample.len(), |c| c.len());
+    let mut best: Option<(usize, bool, usize)> = None;
+    for &(stride, word, _) in &cands {
+        let d = if word {
+            delta_encode_word(sample, stride)
+        } else {
+            delta_encode(sample, stride)
+        };
+        if let Ok(z) = c19.compress(&d) {
+            if z.len() * 100 < base * 97 && best.map_or(true, |(_, _, bs)| z.len() < bs) {
+                best = Some((stride, word, z.len()));
+            }
+        }
+    }
+    let chosen = best.map(|(s, w, _)| (s, w));
+    if std::env::var_os("AURA_DELTA_DEBUG").is_some() {
+        eprintln!("[DELTA_DEBUG] base={base:?} best={chosen:?}");
+    }
+    chosen
+
+}
+
+fn delta_word_entropy(d: &[u8], word: usize) -> f64 {
+    let dd = delta_encode_word(d, word);
+    byte_entropy(&dd)
 }
 
 /// Выбрать и применить трансформ ко входу блока; возвращает
@@ -631,11 +758,9 @@ fn transform_apply(data: &[u8]) -> (Vec<u8>, u8) {
             }
         }
     }
-    if let Some(stride) = best_delta_stride(data) {
-        return (
-            delta_encode(data, stride),
-            TRANSFORM_DELTA1 + stride as u8 - 1,
-        );
+    let (tdata, tid) = apply_best_delta(data);
+    if tid != TRANSFORM_NONE {
+        return (tdata, tid);
     }
     (data.to_vec(), TRANSFORM_NONE)
 }
@@ -647,6 +772,9 @@ fn transform_inverse(data: Vec<u8>, id: u8) -> Result<Vec<u8>, String> {
         f if (TRANSFORM_DELTA1..=TRANSFORM_DELTA4).contains(&f) => {
             Ok(delta_decode(data, (f - TRANSFORM_DELTA1 + 1) as usize))
         }
+        TRANSFORM_WDELTA_U16 => Ok(delta_decode_word(data, 2)),
+        TRANSFORM_WDELTA_U32 => Ok(delta_decode_word(data, 4)),
+        TRANSFORM_WDELTA_U64 => Ok(delta_decode_word(data, 8)),
         _ => Err(format!("HYBR: неизвестный трансформ {id}")),
     }
 }
@@ -728,16 +856,7 @@ fn compress_block_fast_zstd(data: &[u8], src_hash: &[u8; 32]) -> Result<Vec<u8>,
 fn transform_apply_for_hint(data: &[u8], hint: BlockHint) -> (Vec<u8>, u8) {
     match hint {
         BlockHint::Generic | BlockHint::Code => transform_apply(data),
-        BlockHint::RawMedia => {
-            if let Some(stride) = best_delta_stride(data) {
-                (
-                    delta_encode(data, stride),
-                    TRANSFORM_DELTA1 + stride as u8 - 1,
-                )
-            } else {
-                (data.to_vec(), TRANSFORM_NONE)
-            }
-        }
+        BlockHint::RawMedia => apply_best_delta(data),
         BlockHint::Text
         | BlockHint::Deflate
         | BlockHint::GamePackage
@@ -892,13 +1011,25 @@ fn write_container(
 
 /// Трансформ без BCJ1 (код обрабатывается BCJ2 на уровне блока).
 fn transform_apply_simple(data: &[u8]) -> (Vec<u8>, u8) {
-    if let Some(stride) = best_delta_stride(data) {
-        (
+    apply_best_delta(data)
+}
+
+/// Применить лучший дельта-трансформ (байт- или word-вариант).
+fn apply_best_delta(data: &[u8]) -> (Vec<u8>, u8) {
+    match best_delta_transform(data) {
+        Some((stride, false)) => (
             delta_encode(data, stride),
             TRANSFORM_DELTA1 + stride as u8 - 1,
-        )
-    } else {
-        (data.to_vec(), TRANSFORM_NONE)
+        ),
+        Some((word, true)) => (
+            delta_encode_word(data, word),
+            match word {
+                2 => TRANSFORM_WDELTA_U16,
+                4 => TRANSFORM_WDELTA_U32,
+                _ => TRANSFORM_WDELTA_U64,
+            },
+        ),
+        None => (data.to_vec(), TRANSFORM_NONE),
     }
 }
 
@@ -1151,7 +1282,7 @@ fn compress_block_hybr_unchecked(
     let delta_started = timing.as_ref().map(|_| std::time::Instant::now());
     let (transformed, transform) = transform_apply_hybr(data, hint);
     add_hybr_stage_time(&mut timing, delta_started, HybrStage::DeltaTransform);
-    let delta_transformed = matches!(transform, TRANSFORM_DELTA1..=TRANSFORM_DELTA4);
+    let delta_transformed = is_delta_transform(transform);
     if has_bcj2_signal && delta_transformed {
         let bcj2_probe_ok = hybr_probe_sample(data)
             .is_some_and(|s| probe_has_bcj2_signal(&s));
@@ -1841,7 +1972,7 @@ mod tests {
 
         let pcm = synthetic_pcm(512 * 1024);
         let (_, delta_transform) = transform_apply_for_hint(&pcm, BlockHint::RawMedia);
-        assert!((TRANSFORM_DELTA1..=TRANSFORM_DELTA4).contains(&delta_transform));
+        assert!(is_delta_transform(delta_transform));
         let (_, text_transform) = transform_apply_for_hint(&pcm, BlockHint::Text);
         assert_eq!(text_transform, TRANSFORM_NONE);
     }

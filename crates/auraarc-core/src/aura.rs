@@ -7640,7 +7640,7 @@ mod delta_tests {
             index.chunks.iter().any(|c| {
                 c.codec & 0x0F == CODEC_HYBR
                     && c.comp_len != c.orig_len as u64
-                    && matches!(blob.get(c.offset as usize + 5), Some(t) if (2..=5).contains(t))
+                    && matches!(blob.get(c.offset as usize + 5), Some(t) if (2..=5).contains(t) || *t == aura_codec::block::TRANSFORM_WDELTA_U32 || *t == aura_codec::block::TRANSFORM_WDELTA_U64)
             }),
             "PCM-чанки должны получить дельта-трансформ внутри контейнера HYBR"
         );
