@@ -1209,8 +1209,56 @@ fn split_optimal(
             dp.literals.len()
         );
     }
-    if d_cost < g_cost {
+    // Раунд 58 (16): итерация цен по собственному выходу DP (фикспоинт).
+    // Цены прохода 1 сняты с ЖАДНОГО распределения; DP создаёт своё
+    // (длиннее матчи, другая смесь слотов) — повторный DP по уточнённым
+    // ценам обычно немного плотнее. Решает точный rANS-счёт.
+    // По умолчанию выключено: на тестовых корпусах повторный DP по своим
+    // ценам даёт 0 байт (первая итерация уже у фиксpointа), а стоит ~60%
+    // времени матчера. AURA_OPT_ITER=1 включает для экспериментов.
+    let dp_final = if d_cost >= g_cost {
+        dp // DP не выиграл жадного — уточнение цен не поможет
+    } else if std::env::var_os("AURA_OPT_ITER").is_some() {
+        let prices2_started = timing.as_ref().map(|_| std::time::Instant::now());
+        let lit_o1_p2 = build_o1_prices(&dp.literals);
+        let tok_h2 = hist_of(&dp.tokens);
+        let tok_p2 = price_table(&tok_h2);
+        let tok_avg2 = avg_price(&tok_h2, &tok_p2);
+        let ex_h2 = hist_of(&dp.extra_lens);
+        let ex_p2 = price_table(&ex_h2);
+        let ex_avg2 = avg_price(&ex_h2, &ex_p2);
+        let sl_h2 = hist_of(&dp.offset_slots);
+        let slot_p2 = price_table(&sl_h2);
+        add_lz_split_phase_time(timing, prices2_started, LzSplitPhase::Prices);
+        let dp2_started = timing.as_ref().map(|_| std::time::Instant::now());
+        ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
+        let dp2 = dp_parse(data, cfg, ws, &lit_o1_p2, tok_avg2, ex_avg2, &slot_p2);
+        add_lz_split_phase_time(timing, dp2_started, LzSplitPhase::Dp);
+        let score2_started = timing.as_ref().map(|_| std::time::Instant::now());
+        let d2_cost = coded_total(&dp2);
+        add_lz_split_phase_time(timing, score2_started, LzSplitPhase::Score);
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.dp_trials = timing.dp_trials.saturating_add(1);
+            if d2_cost < d_cost {
+                timing.dp_saved_bytes = timing
+                    .dp_saved_bytes
+                    .saturating_add(d_cost.saturating_sub(d2_cost));
+            }
+        }
+        if std::env::var_os("AURA_OPT_DEBUG").is_some() {
+            eprintln!("opt iter2: dp={} dp2={}", d_cost, d2_cost);
+        }
+        if d2_cost < d_cost {
+            dp2
+        } else {
+            dp
+        }
+    } else {
         dp
+    };
+    let d_cost = coded_total(&dp_final);
+    if d_cost < g_cost {
+        dp_final
     } else {
         greedy
     }
