@@ -998,6 +998,8 @@ pub struct HybrBlockTiming {
     pub container_ns: u64,
     pub fast_bypassed: bool,
     pub format_bypassed: bool,
+    /// Раунд 58 (13): финальный контейнер — fallback (zstd), а не HYBR.
+    pub fallback_won: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1115,13 +1117,14 @@ fn compress_block_hybr_unchecked(
     let fallback_result = compress_block_unchecked_with_hint(data, level, src_hash, hint);
     add_hybr_stage_time(&mut timing, fallback_started, HybrStage::Fallback);
     let fallback = fallback_result?;
-    // Раунд 58 (12): на максимальном HYBR-уровне добавляем усиленный
-    // fallback zstd-19: на текстах/БД его парсинг плотнее Split-LZ
-    // (Silesia: наш 28.5% против 27.95% у zstd-19/22). Пользователь на
-    // этом уровне выбрал плотность — цена zstd-19 оправдана.
+    // Раунд 58 (12/13): на максимальном HYBR-уровне fallback — сразу
+    // zstd-19 (на текстах/БД его парсинг плотнее Split-LZ и zstd-9;
+    // отдельный проход zstd-9 избыточен — zstd-19 всегда не крупнее).
     let fallback = if level >= 9 {
+        let z19_started = timing.as_ref().map(|_| std::time::Instant::now());
         let z19 = compress_block_unchecked_with_hint(data, 19, src_hash, hint)?;
-        if z19.len() < fallback.len() { z19 } else { fallback }
+        add_hybr_stage_time(&mut timing, z19_started, HybrStage::Fallback);
+        z19
     } else {
         fallback
     };
@@ -1200,6 +1203,17 @@ fn compress_block_hybr_unchecked(
     }
 
     // 2) обычный путь: delta-трансформ (посчитан выше) + Split-LZ (5 потоков)
+    // Раунд 58 (13): Split-LZ+DP дорог, а на плотном тексте/БД zstd-19
+    // практически всегда выигрывает (CHUNK_DEBUG на Silesia: Split-LZ
+    // проиграл на всех 7 не-обходных чанках, сжёг 250 с из 331 с).
+    // HYBR-парсинг нужен только при (a) трансформ-сигнале (дельта/BCJ2),
+    // (b) структурных повторах, где zstd-19 оставил шанс (ratio > 0.55:
+    // таблицы телестрима ~0.95), (c) низком уровне.
+    let want_split = level < 9
+        || delta_transformed
+        || fallback_len as f64 > data.len() as f64 * 0.55
+        || std::env::var_os("AURA_SPLIT_ALWAYS").is_some();
+    if want_split {
     let split_started = timing.as_ref().map(|_| std::time::Instant::now());
     let s = split_ws(&transformed, hybr_level, timing.as_deref_mut());
     add_hybr_stage_time(&mut timing, split_started, HybrStage::SplitLz);
@@ -1223,10 +1237,17 @@ fn compress_block_hybr_unchecked(
             let container_started = timing.as_ref().map(|_| std::time::Instant::now());
             let packed = write_container(transform, &descs, &payloads, src_hash);
             add_hybr_stage_time(&mut timing, container_started, HybrStage::Container);
+            if let Some(t) = timing.as_deref_mut() {
+                t.fallback_won = false;
+            }
             return Ok(packed);
         }
     }
+    } // want_split
     // Split-LZ не дал выигрыша — BCJ2-кандидат, если он был, иначе fallback.
+    if let Some(t) = timing.as_deref_mut() {
+        t.fallback_won = bcj2_candidate.is_none();
+    }
     match bcj2_candidate {
         Some(packed) => Ok(packed),
         None => Ok(fallback),
