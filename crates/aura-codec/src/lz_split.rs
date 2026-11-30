@@ -1075,6 +1075,45 @@ fn price_table(hist: &[u32; 256]) -> [u32; 256] {
     p
 }
 
+/// Раунд 58 (15): цены литералов с контекстом Order-1 (64 контекста =
+/// `prev >> 2`, как в rANS::encode). Раньше DP ценит литералы по Order-0
+/// гистограмме, а кодируются они Order-1 — на текстах литеральная серия
+/// стоит НАМНОГО дешевле, чем считал DP, и парсер перебарщивал с матчами.
+/// Контекст в DP приближается входным байтом слева (точно внутри литеральных
+/// серий, граница серий — стандартное LZMA-приближение).
+fn build_o1_prices(literals: &[u8]) -> [u16; 64 * 256] {
+    let mut h = [0u64; 64 * 256];
+    for w in literals.windows(2) {
+        h[((w[0] >> 2) as usize) << 8 | (w[1] as usize)] += 1;
+    }
+    // маргинал — fallback для пустых контекстов
+    let mut marg = [0u64; 256];
+    for &b in literals {
+        marg[b as usize] += 1;
+    }
+    let mut out = [0u16; 64 * 256];
+    for ctx in 0..64usize {
+        let row = &h[ctx << 8..(ctx << 8) + 256];
+        let total: u64 = row.iter().sum();
+        let (src_row, src_total): (&[u64], u64) = if total > 0 {
+            (row, total)
+        } else {
+            (&marg[..], marg.iter().sum())
+        };
+        if src_total == 0 {
+            for p in &mut out[ctx << 8..(ctx << 8) + 256] {
+                *p = 8 * 64;
+            }
+            continue;
+        }
+        for (b, &c) in src_row.iter().enumerate() {
+            let f = (c as f64 + 0.5) / (src_total as f64 + 128.0);
+            out[(ctx << 8) | b] = ((-f64::log2(f) * 64.0) as u16).clamp(1, 12 * 64);
+        }
+    }
+    out
+}
+
 /// Средняя цена байта потока (для varint-потоков extra_lens).
 fn avg_price(hist: &[u32; 256], p: &[u32; 256]) -> u32 {
     let total: u64 = hist.iter().map(|&c| c as u64).sum();
@@ -1129,7 +1168,7 @@ fn split_optimal(
         return greedy;
     }
     let prices_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let lit_p = price_table(&hist_of(&greedy.literals));
+    let lit_o1_p = build_o1_prices(&greedy.literals);
     let tok_h = hist_of(&greedy.tokens);
     let tok_p = price_table(&tok_h);
     let tok_avg = avg_price(&tok_h, &tok_p);
@@ -1142,7 +1181,7 @@ fn split_optimal(
     // Проход 2: DP с ценами из прохода 1.
     let dp_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    let dp = dp_parse(data, cfg, ws, &lit_p, tok_avg, ex_avg, &slot_p);
+    let dp = dp_parse(data, cfg, ws, &lit_o1_p, tok_avg, ex_avg, &slot_p);
     add_lz_split_phase_time(timing, dp_started, LzSplitPhase::Dp);
     // Точная закодированная стоимость обоих кандидатов (rANS) — DP не может
     // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
@@ -1209,7 +1248,7 @@ fn dp_parse(
     data: &[u8],
     cfg: HybrLevel,
     ws: &mut LzWorkspace,
-    lit_p: &[u32; 256],
+    lit_o1_p: &[u16; 64 * 256],
     tok_avg: u32,
     ex_avg: u32,
     slot_p: &[u32; 256],
@@ -1270,8 +1309,13 @@ fn dp_parse(
             if c >= i64::MAX / 8 {
                 continue;
             }
-            // переход: литерал (цена по real-гистограмме литералов)
-            let lit_cost = lit_p[data[gi] as usize] as i64;
+            // переход: литерал (цена Order-1 по контексту левого байта)
+            let lit_ctx = if gi > 0 {
+                ((data[gi - 1] >> 2) as usize) << 8 | (data[gi] as usize)
+            } else {
+                data[gi] as usize
+            };
+            let lit_cost = lit_o1_p[lit_ctx] as i64;
             if c + lit_cost < cost[i + 1] {
                 cost[i + 1] = c + lit_cost;
                 choice[i + 1] = 0;
