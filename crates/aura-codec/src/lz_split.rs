@@ -330,42 +330,6 @@ impl SplitStreams {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct LzSplitTiming {
-    pub(crate) greedy_ns: u64,
-    pub(crate) prices_ns: u64,
-    pub(crate) dp_ns: u64,
-    pub(crate) score_ns: u64,
-    pub(crate) dp_trials: u64,
-    pub(crate) dp_wins: u64,
-    pub(crate) dp_saved_bytes: u64,
-}
-
-#[derive(Clone, Copy)]
-enum LzSplitPhase {
-    Greedy,
-    Prices,
-    Dp,
-    Score,
-}
-
-fn add_lz_split_phase_time(
-    timing: &mut Option<&mut LzSplitTiming>,
-    started: Option<std::time::Instant>,
-    phase: LzSplitPhase,
-) {
-    let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) else {
-        return;
-    };
-    let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    let counter = match phase {
-        LzSplitPhase::Greedy => &mut timing.greedy_ns,
-        LzSplitPhase::Prices => &mut timing.prices_ns,
-        LzSplitPhase::Dp => &mut timing.dp_ns,
-        LzSplitPhase::Score => &mut timing.score_ns,
-    };
-    *counter = (*counter).saturating_add(elapsed);
-}
 
 // ---------------------------------------------------------------------
 // Битовый писатель/читатель (LSB-first)
@@ -1142,16 +1106,13 @@ fn split_optimal(
     start: usize,
     cfg: HybrLevel,
     ws: &mut LzWorkspace,
-    timing: &mut Option<&mut LzSplitTiming>,
 ) -> SplitStreams {
     let bits = cfg.bits;
     let n = data.len();
     let n_buckets = n.div_ceil(BUCKET_SIZE);
     // Проход 1: жадный парсинг → реальные частоты потоков (цены).
-    let greedy_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
     let (greedy, sparse_prefix) = split_greedy_core(data, start, cfg, ws);
-    add_lz_split_phase_time(timing, greedy_started, LzSplitPhase::Greedy);
     // DP не окупается на блоке, где даже L9 не нашёл полезных совпадений
     // в начальной пробе. Жадный результат уже валиден; поиск цепей снижен
     // до глубины L1 с редкими rescue-пробами на дальние повторы.
@@ -1162,13 +1123,10 @@ fn split_optimal(
     // building DP prices. If greedy saves under 3%, the expensive parse is
     // unlikely to repay its CPU cost; callers still compare this result with
     // their zstd fallback.
-    let score_started = timing.as_ref().map(|_| std::time::Instant::now());
     let g_cost = coded_total(&greedy);
-    add_lz_split_phase_time(timing, score_started, LzSplitPhase::Score);
     if greedy_gain_below_dp_threshold(n, g_cost) {
         return greedy;
     }
-    let prices_started = timing.as_ref().map(|_| std::time::Instant::now());
     let lit_o1_p = build_o1_prices(&greedy.literals);
     let tok_h = hist_of(&greedy.tokens);
     let tok_p = price_table(&tok_h);
@@ -1178,27 +1136,13 @@ fn split_optimal(
     let ex_avg = avg_price(&ex_h, &ex_p);
     let sl_h = hist_of(&greedy.offset_slots);
     let slot_p = price_table(&sl_h);
-    add_lz_split_phase_time(timing, prices_started, LzSplitPhase::Prices);
     // Проход 2: DP с ценами из прохода 1.
-    let dp_started = timing.as_ref().map(|_| std::time::Instant::now());
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
     let dp = dp_parse(data, start, cfg, ws, &lit_o1_p, tok_avg, ex_avg, &slot_p);
-    add_lz_split_phase_time(timing, dp_started, LzSplitPhase::Dp);
     // Точная закодированная стоимость обоих кандидатов (rANS) — DP не может
     // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
     // решает реальное кодирование.
-    let score_started = timing.as_ref().map(|_| std::time::Instant::now());
     let d_cost = coded_total(&dp);
-    add_lz_split_phase_time(timing, score_started, LzSplitPhase::Score);
-    if let Some(timing) = timing.as_deref_mut() {
-        timing.dp_trials = timing.dp_trials.saturating_add(1);
-        if d_cost < g_cost {
-            timing.dp_wins = timing.dp_wins.saturating_add(1);
-            timing.dp_saved_bytes = timing
-                .dp_saved_bytes
-                .saturating_add(g_cost.saturating_sub(d_cost));
-        }
-    }
     if std::env::var_os("AURA_OPT_DEBUG").is_some() {
         eprintln!(
             "opt: greedy={} (tok={} lit={}) dp={} (tok={} lit={})",
@@ -1220,7 +1164,6 @@ fn split_optimal(
     let dp_final = if d_cost >= g_cost {
         dp // DP не выиграл жадного — уточнение цен не поможет
     } else if std::env::var_os("AURA_OPT_ITER").is_some() {
-        let prices2_started = timing.as_ref().map(|_| std::time::Instant::now());
         let lit_o1_p2 = build_o1_prices(&dp.literals);
         let tok_h2 = hist_of(&dp.tokens);
         let tok_p2 = price_table(&tok_h2);
@@ -1230,22 +1173,9 @@ fn split_optimal(
         let ex_avg2 = avg_price(&ex_h2, &ex_p2);
         let sl_h2 = hist_of(&dp.offset_slots);
         let slot_p2 = price_table(&sl_h2);
-        add_lz_split_phase_time(timing, prices2_started, LzSplitPhase::Prices);
-        let dp2_started = timing.as_ref().map(|_| std::time::Instant::now());
         ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
         let dp2 = dp_parse(data, start, cfg, ws, &lit_o1_p2, tok_avg2, ex_avg2, &slot_p2);
-        add_lz_split_phase_time(timing, dp2_started, LzSplitPhase::Dp);
-        let score2_started = timing.as_ref().map(|_| std::time::Instant::now());
         let d2_cost = coded_total(&dp2);
-        add_lz_split_phase_time(timing, score2_started, LzSplitPhase::Score);
-        if let Some(timing) = timing.as_deref_mut() {
-            timing.dp_trials = timing.dp_trials.saturating_add(1);
-            if d2_cost < d_cost {
-                timing.dp_saved_bytes = timing
-                    .dp_saved_bytes
-                    .saturating_add(d_cost.saturating_sub(d2_cost));
-            }
-        }
         if std::env::var_os("AURA_OPT_DEBUG").is_some() {
             eprintln!("opt iter2: dp={} dp2={}", d_cost, d2_cost);
         }
@@ -1605,7 +1535,7 @@ pub fn split(data: &[u8], hybr_level: u32) -> SplitStreams {
 
 /// То же с переиспользуемой памятью матч-файндера (без аллокаций).
 pub fn split_into(data: &[u8], hybr_level: u32, ws: &mut LzWorkspace) -> SplitStreams {
-    split_into_inner(data, 0, hybr_level, ws, None)
+    split_into_history(data, 0, hybr_level, ws)
 }
 
 /// Раунд 58 (18): парсинг с историей — `data` = история предыдущего чанка +
@@ -1618,27 +1548,6 @@ pub fn split_into_history(
     hybr_level: u32,
     ws: &mut LzWorkspace,
 ) -> SplitStreams {
-    split_into_inner(data, start, hybr_level, ws, None)
-}
-
-/// Раунд 58 (18): профилированная версия split_into_history.
-pub(crate) fn split_into_history_profiled(
-    data: &[u8],
-    start: usize,
-    hybr_level: u32,
-    ws: &mut LzWorkspace,
-    timing: &mut LzSplitTiming,
-) -> SplitStreams {
-    split_into_inner(data, start, hybr_level, ws, Some(timing))
-}
-
-fn split_into_inner(
-    data: &[u8],
-    start: usize,
-    hybr_level: u32,
-    ws: &mut LzWorkspace,
-    mut timing: Option<&mut LzSplitTiming>,
-) -> SplitStreams {
     let cfg = hybr_level_cfg(hybr_level);
     let bits = cfg.bits;
     let n = data.len();
@@ -1647,7 +1556,7 @@ fn split_into_inner(
         return SplitStreams::default();
     }
     if cfg.optimal && !std::env::var_os("AURA_NO_OPT").is_some() {
-        return split_optimal(data, start, cfg, ws, &mut timing);
+        return split_optimal(data, start, cfg, ws);
     }
     let n_buckets = n.div_ceil(BUCKET_SIZE);
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
@@ -2673,33 +2582,16 @@ mod opt_price_tests {
             super::coded_total(&greedy),
         ));
 
-        let mut timing = LzSplitTiming::default();
-        let parsed = {
-            let mut profile = Some(&mut timing);
-            split_optimal(&data, 0, cfg, &mut ws, &mut profile)
-        };
-        assert_eq!(timing.dp_ns, 0, "DP should not run");
-        assert_eq!(timing.prices_ns, 0, "price tables should not be built");
-        assert_eq!(timing.dp_trials, 0);
-        assert!(timing.score_ns > 0, "greedy cost must be measured");
+        let parsed = split_optimal(&data, 0, cfg, &mut ws);
         assert_eq!(join(&parsed, data.len()).unwrap(), data);
     }
 
     #[test]
-    fn profiled_optimal_records_subphases() {
+    fn optimal_runs_two_pass_on_homogeneous_data() {
         let data = vec![0xA5; 32 * 1024];
         let mut ws = LzWorkspace::new();
-        let mut timing = LzSplitTiming::default();
-        {
-            let mut profile = Some(&mut timing);
-            let _ = split_optimal(&data, 0, L9, &mut ws, &mut profile);
-        }
-        assert!(timing.greedy_ns > 0);
-        assert!(timing.prices_ns > 0);
-        assert!(timing.dp_ns > 0);
-        assert!(timing.score_ns > 0);
-        assert_eq!(timing.dp_trials, 1);
-        assert!(timing.dp_wins <= timing.dp_trials);
+        let parsed = split_optimal(&data, 0, L9, &mut ws);
+        assert_eq!(join(&parsed, data.len()).unwrap(), data);
     }
 
     #[test]

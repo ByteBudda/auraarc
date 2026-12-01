@@ -111,6 +111,7 @@ fn pf_worthwhile(orig: &[u8], stored: &[u8]) -> bool {
         crate::lz_split::sample_coded_len(&s) as f64 / s.len() as f64
     };
     let est_stored = sample_ratio(stored) * stored.len() as f64;
+    if std::env::var_os("PF_DEBUG").is_some() { eprintln!("[PF] orig={} stored={} est_s={:.0} est_o={:.0}", orig.len(), stored.len(), est_stored, sample_ratio(orig) * orig.len() as f64); }
     let est_orig = sample_ratio(orig) * orig.len() as f64;
     est_stored < est_orig * 0.98
 }

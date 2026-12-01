@@ -948,3 +948,33 @@ Silesia/media roundtrip SHA-256 OK.
 3. Тесты: core 100/100, codec 84+11. Очередь: zstd-зонд png_precomp →
    оценщик; срезка легаси + таблица профилей уровней; tANS (11.6);
    two-pass ценовое DP.
+
+## Раунд 58 (25) — профилирование снято с горячего пути (по решению пользователя)
+
+Явное машинозависимое профилирование удалено целиком:
+- lz_split: LzSplitTiming/LzSplitPhase/add_lz_split_phase_time,
+  split_into_history_profiled, тайминги из split_optimal (DP-итерация без
+  счётчиков); split_into = единый вход;
+- block: HybrBlockTiming/HybrStage/add_hybr_stage_time,
+  compress_block_hybr_*_profiled → единые функции без Option<&mut timing>,
+  compress_block_hybr_unchecked без таймингов (fallback_won/флаги срезаны —
+  их роль взял CHUNK_DEBUG по wall-времени);
+- aura: PackProfile (AURA_PROFILE/AURA_PROFILE_LOG, ~150 строк счётчиков и
+  гигантский формат-принт), profiled_* хелперы переписаны как обычные
+  write/read/sync/fec, profile-поля из DedupPacked/PackedOut удалены;
+  CHUNK_DEBUG упрощён (wall-время вызова кодека, без проф. счётчиков).
+Пути кодека больше не различают профилированный/обычный вызов — гистерезис
+«пакер без AURA_PROFILE терял швы» (раунд 58(20)) стал невозможен.
+
+Попутно:
+- pf_worthwhile (HYSD): zstd-проба → sample_coded_len. Новый честный
+  расклад: preflate выгоден, когда deflate не может дотянуться до повторов
+  (>32 КиБ), а наш Split-LZ (2^18+LDM) может. synthetic_png в тестах
+  переделан под дальние повторы (каждые 128 строк, > окна deflate):
+  pf_files=1 как и было; zip-тест pf_files=2 (наш кодек дожимает и JAR —
+  его повторяющиеся 64-КиБ блоки вне deflate-окна).
+- Тесты: codec 84+11, core 100, app 38+23i, aura-arc 38+3, 0 warnings.
+  Silesia L22 31.3%, раундтрип SHA-256 OK.
+
+Очередь: срезка легаси (HYBR v1/v2, rANS mode 1, .aura v1/v2, HYSD v1/v2) +
+явная таблица профилей уровней; tANS (11.6); two-pass ценовое DP.

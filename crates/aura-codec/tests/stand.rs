@@ -132,15 +132,28 @@ mod tests {
         use flate2::write::ZlibEncoder;
         use flate2::Compression;
         use std::io::Write as _;
-        // одинаковые строки (x % 251): zlib level 1 сжимает их плохо —
-        // preflate даёт заметный выигрыш (проверено зондом)
+        // Раунд 58 (24): строки повторяются КАЖДЫЕ 128 строк (> 65 КиБ) —
+        // за пределами окна deflate (32 КиБ): zlib-1 вынужден хранить их
+        // почти целиком, а наш Split-LZ (окно 2^18 + LDM) находит повторы.
+        // Именно этот класс делает preflate прибыльным в нативном конвейере.
         let (w, h) = (512u32, 512u32);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        let mut row_cache: Vec<Vec<u8>> = Vec::new();
         let mut rawimg = Vec::with_capacity((w as usize + 1) * h as usize);
-        for _y in 0..h {
+        for y in 0..h {
             rawimg.push(0); // фильтр None
-            for x in 0..w {
-                rawimg.push((x % 251) as u8);
+            if (y % 128) as usize >= row_cache.len() {
+                let row: Vec<u8> = (0..w).map(|_| rnd()).collect();
+                row_cache.push(row);
             }
+            let row = &row_cache[(y % 128) as usize];
+            rawimg.extend_from_slice(row);
         }
         let mut z = ZlibEncoder::new(Vec::new(), Compression::new(level));
         z.write_all(&rawimg).unwrap();
