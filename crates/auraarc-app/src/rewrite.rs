@@ -165,6 +165,50 @@ fn rebuild(
 /// Удалить записи из архива (indices — позиции записей).
 pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
+        // Раунд 58 (38): .aura — удаление БЕЗ перепаковки: tombstone-секция
+        // футера переписывается мгновенно, чанки остаются (дедуп живёт).
+        // Не-aura форматы по-прежнему через извлечение + пересборку.
+        if auraarc_core::archives::is_aura(&path) {
+            let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
+                let entries = entries_of(&path, None)?;
+                let mut targets: Vec<String> = Vec::new();
+                for i in &indices {
+                    let Some(e) = entries.get(*i as usize) else { continue };
+                    if e.is_dir {
+                        // папка — tombstone всех файлов внутри (сам префикс
+                        // вычеркнутся естественным образом, файлов в индексе нет)
+                        let prefix = format!("{}/", e.path.trim_end_matches('/'));
+                        targets.extend(
+                            entries
+                                .iter()
+                                .filter(|x| !x.is_dir && x.path.starts_with(&prefix))
+                                .map(|x| x.path.clone()),
+                        );
+                    } else {
+                        targets.push(e.path.clone());
+                    }
+                }
+                targets.sort();
+                targets.dedup();
+                if targets.is_empty() {
+                    return Err("Записи не найдены".to_string());
+                }
+                let n = targets.len();
+                let _guard = install_progress(tx.clone(), "Удаление (без перепаковки)", Some(1), Some(n as u64), cancel, pause);
+                auraarc_core::aura::append_aura_m_with_removals(
+                    &path,
+                    &[],
+                    6,
+                    None,
+                    auraarc_core::archives::CompressMethod::Hybr,
+                    &targets,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(format!("Удалено ({n}) — {}", path.display()))
+            });
+            let _ = tx.send(OpEvent::Done(result));
+            return;
+        }
         let tmp = rewrite_dir("del");
         let temp_output = auraarc_core::archives::detect_format(&path)
             .map(|format| rebuild_temp_path(&path, format));

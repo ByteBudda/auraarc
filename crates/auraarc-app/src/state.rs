@@ -864,9 +864,13 @@ impl AuraApp {
                         let indices = indices.clone();
                         alert
                             .title("Удалить из архива")
-                            .description(format!(
-                                "Удалить выбранные записи ({n})?\nАрхив будет пересобран."
-                            ))
+                            .description(if auraarc_core::archives::is_aura(&path) {
+                                format!(
+                                    "Удалить выбранные записи ({n})?\nБыстро, без перепаковки (tombstone в футере)."
+                                )
+                            } else {
+                                format!("Удалить выбранные записи ({n})?\nАрхив будет пересобран.")
+                            })
                             .ok_text("Удалить")
                             .cancel_text("Отмена")
                             .on_ok(move |_, _, app| {
