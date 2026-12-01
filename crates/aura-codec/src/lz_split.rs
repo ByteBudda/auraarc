@@ -1949,12 +1949,14 @@ pub fn join_auto(s: &SplitStreams) -> Result<Vec<u8>, String> {
 /// Вариант декодера с явным верхним пределом итогового блока.
 /// Используется контейнерными парсерами, у которых есть собственный бюджет.
 /// `version` — версия контейнера: для v2 rep-маркеров нет (легаси).
-pub(crate) fn join_auto_limited_versioned(
+/// Раунд 58 (19): контейнерный декод с историей (выход начинается с history).
+pub(crate) fn join_auto_limited_versioned_history(
     s: &SplitStreams,
+    history: &[u8],
     max_output: usize,
     version: u8,
 ) -> Result<Vec<u8>, String> {
-    join_inner(s, None, version, max_output.min(MAX_BLOCK))
+    join_inner_history(s, history, None, version, max_output.min(MAX_BLOCK))
 }
 
 /// Контейнерная версия, начиная с которой действуют rep-offsets.

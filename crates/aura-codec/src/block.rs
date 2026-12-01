@@ -18,7 +18,11 @@
 pub const MAGIC: [u8; 4] = *b"HYBR";
 /// Раунд 58 (11): v3 — rep-offsets (слоты 253..255 = MTF последних дистанций).
 /// v2 читается по-прежнему (легаси, без rep-семантики).
-pub const FORMAT_VERSION: u8 = 4;
+pub const FORMAT_VERSION: u8 = 5;
+/// Раунд 58 (19): версия 4 (word-дельта) продолжает читаться; v5 добавляет
+/// поле history_len (u32 LE после заголовка) — блок может ссылаться на
+/// предыдущий чанк.
+const FORMAT_V4: u8 = 4;
 
 /// Кодек потока: сырые байты (не сжимались).
 pub const CODEC_RAW: u8 = 0;
@@ -794,11 +798,12 @@ pub fn compress_plain(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
 /// ни трансформы, ни Split-LZ, ни тяжёлое сжатие.
 fn raw_block_container(data: &[u8], src_hash: &[u8; 32]) -> Vec<u8> {
     let len = data.len() as u64;
-    let mut out = Vec::with_capacity(data.len().saturating_add(8 + 17 + 32));
+    let mut out = Vec::with_capacity(data.len().saturating_add(12 + 17 + 32));
     out.extend_from_slice(&MAGIC);
     out.push(FORMAT_VERSION);
     out.push(TRANSFORM_NONE);
     out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // v5: history_len = 0
     out.push(CODEC_RAW);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&len.to_le_bytes());
@@ -814,11 +819,12 @@ fn compress_block_unchecked(
     level: u32,
     src_hash: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
-    compress_block_unchecked_with_hint(data, level, src_hash, BlockHint::Generic)
+    compress_block_unchecked_with_hint(data, 0, level, src_hash, BlockHint::Generic)
 }
 
 fn compress_block_unchecked_with_hint(
     data: &[u8],
+    history_len: usize,
     level: u32,
     src_hash: &[u8; 32],
     hint: BlockHint,
@@ -839,7 +845,7 @@ fn compress_block_unchecked_with_hint(
         }
     };
     let descs = [(codec, orig_len, payload.len() as u64)];
-    Ok(write_container(transform, &descs, &[payload], src_hash))
+    Ok(write_container(transform, &descs, &[payload], src_hash, history_len))
 }
 
 /// Fast high-entropy HYBR candidate: retain a full-block zstd -1 pass so
@@ -850,7 +856,7 @@ fn compress_block_fast_zstd(data: &[u8], src_hash: &[u8; 32]) -> Result<Vec<u8>,
         return Ok(raw_block_container(data, src_hash));
     }
     let descs = [(CODEC_ZSTD, data.len() as u64, comp.len() as u64)];
-    Ok(write_container(TRANSFORM_NONE, &descs, &[comp], src_hash))
+    Ok(write_container(TRANSFORM_NONE, &descs, &[comp], src_hash, 0))
 }
 
 fn transform_apply_for_hint(data: &[u8], hint: BlockHint) -> (Vec<u8>, u8) {
@@ -886,7 +892,7 @@ pub fn compress_block_with_hint(
         return Ok(raw_block_container(data, &blake3(data)));
     }
     let src_hash = blake3(data);
-    compress_block_unchecked_with_hint(data, level, &src_hash, hint)
+    compress_block_unchecked_with_hint(data, 0, level, &src_hash, hint)
 }
 
 /// Гибридный путь (этапы 02–04): transform/BCJ2 → Split-LZ → rANS-потоки;
@@ -900,13 +906,6 @@ enum StreamKind {
 }
 
 /// Переиспользуемая память матч-файндера воркера (без аллокаций между блоками).
-fn split_ws(
-    data: &[u8],
-    hybr_level: u32,
-    timing: Option<&mut HybrBlockTiming>,
-) -> crate::lz_split::SplitStreams {
-    split_ws_history(data, 0, hybr_level, timing)
-}
 
 /// Раунд 58 (18): Split-LZ с историей предыдущего чанка — матчи у шва
 /// ссылаются на историю, токены истории не дублируются.
@@ -994,11 +993,12 @@ fn write_container(
     descs: &[(u8, u64, u64)],
     payloads: &[Vec<u8>],
     src_hash: &[u8; 32],
+    history_len: usize,
 ) -> Vec<u8> {
     let payload_len = payloads
         .iter()
         .fold(0usize, |sum, p| sum.saturating_add(p.len()));
-    let capacity = 8usize
+    let capacity = 12usize
         .saturating_add(descs.len().saturating_mul(17))
         .saturating_add(payload_len)
         .saturating_add(32);
@@ -1007,6 +1007,8 @@ fn write_container(
     out.push(FORMAT_VERSION);
     out.push(transform);
     out.extend_from_slice(&(descs.len() as u16).to_le_bytes());
+    // v5: длина истории предыдущего чанка в объединённом буфере (0 = нет)
+    out.extend_from_slice(&(history_len as u32).to_le_bytes());
     // раскладка: таблица дескрипторов СПЛОШНЫМ блоком, затем payload'ы,
     // в конце — BLAKE3 исходных данных (v2, детекция повреждений для FEC)
     for (codec, orig_len, comp_len) in descs {
@@ -1081,7 +1083,7 @@ pub fn compress_block_hybr_with_hint(
     if decision.fast_zstd {
         return compress_block_fast_zstd(data, &src_hash);
     }
-    compress_block_hybr_unchecked(data, level, &src_hash, None, hint)
+    compress_block_hybr_unchecked(data, 0, level, &src_hash, None, hint)
 }
 
 /// Для .aura: `None` означает, что лучший вариант — хранить исходный чанк
@@ -1097,7 +1099,7 @@ pub fn compress_block_hybr_if_smaller(data: &[u8], level: u32) -> Result<Option<
         let packed = compress_block_fast_zstd(data, &src_hash)?;
         return Ok((packed.len() < data.len()).then_some(packed));
     }
-    compress_block_hybr_if_smaller_after_probe(data, level, &src_hash)
+    compress_block_hybr_if_smaller_after_probe(data, 0, level, &src_hash)
 }
 
 /// Вариант для вызывающей стороны, которая уже посчитала BLAKE3 исходного
@@ -1116,7 +1118,7 @@ pub fn compress_block_hybr_if_smaller_with_hash(
         let packed = compress_block_fast_zstd(data, src_hash)?;
         return Ok((packed.len() < data.len()).then_some(packed));
     }
-    compress_block_hybr_if_smaller_after_probe(data, level, src_hash)
+    compress_block_hybr_if_smaller_after_probe(data, 0, level, src_hash)
 }
 
 /// Per-block timings for an opt-in diagnostic call. Times are elapsed wall
@@ -1207,7 +1209,7 @@ pub fn compress_block_hybr_if_smaller_with_hash_profiled(
 
     let started = std::time::Instant::now();
     let result = compress_block_hybr_if_smaller_after_probe_profiled(
-        data, level, src_hash, timing,
+        data, 0, level, src_hash, timing,
     );
     timing.encode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     result
@@ -1215,11 +1217,13 @@ pub fn compress_block_hybr_if_smaller_with_hash_profiled(
 
 fn compress_block_hybr_if_smaller_after_probe(
     data: &[u8],
+    history_len: usize,
     level: u32,
     src_hash: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, String> {
     let packed = compress_block_hybr_unchecked(
         data,
+        history_len,
         level,
         src_hash,
         None,
@@ -1230,12 +1234,14 @@ fn compress_block_hybr_if_smaller_after_probe(
 
 fn compress_block_hybr_if_smaller_after_probe_profiled(
     data: &[u8],
+    history_len: usize,
     level: u32,
     src_hash: &[u8; 32],
     timing: &mut HybrBlockTiming,
 ) -> Result<Option<Vec<u8>>, String> {
     let packed = compress_block_hybr_unchecked(
         data,
+        history_len,
         level,
         src_hash,
         Some(timing),
@@ -1244,8 +1250,47 @@ fn compress_block_hybr_if_smaller_after_probe_profiled(
     Ok((packed.len() < data.len()).then_some(packed))
 }
 
+/// Раунд 58 (19): полный HYBR-путь с историей предыдущего чанка.
+/// `data` = история + чанк (объединённый буфер), `history_len` = длина
+/// истории; проба гейтов выполняется на ЧАНКЕ (data[history_len..]).
+pub fn compress_block_hybr_history_if_smaller(
+    data: &[u8],
+    history_len: usize,
+    level: u32,
+    src_hash: &[u8; 32],
+    timing: &mut HybrBlockTiming,
+) -> Result<Option<Vec<u8>>, String> {
+    *timing = HybrBlockTiming::default();
+    let chunk = &data[history_len..];
+    let started = std::time::Instant::now();
+    let decision = hybr_raw_probe_decision(chunk, BlockHint::Generic);
+    timing.probe_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    timing.fast_bypassed = decision.bypass || decision.fast_zstd;
+    timing.format_bypassed = decision.format_bypass;
+    if decision.bypass {
+        timing.encode_ns = 0;
+        return Ok(None);
+    }
+    if decision.fast_zstd {
+        let started = std::time::Instant::now();
+        let packed = compress_block_fast_zstd(chunk, src_hash);
+        let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        timing.fallback_ns = elapsed;
+        timing.encode_ns = elapsed;
+        let packed = packed?;
+        return Ok((packed.len() < chunk.len()).then_some(packed));
+    }
+    let started = std::time::Instant::now();
+    let result = compress_block_hybr_if_smaller_after_probe_profiled(
+        data, history_len, level, src_hash, timing,
+    );
+    timing.encode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    result
+}
+
 fn compress_block_hybr_unchecked(
     data: &[u8],
+    history_len: usize,
     level: u32,
     src_hash: &[u8; 32],
     mut timing: Option<&mut HybrBlockTiming>,
@@ -1257,7 +1302,7 @@ fn compress_block_hybr_unchecked(
     // zstd в compress_block (уже после transform). Сравниваем готовые
     // контейнеры, включая заголовки, и возвращаем сохранённый fallback.
     let fallback_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let fallback_result = compress_block_unchecked_with_hint(data, level, src_hash, hint);
+    let fallback_result = compress_block_unchecked_with_hint(data, history_len, level, src_hash, hint);
     add_hybr_stage_time(&mut timing, fallback_started, HybrStage::Fallback);
     let fallback = fallback_result?;
     // Раунд 58 (12/13): на максимальном HYBR-уровне fallback — сразу
@@ -1265,7 +1310,7 @@ fn compress_block_hybr_unchecked(
     // отдельный проход zstd-9 избыточен — zstd-19 всегда не крупнее).
     let fallback = if level >= 9 {
         let z19_started = timing.as_ref().map(|_| std::time::Instant::now());
-        let z19 = compress_block_unchecked_with_hint(data, 19, src_hash, hint)?;
+        let z19 = compress_block_unchecked_with_hint(data, history_len, 19, src_hash, hint)?;
         add_hybr_stage_time(&mut timing, z19_started, HybrStage::Fallback);
         z19
     } else {
@@ -1309,7 +1354,7 @@ fn compress_block_hybr_unchecked(
         add_hybr_stage_time(&mut timing, bcj2_started, HybrStage::Bcj2Transform);
         if !b.is_trivial() {
             let split_started = timing.as_ref().map(|_| std::time::Instant::now());
-            let s = split_ws(&b.body, hybr_level, timing.as_deref_mut());
+            let s = split_ws_history(&b.body, history_len, hybr_level, timing.as_deref_mut());
             add_hybr_stage_time(&mut timing, split_started, HybrStage::SplitLz);
             if !s.is_empty() {
                 let mut entries = vec![
@@ -1333,7 +1378,7 @@ fn compress_block_hybr_unchecked(
                 add_hybr_stage_time(&mut timing, rans_started, HybrStage::RansPack);
                 if encoded_container_len(descs.len(), total) < fallback_len {
                     let container_started = timing.as_ref().map(|_| std::time::Instant::now());
-                    let packed = write_container(transform, &descs, &payloads, src_hash);
+                    let packed = write_container(transform, &descs, &payloads, src_hash, history_len);
                     add_hybr_stage_time(&mut timing, container_started, HybrStage::Container);
                     if !delta_transformed {
                         return Ok(packed);
@@ -1358,7 +1403,7 @@ fn compress_block_hybr_unchecked(
         || std::env::var_os("AURA_SPLIT_ALWAYS").is_some();
     if want_split {
     let split_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let s = split_ws(&transformed, hybr_level, timing.as_deref_mut());
+    let s = split_ws_history(&transformed, history_len, hybr_level, timing.as_deref_mut());
     add_hybr_stage_time(&mut timing, split_started, HybrStage::SplitLz);
     if !s.is_empty() {
         let entries = [
@@ -1378,7 +1423,7 @@ fn compress_block_hybr_unchecked(
         );
         if encoded_container_len(descs.len(), total) < best_known {
             let container_started = timing.as_ref().map(|_| std::time::Instant::now());
-            let packed = write_container(transform, &descs, &payloads, src_hash);
+            let packed = write_container(transform, &descs, &payloads, src_hash, history_len);
             add_hybr_stage_time(&mut timing, container_started, HybrStage::Container);
             if let Some(t) = timing.as_deref_mut() {
                 t.fallback_won = false;
@@ -1405,12 +1450,44 @@ pub fn decompress_block(buf: &[u8]) -> Result<Vec<u8>, String> {
 /// `max_output` дополнительно ограничивается внутренним cap HYBR; используйте
 /// этот вариант, когда ожидаемый размер известен из внешнего контейнера.
 pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    decompress_block_history_limited(buf, &[], max_output)
+}
+
+/// Раунд 58 (19): декодирование с историей предыдущего чанка. Возвращает
+/// ЧАНК (история отрезана); BLAKE3 проверяется по chunk-части.
+/// `max_output` — лимит на ПОЛНЫЙ объединённый буфер (история + чанк).
+pub fn decompress_block_history(
+    buf: &[u8],
+    history: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, String> {
+    let mut full = decompress_block_history_limited(buf, history, max_output)?;
+    let history_len = container_history_len(buf)?;
+    if full.len() < history_len {
+        return Err("HYBR: буфер короче истории".into());
+    }
+    Ok(full.split_off(history_len))
+}
+
+/// Длина истории из заголовка v5-контейнера.
+fn container_history_len(buf: &[u8]) -> Result<usize, String> {
+    if buf.len() < 12 || buf[..4] != MAGIC || buf[4] != FORMAT_VERSION {
+        return Ok(0);
+    }
+    Ok(u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize)
+}
+
+fn decompress_block_history_limited(
+    buf: &[u8],
+    history: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, String> {
     let max_output = max_output.min(DECOMP_CAP);
     if buf.len() < 8 || buf[..4] != MAGIC {
         return Err("HYBR: неверная сигнатура".into());
     }
     let version = buf[4];
-    if !matches!(version, 1 | 2 | FORMAT_VERSION) {
+    if !matches!(version, 1 | 2 | FORMAT_V4 | FORMAT_VERSION) {
         return Err(format!("HYBR: версия {version} не поддерживается"));
     }
     let transform = buf[5];
@@ -1459,6 +1536,25 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
     let max_stream_len = max_stream_total.min(DECOMP_CAP);
 
     let mut pos = 8usize;
+    let history_len = if version == FORMAT_VERSION {
+        if buf.len() < 12 {
+            return Err("HYBR: обрыв в поле history_len".into());
+        }
+        let h = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        if h > 0 && history.len() != h {
+            return Err(format!(
+                "HYBR: история не совпала: нужно {h}, передано {}",
+                history.len()
+            ));
+        }
+        pos = 12;
+        h
+    } else {
+        0
+    };
+    if history_len > max_output {
+        return Err("HYBR: история превышает лимит".into());
+    }
     let mut descs = Vec::with_capacity(cnt);
     for _ in 0..cnt {
         let end = pos
@@ -1542,7 +1638,7 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        let body = crate::lz_split::join_auto_limited_versioned(&s, max_output, version)?;
+        let body = crate::lz_split::join_auto_limited_versioned_history(&s, history, max_output, version)?;
         let side_len = streams[5..side_end].iter().try_fold(0usize, |sum, side| {
             sum.checked_add(side.len())
                 .ok_or("HYBR: длина боковых потоков переполнена")
@@ -1564,7 +1660,7 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
         } else {
             crate::bcj2::decode(&body, &streams[5], &streams[6], &streams[7], orig)?
         };
-        verify_v2(buf, version, &out)?;
+        verify_hash(buf, version, history_len, &out)?;
         return Ok(out);
     }
 
@@ -1577,7 +1673,7 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        crate::lz_split::join_auto_limited_versioned(&s, max_output, version)?
+        crate::lz_split::join_auto_limited_versioned_history(&s, history, max_output, version)?
     } else {
         streams.pop().ok_or("HYBR: поток потерян")?
     };
@@ -1585,11 +1681,27 @@ pub fn decompress_block_limited(buf: &[u8], max_output: usize) -> Result<Vec<u8>
     if out.len() > max_output {
         return Err("HYBR: восстановленный блок превышает лимит".into());
     }
-    verify_v2(buf, version, &out)?;
+    verify_hash(buf, version, history_len, &out)?;
     Ok(out)
 }
 
 /// Проверка BLAKE3 исходных данных для v2-контейнера.
+/// BLAKE3 хранится от ЧАНКА (без истории); для history_len > 0 сверяем
+/// только хвост объединённого буфера.
+fn verify_hash(buf: &[u8], version: u8, history_len: usize, out: &[u8]) -> Result<(), String> {
+    if history_len > 0 {
+        if version != FORMAT_VERSION || out.len() < history_len {
+            return Err("HYBR: история против версии контейнера".into());
+        }
+        let stored: &[u8; 32] = buf[buf.len() - 32..].try_into().unwrap();
+        if blake3(&out[history_len..]) != *stored {
+            return Err("HYBR: BLAKE3 блока не совпал (повреждение)".into());
+        }
+        return Ok(());
+    }
+    verify_v2(buf, version, out)
+}
+
 fn verify_v2(buf: &[u8], version: u8, out: &[u8]) -> Result<(), String> {
     if version == FORMAT_VERSION {
         if buf.len() < 32 {
@@ -1606,6 +1718,34 @@ fn verify_v2(buf: &[u8], version: u8, out: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Раунд 58 (19): контейнер v5 с историей — полный roundtrip на блок-уровне.
+    #[test]
+    fn history_container_roundtrip() {
+        let block: Vec<u8> = (0..16384u32).map(|i| (i as u8).wrapping_mul(13)).collect();
+        let mut history = Vec::new();
+        for _ in 0..2 {
+            history.extend_from_slice(&block);
+        }
+        let mut combined = history.clone();
+        combined.extend_from_slice(&block);
+        let chunk_hash = blake3(&block);
+        let packed = compress_block_hybr_history_if_smaller(
+            &combined,
+            history.len(),
+            9,
+            &chunk_hash,
+            &mut HybrBlockTiming::default(),
+        )
+        .unwrap();
+        if let Some(packed) = packed {
+            assert_eq!(container_history_len(&packed).unwrap(), history.len());
+            let chunk = decompress_block_history(&packed, &history, combined.len()).unwrap();
+            assert_eq!(chunk, block, "chunk восстановлен из истории");
+            // без истории декод обязан отказать
+            assert!(decompress_block_limited(&packed, combined.len()).is_err());
+        }
+    }
 
     fn v1_block(transform: u8, streams: &[(u8, u64, &[u8])]) -> Vec<u8> {
         let mut block = Vec::new();
@@ -1839,7 +1979,7 @@ mod tests {
             (split.rip, StreamKind::Order0),
         ];
         let (descs, payloads, _) = pack_streams(entries);
-        let packed = write_container(TRANSFORM_BCJ2_RIP, &descs, &payloads, &blake3(&data));
+        let packed = write_container(TRANSFORM_BCJ2_RIP, &descs, &payloads, &blake3(&data), 0);
         assert_eq!(decompress_block(&packed).unwrap(), data);
 
         let mut timing = HybrBlockTiming::default();
@@ -1888,7 +2028,7 @@ mod tests {
         assert_eq!(packed[4], FORMAT_VERSION);
         assert_eq!(packed[5], TRANSFORM_NONE);
         assert_eq!(u16::from_le_bytes([packed[6], packed[7]]), 1);
-        assert_eq!(packed[8], CODEC_RAW); // 7 байт не сжимаются
+        assert_eq!(packed[12], CODEC_RAW); // 7 байт не сжимаются
     }
 
     fn synthetic_noise(len: usize) -> Vec<u8> {
@@ -1971,7 +2111,7 @@ mod tests {
         assert!(raw_probe_decision_for_hint(&data, BlockHint::GamePackage).bypass);
 
         let packed = compress_block_hybr_with_hint(&data, 9, BlockHint::GamePackage).unwrap();
-        assert_eq!(packed[8], CODEC_RAW);
+        assert_eq!(packed[12], CODEC_RAW);
         assert_eq!(decompress_block(&packed).unwrap(), data);
     }
 
@@ -1979,7 +2119,7 @@ mod tests {
     fn incompressible_hint_stores_raw_and_raw_media_keeps_delta() {
         let data = synthetic_noise(64 * 1024);
         let packed = compress_block_hybr_with_hint(&data, 9, BlockHint::Incompressible).unwrap();
-        assert_eq!(packed[8], CODEC_RAW);
+        assert_eq!(packed[12], CODEC_RAW);
         assert_eq!(decompress_block(&packed).unwrap(), data);
 
         let pcm = synthetic_pcm(512 * 1024);
@@ -2105,8 +2245,8 @@ mod tests {
         let packed = compress_block_hybr(&noise, 9).unwrap();
         assert_eq!(packed[5], TRANSFORM_NONE);
         assert_eq!(u16::from_le_bytes([packed[6], packed[7]]), 1);
-        assert_eq!(packed[8], CODEC_RAW);
-        assert_eq!(packed.len(), noise.len() + 8 + 17 + 32);
+        assert_eq!(packed[12], CODEC_RAW);
+        assert_eq!(packed.len(), noise.len() + 12 + 17 + 32);
         assert_eq!(decompress_block(&packed).unwrap(), noise);
     }
 
