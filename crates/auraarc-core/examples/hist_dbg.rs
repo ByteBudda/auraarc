@@ -10,7 +10,6 @@ fn main() {
     let hash = *blake3::hash(&block).as_bytes();
     let packed = aura_codec::block::compress_block_hybr_history_if_smaller(
         &combined, tail_len, 9, &hash,
-        &mut aura_codec::block::HybrBlockTiming::default(),
     ).unwrap();
     match packed {
         Some(p) => println!("контейнер {} байт, history_len={} (ожидалось {})",

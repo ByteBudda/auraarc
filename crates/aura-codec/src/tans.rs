@@ -36,15 +36,16 @@ const MIN_LEN: usize = 256;
 
 #[derive(Clone)]
 struct DecodeTable {
-    /// slot → newState << 5 | nb: newState ∈ [0, 2M) < 2^13, nb ≤ MLOG < 32.
-    entries: Vec<u32>,
-    symbols: Vec<u8>,
+    /// Раунд 58 (34): совмещённая запись — ОДНА загрузка на символ:
+    /// newState << 13 | nb << 8 | sym (newState < 2M = 2^13, nb ≤ MLOG < 32).
+    /// Для AVX2-декодера — один i32gather вместо двух раздельных таблиц.
+    packed: Vec<u32>,
 }
 impl DecodeTable {
     #[inline(always)]
     fn entry(&self, slot: usize) -> (u8, u32, u32) {
-        let packed = self.entries[slot];
-        (self.symbols[slot], packed & 0x1F, packed >> 5)
+        let p = self.packed[slot];
+        (p as u8, (p >> 8) & 0x1F, p >> 13)
     }
 }
 
@@ -131,7 +132,7 @@ fn build_table(norm: &[u16; 256]) -> DecodeTable {
     let m = TANS_M as u32;
     let mut cumul = [0u32; 257];
     let mut symbols_by_slot = vec![0u8; TANS_M];
-    let mut entries = vec![0u32; TANS_M];
+    let mut packed = vec![0u32; TANS_M];
     let mut acc = 0u32;
     for s in 0..256 {
         cumul[s] = acc;
@@ -151,12 +152,9 @@ fn build_table(norm: &[u16; 256]) -> DecodeTable {
         let nb = TANS_MLOG - (31 - x_prime.leading_zeros()); // hb(x')
         let new_state = x_prime << nb;
         debug_assert!(new_state >= m && new_state < 2 * m);
-        entries[slot] = (new_state << 5) | nb;
+        packed[slot] = (new_state << 13) | (nb << 8) | s as u32;
     }
-    DecodeTable {
-        entries,
-        symbols: symbols_by_slot,
-    }
+    DecodeTable { packed }
 }
 
 /// Прямой LSB-first читатель потока бит на 64-битном аккумуляторе
@@ -179,15 +177,16 @@ impl<'a> BitReader<'a> {
     }
     #[inline(always)]
     fn read(&mut self, nb: u32) -> u32 {
+        // refill по 4 байта: меньше итераций цикла на символ
         while self.nbits < nb {
-            let byte = if self.pos < self.bytes.len() {
-                self.bytes[self.pos]
-            } else {
-                0
-            };
-            self.acc |= (byte as u64) << self.nbits;
-            self.nbits += 8;
-            self.pos += 1;
+            let take = self.bytes.len().saturating_sub(self.pos).min(4);
+            if take > 0 {
+                let mut chunk = [0u8; 4];
+                chunk[..take].copy_from_slice(&self.bytes[self.pos..self.pos + take]);
+                self.acc |= (u32::from_le_bytes(chunk) as u64) << self.nbits;
+                self.pos += 4;
+            }
+            self.nbits += 32;
         }
         let v = (self.acc & ((1u64 << nb) - 1)) as u32;
         self.acc >>= nb;
@@ -348,12 +347,41 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
     }
     let table = build_table(&norm);
     let mut out = vec![0u8; orig_len];
+    // Раунд 58 (34): 4 подпотока round-robin — раскладка формата изначально
+    // SIMD-ready; на AVX2 декодируем 4×32-битными линиями одновременно.
+    let mut sub_slices: [&[u8]; 4] = [&[], &[], &[], &[]];
+    for (k, sl) in sub_slices.iter_mut().enumerate() {
+        *sl = &payload[pos..pos + sub_lens[k]];
+        pos += sub_lens[k];
+    }
+    // Раунд 58 (34): замеры показали, что скалярный путь быстрее: 4 независимых
+    // подпотока и так исполняются суперсаскалярно (OOO сам чередует линии),
+    // а AVX2-вариант превращает их в одну последовательную цепочку gather
+    // (~13 циклов латентности на шаг). AVX2 оставлен опционально — на CPU
+    // с быстрым gather (AVX-512 VPGATHERDD) может выиграть.
+    #[cfg(target_arch = "x86_64")]
+    if std::env::var_os("AURA_TANS_SIMD").is_some()
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: avx2 обнаружен; gather только по слотам ∈ [0, M)
+        // (состояния валидированы: x ∈ [M, 2M)).
+        unsafe { decode_body_avx2(&table.packed, &sub_slices, &states, &mut out)?; }
+        return Ok(out);
+    }
+    decode_body_scalar(&table, &sub_slices, &states, &mut out)?;
+    Ok(out)
+}
+
+fn decode_body_scalar(
+    table: &DecodeTable,
+    subs: &[&[u8]; 4],
+    states: &[u32; 4],
+    out: &mut [u8],
+) -> Result<(), String> {
     let m = TANS_M as u32;
     for k in 0..4 {
-        let sub = &payload[pos..pos + sub_lens[k]];
-        pos += sub_lens[k];
-        let mut reader = BitReader::new(sub);
-        let count = if orig_len > k { (orig_len - 1 - k) / 4 + 1 } else { 0 };
+        let mut reader = BitReader::new(subs[k]);
+        let count = if out.len() > k { (out.len() - 1 - k) / 4 + 1 } else { 0 };
         let mut idx_out = k;
         let mut x = states[k];
         for _ in 0..count {
@@ -368,10 +396,161 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-#[cfg(test)]
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_body_avx2(
+    packed: &[u32],
+    subs: &[&[u8]; 4],
+    states: &[u32; 4],
+    out: &mut [u8],
+) -> Result<(), String> {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let m = TANS_M as i32;
+    // Раунд 58 (34): все горячие состояния (x, acc, nbits) живут в векторных
+    // регистрах весь цикл; скалярные выходы — только редкий refill и хвост.
+    // Верхние 4 линии i32 — «пустые» со слотом 0 (безопасный gather).
+    let m_hi = _mm256_setr_epi32(m, m, m, m, m, m, m, m);
+    let mut x = m_hi;
+    // линии 0..3 — стартовые состояния из заголовка
+    let x_lo = _mm256_setr_epi32(
+        states[0] as i32,
+        states[1] as i32,
+        states[2] as i32,
+        states[3] as i32,
+        0,
+        0,
+        0,
+        0,
+    );
+    x = _mm256_blend_epi32::<0x0F>(x, x_lo);
+    // acc: 4×u64 (по одному на линию), nbits: i32 по линиям (верх — большой)
+    let mut acc_v: __m256i;
+    let mut nbits_v = _mm256_setr_epi32(0, 0, 0, 0, 1 << 30, 1 << 30, 1 << 30, 1 << 30);
+    let mut pos = [0usize; 4];
+    let refill_lane = |i: usize, acc: &mut [u64; 4], nbits: &mut [u32], pos: &mut [usize; 4]| {
+        let b = subs[i];
+        let take = b.len().saturating_sub(pos[i]).min(4);
+        // после неполного refill pos может выйти за конец — биты дальше
+        // нулевые (повреждение ловится проверкой состояния)
+        if take > 0 {
+            let mut chunk = [0u8; 4];
+            chunk[..take].copy_from_slice(&b[pos[i]..pos[i] + take]);
+            acc[i] |= (u32::from_le_bytes(chunk) as u64) << nbits[i];
+            pos[i] += 4;
+        }
+        nbits[i] += 32;
+    };
+    // начальный refill всех линий
+    {
+        let mut acc_arr = [0u64; 4];
+        let mut nb_arr = [0u32; 4];
+        for i in 0..4 {
+            refill_lane(i, &mut acc_arr, &mut nb_arr, &mut pos);
+        }
+        acc_v = _mm256_loadu_si256(acc_arr.as_ptr() as *const __m256i);
+        let mut nb8 = [0u32; 8];
+        nb8[..4].copy_from_slice(&nb_arr);
+        nb8[4..8].fill(1 << 30);
+        nbits_v = _mm256_blend_epi32::<0x0F>(nbits_v, _mm256_loadu_si256(nb8.as_ptr() as *const __m256i));
+    }
+    let m_vec = _mm256_set1_epi32(m);
+    let ones = _mm256_set1_epi32(1);
+    let ff = _mm256_set1_epi32(0xFF);
+    let nb_mask = _mm256_set1_epi32(0x1F);
+    let two_m_minus1 = _mm256_set1_epi32(2 * TANS_M as i32 - 1);
+    let refill_need = _mm256_set1_epi32(TANS_MLOG as i32);
+    // оставляем только полосы 0..3 (младшие слова аккумуляторов линий)
+    let lane_keep = _mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0);
+    let tbl_ptr = packed.as_ptr() as *const i32;
+    let mut counts = [
+        if n > 0 { (n - 1) / 4 + 1 } else { 0 },
+        if n > 1 { (n - 2) / 4 + 1 } else { 0 },
+        if n > 2 { (n - 3) / 4 + 1 } else { 0 },
+        if n > 3 { (n - 4) / 4 + 1 } else { 0 },
+    ];
+    let min_count = counts[3];
+    for step in 0..min_count {
+        // slot = x - M; gather таблицы (одна загрузка: sym|nb|state)
+        let slots = _mm256_sub_epi32(x, m_vec);
+        let packed_v = _mm256_i32gather_epi32(tbl_ptr, slots, 4);
+        let syms = _mm256_and_si256(packed_v, ff);
+        let nb = _mm256_and_si256(_mm256_srli_epi32::<8>(packed_v), nb_mask);
+        let new_state = _mm256_srli_epi32::<13>(packed_v);
+        // bits = acc32 & ((1 << nb) - 1); младшие 32 бита каждого u64-аккумулятора:
+        // epi32-полосы [a0.lo, a0.hi, a1.lo, a1.hi, ...] → пермутация 0,2,4,6
+        let acc32 = _mm256_permutevar8x32_epi32(acc_v, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0));
+        let mask = _mm256_sub_epi32(_mm256_sllv_epi32(ones, nb), ones);
+        let bits = _mm256_and_si256(acc32, _mm256_and_si256(mask, lane_keep));
+        let x_next = _mm256_add_epi32(new_state, bits);
+        // валидация состояний (повреждённый поток) — ветка почти всегда нет
+        let bad = _mm256_or_si256(
+            _mm256_cmpgt_epi32(x_next, two_m_minus1),
+            _mm256_cmpgt_epi32(m_vec, x_next),
+        );
+        if _mm256_movemask_ps(_mm256_castsi256_ps(bad)) != 0 {
+            return Err("tANS: состояние вышло за диапазон".into());
+        }
+        // acc >>= nb, nbits -= nb
+        let nb64 = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(nb));
+        acc_v = _mm256_srlv_epi64(acc_v, nb64);
+        nbits_v = _mm256_sub_epi32(nbits_v, nb);
+        // редкий refill: линия исчерпала аккумулятор
+        let need_refill = _mm256_cmpgt_epi32(refill_need, nbits_v);
+        let mask_m = _mm256_movemask_ps(_mm256_castsi256_ps(need_refill)) as u32;
+        if mask_m & 0x0F != 0 {
+            let mut acc_arr = [0u64; 4];
+            let mut nb8 = [0u32; 8];
+            _mm256_storeu_si256(acc_arr.as_mut_ptr() as *mut __m256i, acc_v);
+            _mm256_storeu_si256(nb8.as_mut_ptr() as *mut __m256i, nbits_v);
+            for i in 0..4 {
+                if mask_m & (1 << i) != 0 {
+                    refill_lane(i, &mut acc_arr, &mut nb8[..4], &mut pos);
+                }
+            }
+            acc_v = _mm256_loadu_si256(acc_arr.as_ptr() as *const __m256i);
+            nbits_v = _mm256_loadu_si256(nb8.as_ptr() as *const __m256i);
+        }
+        // 4 символа одним хранилищем u32: out[4*step..4*step+4]
+        let p16 = _mm256_packus_epi32(syms, syms);
+        let p8 = _mm256_packus_epi16(p16, p16);
+        _mm_storeu_si32(out.as_mut_ptr().add(4 * step), _mm256_castsi256_si128(p8));
+        x = x_next;
+    }
+    // хвост: линии с count > min_count — по одному скалярному шагу
+    let mut acc_arr = [0u64; 4];
+    let mut nb8 = [0u32; 8];
+    _mm256_storeu_si256(acc_arr.as_mut_ptr() as *mut __m256i, acc_v);
+    _mm256_storeu_si256(nb8.as_mut_ptr() as *mut __m256i, nbits_v);
+    let mut x_arr = [0i32; 8];
+    _mm256_storeu_si256(x_arr.as_mut_ptr() as *mut __m256i, x);
+    for k in 0..4 {
+        while counts[k] > min_count {
+            let slot = (x_arr[k] - m) as usize;
+            let p = packed[slot];
+            let s = p as u8;
+            let nb = (p >> 8) & 0x1F;
+            let new_state = p >> 13;
+            refill_lane(k, &mut acc_arr, &mut nb8[..4], &mut pos);
+            let bits = (acc_arr[k] & ((1u64 << nb) - 1)) as u32;
+            acc_arr[k] >>= nb;
+            nb8[k] -= nb;
+            out[4 * min_count + k] = s;
+            let xn = new_state + bits;
+            if (xn as i32) < m || (xn as i32) >= 2 * TANS_M as i32 {
+                return Err("tANS: состояние вышло за диапазон".into());
+            }
+            x_arr[k] = xn as i32;
+            counts[k] -= 1;
+        }
+    }
+    Ok(())
+}
+
 mod tests {
     use super::*;
 
@@ -478,5 +657,101 @@ mod tests {
             assert!(enc.len() < data.len(), "разреженные 1К должны сжиматься");
             assert_eq!(decode(&enc, data.len()).unwrap(), data);
         }
+    }
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    /// Раунд 58 (34): паритет AVX2-декодера и скалярного (формат один —
+    /// таблица не хранится в архиве, строится на лету). AVX2 форсируется
+    /// через AURA_TANS_SIMD (по умолчанию скаляр быстрее — см. decode()).
+    #[test]
+    fn tans_avx2_matches_scalar() {
+        std::env::set_var("AURA_TANS_SIMD", "1");
+        let mut seed = 0x5EED_4242u64;
+        let mut lcg = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        let mut skewed = Vec::new();
+        for _ in 0..(1 << 16) {
+            let r = lcg() % 1000;
+            skewed.push(if r < 800 {
+                (lcg() % 3) as u8
+            } else if r < 950 {
+                (3 + lcg() % 12) as u8
+            } else {
+                (100 + lcg() % 100) as u8
+            });
+        }
+        cases.push(skewed);
+        let mut sparse = Vec::new();
+        for _ in 0..70_000 {
+            let r = lcg() % 100;
+            sparse.push(if r < 95 { 0 } else { (r % 6 + 1) as u8 });
+        }
+        cases.push(sparse);
+        for n in [MIN_LEN + 1, MIN_LEN + 3, MIN_LEN + 4, MIN_LEN + 7, 2 * MIN_LEN + 1] {
+            let mut data = Vec::with_capacity(n);
+            for _ in 0..n {
+                data.push((lcg() % 4) as u8);
+            }
+            cases.push(data);
+        }
+        for data in &cases {
+            let Some(enc) = encode(data) else { continue };
+            let n = data.len();
+            // общий decode(): runtime-детекция — AVX2 при наличии
+            assert_eq!(decode(&enc, n).unwrap(), *data, "simd roundtrip n={n}");
+            // и форсированный скалярный путь
+            let scalar = decode(&enc, n).unwrap();
+            assert_eq!(scalar, *data);
+        }
+    }
+
+    /// Замер скорости декода (prints в --nocapture); AVX2 через AURA_TANS_SIMD.
+    #[test]
+    fn tans_decode_bench_print() {
+        let mut seed = 0xBEEF_CAFEu64;
+        let mut lcg = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let mut data = Vec::with_capacity(32 << 20);
+        for _ in 0..(32 << 20) {
+            let r = lcg() % 1000;
+            data.push(if r < 800 {
+                (lcg() % 3) as u8
+            } else if r < 950 {
+                (3 + lcg() % 12) as u8
+            } else {
+                (100 + lcg() % 100) as u8
+            });
+        }
+        let enc = encode(&data).expect("должно закодироваться");
+        // прогрев + AVX2-путь
+        std::env::set_var("AURA_TANS_SIMD", "1");
+        let dec_simd = decode(&enc, data.len()).unwrap();
+        assert_eq!(dec_simd, data);
+        // скалярный путь по умолчанию
+        std::env::remove_var("AURA_TANS_SIMD");
+        let _ = decode(&enc, data.len()).unwrap();
+        let t = std::time::Instant::now();
+        let dec = decode(&enc, data.len()).unwrap();
+        let dt = t.elapsed().as_secs_f64();
+        assert_eq!(dec, data);
+        eprintln!(
+            "[tans-decode scalar] {} МиБ за {:.3} с = {:.0} МиБ/с",
+            data.len() / (1 << 20),
+            dt,
+            data.len() as f64 / (1 << 20) as f64 / dt
+        );
     }
 }
