@@ -1143,9 +1143,15 @@ fn split_optimal(
     let ex_avg = avg_price(&ex_h, &ex_p);
     let sl_h = hist_of(&greedy.offset_slots);
     let slot_p = price_table(&sl_h);
+    // Раунд 58 (36): младшие биты офсета часто искажены (выровненные
+    // совпадения в медиа/структурированных данных) и реально кодируются
+    // rANS O0 в полтора-три раза дешевле полных (slot-1) бит. Замер —
+    // отношение закодированного размера потока offset_bits к сырым битам
+    // жадного прохода; DP оценивает raw по этому фактору (Q8).
+    let low_q8 = offset_low_bits_factor(&greedy);
     // Проход 2: DP с ценами из прохода 1.
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    let dp = dp_parse(data, start, cfg, ws, &lit_o1_p, tok_avg, ex_avg, &slot_p);
+    let dp = dp_parse(data, start, cfg, ws, &lit_o1_p, tok_avg, ex_avg, &slot_p, low_q8);
     // Точная закодированная стоимость обоих кандидатов (rANS) — DP не может
     // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
     // решает реальное кодирование.
@@ -1180,8 +1186,9 @@ fn split_optimal(
         let ex_avg2 = avg_price(&ex_h2, &ex_p2);
         let sl_h2 = hist_of(&dp.offset_slots);
         let slot_p2 = price_table(&sl_h2);
+        let low_q82 = offset_low_bits_factor(&dp);
         ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-        let dp2 = dp_parse(data, start, cfg, ws, &lit_o1_p2, tok_avg2, ex_avg2, &slot_p2);
+        let dp2 = dp_parse(data, start, cfg, ws, &lit_o1_p2, tok_avg2, ex_avg2, &slot_p2, low_q82);
         let d2_cost = coded_total(&dp2);
         if std::env::var_os("AURA_OPT_DEBUG").is_some() {
             eprintln!("opt iter2: dp={} dp2={}", d_cost, d2_cost);
@@ -1251,6 +1258,23 @@ fn coded_total(s: &SplitStreams) -> u64 {
 
 /// DP-парсинг с заданными ценами (единичная раскладка — emit внутри).
 #[allow(clippy::too_many_arguments)]
+/// Раунд 58 (36): фактор реальной цены младших бит офсета (Q8, 256 = полная
+/// цена). Отношение закодированного rANS O0 размера потока offset_bits
+/// (без заголовка) к числу сырых бит; 1.0 = без перекоса, < 1.0 = выровненные
+/// совпадения кодируются дешевле. Оценка консервативная: rANS иногда длиннее
+/// RAW, но финальный выбор greedy/DP всё равно делает точный счёт.
+fn offset_low_bits_factor(s: &SplitStreams) -> u32 {
+    let raw_bits = s.offset_bits_count;
+    if raw_bits == 0 || s.offset_bits.is_empty() {
+        return 256;
+    }
+    let coded_bits = crate::rans::encode(&s.offset_bits, false).len() as u64 * 8;
+    // заголовок rANS O0 ~2+512 байт — вычитаем примерно, чтобы не занижать
+    let body_bits = coded_bits.saturating_sub(4100 * 8);
+    let f = (body_bits as f64 / raw_bits as f64).clamp(0.25, 1.0);
+    (f * 256.0) as u32
+}
+
 fn dp_parse(
     data: &[u8],
     start: usize,
@@ -1260,6 +1284,7 @@ fn dp_parse(
     tok_avg: u32,
     ex_avg: u32,
     slot_p: &[u32; 256],
+    low_q8: u32,
 ) -> SplitStreams {
     let bits = cfg.bits;
     let n = data.len();
@@ -1411,7 +1436,13 @@ fn dp_parse(
                         let len = len0.min(m - i);
                         let v = off - 1;
                         let slot = (usize::BITS - v.leading_zeros()) as usize;
-                        let raw = if slot > 1 { (slot - 1) as i64 * 64 } else { 0 };
+                        // Раунд 58 (36): raw умножен на измеренный фактор
+                        // энтропии младших бит (выровненные совпадения дешевле)
+                        let raw = if slot > 1 {
+                            ((slot - 1) as i64 * 64 * low_q8 as i64) >> 8
+                        } else {
+                            0
+                        };
                         c
                             + tok_avg as i64
                             + slot_p[slot.min(255)] as i64
