@@ -403,6 +403,10 @@ pub struct AuraApp {
     /// Последний успешно введённый пароль архива — для правки
     /// (удаление/добавление) защищённых архивов.
     pub last_password: Option<String>,
+    /// Раунд 58 (39): кэш ML-KEM-ключа из файла настроек (кем-архивы).
+    pub kem_key: Option<auraarc_core::kem::MlKemSecretKey>,
+    /// Путь файла, из которого загружен kem_key (для инвалидации).
+    pub kem_key_from: Option<String>,
     /// Пароль на странице «Создать» (7z/zip; пусто — без шифрования).
     pub pw_field: Entity<InputState>,
     /// ОТДЕЛЬНОЕ поле пароля оверлея (аудит: переиспользование pw_field
@@ -614,6 +618,8 @@ impl AuraApp {
             pw: None,
             last_pw: None,
             last_password: None,
+            kem_key: None,
+            kem_key_from: None,
             ow: None,
             pw_field,
             pw_entry,
@@ -755,8 +761,11 @@ impl AuraApp {
     pub fn open_archive(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Не переносим пароль предыдущего архива на новый контекст.
         self.set_last_password(None);
+        // Раунд 58 (39): KEM-архив открывается без ключа (футер в открытом
+        // тексте); ключ нужен только для извлечения/добавления.
+        let is_kem = auraarc_core::archives::aura_is_kem(&path);
         // зашифрованный архив — сначала пароль (оверлей «Открыть»)
-        if auraarc_core::archives::password_required(&path) {
+        if auraarc_core::archives::password_required(&path) && !is_kem {
             self.ask_password(PwMode::Browse, path, PathBuf::new(), None, cx);
             return;
         }
@@ -880,7 +889,10 @@ impl AuraApp {
                                         let path = path.clone();
                                         let indices = indices.clone();
                                         let pw = if auraarc_core::archives::password_required(&path)
+                                            && !auraarc_core::archives::aura_is_kem(&path)
                                         {
+                                            // Раунд 58 (39): KEM-архив — удаление
+                                            // tombstone'ом не требует ключа
                                             this.last_password.clone()
                                         } else {
                                             None
@@ -997,9 +1009,9 @@ impl AuraApp {
                     return;
                 }
             };
-            with_app(&mut cx, |app_entity, _window, app| {
+            with_app(&mut cx, |app_entity, window, app| {
                 app_entity.update(app, |this, cx| {
-                    this.add_into_archive(path, paths, cx);
+                    this.add_into_archive(path, paths, window, cx);
                 });
             });
         })
@@ -1008,17 +1020,47 @@ impl AuraApp {
 
     /// Добавить источники в уже открытый архив (пересборка), при необходимости
     /// запросив пароль. Общая точка для тулбара и перетаскивания в окно обзора.
+    /// Раунд 58 (39): KEM-архив — добавление с ML-KEM-ключом из настроек.
     pub fn add_into_archive(
         &mut self,
         path: PathBuf,
         sources: Vec<PathBuf>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_kem = auraarc_core::archives::aura_is_kem(&path);
         let pw = if auraarc_core::archives::password_required(&path) {
             self.last_password.clone()
         } else {
             None
         };
+        if is_kem && pw.is_none() {
+            // KEM-архив: нужен ключ, не пароль
+            let Some(sk) = self.kem_gate(&path, window, cx) else {
+                return;
+            };
+            if self.busy_notify(cx) {
+                return;
+            }
+            let handle = rewrite::run_add_ex(path.clone(), sources, None, Some(sk));
+            let subtitle = path.to_string_lossy().to_string();
+            let gw = crate::cliwin::gui_open(
+                "AuraArc — Добавление",
+                "Изменение архива",
+                &subtitle,
+                handle.cleanup.clone(),
+                handle.cancel.clone(),
+                handle.pause.clone(),
+                self.settings.dark_theme,
+                cx,
+            );
+            let result_dir = path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .to_path_buf();
+            self.begin_op_edited_result_w("Добавление в архив…", handle, gw, result_dir, cx);
+            return;
+        }
         if auraarc_core::archives::password_required(&path) && pw.is_none() {
             // зашифрованный архив без известного пароля — запрос
             self.ask_password_add(path, sources, cx);
@@ -1598,7 +1640,7 @@ impl AuraApp {
         // В АРХИВ (WinRAR-поведение), а не в «Создать».
         if self.page == Page::Browse && self.arc_path.is_some() {
             let path = self.arc_path.clone().unwrap();
-            self.add_into_archive(path, paths.to_vec(), cx);
+            self.add_into_archive(path, paths.to_vec(), window, cx);
             return;
         }
         // Один архив — открыть на обзор (форматы определяет движок)
@@ -1672,8 +1714,37 @@ impl AuraApp {
             } else {
                 overwrite_conflicts(&path, &dir, selected.as_ref(), None)
             };
-            with_app(&mut cx, |app_entity, _window, app| {
+            with_app(&mut cx, |app_entity, window, app| {
                 app_entity.update(app, |this, cx| {
+                    // Раунд 58 (39): KEM-архив — ML-KEM-ключ из настроек,
+                    // пароль не нужен
+                    if needs_pw && auraarc_core::archives::aura_is_kem(&path) {
+                        let Some(sk) = this.kem_gate(&path, window, cx) else {
+                            return;
+                        };
+                        let label = "Извлечение…";
+                        let flat = !this.settings.extract_full_paths;
+                        let subtitle = format!("{} → {}", path.display(), dir.display());
+                        let result_dir = dir.clone();
+                        let handle = match selected {
+                            None => ops::run_extract_secret(path, dir.clone(), sk),
+                            Some(idx) => ops::run_extract_selected_secret_ex(
+                                path, dir, idx, sk, flat, false,
+                            ),
+                        };
+                        let gw = crate::cliwin::gui_open(
+                            "AuraArc — Извлечение",
+                            "Извлечение архива",
+                            &subtitle,
+                            handle.cleanup.clone(),
+                            handle.cancel.clone(),
+                            handle.pause.clone(),
+                            this.settings.dark_theme,
+                            cx,
+                        );
+                        this.begin_op_result_w(label, handle, gw, result_dir, cx);
+                        return;
+                    }
                     // зашифрованный архив — сначала пароль
                     if needs_pw {
                         this.ask_password(PwMode::Extract, path, dir, selected, cx);
@@ -1742,6 +1813,13 @@ impl AuraApp {
         } else {
             None
         };
+        // Раунд 58 (39): KEM-архив — ML-KEM-ключ вместо пароля
+        let kem_sk = if pw.is_none() && auraarc_core::archives::aura_is_kem(&p.path) {
+            // окно недоступно в этом обработчике: ключ из кэша без toast
+            self.kem_secret()
+        } else {
+            None
+        };
         let label = "Извлечение…";
         let flat = !self.settings.extract_full_paths;
         let subtitle = format!(
@@ -1750,6 +1828,17 @@ impl AuraApp {
             p.dir.display()
         );
         let handle = match (&p.selected, pw) {
+            (_, _) if kem_sk.is_some() => match &p.selected {
+                None => ops::run_extract_secret(p.path.clone(), p.dir.clone(), kem_sk.clone().unwrap()),
+                Some(idx) => ops::run_extract_selected_secret_ex(
+                    p.path.clone(),
+                    p.dir.clone(),
+                    idx.clone(),
+                    kem_sk.clone().unwrap(),
+                    flat,
+                    true,
+                ),
+            },
             (None, None) => ops::run_extract(p.path, p.dir.clone()),
             (None, Some(pw)) => ops::run_extract_pw(p.path, p.dir.clone(), pw),
             (Some(idx), None) => {
@@ -1929,7 +2018,13 @@ impl AuraApp {
             p.path.display(),
             p.dir.display()
         );
-        let handle = ops::run_extract_rename(p.path, p.dir.clone(), indices, pw, flat);
+        // Раунд 58 (39): KEM-архив — извлечение-рядом с ML-KEM-ключом
+        let kem_sk = if pw.is_none() && auraarc_core::archives::aura_is_kem(&p.path) {
+            self.kem_secret()
+        } else {
+            None
+        };
+        let handle = ops::run_extract_rename_ex(p.path, p.dir.clone(), indices, pw, flat, kem_sk);
         let gw = crate::cliwin::gui_open(
             "AuraArc — Извлечение",
             "Извлечение архива",
@@ -1944,10 +2039,30 @@ impl AuraApp {
     }
 
     /// Проверка целостности (полная распаковка во временный каталог).
-    pub fn test_flow(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn test_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.arc_path.clone() else {
             return;
         };
+        // Раунд 58 (39): KEM-архив проверяется ML-KEM-ключом
+        if auraarc_core::archives::aura_is_kem(&path) {
+            let Some(sk) = self.kem_gate(&path, window, cx) else {
+                return;
+            };
+            let subtitle = path.to_string_lossy().to_string();
+            let handle = ops::run_test_secret(path, sk);
+            let gw = crate::cliwin::gui_open(
+                "AuraArc — Проверка",
+                "Проверка целостности",
+                &subtitle,
+                handle.cleanup.clone(),
+                handle.cancel.clone(),
+                handle.pause.clone(),
+                self.settings.dark_theme,
+                cx,
+            );
+            self.begin_op_w("Проверка целостности…", handle, gw, cx);
+            return;
+        }
         if auraarc_core::archives::password_required(&path) {
             let dir = std::env::temp_dir();
             self.ask_password(PwMode::Test, path, dir, None, cx);
@@ -2007,6 +2122,51 @@ impl AuraApp {
             old.zeroize();
         }
         self.last_password = pw;
+    }
+
+    /// Раунд 58 (39): ML-KEM-ключ из файла настроек (лениво, с кэшем).
+    pub(crate) fn kem_secret(&mut self) -> Option<auraarc_core::kem::MlKemSecretKey> {
+        let path = self.settings.kem_keyfile.clone()?;
+        if self.kem_key.is_some() && self.kem_key_from.as_deref() == Some(path.as_str()) {
+            return self.kem_key.clone();
+        }
+        match auraarc_core::kem::load_pair_file(std::path::Path::new(&path)) {
+            Ok((sk, _pk)) => {
+                self.kem_key = Some(sk.clone());
+                self.kem_key_from = Some(path);
+                Some(sk)
+            }
+            Err(e) => {
+                self.kem_key = None;
+                self.kem_key_from = Some(path);
+                eprintln!("[kem] не удалось загрузить ключ: {e}");
+                None
+            }
+        }
+    }
+
+    /// Проверка: архив KEM и ключ доступен; иначе toast с подсказкой.
+    /// Возвращает true, если операцию следует прервать (нет ключа).
+    pub(crate) fn kem_gate(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<auraarc_core::kem::MlKemSecretKey> {
+        if !auraarc_core::archives::aura_is_kem(path) {
+            return None;
+        }
+        match self.kem_secret() {
+            Some(sk) => Some(sk),
+            None => {
+                self.toast_err(
+                    "Зашифрован ML-KEM-ключом: укажите файл ключа в Настройках",
+                    window,
+                    cx,
+                );
+                None
+            }
+        }
     }
 
     /// Запросить пароль для защищённого архива; credentials не кэшируются.
@@ -3019,6 +3179,53 @@ impl AuraApp {
         let readme = read_one(&self.sfx_readme.read(cx).value().to_string());
         let license = read_one(&self.sfx_license.read(cx).value().to_string());
         (image, readme, license)
+    }
+
+    /// Раунд 58 (39): выбрать файл ключа ML-KEM для GUI (KEM-архивы).
+    pub fn pick_kem_keyfile_flow(&mut self, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::open_archive_dialog("Файл ключа ML-KEM (.key)");
+        cx.spawn_in(window, async move |_, mut cx| {
+            match dialog::await_dialog(rx, &mut cx).await {
+                Ok(Some(file)) => {
+                    // проверяем, что ключ читается, ДО входа в update (внутри
+                    // замыкания вложенный win.update ловил бы aliasing borrow)
+                    let loaded = auraarc_core::kem::load_pair_file(&file);
+                    let err_msg = loaded
+                        .as_ref()
+                        .err()
+                        .map(|e| format!("Файл ключа не читается: {e}"));
+                    let sk = loaded.ok().map(|(sk, _pk)| sk);
+                    with_app(&mut cx, |app_entity, window, app| {
+                        if let Some(sk) = sk {
+                            app_entity.update(app, |this, cx| {
+                                this.kem_key = Some(sk);
+                                this.kem_key_from = Some(file.to_string_lossy().to_string());
+                                this.settings.kem_keyfile =
+                                    Some(file.to_string_lossy().to_string());
+                                this.settings.save();
+                                cx.notify();
+                            });
+                        } else {
+                            if let Some(err_msg) = err_msg {
+                                window.push_notification(Notification::error(err_msg), app);
+                            }
+                        }
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(&mut cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
+    /// Раунд 58 (39): убрать файл ключа ML-KEM из настроек.
+    pub fn clear_kem_keyfile(&mut self, cx: &mut Context<Self>) {
+        self.kem_key = None;
+        self.kem_key_from = None;
+        self.settings.kem_keyfile = None;
+        self.settings.save();
+        cx.notify();
     }
 
     pub fn pick_save_dir_flow(&self, window: &Window, cx: &Context<Self>) {

@@ -1133,3 +1133,11 @@ KEM-архива (pack→extract→verify→append→tombstone, перенос �
 - kem.rs: build_envelope(recipients, salt) — один случайный DEK, каждый получатель оборачивает его своим KEM (payload u8 alg, u8 count, записи ct||sealed_dek, 1..=255); decap_envelope — перебор записей (чужой ct = implicit rejection), выбор по факту декапсуляции.
 - aura.rs: compress_aura_kem принимает срез получателей; extract через decap_envelope; валидация футерной секции допускает любой count.
 - Тесты: kem_envelope_multi_recipient (3 получателя, чужой ключ отказ, повреждённый count ×2, пустой список отказ) + mlkem_roundtrip расширён: оба получателя распаковывают один архив. core 101, всё зелёное; media-раундтрип 0 расхождений.
+
+## Раунд 58 (39): GUI получает ML-KEM — ключ из настроек, полный цикл операций
+- archives.rs: AuraAuth (Password | MlKem) + auth-рефактор extract/selected/flat/test (пароль-обёртки делегируют auth-внутренностям); extract_with_secret, extract_selected_with_secret, extract_selected_flat_with_secret, test_with_secret; aura_is_kem (по crypto-секции футера).
+- ops.rs: run_extract_secret, run_extract_selected_secret_ex, run_test_secret, run_extract_rename_ex (kem_key перекрывает пароль).
+- rewrite.rs: run_add_ex с kem_key (добавление в KEM-архив ключом получателя).
+- state.rs: settings.kem_keyfile (путь .key), ленивый кэш kem_secret(), kem_gate (toast-подсказка без ключа); ветки KEM в: open_archive (листинг без ключа — футер открыт), extract_flow, ow_replace, ow_rename_step2, test_flow, delete (tombstone без ключа), add_into_archive; диалоги пароля для KEM-архивов не показываются.
+- settings.rs + страница настроек: панель «Защита · ML-KEM» — выбрать файл ключа (с проверкой чтения до сохранения) / сбросить.
+- Тесты: core 101 (включая мультикапсулу и оба получателя), codec 91, stand 11, app 38; workspace без warnings; media-раундтрип 0 расхождений.

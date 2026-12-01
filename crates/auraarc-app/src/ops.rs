@@ -478,6 +478,84 @@ fn run_extract_job(
 }
 
 /// Извлечение всего архива в каталог.
+/// Раунд 58 (39): извлечение .aura с ML-KEM-ключом (полный архив).
+pub fn run_extract_secret(path: PathBuf, dir: PathBuf, sk: auraarc_core::kem::MlKemSecretKey) -> OpHandle {
+    spawn_job(move |tx, slot, cancel, pause| {
+        let totals = auraarc_core::archives::list_totals(&path, None);
+        let _guard = install_progress(
+            tx.clone(),
+            "Извлечение",
+            totals.map(|t| t.0),
+            totals.map(|t| t.1),
+            cancel,
+            pause,
+        );
+        let res = run_tracked(cancel, slot, || {
+            auraarc_core::archives::extract_with_secret(&path, &dir, &sk)
+                .map(|_| "Готово".to_string())
+        });
+        let _ = tx.send(OpEvent::Done(res));
+    })
+}
+
+/// Извлечение выбранных записей с ML-KEM-ключом (плоский/полный).
+pub fn run_extract_selected_secret_ex(
+    path: PathBuf,
+    dir: PathBuf,
+    indices: Vec<u32>,
+    sk: auraarc_core::kem::MlKemSecretKey,
+    flat: bool,
+    overwrite: bool,
+) -> OpHandle {
+    spawn_job(move |tx, slot, cancel, pause| {
+        let totals = auraarc_core::archives::list_totals(&path, None);
+        let _guard = install_progress(
+            tx.clone(),
+            "Извлечение",
+            totals.map(|t| t.0),
+            totals.map(|t| t.1),
+            cancel,
+            pause,
+        );
+        let n = indices.len();
+        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
+            dir: dir.clone(),
+            keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+        };
+        let res = run_tracked(cancel, slot, || {
+            if flat {
+                auraarc_core::archives::extract_selected_flat_with_secret(
+                    &path, &dir, &indices, &sk, overwrite,
+                )
+            } else {
+                auraarc_core::archives::extract_selected_with_secret(&path, &dir, &indices, &sk)
+            }
+            .map(|_| format!("Извлечено записей: {} → {}", n, dir.display()))
+        });
+        let _ = tx.send(OpEvent::Done(res));
+    })
+}
+
+/// Проверка целостности .aura с ML-KEM-ключом.
+pub fn run_test_secret(path: PathBuf, sk: auraarc_core::kem::MlKemSecretKey) -> OpHandle {
+    spawn_job(move |tx, slot, cancel, pause| {
+        let totals = auraarc_core::archives::list_totals(&path, None);
+        let _guard = install_progress(
+            tx.clone(),
+            "Проверка",
+            totals.map(|t| t.0),
+            totals.map(|t| t.1),
+            cancel,
+            pause,
+        );
+        let res = run_tracked(cancel, slot, || {
+            auraarc_core::archives::test_with_secret(&path, &sk)
+                .map(|_| "Целостность подтверждена".to_string())
+        });
+        let _ = tx.send(OpEvent::Done(res));
+    })
+}
+
 pub fn run_extract(path: PathBuf, dir: PathBuf) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         run_extract_job(
@@ -570,6 +648,18 @@ pub fn run_extract_rename(
     password: Option<String>,
     flat: bool,
 ) -> OpHandle {
+    run_extract_rename_ex(path, dir, indices, password, flat, None)
+}
+
+/// Раунд 58 (39): извлечение-рядом с ML-KEM-ключом (KEM-архив .aura).
+pub fn run_extract_rename_ex(
+    path: PathBuf,
+    dir: PathBuf,
+    indices: Vec<u32>,
+    password: Option<String>,
+    flat: bool,
+    kem_key: Option<auraarc_core::kem::MlKemSecretKey>,
+) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
         let _guard = install_progress(
@@ -587,6 +677,17 @@ pub fn run_extract_rename(
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
         };
         let res = run_tracked(cancel, slot, || {
+            // Раунд 58 (39): KEM-ключ перекрывает пароль (только .aura)
+            if let Some(sk) = &kem_key {
+                return if flat {
+                    auraarc_core::archives::extract_selected_flat_with_secret(
+                        &path, &dir, &indices, sk, false,
+                    )
+                } else {
+                    auraarc_core::archives::extract_selected_with_secret(&path, &dir, &indices, sk)
+                }
+                .map(|_| format!("Извлечено записей: {} → {}", n, dir.display()));
+            }
             match (&password, flat) {
                 (None, true) | (Some(_), true) => auraarc_core::archives::extract_selected_flat_ex(
                     &path,

@@ -288,6 +288,16 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
 
 /// Добавить файлы/каталоги в существующий архив (в корень).
 pub fn run_add(path: PathBuf, sources: Vec<PathBuf>, password: Option<String>) -> OpHandle {
+    run_add_ex(path, sources, password, None)
+}
+
+/// Раунд 58 (39): добавление с ML-KEM-ключом (kem_key из настроек GUI).
+pub fn run_add_ex(
+    path: PathBuf,
+    sources: Vec<PathBuf>,
+    password: Option<String>,
+    kem_key: Option<auraarc_core::kem::MlKemSecretKey>,
+) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         let tmp = rewrite_dir("add");
         let temp_output = auraarc_core::archives::detect_format(&path)
@@ -310,8 +320,21 @@ pub fn run_add(path: PathBuf, sources: Vec<PathBuf>, password: Option<String>) -
                     cancel,
                     pause,
                 );
-                auraarc_core::aura::append_aura(&path, &sources, 6, password.as_deref())
+                // Раунд 58 (39): ML-KEM-архив — добавление с ключом получателя
+                if let Some(sk) = kem_key {
+                    auraarc_core::aura::append_aura_secret_m_with_removals(
+                        &path,
+                        &sources,
+                        6,
+                        Some(&auraarc_core::aura::AuraSecret::MlKem(sk)),
+                        auraarc_core::archives::CompressMethod::Hybr,
+                        &[],
+                    )
                     .map_err(|e| e.to_string())?;
+                } else {
+                    auraarc_core::aura::append_aura(&path, &sources, 6, password.as_deref())
+                        .map_err(|e| e.to_string())?;
+                }
                 return Ok(format!("Добавлено — {}", path.display()));
             }
 

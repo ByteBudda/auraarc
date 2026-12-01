@@ -740,15 +740,68 @@ pub fn extract(path: &Path, dir: &Path) -> Result<()> {
     extract_with_password(path, dir, None)
 }
 
+/// Раунд 58 (39): способ доступа к зашифрованному .aura — пароль или
+/// ML-KEM-ключ (GUI держит ключ из файла настроек).
+#[derive(Clone)]
+pub enum AuraAuth {
+    Password(String),
+    MlKem(crate::kem::MlKemSecretKey),
+}
+
+/// Разбор авторизации: (пароль для не-aura/легаси, секрет для .aura).
+fn auth_parts(auth: Option<&AuraAuth>) -> (Option<String>, Option<crate::aura::AuraSecret>) {
+    match auth {
+        None => (None, None),
+        Some(AuraAuth::Password(p)) => (
+            Some(p.clone()),
+            Some(crate::aura::AuraSecret::Password(p.clone())),
+        ),
+        Some(AuraAuth::MlKem(sk)) => (
+            None,
+            Some(crate::aura::AuraSecret::MlKem(sk.clone())),
+        ),
+    }
+}
+
+/// Зашифрован ли .aura через ML-KEM-конверт (GUI: ключ из настроек, не пароль).
+pub fn aura_is_kem(path: &Path) -> bool {
+    if !is_aura(path) {
+        return false;
+    }
+    crate::aura::open_index(path)
+        .ok()
+        .and_then(|(index, _, _)| {
+            index
+                .crypto
+                .map(|p| matches!(p.mode, crate::aura::CryptoMode::MlKem768))
+        })
+        .unwrap_or(false)
+}
+
 /// Извлечь с паролем.
 pub fn extract_with_password(path: &Path, dir: &Path, password: Option<&str>) -> Result<()> {
+    extract_with_auth(
+        path,
+        dir,
+        password.map(|p| AuraAuth::Password(p.to_string())).as_ref(),
+    )
+}
+
+/// Извлечь с ML-KEM-ключом (только .aura).
+pub fn extract_with_secret(path: &Path, dir: &Path, sk: &crate::kem::MlKemSecretKey) -> Result<()> {
+    extract_with_auth(path, dir, Some(&AuraAuth::MlKem(sk.clone())))
+}
+
+fn extract_with_auth(path: &Path, dir: &Path, auth: Option<&AuraAuth>) -> Result<()> {
     if is_aura(path) {
+        let (_, secret) = auth_parts(auth);
         let (index, _, _) = crate::aura::open_index(path)?;
-        return crate::aura::extract_aura(path, dir, &index, password);
+        return crate::aura::extract_aura_secret(path, dir, &index, secret.as_ref());
     }
+    let password = auth_parts(auth).0;
     let builder = ExtractConfig::builder().dest(dir).overwrite(true);
     let cfg = if let Some(p) = password {
-        builder.password(Some(p.to_string())).build()
+        builder.password(Some(p)).build()
     } else {
         builder.build()
     };
@@ -769,13 +822,39 @@ pub fn extract_selected_with_password(
     indices: &[u32],
     password: Option<&str>,
 ) -> Result<()> {
+    extract_selected_with_auth(
+        path,
+        dir,
+        indices,
+        password.map(|p| AuraAuth::Password(p.to_string())).as_ref(),
+    )
+}
+
+/// Извлечь выбранные записи с ML-KEM-ключом (только .aura).
+pub fn extract_selected_with_secret(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    sk: &crate::kem::MlKemSecretKey,
+) -> Result<()> {
+    extract_selected_with_auth(path, dir, indices, Some(&AuraAuth::MlKem(sk.clone())))
+}
+
+fn extract_selected_with_auth(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    auth: Option<&AuraAuth>,
+) -> Result<()> {
+    let (pw, secret) = auth_parts(auth);
+    let pw_ref = pw.as_deref();
     if is_aura(path) {
         let (index, _, _) = crate::aura::open_index(path)?;
-        return crate::aura::extract_selected_aura(path, dir, &index, indices, password);
+        return crate::aura::extract_selected_aura_secret(path, dir, &index, indices, secret.as_ref());
     }
-    let all = list_entries_with_password(path, password)?;
+    let all = list_entries_with_password(path, pw_ref)?;
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    extract_with_password(path, temp.path(), password)?;
+    extract_with_auth(path, temp.path(), auth)?;
     let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut errors = Vec::new();
     for &i in indices {
@@ -923,15 +1002,44 @@ pub fn extract_selected_flat_ex(
     password: Option<&str>,
     overwrite: bool,
 ) -> Result<()> {
-    let all = list_entries_with_password(path, password)?;
+    extract_selected_flat_auth(
+        path,
+        dir,
+        indices,
+        password.map(|p| AuraAuth::Password(p.to_string())).as_ref(),
+        overwrite,
+    )
+}
+
+/// Плоское извлечение с ML-KEM-ключом (только .aura).
+pub fn extract_selected_flat_with_secret(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    sk: &crate::kem::MlKemSecretKey,
+    overwrite: bool,
+) -> Result<()> {
+    extract_selected_flat_auth(path, dir, indices, Some(&AuraAuth::MlKem(sk.clone())), overwrite)
+}
+
+fn extract_selected_flat_auth(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    auth: Option<&AuraAuth>,
+    overwrite: bool,
+) -> Result<()> {
+    let (pw, secret) = auth_parts(auth);
+    let pw_ref = pw.as_deref();
+    let all = list_entries_with_password(path, pw_ref)?;
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     if is_aura(path) {
         // .aura: извлекаем ВСЕ выбранные записи ОДНИМ вызовом — иначе
         // каждый solid-чанк читается и проверяется по числу записей в нём
         let (index, _, _) = crate::aura::open_index(path)?;
-        crate::aura::extract_selected_aura(path, temp.path(), &index, indices, password)?;
+        crate::aura::extract_selected_aura_secret(path, temp.path(), &index, indices, secret.as_ref())?;
     } else {
-        extract_with_password(path, temp.path(), password)?;
+        extract_with_auth(path, temp.path(), auth)?;
     }
     let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut errors = Vec::new();
@@ -1062,6 +1170,12 @@ pub fn test_archive(path: &Path) -> Result<()> {
 pub fn test_archive_with_password(path: &Path, password: Option<&str>) -> Result<()> {
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     extract_with_password(path, temp.path(), password)
+}
+
+/// Проверка целостности с ML-KEM-ключом (только .aura).
+pub fn test_with_secret(path: &Path, sk: &crate::kem::MlKemSecretKey) -> Result<()> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    extract_with_secret(path, temp.path(), sk)
 }
 
 // ---------------------------------------------------------------------------

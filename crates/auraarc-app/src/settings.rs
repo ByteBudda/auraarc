@@ -27,6 +27,10 @@ pub struct Settings {
     pub sfx_module: String,
     /// Последние открытые архивы (не более 6).
     pub recent: Vec<String>,
+    /// Раунд 58 (39): путь к файлу ключа ML-KEM (.key от save_pair_file);
+    /// нужен для распаковки/добавления в KEM-архивы из GUI.
+    #[serde(default)]
+    pub kem_keyfile: Option<String>,
 }
 
 fn default_sfx_module() -> String {
@@ -45,6 +49,7 @@ impl Default for Settings {
             plain_sfx: false,
             sfx_module: "glass".into(),
             recent: Vec::new(),
+            kem_keyfile: None,
         }
     }
 }

@@ -197,6 +197,56 @@ impl AuraApp {
                                     ),
                             ),
                     )
+                    // Раунд 58 (39): ключ ML-KEM для пост-квантовых архивов
+                    .child(
+                        glass_panel()
+                            .v_flex()
+                            .p(px(12.0))
+                            .gap(px(10.0))
+                            .child(section_title("Защита · ML-KEM"))
+                            .child(
+                                h_flex()
+                                    .gap(px(12.0))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(rgb_h(TEXT_DIM))
+                                            .child("Файл ключа"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb_h(TEXT_FAINT))
+                                            .truncate()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                self.settings
+                                                    .kem_keyfile
+                                                    .clone()
+                                                    .unwrap_or_else(|| "—".into()),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("pick-kem-key")
+                                            .label("Выбрать…")
+                                            .small()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.pick_kem_keyfile_flow(window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("clear-kem-key")
+                                            .label("Сбросить")
+                                            .small()
+                                            .disabled(self.settings.kem_keyfile.is_none())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_kem_keyfile(cx)
+                                            })),
+                                    ),
+                            ),
+                    )
                     // поведение
                     .child({
                         let mut panel = glass_panel().v_flex().p(px(12.0)).gap(px(10.0));
