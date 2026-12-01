@@ -31,6 +31,8 @@ pub const CODEC_ZSTD: u8 = 1;
 pub const CODEC_RANS_O0: u8 = 2;
 /// rANS Order-1 — payload от rans::encode (legacy 16-context и новый 64-context).
 pub const CODEC_RANS_O1: u8 = 3;
+/// tANS (ROADMAP 11.6) — табличный ANS без renorm:payload от tans::encode.
+pub const CODEC_TANS: u8 = 4;
 
 pub const TRANSFORM_NONE: u8 = 0;
 pub const TRANSFORM_BCJ_X86: u8 = 1;
@@ -916,7 +918,21 @@ fn pack_streams(
             continue;
         }
         let rans_payload = crate::rans::encode(&p, order1);
-        if rans_payload.len() < p.len() {
+        // Раунд 58 (28): для Order-0-семейства пробуем tANS (декод быстрее —
+        // табличный, без renorm). Берём tANS, если он не длиннее rANS.
+        let tans_payload = if order1 {
+            None
+        } else {
+            crate::tans::encode(&p)
+        };
+        let tans_wins = tans_payload
+            .as_ref()
+            .is_some_and(|t| t.len() <= rans_payload.len());
+        if tans_wins {
+            let t = tans_payload.unwrap();
+            descs.push((CODEC_TANS, p.len() as u64, t.len() as u64));
+            payloads.push(t);
+        } else if rans_payload.len() < p.len() {
             descs.push((
                 if order1 { CODEC_RANS_O1 } else { CODEC_RANS_O0 },
                 p.len() as u64,
@@ -1385,6 +1401,8 @@ fn decompress_block_history_limited(
             CODEC_ZSTD => zstd::bulk::decompress(payload, orig_len)
                 .map_err(|e| format!("HYBR: поток {i}: zstd: {e}"))?,
             CODEC_RANS_O0 | CODEC_RANS_O1 => crate::rans::decode(payload, orig_len)
+                .map_err(|e| format!("HYBR: поток {i}: {e}"))?,
+            CODEC_TANS => crate::tans::decode(payload, orig_len)
                 .map_err(|e| format!("HYBR: поток {i}: {e}"))?,
             _ => return Err(format!("HYBR: поток {i}: неизвестный кодек {}", d.codec)),
         };

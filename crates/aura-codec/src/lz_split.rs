@@ -666,16 +666,20 @@ fn find_match(
                         continue;
                     }
                     let candidate = entry_pos(entry) as usize;
-                    if !c4s.contains(&((candidate as u64) & 0xFFFF_FFFF)) {
-                        consider_candidate(
-                            data,
-                            i,
-                            candidate,
-                            match_cap,
-                            min_len,
-                            &mut best,
-                        );
+                    // Раунд 58 (30): честный дедуп по ПОЗИЦИИ — c4s хранит
+                    // записи (тег<<32)|pos, прежнее сравнение с голой
+                    // позицией никогда не срабатывало и кандидаты двоились.
+                    if c4s.iter().any(|&e| entry_pos(e) as usize == candidate) {
+                        continue;
                     }
+                    consider_candidate(
+                        data,
+                        i,
+                        candidate,
+                        match_cap,
+                        min_len,
+                        &mut best,
+                    );
                 }
             }
         } else {
@@ -810,7 +814,10 @@ fn ldm_find(
 /// Один проход вперёд по позициям; совпадение можно обрезать до любой
 /// длины (тот же offset), поэтому DP перебирает и «короткие совпадения»
 /// ради длинных следующих. Сегменты по OPT_SEG — память DP ограничена.
-const OPT_SEG: usize = 4 * 1024 * 1024;
+// Раунд 58 (30): 256 КиБ вместо 4 МиБ — буферы DP (cost/choice/cand_*)
+// падают с ~72 МиБ до ~4.5 МиБ на рабочий поток, L3 не вымывается, а
+// реп-состояние цен обновляется в 16 раз чаще (каждый сегмент).
+const OPT_SEG: usize = 256 * 1024;
 /// Потолок длины кандидата в DP: длинные совпадения режутся на куски
 /// (потеря ~0.05% на 64 КиБ-совпадении, зато нет квадратики на повторах).
 const OPT_CAP: usize = 64 * 1024;
@@ -1663,6 +1670,7 @@ fn split_greedy_core(
         // поэтому реп-совпадение выгоднее даже если оно короче на пару байт.
         // Оценка ограничена (префикс 4 байта + кап 2 КиБ) — иначе
         // match_len на повторяющихся данных даёт квадратику.
+        let mut rep_used = false;
         if i + 4 <= n {
             let expect4r = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
             let rep_cap = (n - i).min(256);
@@ -1683,6 +1691,7 @@ fn split_greedy_core(
             if r_len >= MIN_MATCH && r_len + 2 >= use_len.max(MIN_MATCH) && (use_len == 0 || r_off <= max_off) {
                 use_off = r_off;
                 use_len = r_len;
+                rep_used = true;
             }
         }
         let mut ldm_hash = NO_HASH;
@@ -1709,8 +1718,33 @@ fn split_greedy_core(
             }
         }
         if cfg.lazy && use_len > 0 && use_len < cfg.lazy_max_len {
-            // ленивое совпадение: если совпадение в i+1 (или i+2 на L9)
-            // лучше — пропускаем литерал(ы)
+            // Раунд 58 (30): ленивый пропуск учитывает реп-кандидатов в
+            // i+1/i+2 (раньше — только find_match, реп и LDM игнорировались)
+            // и маржу, если текущий матч уже реп: реп-матч дешевле на
+            // слот+биты, обычный матч в i+1 должен быть заметно длиннее.
+            let margin = if rep_used { 3 } else { 0 };
+            // реп-кандидат на позиции p: лучшая длина по трём MTF-дистанциям
+            let rep_len_at = |p: usize| -> usize {
+                if p + 4 > n {
+                    return 0;
+                }
+                let expect4n = u32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+                let cap = (n - p).min(256);
+                let mut best = 0usize;
+                for &r in &rep.mtf {
+                    if r != 0 && r <= p && r <= max_off {
+                        let lo = p - r;
+                        if u32::from_le_bytes(data[lo..lo + 4].try_into().unwrap()) != expect4n {
+                            continue;
+                        }
+                        let l = match_len(data, lo, p, cap);
+                        if l > best {
+                            best = l;
+                        }
+                    }
+                }
+                best
+            };
             if i + 1 + MIN_MATCH <= n {
                 let next_hashes = position_hashes(data, i + 1, bits, bits);
                 let (_, len2) = find_match(
@@ -1723,12 +1757,10 @@ fn split_greedy_core(
                     usize::MAX,
                     streak_hot,
                     far_hot,
-                        streak_hot,
+                    !sparse_mode,
                 );
-                if len2 > use_len {
-                    use_off = 0;
-                    use_len = 0;
-                } else if cfg.lazy2 && use_len < 32 && i + 2 + MIN_MATCH <= n {
+                let mut skip = len2.max(rep_len_at(i + 1)) > use_len + margin;
+                if !skip && cfg.lazy2 && use_len < 32 && i + 2 + MIN_MATCH <= n {
                     let next2_hashes = position_hashes(data, i + 2, bits, bits);
                     let (_, len3) = find_match(
                         &tables,
@@ -1740,12 +1772,13 @@ fn split_greedy_core(
                         usize::MAX,
                         streak_hot,
                         far_hot,
-                            streak_hot,
+                        !sparse_mode,
                     );
-                    if len3 > use_len {
-                        use_off = 0;
-                        use_len = 0;
-                    }
+                    skip = len3.max(rep_len_at(i + 2)) > use_len + margin;
+                }
+                if skip {
+                    use_off = 0;
+                    use_len = 0;
                 }
             }
         }

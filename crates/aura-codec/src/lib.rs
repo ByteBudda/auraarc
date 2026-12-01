@@ -11,5 +11,6 @@ pub mod cdc;
 pub mod fec;
 pub mod lz_split;
 pub mod preflate;
+pub mod tans;
 pub mod rans;
 pub mod stand;
