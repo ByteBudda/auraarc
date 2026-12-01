@@ -1247,7 +1247,7 @@ fn compress_block_hybr_if_smaller_after_probe_profiled(
         Some(timing),
         BlockHint::Generic,
     )?;
-    Ok((packed.len() < data.len()).then_some(packed))
+    Ok((packed.len() < data.len() - history_len).then_some(packed))
 }
 
 /// Раунд 58 (19): полный HYBR-путь с историей предыдущего чанка.
@@ -1470,7 +1470,7 @@ pub fn decompress_block_history(
 }
 
 /// Длина истории из заголовка v5-контейнера.
-fn container_history_len(buf: &[u8]) -> Result<usize, String> {
+pub fn container_history_len(buf: &[u8]) -> Result<usize, String> {
     if buf.len() < 12 || buf[..4] != MAGIC || buf[4] != FORMAT_VERSION {
         return Ok(0);
     }

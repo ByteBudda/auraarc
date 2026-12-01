@@ -43,6 +43,11 @@ const VERSION_V1: u32 = 1;
 const TRAILER_SIZE: usize = 96;
 /// Целевой объём solid-чанка (оригинальные байты).
 const CHUNK_TARGET: usize = 32 * 1024 * 1024;
+/// Раунд 58 (20): хвост предыдущего чанка для сквозного окна (ROADMAP 11.5).
+/// Правило v1: история у чанков с НЕЧЁТНЫМ seq — каждый шов покрыт ровно
+/// одним чанком, цепочка декода ≤ 1 (чанк с историей ссылается только на
+/// чанк без истории), параллельность экстракции почти сохранена.
+const HISTORY_TAIL: usize = 16 * 1024 * 1024;
 /// XChaCha20-Poly1305 tag appended to each encrypted compressed chunk.
 const AEAD_TAG_BYTES: u64 = 16;
 /// Parser budgets for untrusted .aura footers and their in-memory indexes.
@@ -1624,6 +1629,7 @@ fn compress_chunk_plain(data: &[u8], cfg: &CodecCfg) -> Result<(Vec<u8>, u8), St
 /// ни HYBR-обёртку, ни копию тех же 32 МиБ для RAW-результата.
 fn compress_chunk_owned(
     data: Vec<u8>,
+    history: Option<std::sync::Arc<Vec<u8>>>,
     cfg: &CodecCfg,
     profile: Option<&PackProfile>,
 ) -> Result<(Vec<u8>, u8, bool, [u8; 32]), String> {
@@ -1642,12 +1648,30 @@ fn compress_chunk_owned(
         if let Some(level) = cfg.hybr_level {
             let packed = if let Some(profile) = profile {
                 let mut timing = aura_codec::block::HybrBlockTiming::default();
-                let result = aura_codec::block::compress_block_hybr_if_smaller_with_hash_profiled(
-                    &data,
-                    level,
-                    &chunk_hash,
-                    &mut timing,
-                );
+                // Раунд 58 (20): история предыдущего чанка — объединённый
+                // буфер, пробы на чанке, полный путь через шов.
+                let result = match history.as_ref() {
+                    Some(h) => {
+                        let tail_len = h.len().min(HISTORY_TAIL);
+                        let tail = &h[h.len() - tail_len..];
+                        let mut combined = Vec::with_capacity(tail_len + data.len());
+                        combined.extend_from_slice(tail);
+                        combined.extend_from_slice(&data);
+                        aura_codec::block::compress_block_hybr_history_if_smaller(
+                            &combined,
+                            tail_len,
+                            level,
+                            &chunk_hash,
+                            &mut timing,
+                        )
+                    }
+                    None => aura_codec::block::compress_block_hybr_if_smaller_with_hash_profiled(
+                        &data,
+                        level,
+                        &chunk_hash,
+                        &mut timing,
+                    ),
+                };
                 profile.probe_ns.fetch_add(
                     timing.probe_ns,
                     std::sync::atomic::Ordering::Relaxed,
@@ -2660,7 +2684,7 @@ fn pack_dedup(
         let n_workers = workers();
         let cap = n_workers.saturating_mul(2).max(1);
         let (permit_tx, permit_rx) = new_in_flight_window(cap);
-        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(cap);
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>, Option<std::sync::Arc<Vec<u8>>>)>(cap);
         let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
         let (res_tx, res_rx) =
             std::sync::mpsc::sync_channel::<Result<(usize, AuraChunkInfo, Vec<u8>, Option<Vec<u8>>), String>>(cap);
@@ -2819,7 +2843,7 @@ fn pack_dedup(
                 let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
                         let job = job_rx.lock().unwrap().recv();
-                        let Ok((id, data)) = job else { break };
+                        let Ok((id, data, history)) = job else { break };
                         if failed.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
                         }
@@ -2830,7 +2854,7 @@ fn pack_dedup(
                         }
                         let orig_len = data.len() as u32;
                         let (comp, codec, raw, hash) =
-                            match compress_chunk_owned(data, &codec_cfg, profile.as_deref()) {
+                            match compress_chunk_owned(data, history, &codec_cfg, profile.as_deref()) {
                                 Ok(result) => result,
                                 Err(error) => {
                                     failed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2920,7 +2944,8 @@ fn pack_dedup(
             pack: &mut Vec<u8>,
             base_chunk: usize,
             infos: &std::sync::Mutex<Vec<AuraChunkInfo>>,
-            job_tx: &std::sync::mpsc::SyncSender<(usize, Vec<u8>)>,
+            job_tx: &std::sync::mpsc::SyncSender<(usize, Vec<u8>, Option<std::sync::Arc<Vec<u8>>>)>,
+            prev_slot: &mut Option<std::sync::Arc<Vec<u8>>>,
             permit_held: &mut bool,
             failed: &std::sync::atomic::AtomicBool,
         ) -> Result<(), String> {
@@ -2945,10 +2970,14 @@ fn pack_dedup(
             };
             let data = std::mem::take(pack);
             pack.reserve(PACK_TARGET + CDC_MAX);
-            job_tx.send((seq, data)).map_err(|_| {
+            // Раунд 58 (20): нечётные seq ссылаются на хвост предыдущего чанка
+            let history = if seq % 2 == 1 { prev_slot.take() } else { None };
+            let snapshot = std::sync::Arc::new(data.clone());
+            job_tx.send((seq, data, history)).map_err(|_| {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 "Пул сжатия остановлен".to_string()
             })?;
+            *prev_slot = Some(snapshot);
             *permit_held = false;
             Ok(())
         }
@@ -2956,6 +2985,7 @@ fn pack_dedup(
         report_progress("", "Упаковка", None, false);
         let mut pack: Vec<u8> = Vec::with_capacity(PACK_TARGET + CDC_MAX);
         let mut pack_permit_held = false;
+        let mut prev_slot: Option<std::sync::Arc<Vec<u8>>> = None;
         for (rel, is_dir, path, mtime) in entries {
             if progress_reporter.is_cancelled() {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3101,6 +3131,7 @@ fn pack_dedup(
                                 base_chunk,
                                 &infos,
                                 &job_tx,
+                                &mut prev_slot,
                                 &mut pack_permit_held,
                                 &failed,
                             )?;
@@ -3135,6 +3166,7 @@ fn pack_dedup(
             base_chunk,
             &infos,
             &job_tx,
+            &mut prev_slot,
             &mut pack_permit_held,
             &failed,
         )?;
@@ -3412,12 +3444,13 @@ fn pack_entries(
     let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let end_pos: u64 = match std::thread::scope(|s| -> Result<u64, String> {
+        let mut prev_slot2: Option<std::sync::Arc<Vec<u8>>> = None;
         // Строгое окно num_workers*2 охватывает частично читаемый чанк,
         // задания воркеров, результаты и reorder map до ordered write.
         let n_workers = workers();
         let cap = n_workers.saturating_mul(2).max(1);
         let (permit_tx, permit_rx) = new_in_flight_window(cap);
-        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(cap);
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>, Option<std::sync::Arc<Vec<u8>>>)>(cap);
         let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
         let (res_tx, res_rx) =
             std::sync::mpsc::sync_channel::<Result<(usize, AuraChunkInfo, Vec<u8>, Option<Vec<u8>>), String>>(cap);
@@ -3572,7 +3605,7 @@ fn pack_entries(
                 let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
                         let job = job_rx.lock().unwrap().recv();
-                        let Ok((seq, data)) = job else { break };
+                        let Ok((seq, data, history)) = job else { break };
                         if failed.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
                         }
@@ -3583,7 +3616,7 @@ fn pack_entries(
                         }
                         let orig_len = data.len() as u32;
                         let (comp, codec, raw, hash) =
-                            match compress_chunk_owned(data, &codec_cfg, profile.as_deref()) {
+                            match compress_chunk_owned(data, history, &codec_cfg, profile.as_deref()) {
                                 Ok(result) => result,
                                 Err(error) => {
                                     failed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3755,10 +3788,14 @@ fn pack_entries(
                         });
                         g.len() - 1
                     };
-                    job_tx.send((seq, data)).map_err(|_| {
+                    // Раунд 58 (20): нечётные seq ссылаются на хвост предыдущего
+                    let history = if seq % 2 == 1 { prev_slot2.take() } else { None };
+                    let snapshot = std::sync::Arc::new(data.clone());
+                    job_tx.send((seq, data, history)).map_err(|_| {
                         failed.store(true, std::sync::atomic::Ordering::SeqCst);
                         "Пул сжатия остановлен".to_string()
                     })?;
+                    prev_slot2 = Some(snapshot);
                     read_permit_held = false;
                     if can_move {
                         buf_offset = 0;
@@ -3837,10 +3874,13 @@ fn pack_entries(
                 });
                 g.len() - 1
             };
-            job_tx.send((seq, data)).map_err(|_| {
+            let history = if seq % 2 == 1 { prev_slot2.take() } else { None };
+            let snapshot = std::sync::Arc::new(data.clone());
+            job_tx.send((seq, data, history)).map_err(|_| {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 "Пул сжатия остановлен".to_string()
             })?;
+            let _unused_prev = snapshot;
             read_permit_held = false;
         }
         // воркеры завершают оставшиеся чанки, писатель дописывает всё
@@ -4177,7 +4217,7 @@ fn append_aura_dedup(
         let ctx = chunk_crypto_ctx(&index, password)?;
         for (ci, c) in index.chunks.iter().enumerate() {
             let comp = read_chunk_fh(&mut f, &index, ci, &offsets, ctx.as_ref())?;
-            let raw = decode_chunk_comp(c, ci, &comp)?;
+            let raw = decode_chunk_comp(c, ci, &comp, None)?;
             // нарезаем пак CDC: границы совпадают с исходными сегментами
             let mut buf: Vec<u8> = Vec::with_capacity(CDC_MAX + 256 * 1024);
             buf.extend_from_slice(&raw);
@@ -4485,7 +4525,7 @@ fn read_chunk_fh(
     let mut raw = vec![0u8; chunk.comp_len as usize];
     f.read_at(offset, &mut raw)?;
     // попытка 1: обычный путь (AEAD → decompress → BLAKE3)
-    let attempt = |raw: &[u8]| -> Result<Vec<u8>, String> {
+    let attempt = |f: &mut super::volumes::AuraReader, raw: &[u8]| -> Result<Vec<u8>, String> {
         // расшифрованный (сжатый) чанк тоже зануляем: в нём открытый текст
         let comp: zeroize::Zeroizing<Vec<u8>> = match crypto {
             Some((key, base)) => zeroize::Zeroizing::new(aead_open(
@@ -4496,10 +4536,44 @@ fn read_chunk_fh(
             )?),
             None => zeroize::Zeroizing::new(raw.to_vec()),
         };
-        decode_chunk_comp(chunk, ci, &comp)
+        // Раунд 58 (20): чанк с историей — по правилу v1 предшественник без
+        // истории; декодируем его inline и передаём как history.
+        let history: Option<zeroize::Zeroizing<Vec<u8>>> =
+            if aura_codec::block::container_history_len(&comp)? > 0 {
+                if ci == 0 {
+                    return Err("Чанк 0 не может ссылаться на историю".into());
+                }
+                let prev = &index.chunks[ci - 1];
+                let Some(&prev_off) = offsets.get(ci - 1) else {
+                    return Err("Повреждённый индекс .aura (нет смещения предыдущего чанка)".into());
+                };
+                let mut prev_raw = vec![0u8; prev.comp_len as usize];
+                f.read_at(prev_off, &mut prev_raw)?;
+                let prev_comp: zeroize::Zeroizing<Vec<u8>> = match crypto {
+                    Some((key, base)) => zeroize::Zeroizing::new(aead_open(
+                        key,
+                        &chunk_nonce(base, prev.nonce_index.unwrap_or((ci - 1) as u64)),
+                        prev.hash.as_slice(),
+                        &prev_raw,
+                    )?),
+                    None => zeroize::Zeroizing::new(prev_raw),
+                };
+                if aura_codec::block::container_history_len(&prev_comp)? > 0 {
+                    return Err("Цепочка истории глубже 1 не поддерживается".into());
+                }
+                Some(zeroize::Zeroizing::new(decode_chunk_comp(
+                    prev,
+                    ci - 1,
+                    &prev_comp,
+                    None,
+                )?))
+            } else {
+                None
+            };
+        decode_chunk_comp(chunk, ci, &comp, history.as_deref().map(|v| v.as_slice()))
     };
     // расшифрованные данные зануляются при уничтожении (zeroize)
-    match attempt(&raw) {
+    match attempt(f, &raw) {
         Ok(data) => Ok(zeroize::Zeroizing::new(data)),
         Err(e) => {
             // этап 5: AEAD/BLAKE3/zstd не сошлись — восстанавливаем
@@ -4508,7 +4582,7 @@ fn read_chunk_fh(
                 return Err(e);
             }
             match fec_recover_comp(f, chunk.fec_offset, chunk.comp_len, &mut raw) {
-                Ok(()) => attempt(&raw)
+                Ok(()) => attempt(f, &raw)
                     .map(zeroize::Zeroizing::new)
                     .map_err(|_| format!("Чанк {ci}: повреждён и не восстановился")),
                 Err(re) if re.contains("субблоки целы") => {
@@ -4554,7 +4628,12 @@ fn restore_precomp_png(blob: &[u8], expected_size: u64) -> Result<Vec<u8>, Strin
 
 /// Декомпрессия чанка + проверка размера и BLAKE3 (этап 5: выделено,
 /// чтобы можно было вызвать повторно после FEC-восстановления).
-fn decode_chunk_comp(chunk: &AuraChunkInfo, ci: usize, comp: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_chunk_comp(
+    chunk: &AuraChunkInfo,
+    ci: usize,
+    comp: &[u8],
+    history: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     if !packed_codec_is_supported(chunk.codec) {
         return Err(format!("Чанк {ci}: неподдерживаемый кодек/фильтр"));
     }
@@ -4568,7 +4647,19 @@ fn decode_chunk_comp(chunk: &AuraChunkInfo, ci: usize, comp: &[u8]) -> Result<Ve
                 .map_err(|e| format!("zstd: {e}"))?,
             CODEC_LZMA2 => lzma2_decompress(comp, chunk.orig_len as usize)?,
             CODEC_HYBR => {
-                aura_codec::block::decompress_block_limited(comp, chunk.orig_len as usize)?
+                let history_len = aura_codec::block::container_history_len(comp)?;
+                if history_len > 0 {
+                    let history = history
+                        .filter(|h| h.len() == history_len)
+                        .ok_or("Чанк с историей: предшественник не передан/короток")?;
+                    aura_codec::block::decompress_block_history(
+                        comp,
+                        history,
+                        chunk.orig_len as usize + history_len,
+                    )?
+                } else {
+                    aura_codec::block::decompress_block_limited(comp, chunk.orig_len as usize)?
+                }
             }
             _ => return Err(format!("Чанк {ci}: неподдерживаемый кодек")),
         };
@@ -7160,7 +7251,7 @@ mod v3_codec_tests {
         // HYBR-чанк: сжатие, распаковка через decode_chunk_comp, BLAKE3
         let data: Vec<u8> = (0..256 * 1024).map(|i| ((i / 37) % 256) as u8).collect();
         let cfg = codec_cfg_for(12, CompressMethod::Hybr);
-        let (comp, codec, raw, hash) = compress_chunk_owned(data.clone(), &cfg, None).unwrap();
+        let (comp, codec, raw, hash) = compress_chunk_owned(data.clone(), None, &cfg, None).unwrap();
         assert!(!raw);
         assert_eq!(hash, *blake3::hash(&data).as_bytes());
         assert_eq!(
@@ -7178,7 +7269,7 @@ mod v3_codec_tests {
             codec,
             nonce_index: None,
         };
-        let back = decode_chunk_comp(&info, 0, &comp).unwrap();
+        let back = decode_chunk_comp(&info, 0, &comp, None).unwrap();
         assert_eq!(back, data);
     }
 
@@ -7205,7 +7296,7 @@ mod v3_codec_tests {
             codec,
             nonce_index: None,
         };
-        assert_eq!(decode_chunk_comp(&info, 0, &comp).unwrap(), data);
+        assert_eq!(decode_chunk_comp(&info, 0, &comp, None).unwrap(), data);
     }
 
     #[test]
@@ -7231,6 +7322,7 @@ mod v3_codec_tests {
         let input_ptr = data.as_ptr();
         let (comp, codec, raw, hash) = compress_chunk_owned(
             data,
+            None,
             &codec_cfg_for(9, CompressMethod::Hybr),
             None,
         )
@@ -7314,7 +7406,7 @@ mod v3_codec_tests {
             codec,
             nonce_index: None,
         };
-        let back = decode_chunk_comp(&info, 0, &comp).unwrap();
+        let back = decode_chunk_comp(&info, 0, &comp, None).unwrap();
         assert_eq!(back, data, "кодек {codec}");
     }
 }
@@ -7457,7 +7549,7 @@ mod bcj_tests {
             codec: packed,
             nonce_index: None,
         };
-        let back = decode_chunk_comp(&info, 0, &comp).unwrap();
+        let back = decode_chunk_comp(&info, 0, &comp, None).unwrap();
         assert_eq!(back, data, "BCJ roundtrip бит-в-бит");
 
         // без фильтра то же сжатие больше (проба реально выигрывает)
@@ -7498,7 +7590,7 @@ mod bcj_tests {
             codec: packed,
             nonce_index: None,
         };
-        assert_eq!(decode_chunk_comp(&info, 0, &comp).unwrap(), text);
+        assert_eq!(decode_chunk_comp(&info, 0, &comp, None).unwrap(), text);
     }
 
     #[test]
