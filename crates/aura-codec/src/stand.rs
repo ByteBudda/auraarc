@@ -27,7 +27,7 @@
 //! упаковке — откат в режим mode=0 (обычные чанки).
 
 use crate::block::{
-    compress_block, compress_block_with_hint, compress_block_hybr_with_hint,
+    compress_block_with_hint, compress_block_hybr_with_hint,
     decompress_block_limited, BlockHint,
 };
 use crate::cdc::cut;
@@ -94,6 +94,9 @@ fn pf_candidate(ext: &str) -> bool {
 /// дорого (полное сжатие twice), поэтому сжимаем образец (начало + середина)
 /// обоих представлений быстрым путём и экстраполируем.
 fn pf_worthwhile(orig: &[u8], stored: &[u8]) -> bool {
+    // Раунд 58 (23): оценщик — собственный (жадный L9 + точный rANS-счёт).
+    // Раньше проба шла через compress_block(9) — zstd-путь, обесточенный
+    // при декодестрификации: гейт ложно отклонял precomp-файлы.
     let sample_ratio = |d: &[u8]| -> f64 {
         if d.is_empty() {
             return 1.0;
@@ -105,8 +108,7 @@ fn pf_worthwhile(orig: &[u8], stored: &[u8]) -> bool {
             let mid = d.len() / 2;
             s.extend_from_slice(&d[mid..mid + take]);
         }
-        let comp = compress_block(&s, 9).map(|c| c.len()).unwrap_or(s.len());
-        comp as f64 / s.len() as f64
+        crate::lz_split::sample_coded_len(&s) as f64 / s.len() as f64
     };
     let est_stored = sample_ratio(stored) * stored.len() as f64;
     let est_orig = sample_ratio(orig) * orig.len() as f64;
