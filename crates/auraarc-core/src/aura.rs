@@ -33,7 +33,27 @@ pub const MAGIC: &[u8; 8] = b"AURAARC1";
 /// Магия бинарного индекса (футера).
 const MAGIC_INDEX: &[u8; 8] = b"AURAFIDX";
 /// Current footer/trailer version; v4 stores per-chunk nonce counters.
-const VERSION: u32 = 4;
+/// v5 (Раунд 58 (32)): TLV-секции в конце футера — tombstones и
+/// зарезервированный под ML-KEM crypto-envelope; фундамент бесшовного
+/// изменения архива без перепаковки.
+const VERSION: u32 = 5;
+/// Минимальная поддерживаемая версия футера (v4 — до секций).
+const MIN_SUPPORTED_VERSION: u32 = 4;
+
+/// Секция футера «удалённые записи»: имена, которые не читаются/не
+/// извлекаются и не возвращаются в list. Имена — как в индексе ('/'-
+/// разделитель, каталог с хвостовым '/'). Payload: u32 count +
+/// (u16 len + имя)*. Перезаписывается при каждом append (слияние).
+pub const FOOTER_SEC_TOMBSTONES: u8 = 1;
+/// Секция футера «криптоконверт» — РЕЗЕРВ под ML-KEM (post-quantum):
+/// инкапсулированные секреты/публичные ключи получателей. Текущий код
+/// не интерпретирует payload, но хранит и переносит его при append,
+/// поэтому будущая версия формата не сломает append старых архивов.
+pub const FOOTER_SEC_CRYPTO_ENVELOPE: u8 = 2;
+/// Лимит числа секций футера и буфер на один payload.
+const MAX_AURA_SECTIONS: usize = 64;
+const MAX_AURA_SECTION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_AURA_TOMBSTONES: usize = 100_000;
 /// Размер трейлера (магия 8 + ver 4 + flags 4 + offsets 3×8 + hash 32 + total 8 = 96... выравниваем до 96).
 const TRAILER_SIZE: usize = 96;
 /// Целевой объём solid-чанка (оригинальные байты).
@@ -303,6 +323,13 @@ pub struct AuraChunkInfo {
     pub nonce_index: Option<u64>,
 }
 
+/// Секция футера .aura (v5): тип + payload как есть.
+#[derive(Clone, Debug)]
+pub struct FooterSection {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
 /// Открытый индекс .aura-архива.
 #[derive(Debug, Clone)]
 pub struct AuraIndex {
@@ -318,6 +345,13 @@ pub struct AuraIndex {
     pub total_orig: u64,
     /// Параметры шифрования (этап 3): Some — архив зашифрован.
     pub crypto: Option<CryptoParams>,
+    /// Имена, помеченные удалёнными (секция tombstones, Раунд 58 (32)):
+    /// записи с такими именами вычеркнуты из files; список сохраняется
+    /// для слияния при следующих append (до повторного добавления имени).
+    pub tombstones: Vec<String>,
+    /// Прочие секции футера (crypto-envelope под ML-KEM и будущие):
+    /// хранятся без интерпретации и переносятся при append как есть.
+    pub sections: Vec<FooterSection>,
 }
 
 impl AuraIndex {
@@ -375,11 +409,36 @@ fn total_original_size(files: &[AuraFileRef]) -> Result<u64, String> {
         })
 }
 
-fn build_footer(files: &[AuraFileRef], chunks: &[AuraChunkInfo]) -> Result<Vec<u8>, String> {
+fn build_footer(
+    files: &[AuraFileRef],
+    chunks: &[AuraChunkInfo],
+    tombstones: &[String],
+    carried: &[FooterSection],
+) -> Result<Vec<u8>, String> {
     if files.len() > MAX_AURA_FILES || chunks.len() > MAX_AURA_CHUNKS {
         return Err("Индекс .aura превышает лимит записей".into());
     }
+    if tombstones.len() > MAX_AURA_TOMBSTONES || carried.len() > MAX_AURA_SECTIONS {
+        return Err("Индекс .aura превышает лимит секций".into());
+    }
     let total_orig = total_original_size(files)?;
+    // Раунд 58 (32): секции v5 — tombstones (перезаписывается) + переносимые
+    // (crypto-envelope под ML-KEM и будущие). Каркас размера: u8 kind +
+    // u32 len + payload на секцию.
+    // tombstones-каркас: 5 (kind+len) + 4 (счётчик) — только если есть
+    let mut sections_bytes: usize = if tombstones.is_empty() { 0 } else { 5 + 4 };
+    for t in tombstones {
+        sections_bytes = sections_bytes
+            .checked_add(2)
+            .and_then(|len| len.checked_add(t.len()))
+            .ok_or("Размер секций футера переполнен")?;
+    }
+    for s in carried {
+        sections_bytes = sections_bytes
+            .checked_add(5)
+            .and_then(|len| len.checked_add(s.payload.len()))
+            .ok_or("Размер секций футера переполнен")?;
+    }
 
     let mut footer_len = 32usize; // header + chunk_count + total_orig
     let mut name_bytes = 0usize;
@@ -441,6 +500,7 @@ fn build_footer(files: &[AuraFileRef], chunks: &[AuraChunkInfo]) -> Result<Vec<u
         .ok_or("Размер таблицы чанков .aura переполнен")?;
     footer_len = footer_len
         .checked_add(chunk_bytes)
+        .and_then(|len| len.checked_add(sections_bytes))
         .filter(|&len| len <= MAX_AURA_FOOTER_BYTES)
         .ok_or("Футер .aura превышает лимит")?;
 
@@ -481,6 +541,23 @@ fn build_footer(files: &[AuraFileRef], chunks: &[AuraChunkInfo]) -> Result<Vec<u
         put_u64(&mut f, c.nonce_index.unwrap_or(chunk_index as u64));
     }
     put_u64(&mut f, total_orig);
+    // --- секции v5 (после total_orig): tombstones + переносимые как есть
+    if !tombstones.is_empty() {
+        let mut payload = Vec::new();
+        put_u32(&mut payload, tombstones.len() as u32);
+        for t in tombstones {
+            put_u16(&mut payload, t.len() as u16);
+            payload.extend_from_slice(t.as_bytes());
+        }
+        put_u8(&mut f, FOOTER_SEC_TOMBSTONES);
+        put_u32(&mut f, payload.len() as u32);
+        f.extend_from_slice(&payload);
+    }
+    for s in carried {
+        put_u8(&mut f, s.kind);
+        put_u32(&mut f, s.payload.len() as u32);
+        f.extend_from_slice(&s.payload);
+    }
     if f.len() != footer_len {
         return Err("Внутренняя ошибка размера футера .aura".into());
     }
@@ -777,8 +854,8 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
     }
     need!(4);
     let ver = read_u32(footer, &mut p);
-    if ver != VERSION {
-        // Раунд 58 (26): легаси .aura v1/v2/v3 срезаны.
+    if !(MIN_SUPPORTED_VERSION..=VERSION).contains(&ver) {
+        // Раунд 58 (26): легаси .aura v1/v2/v3 срезаны; v4 — без секций.
         return Err(format!("Неподдерживаемая версия .aura: {ver}"));
     }
     need!(8);
@@ -952,8 +1029,80 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
     }
     need!(8);
     let footer_total_orig = read_u64(footer, &mut p);
-    if footer_total_orig != total_orig || p != footer.len() {
+    if footer_total_orig != total_orig {
         return Err("Повреждённый индекс .aura (длина/общий размер футера)".into());
+    }
+    // --- v5: TLV-секции в конце футера (u8 kind, u32 len, payload).
+    // Tombstones (kind 1) интерпретируются здесь; остальные (в т.ч.
+    // crypto-envelope под ML-KEM) хранятся как есть и переносятся при append.
+    let mut tombstones: Vec<String> = Vec::new();
+    let mut sections: Vec<FooterSection> = Vec::new();
+    while p < footer.len() {
+        if sections.len() >= MAX_AURA_SECTIONS {
+            return Err("Слишком много секций футера .aura".into());
+        }
+        need!(5);
+        let kind = read_u8(footer, &mut p);
+        let slen = usize::try_from(read_u32(footer, &mut p))
+            .map_err(|_| "Слишком большая секция футера .aura")?;
+        if slen > MAX_AURA_SECTION_BYTES {
+            return Err("Слишком большая секция футера .aura".into());
+        }
+        need!(slen);
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(slen)
+            .map_err(|_| "Не удалось выделить секцию футера .aura")?;
+        payload.extend_from_slice(&footer[p..p + slen]);
+        p += slen;
+        if kind == FOOTER_SEC_TOMBSTONES {
+            // u32 count + (u16 len + имя)*; имена — как в индексе
+            if payload.len() < 4 {
+                return Err("Повреждённая секция tombstones .aura".into());
+            }
+            let cnt = usize::try_from(u32::from_le_bytes(payload[..4].try_into().unwrap()))
+                .map_err(|_| "Слишком много tombstones .aura")?;
+            if cnt > MAX_AURA_TOMBSTONES {
+                return Err("Слишком много tombstones .aura".into());
+            }
+            let mut q = 4usize;
+            let mut name_bytes = 0usize;
+            for _ in 0..cnt {
+                if q.checked_add(2).is_none_or(|end| end > payload.len()) {
+                    return Err("Повреждённая секция tombstones .aura".into());
+                }
+                let nl = u16::from_le_bytes(payload[q..q + 2].try_into().unwrap()) as usize;
+                q += 2;
+                if q.checked_add(nl).is_none_or(|end| end > payload.len()) {
+                    return Err("Повреждённая секция tombstones .aura".into());
+                }
+                let name = decode_index_name(&payload[q..q + nl])?;
+                q += nl;
+                if name.is_empty() {
+                    return Err("Повреждённая секция tombstones .aura (пустое имя)".into());
+                }
+                name_bytes = name_bytes
+                    .checked_add(nl)
+                    .filter(|&len| len <= MAX_AURA_NAME_BYTES)
+                    .ok_or("Имена tombstones .aura превышают лимит")?;
+                tombstones.push(name);
+            }
+            if q != payload.len() {
+                return Err("Повреждённая секция tombstones .aura (хвост)".into());
+            }
+        } else {
+            sections.push(FooterSection { kind, payload });
+        }
+    }
+    tombstones.sort_unstable();
+    tombstones.dedup();
+    // Применение tombstones: записи с такими именами вычеркиваются из
+    // индекса — list/extract/totals их уже не видят (чанки остаются,
+    // дедуп против них продолжает работать). Сумма sizes проверена ДО
+    // вычеркивания, поэтому трейлер остаётся согласован с футером.
+    if !tombstones.is_empty() {
+        let set: std::collections::HashSet<&String> = tombstones.iter().collect();
+        files.retain(|f| !set.contains(&f.name));
     }
     // --- валидация ссылок: ChunkRef не должен выходить за чанк (иначе
     // извлечение паникует на срезах или тихо пишет чужие байты);
@@ -996,6 +1145,8 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
     Ok(AuraIndex {
         files,
         chunks,
+        tombstones,
+        sections,
         // v1: смещения вычисляются накопительно (prepare_chunks); v2: явные
         chunk_offsets: if has_explicit_offsets {
             chunk_offsets
@@ -3019,7 +3170,7 @@ fn compress_aura_dedup_impl(
         packed.end_pos,
     );
     let mut output_pos = packed.end_pos;
-    let footer = build_footer(&packed.files, &packed.chunks)?;
+    let footer = build_footer(&packed.files, &packed.chunks, &[], &[])?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
@@ -3689,7 +3840,7 @@ fn compress_aura_pw_m(
         packed.end_pos,
     );
     let mut output_pos = packed.end_pos;
-    let footer = build_footer(&packed.files, &packed.chunks)?;
+    let footer = build_footer(&packed.files, &packed.chunks, &[], &[])?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
@@ -3823,6 +3974,106 @@ fn prepare_append(
 // Этап 6: append для дедуп-архива (в отдельном файле для читабельности)
 /// Добавить файлы в дедуп-архив: чанки дедуплицируются против всего
 /// чанк-стора архива — дубликаты не пишутся вовсе.
+/// Раунд 58 (32): слияние tombstones при append. Имена, добавляемые
+/// заново в ЭТОМ же append, вычеркиваются из списка удалённых —
+/// tombstone действует только внутри своей генерации футера.
+fn merge_tombstones(old: &[String], remove: &[String], new_names: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = old
+        .iter()
+        .filter(|t| !new_names.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    for r in remove {
+        if !new_names.contains(&r.as_str()) && !out.contains(r) {
+            out.push(r.clone());
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Раунд 58 (32): нормализация имён для удаления: '\' → '/', снятие
+/// ведущего "./", пустые имена — ошибка, дедупликация.
+fn normalize_tombstone_names(remove: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::with_capacity(remove.len());
+    for raw in remove {
+        let mut n = raw.replace('\\', "/");
+        while n.starts_with("./") {
+            n.drain(..2);
+        }
+        if n.is_empty() || n == "/" {
+            return Err("Пустое имя для удаления из .aura".into());
+        }
+        if n.len() > u16::MAX as usize {
+            return Err("Имя для удаления превышает лимит формата".into());
+        }
+        if !out.contains(&n) {
+            out.push(n);
+        }
+        if out.len() > MAX_AURA_TOMBSTONES {
+            return Err("Слишком много имён для удаления".into());
+        }
+    }
+    Ok(out)
+}
+
+/// Раунд 58 (32): завершение append без новых чанков (удаление-only):
+/// перезаписать индекс (футер+трейлер) в конец файла. Тело вызывается
+/// после prepare_append, позиция at — текущий конец файла (sink_start).
+fn finish_footer_only_append(
+    path: &Path,
+    index: &AuraIndex,
+    merged_files: Vec<AuraFileRef>,
+    mut merged_chunks: Vec<AuraChunkInfo>,
+    tombstones: Vec<String>,
+    carried: &[FooterSection],
+    at: u64,
+) -> Result<(), String> {
+    // смещения старых чанков: явные (v2+) или накопительные
+    let old_offsets: Vec<u64> = if !index.chunk_offsets.is_empty() {
+        index.chunk_offsets.clone()
+    } else {
+        let mut v = Vec::with_capacity(index.chunks.len());
+        let mut off = index.data_offset;
+        for c in &index.chunks {
+            v.push(off);
+            off += c.comp_len;
+        }
+        v
+    };
+    for (i, off) in old_offsets.into_iter().enumerate() {
+        merged_chunks[i].offset = off;
+    }
+    let total_orig = total_original_size(&merged_files)?;
+    let footer = build_footer(&merged_files, &merged_chunks, &tombstones, carried)?;
+    let footer_hash = blake3::hash(&footer);
+    let trailer = build_trailer(
+        footer.len() as u64,
+        at,
+        total_orig,
+        footer_hash.as_bytes(),
+        index.flags,
+    )?;
+    let mut a = File::options()
+        .append(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    profiled_write_all(&mut a, &footer).map_err(|e| e.to_string())?;
+    profiled_write_all(&mut a, &trailer).map_err(|e| e.to_string())?;
+    archive_sync_all(&a).map_err(|e| e.to_string())?;
+    report_progress(
+        &path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "Изменение",
+        None,
+        true,
+    );
+    Ok(())
+}
+
 fn append_aura_dedup(
     path: &Path,
     files: &[PathBuf],
@@ -3831,29 +4082,61 @@ fn append_aura_dedup(
     method: CompressMethod,
     index: AuraIndex,
     (fo, fl): (u64, u64),
+    remove: &[String],
 ) -> Result<(), String> {
-    let crypto: Option<(AuraKey, [u8; 24])> = match &index.crypto {
-        Some(p) => {
-            let pw = password.ok_or("Требуется пароль")?;
-            Some((derive_key(pw, p)?, p.nonce_base))
-        }
-        None => {
-            if password.is_some() {
-                return Err("Архив не зашифрован — пароль не применяется".into());
-            }
-            None
-        }
-    };
     let new_entries = collect_entries(files)?;
-    if new_entries.is_empty() {
+    if new_entries.is_empty() && remove.is_empty() {
         return Ok(());
     }
+    // Раунд 58 (32): удаление-only (без новых файлов) не требует ключа —
+    // футер в зашифрованном архиве хранится открытым текстом.
+    let crypto: Option<(AuraKey, [u8; 24])> = if new_entries.is_empty() {
+        if password.is_some() && index.crypto.is_none() {
+            return Err("Архив не зашифрован — пароль не применяется".into());
+        }
+        None
+    } else {
+        match &index.crypto {
+            Some(p) => {
+                let pw = password.ok_or("Требуется пароль")?;
+                Some((derive_key(pw, p)?, p.nonce_base))
+            }
+            None => {
+                if password.is_some() {
+                    return Err("Архив не зашифрован — пароль не применяется".into());
+                }
+                None
+            }
+        }
+    };
     let codec_cfg = codec_cfg_for(level, method);
     let fec = index.flags & FLAG_HAS_FEC != 0;
 
     // 0-1) сохранить crash-tail, добавить резервную копию и fsync
     let (nonce_start_index, old_trailer, sink_start) =
         prepare_append(path, &index, (fo, fl))?;
+
+    if new_entries.is_empty() {
+        // удаление-only: перезапись футера на месте (чанки не трогаем);
+        // файл остаётся валидным архивом на каждом шаге — сначала копия
+        // старого футера+трейлера, затем новый футер+трейлер в конце
+        let remove_set: std::collections::HashSet<&String> = remove.iter().collect();
+        let merged_files: Vec<AuraFileRef> = index
+            .files
+            .iter()
+            .filter(|f| !remove_set.contains(&f.name))
+            .cloned()
+            .collect();
+        return finish_footer_only_append(
+            path,
+            &index,
+            merged_files,
+            index.chunks.clone(),
+            merge_tombstones(&index.tombstones, remove, &[]),
+            &index.sections,
+            sink_start,
+        );
+    }
 
     // 2) дедуп-карта исходного архива (S12): чанки теперь solid-паки —
     //    читаем каждый пак, распаковываем и повторно нарезаем CDC (границы
@@ -3907,10 +4190,11 @@ fn append_aura_dedup(
 
     // 3) объединённый футер + новый трейлер (только НОВЫЕ чанки добавляются)
     let names: std::collections::HashSet<&str> = new_entries.iter().map(|e| e.0.as_str()).collect();
+    let remove_set: std::collections::HashSet<&String> = remove.iter().collect();
     let mut merged_files: Vec<AuraFileRef> = index
         .files
         .iter()
-        .filter(|f| !names.contains(f.name.as_str()))
+        .filter(|f| !names.contains(f.name.as_str()) && !remove_set.contains(&f.name))
         .cloned()
         .collect();
     let mut merged_chunks = index.chunks.clone();
@@ -3926,7 +4210,15 @@ fn append_aura_dedup(
         } else {
             0
         };
-    let footer = build_footer(&merged_files, &merged_chunks)?;
+    // Раунд 58 (32): tombstones перезаписываются слиянием (старые + новые
+    // удаления, минус имена, добавленные заново); переносимые секции
+    // (crypto-envelope под ML-KEM) — как есть.
+    let tombstones = merge_tombstones(
+        &index.tombstones,
+        remove,
+        &names.iter().copied().collect::<Vec<_>>(),
+    );
+    let footer = build_footer(&merged_files, &merged_chunks, &tombstones, &index.sections)?;
     let footer_hash = blake3::hash(&footer);
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
@@ -3975,12 +4267,30 @@ pub fn append_aura_m(
     password: Option<&str>,
     method: CompressMethod,
 ) -> Result<(), String> {
+    append_aura_m_with_removals(path, files, level, password, method, &[])
+}
+
+/// Раунд 58 (32): бесшовное изменение .aura без перепаковки — добавить
+/// файлы и/или пометить удалёнными записи индекса. `remove` — имена
+/// из индекса ('/'-разделитель; '\' нормализуется). Удаление реализовано
+/// tombstone-секцией футера: старые чанки остаются (дедуп продолжают
+/// видеть), запись исчезает из list/extract; удаление-only не требует
+/// ключа и не пишет чанков — переписывается только футер.
+pub fn append_aura_m_with_removals(
+    path: &Path,
+    files: &[PathBuf],
+    level: u32,
+    password: Option<&str>,
+    method: CompressMethod,
+    remove: &[String],
+) -> Result<(), String> {
+    let remove = normalize_tombstone_names(remove)?;
     // (fo, fl) — ПРИНЯТЫЙ трейлер (последний в файле или найденный
     // backscan'ом): по нему append обрежет хвост оборванного добавления
     let (index, fo, fl) = open_index(path)?;
     // этап 6: дедуп-архив — чанки дедуплицируются против чанк-стора
     if index.flags & FLAG_HAS_DEDUP != 0 {
-        return append_aura_dedup(path, files, level, password, method, index, (fo, fl));
+        return append_aura_dedup(path, files, level, password, method, index, (fo, fl), &remove);
     }
     // криптоконтекст: зашифрованный архив требует тот же пароль
     let crypto: Option<(AuraKey, [u8; 24])> = match &index.crypto {
@@ -3997,7 +4307,29 @@ pub fn append_aura_m(
     };
     let new_entries = collect_entries(files)?;
     if new_entries.is_empty() {
-        return Ok(());
+        if remove.is_empty() {
+            return Ok(());
+        }
+        // удаление-only: перезапись футера на месте (чанки не трогаем);
+        // prepare_append уже зафиксировал старый футер как резервную копию
+        let (_, _, sink_start) =
+            prepare_append(path, &index, (fo, fl))?;
+        let remove_set: std::collections::HashSet<&String> = remove.iter().collect();
+        let merged_files: Vec<AuraFileRef> = index
+            .files
+            .iter()
+            .filter(|f| !remove_set.contains(&f.name))
+            .cloned()
+            .collect();
+        return finish_footer_only_append(
+            path,
+            &index,
+            merged_files,
+            index.chunks.clone(),
+            merge_tombstones(&index.tombstones, &remove, &[]),
+            &index.sections,
+            sink_start,
+        );
     }
     let codec_cfg = codec_cfg_for(level, method);
 
@@ -4024,10 +4356,11 @@ pub fn append_aura_m(
 
     // 3) объединённый футер + новый трейлер
     let names: std::collections::HashSet<&str> = new_entries.iter().map(|e| e.0.as_str()).collect();
+    let remove_set: std::collections::HashSet<&String> = remove.iter().collect();
     let mut merged_files: Vec<AuraFileRef> = index
         .files
         .iter()
-        .filter(|f| !names.contains(f.name.as_str()))
+        .filter(|f| !names.contains(f.name.as_str()) && !remove_set.contains(&f.name))
         .cloned()
         .collect();
     let mut merged_chunks = index.chunks.clone();
@@ -4065,7 +4398,14 @@ pub fn append_aura_m(
             }
             | enc
     };
-    let footer = build_footer(&merged_files, &merged_chunks)?;
+    // Раунд 58 (32): tombstones перезаписываются слиянием; переносимые
+    // секции (crypto-envelope под ML-KEM) — как есть.
+    let tombstones = merge_tombstones(
+        &index.tombstones,
+        &remove,
+        &names.iter().copied().collect::<Vec<_>>(),
+    );
+    let footer = build_footer(&merged_files, &merged_chunks, &tombstones, &index.sections)?;
     let footer_hash = blake3::hash(&footer);
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
@@ -5247,7 +5587,7 @@ mod hostile_tests {
             mtime_ft: None,
             refs: Vec::new(),
         };
-        let footer = build_footer(&[file], &[]).expect("bounded footer");
+        let footer = build_footer(&[file], &[], &[], &[]).expect("bounded footer");
         let index = parse_footer(&footer, 0, 0).expect("index parser");
         assert_eq!(index.files.len(), 1);
         assert_eq!(index.files[0].name, "empty.txt");
@@ -5264,7 +5604,7 @@ mod hostile_tests {
             mtime_ft: None,
             refs: Vec::new(),
         };
-        let footer = build_footer(&[file], &[]).unwrap();
+        let footer = build_footer(&[file], &[], &[], &[]).unwrap();
         assert!(parse_footer(&footer, 0, 0).is_ok());
         assert!(parse_footer(&footer, 1, 0).is_err());
 
@@ -5817,6 +6157,155 @@ mod append_tests {
             b"BBB".repeat(50000)
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tombstone_delete_and_replace_roundtrip() {
+        // Раунд 58 (32): бесшовное изменение без перепаковки —
+        // удаление-only (только футер), затем повторное добавление имени
+        let d = std::env::temp_dir().join(format!("aura_tomb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        std::fs::write(&a, b"AAA".repeat(50_000)).unwrap();
+        std::fs::write(&b, b"BBB".repeat(50_000)).unwrap();
+        let arc = d.join("tomb.aura");
+        compress_aura(&[a.clone(), b.clone()], &arc, 4).unwrap();
+
+        // удаление b.txt: только перезапись футера, без новых чанков
+        append_aura_m_with_removals(
+            &arc,
+            &[],
+            4,
+            None,
+            CompressMethod::Hybr,
+            &["b.txt".to_string()],
+        )
+        .unwrap();
+        let (index, _, _) = open_index(&arc).unwrap();
+        let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt"], "b.txt удалён из индекса");
+        assert!(index.tombstones.contains(&"b.txt".to_string()), "имя в tombstones");
+        extract_aura(&arc, &d.join("out1"), &index, None).unwrap();
+        assert!(!d.join("out1").join("b.txt").exists());
+        verify_aura(&arc, &index, None).expect("целостность после удаления");
+
+        // tombstone переживает следующий append (b.txt всё ещё удалён)
+        let c = d.join("c.txt");
+        std::fs::write(&c, b"CCC".repeat(1000)).unwrap();
+        append_aura(&arc, &[c.clone()], 4, None).unwrap();
+        let (index2, _, _) = open_index(&arc).unwrap();
+        assert!(index2.tombstones.contains(&"b.txt".to_string()));
+        let names2: Vec<&str> = index2.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(names2.contains(&"a.txt") && names2.contains(&"c.txt"));
+        assert!(!names2.contains(&"b.txt"));
+
+        // повторное добавление b.txt: запись оживает (tombstone гасится)
+        std::fs::write(&b, b"BBB-new".repeat(10)).unwrap();
+        append_aura(&arc, &[b.clone()], 4, None).unwrap();
+        let (index3, _, _) = open_index(&arc).unwrap();
+        let names3: Vec<&str> = index3.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(names3.contains(&"b.txt"), "tombstone снят при повторном добавлении");
+        assert!(!index3.tombstones.contains(&"b.txt".to_string()));
+        extract_aura(&arc, &d.join("out2"), &index3, None).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("out2").join("b.txt")).unwrap(),
+            b"BBB-new".repeat(10)
+        );
+        verify_aura(&arc, &index3, None).expect("целостность после замены");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tombstone_dedup_archive_roundtrip() {
+        // Раунд 58 (32): то же для дедуп-архива (FLAG_HAS_DEDUP) —
+        // удаление-only перезаписывает только футер, дедуп против
+        // оставшихся чанков продолжает работать
+        let d = std::env::temp_dir().join(format!("aura_tomb_dedup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = d.join("a.txt");
+        let b = d.join("dup.txt");
+        std::fs::write(&a, b"AAA".repeat(60_000)).unwrap();
+        std::fs::write(&b, b"AAA".repeat(60_000)).unwrap(); // тот же контент
+        let arc = d.join("tomb_dedup.aura");
+        compress_aura_m(&[a.clone(), b.clone()], &arc, 4, None, CompressMethod::Hybr, true)
+            .unwrap();
+
+        append_aura_m_with_removals(
+            &arc,
+            &[],
+            4,
+            None,
+            CompressMethod::Hybr,
+            &["dup.txt".to_string()],
+        )
+        .unwrap();
+        let (index, _, _) = open_index(&arc).unwrap();
+        assert!(index.flags & FLAG_HAS_DEDUP != 0);
+        let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt"]);
+        assert!(index.tombstones.contains(&"dup.txt".to_string()));
+        extract_aura(&arc, &d.join("out"), &index, None).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("out").join("a.txt")).unwrap(),
+            b"AAA".repeat(60_000)
+        );
+        assert!(!d.join("out").join("dup.txt").exists());
+        verify_aura(&arc, &index, None).expect("целостность дедуп-архива");
+
+        // дедуп против удалённых чанков: тот же контент добавляется снова
+        // под новым именем — чанки переиспользуются (0 новых байт данных)
+        let len_before = std::fs::metadata(&arc).unwrap().len();
+        let c = d.join("dup2.txt");
+        std::fs::write(&c, b"AAA".repeat(60_000)).unwrap();
+        append_aura(&arc, &[c.clone()], 4, None).unwrap();
+        let len_after = std::fs::metadata(&arc).unwrap().len();
+        assert!(
+            len_after - len_before < 4096,
+            "дедуп должен переиспользовать чанки: рост {len_before}→{len_after}"
+        );
+        let (index2, _, _) = open_index(&arc).unwrap();
+        let names2: Vec<&str> = index2.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(names2.contains(&"dup2.txt") && !names2.contains(&"dup.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn footer_sections_roundtrip_and_v4_compat() {
+        // v5: tombstones + переносимая секция (конверт ML-KEM) кодируются,
+        // парсятся, tombstones вычеркивают записи; v4-футер (без секций)
+        // остаётся читаемым
+        let file0 = AuraFileRef {
+            name: "gone.txt".into(),
+            is_dir: false,
+            precomp_png: false,
+            size: 0,
+            mtime_ft: None,
+            refs: Vec::new(),
+        };
+        let env = FooterSection {
+            kind: FOOTER_SEC_CRYPTO_ENVELOPE,
+            payload: vec![0xAA, 0xBB, 0xCC, 0xDD],
+        };
+        let footer = build_footer(&[file0.clone()], &[], &["gone.txt".to_string()], &[env]).unwrap();
+        let index = parse_footer(&footer, 0, 0).expect("парсер v5");
+        assert!(index.files.is_empty(), "tombstoned запись вычеркнута");
+        assert_eq!(index.tombstones, vec!["gone.txt".to_string()]);
+        assert_eq!(index.sections.len(), 1);
+        assert_eq!(index.sections[0].kind, FOOTER_SEC_CRYPTO_ENVELOPE);
+        assert_eq!(index.sections[0].payload, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+
+        // обратная совместимость: футер без секций с версией 4 читается
+        let plain = build_footer(&[file0], &[], &[], &[]).unwrap();
+        let mut v4 = plain.clone();
+        v4[8..12].copy_from_slice(&4u32.to_le_bytes());
+        assert!(parse_footer(&v4, 0, 0).is_ok());
+        // легаси v3 и старше — по-прежнему отвергаются
+        let mut v3 = plain.clone();
+        v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert!(parse_footer(&v3, 0, 0).is_err());
     }
     #[test]
     fn append_encrypted_roundtrip() {
