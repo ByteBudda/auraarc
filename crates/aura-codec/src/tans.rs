@@ -551,6 +551,7 @@ unsafe fn decode_body_avx2(
     Ok(())
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 
