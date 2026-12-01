@@ -1276,11 +1276,21 @@ fn greedy_gain_below_dp_threshold(input_len: usize, greedy_cost: u64) -> bool {
 /// Раунд 58 (21): собственный оценщик для проб — жадный L9-парсинг (без DP)
 /// + точный rANS-счёт потоков. Заменяет zstd-пробы: оценка совпадает с
 /// финальным кодеком, а не с чужим. Возвращает закодированный размер.
+/// Без env-переключений (глобальный AURA_NO_OPT ломал бы параллельные тесты).
 pub fn sample_coded_len(sample: &[u8]) -> u64 {
+    if sample.is_empty() {
+        return 0;
+    }
+    let cfg = hybr_level_cfg(9);
     let mut ws = LzWorkspace::new();
-    std::env::set_var("AURA_NO_OPT", "1");
-    let s = split_into(sample, 9, &mut ws);
-    std::env::remove_var("AURA_NO_OPT");
+    ws.reset_for(
+        sample.len().div_ceil(BUCKET_SIZE),
+        cfg.bits,
+        cfg.max_tables,
+        sample.len(),
+        cfg.ldm_chains,
+    );
+    let s = split_greedy_core(sample, 0, cfg, &mut ws).0;
     coded_total(&s)
 }
 

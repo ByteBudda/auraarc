@@ -274,15 +274,19 @@ const RAW_PROBE_ENTROPY: f64 = 7.92;
 const HYBR_PROBE_SAMPLE_LEN: usize = 4 * 1024;
 const HYBR_PROBE_SAMPLE_COUNT: usize = 16;
 const HYBR_PROBE_ENTROPY: f64 = 7.85;
-const RAW_PROBE_ZSTD_RATIO: f64 = 0.985;
-// Порог BCJ2-пробы: только заметный выигрыш тела оправдывает сигнал
-// (см. раунд 58 (7)).
+// Раунд 58 (22): zstd-пробы заменены собственным оценщиком
+// (lz_split::sample_coded_len — жадный L9 + точный rANS-счёт). Пороги:
+// на несжимаемых данных оценщик даёт ~1.0+ (потоки дороже литералов),
+// на сжимаемых 0.3–0.7; 0.985 разделяет «чуть-чуть сжимается» и шум.
+const RAW_PROBE_RATIO: f64 = 0.985;
+// Порог BCJ2-пробы: только заметный выигрыш тела оправдывает сигнал.
 const BCJ2_PROBE_RATIO: f64 = 0.95;
-// Раунд 58 (6): скоростной гейт полного матчера. Если zstd-1 на сэмпле
-// уже даёт больше 85%, дорогой Split-LZ+DP не запускаем (реальные mp3/mp4:
-// полный путь выигрывает у zstd-1 только 0.3–1.8%).
-const HYBR_FAST_ZSTD_RATIO: f64 = 0.85;
-const HYBR_FAST_ZSTD_ENTROPY: f64 = 7.0;
+
+/// Оценщик для проб: закодированный размер сэмпла собственным конвейером
+/// относительно длины. Заменяет zstd-1/-1 пробы.
+fn sample_ratio(sample: &[u8]) -> f64 {
+    crate::lz_split::sample_coded_len(sample) as f64 / sample.len().max(1) as f64
+}
 
 /// Собрать неперекрывающиеся, равномерно разнесённые пробы. Небольшие
 /// блоки намеренно не пробуем: накладные расходы пробы там не окупаются.
@@ -418,15 +422,13 @@ fn probe_has_delta_signal(sample: &[u8], raw_entropy: f64) -> bool {
 
 /// Защита от ложного RAW для кода: проверяем, даёт ли BCJ2 на тех же
 /// 64 КиБ реальное, а не только формальное число E8/E9 совпадений. В
-/// пробе тело быстро кодируется zstd-1, адреса — rANS O0/RAW (как в HYBR).
+/// пробе тело кодируется собственным оценщиком, адреса — rANS O0/RAW (как в HYBR).
 fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
     let split = crate::bcj2::encode_with_rip(sample);
     if split.is_trivial() {
         return false;
     }
-    let Ok(body) = zstd::bulk::compress(&split.body, 1) else {
-        return false;
-    };
+    let body = crate::lz_split::sample_coded_len(&split.body) as usize;
     let side_len = [&split.calls, &split.jmps, &split.jcc, &split.rip]
         .into_iter()
         .map(|stream| {
@@ -443,7 +445,7 @@ fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
     // заголовки пакетов давали zstd-1 лёгкий выигрыш тела и BCJ2-сигнал
     // срабатывал ложно → полный Split-LZ на 32 МиБ за 30–76 с. Настоящий
     // x86-код после BCJ2 zstd-1 берёт на 25–50%, порог 0.95 его не режет.
-    body.len() + side_len + probe_container_overhead
+    body + side_len + probe_container_overhead
         < (sample.len() as f64 * BCJ2_PROBE_RATIO) as usize
 }
 
@@ -524,10 +526,7 @@ fn hybr_raw_probe_decision(data: &[u8], hint: BlockHint) -> RawProbeDecision {
             return RawProbeDecision::default();
         };
         let entropy = byte_entropy(&sample);
-        let Ok(probe) = zstd::bulk::compress(&sample, 1) else {
-            return RawProbeDecision::default();
-        };
-        if probe.len() as f64 / sample.len() as f64 <= RAW_PROBE_ZSTD_RATIO {
+        if sample_ratio(&sample) <= RAW_PROBE_RATIO {
             // Сжимается — дорогой HYBR-путь оправдан.
             return RawProbeDecision::default();
         }
@@ -557,47 +556,22 @@ fn hybr_raw_probe_decision(data: &[u8], hint: BlockHint) -> RawProbeDecision {
             return d;
         }
     }
+    // Раунд 58 (22): fast_zstd-гейт удалён вместе с путём (zstd остался
+    // только самостоятельным кодеком). Высокоэнтропийные блоки без
+    // трансформ-сигнала уходят в RAW-bypass напрямую: наш Split-LZ на них
+    // расширяет данные (оценщик > 1), хранить их выгоднее как есть.
     if let Some(sample) = hybr_probe_sample(data) {
         let entropy = byte_entropy(&sample);
-        let zstd_sample = zstd::bulk::compress(&sample, -1);
-        if entropy > HYBR_PROBE_ENTROPY {
-            if zstd_sample
-                .as_ref()
-                .is_ok_and(|encoded| encoded.len() as f64 / sample.len() as f64 > RAW_PROBE_ZSTD_RATIO)
-            {
-                let transform_signal = probe_has_delta_signal(&sample, entropy)
-                    || (matches!(hint, BlockHint::Generic | BlockHint::Code)
-                        && probe_has_bcj2_signal(&sample));
-                if !transform_signal {
-                    return RawProbeDecision {
-                        bypass: false,
-                        format_bypass: false,
-                        fast_zstd: true,
-                    };
-                }
-            }
-        }
-        // Раунд 58 (6): широкий скоростной гейт на РЕАЛЬНЫХ данных.
-        // На mp3/mp4 zstd-1 уже даёт 86–100%, а полный Split-LZ+DP добавляет
-        // всего 0.3–1.8% ценой 100–200× времени (38 с на 169 МиБ mp3;
-        // 5 мин на 2 ГиБ mp4). Если сэмпл показывает, что zstd-1 берёт
-        // ≥ HYBR_FAST_ZSTD_RATIO, а ни дельта-, ни BCJ2-сигнала нет —
-        // дорогой матчер не запускаем: плотность теряется ≤ ~2% только
-        // на этих блоках, скорость вырастает на порядки.
-        if entropy > HYBR_FAST_ZSTD_ENTROPY {
-            if zstd_sample.as_ref().is_ok_and(|encoded| {
-                encoded.len() as f64 / sample.len() as f64 > HYBR_FAST_ZSTD_RATIO
-            }) {
-                let transform_signal = probe_has_delta_signal(&sample, entropy)
-                    || (matches!(hint, BlockHint::Generic | BlockHint::Code)
-                        && probe_has_bcj2_signal(&sample));
-                if !transform_signal {
-                    return RawProbeDecision {
-                        bypass: false,
-                        format_bypass: false,
-                        fast_zstd: true,
-                    };
-                }
+        if entropy > HYBR_PROBE_ENTROPY && sample_ratio(&sample) > RAW_PROBE_RATIO {
+            let transform_signal = probe_has_delta_signal(&sample, entropy)
+                || (matches!(hint, BlockHint::Generic | BlockHint::Code)
+                    && probe_has_bcj2_signal(&sample));
+            if !transform_signal {
+                return RawProbeDecision {
+                    bypass: true,
+                    format_bypass: false,
+                    fast_zstd: false,
+                };
             }
         }
     }
@@ -605,7 +579,7 @@ fn hybr_raw_probe_decision(data: &[u8], hint: BlockHint) -> RawProbeDecision {
 }
 
 /// ВРЕМЕННАЯ диагностика раунда 58: почему гейт RAW не срабатывает на
-/// реальных медиа (mp3/mp4). Возвращает энтропию, zstd-1 ratio сэмпла,
+/// реальных медиа (mp3/mp4). Возвращает энтропию, оценку сэмпла,
 /// дельта/BCJ2-сигналы и итоговое решение.
 #[doc(hidden)]
 pub fn debug_probe_stats(data: &[u8], hint: BlockHint) -> String {
@@ -613,14 +587,12 @@ pub fn debug_probe_stats(data: &[u8], hint: BlockHint) -> String {
         return "sample: none".to_string();
     };
     let entropy = byte_entropy(&sample);
-    let zstd_ratio = zstd::bulk::compress(&sample, 1)
-        .map(|c| c.len() as f64 / sample.len() as f64)
-        .unwrap_or(-1.0);
+    let probe_ratio = sample_ratio(&sample);
     let delta = probe_has_delta_signal(&sample, entropy);
     let bcj2 = probe_has_bcj2_signal(&sample);
     let d = hybr_raw_probe_decision(data, hint);
     format!(
-        "hint={hint:?} entropy={entropy:.3} zstd1_ratio={zstd_ratio:.4} delta_signal={delta} bcj2_signal={bcj2} mz_sig={} tszip_sig={} bypass={} format={} fast_zstd={} len={}",
+        "hint={hint:?} entropy={entropy:.3} probe_ratio={probe_ratio:.4} delta_signal={delta} bcj2_signal={bcj2} mz_sig={} tszip_sig={} bypass={} format={} fast_zstd={} len={}",
         has_mz_or_deflate_signature(data),
         has_precompressed_signature(data),
         d.bypass, d.format_bypass, d.fast_zstd, data.len()
@@ -655,10 +627,7 @@ fn raw_probe_decision_from_sample(
     if entropy <= entropy_threshold && !format_signature {
         return RawProbeDecision::default();
     }
-    let Ok(probe) = zstd::bulk::compress(sample, 1) else {
-        return RawProbeDecision::default();
-    };
-    if probe.len() as f64 / sample.len() as f64 <= RAW_PROBE_ZSTD_RATIO {
+    if sample_ratio(sample) <= RAW_PROBE_RATIO {
         return RawProbeDecision::default();
     }
     if probe_has_delta_signal(sample, entropy) || (probe_bcj2 && probe_has_bcj2_signal(sample)) {
@@ -840,17 +809,6 @@ fn compress_block_unchecked_with_hint(
     };
     let descs = [(codec, orig_len, payload.len() as u64)];
     Ok(write_container(transform, &descs, &[payload], src_hash, history_len))
-}
-
-/// Fast high-entropy HYBR candidate: retain a full-block zstd -1 pass so
-/// cross-sample and long-distance repetitions are not discarded by the probe.
-fn compress_block_fast_zstd(data: &[u8], src_hash: &[u8; 32]) -> Result<Vec<u8>, String> {
-    let comp = zstd::bulk::compress(data, -1).map_err(|e| format!("zstd: {e}"))?;
-    if comp.len() >= data.len().saturating_mul(RAW_THRESHOLD_PCT) / 100 {
-        return Ok(raw_block_container(data, src_hash));
-    }
-    let descs = [(CODEC_ZSTD, data.len() as u64, comp.len() as u64)];
-    Ok(write_container(TRANSFORM_NONE, &descs, &[comp], src_hash, 0))
 }
 
 fn transform_apply_for_hint(data: &[u8], hint: BlockHint) -> (Vec<u8>, u8) {
@@ -1074,9 +1032,6 @@ pub fn compress_block_hybr_with_hint(
         return Ok(raw_block_container(data, &blake3(data)));
     }
     let src_hash = blake3(data);
-    if decision.fast_zstd {
-        return compress_block_fast_zstd(data, &src_hash);
-    }
     compress_block_hybr_unchecked(data, 0, level, &src_hash, None, hint)
 }
 
@@ -1089,10 +1044,6 @@ pub fn compress_block_hybr_if_smaller(data: &[u8], level: u32) -> Result<Option<
         return Ok(None);
     }
     let src_hash = blake3(data);
-    if decision.fast_zstd {
-        let packed = compress_block_fast_zstd(data, &src_hash)?;
-        return Ok((packed.len() < data.len()).then_some(packed));
-    }
     compress_block_hybr_if_smaller_after_probe(data, 0, level, &src_hash)
 }
 
@@ -1107,10 +1058,6 @@ pub fn compress_block_hybr_if_smaller_with_hash(
     let decision = hybr_raw_probe_decision(data, BlockHint::Generic);
     if decision.bypass {
         return Ok(None);
-    }
-    if decision.fast_zstd {
-        let packed = compress_block_fast_zstd(data, src_hash)?;
-        return Ok((packed.len() < data.len()).then_some(packed));
     }
     compress_block_hybr_if_smaller_after_probe(data, 0, level, src_hash)
 }
@@ -1185,23 +1132,12 @@ pub fn compress_block_hybr_if_smaller_with_hash_profiled(
     let started = std::time::Instant::now();
     let decision = hybr_raw_probe_decision(data, BlockHint::Generic);
     timing.probe_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    timing.fast_bypassed = decision.bypass || decision.fast_zstd;
+    timing.fast_bypassed = decision.bypass;
     timing.format_bypassed = decision.format_bypass;
     if decision.bypass {
         timing.encode_ns = 0;
         return Ok(None);
     }
-    if decision.fast_zstd {
-        let started = std::time::Instant::now();
-        let packed = compress_block_fast_zstd(data, src_hash);
-        let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        timing.fallback_ns = elapsed;
-        timing.encode_ns = elapsed;
-        let packed = packed?;
-        return Ok((packed.len() < data.len()).then_some(packed));
-    }
-
-    let started = std::time::Instant::now();
     let result = compress_block_hybr_if_smaller_after_probe_profiled(
         data, 0, level, src_hash, timing,
     );
@@ -1259,20 +1195,11 @@ pub fn compress_block_hybr_history_if_smaller(
     let started = std::time::Instant::now();
     let decision = hybr_raw_probe_decision(chunk, BlockHint::Generic);
     timing.probe_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    timing.fast_bypassed = decision.bypass || decision.fast_zstd;
+    timing.fast_bypassed = decision.bypass;
     timing.format_bypassed = decision.format_bypass;
     if decision.bypass {
         timing.encode_ns = 0;
         return Ok(None);
-    }
-    if decision.fast_zstd {
-        let started = std::time::Instant::now();
-        let packed = compress_block_fast_zstd(chunk, src_hash);
-        let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        timing.fallback_ns = elapsed;
-        timing.encode_ns = elapsed;
-        let packed = packed?;
-        return Ok((packed.len() < chunk.len()).then_some(packed));
     }
     let started = std::time::Instant::now();
     let result = compress_block_hybr_if_smaller_after_probe_profiled(
@@ -1291,31 +1218,20 @@ fn compress_block_hybr_unchecked(
     hint: BlockHint,
 ) -> Result<Vec<u8>, String> {
     let level = level.clamp(1, 22);
-    // Считаем настоящий fallback один раз: раньше сначала полностью
-    // сжимали raw zstd для оценки, а при проигрыше HYBR повторно проходили
-    // zstd в compress_block (уже после transform). Сравниваем готовые
-    // контейнеры, включая заголовки, и возвращаем сохранённый fallback.
+    // Раунд 58 (22): zstd покинул HYBR (остался только самостоятельным
+    // кодеком .aura). Fallback — RAW-хранение ЧАНКА (не объединённого
+    // буфера: история не дублируется). Контейнер HYBR всегда честно
+    // сравнивается с RAW.
     let fallback_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let fallback_result = compress_block_unchecked_with_hint(data, history_len, level, src_hash, hint);
+    let fallback = raw_block_container(&data[history_len..], src_hash);
     add_hybr_stage_time(&mut timing, fallback_started, HybrStage::Fallback);
-    let fallback = fallback_result?;
-    // Раунд 58 (12/13): на максимальном HYBR-уровне fallback — сразу
-    // zstd-19 (на текстах/БД его парсинг плотнее Split-LZ и zstd-9;
-    // отдельный проход zstd-9 избыточен — zstd-19 всегда не крупнее).
-    let fallback = if level >= 9 && std::env::var_os("AURA_NO_ZSTD19").is_none() {
-        let z19_started = timing.as_ref().map(|_| std::time::Instant::now());
-        let z19 = compress_block_unchecked_with_hint(data, history_len, 19, src_hash, hint)?;
-        add_hybr_stage_time(&mut timing, z19_started, HybrStage::Fallback);
-        z19
-    } else {
-        fallback
-    };
     let fallback_len = fallback.len() as u64;
     let hybr_level = level.clamp(1, 9);
 
     // 1) BCJ2-Split для кодоподобных блоков (этап 04):
     //    тело → Split-LZ (5 потоков), адреса CALL/JMP/Jcc → 3 боковых потока
-    let bcj2_allowed = matches!(hint, BlockHint::Generic | BlockHint::Code);
+    let bcj2_allowed = history_len == 0
+        && matches!(hint, BlockHint::Generic | BlockHint::Code);
     let bcj2_probe_started = if bcj2_allowed {
         timing.as_ref().map(|_| std::time::Instant::now())
     } else {
@@ -2054,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn hybr_probe_uses_sixteen_4k_slices_and_fast_zstd_keeps_long_repeats() {
+    fn hybr_probe_uses_sixteen_4k_slices_and_high_entropy_bypasses() {
         let unit = synthetic_noise(256 * 1024);
         let data = unit.repeat(4);
         let sample = hybr_probe_sample(&data).expect("large HYBR probe");
@@ -2064,11 +1980,13 @@ mod tests {
             &sample[sample.len() - HYBR_PROBE_SAMPLE_LEN..],
             &data[data.len() - HYBR_PROBE_SAMPLE_LEN..]
         );
+        // Раунд 58 (22): без fast_zstd высокоэнтропийные блоки уходят в RAW —
+        // наш Split-LZ на несжимаемых данных только расширяет.
         let decision = hybr_raw_probe_decision(&data, BlockHint::Generic);
-        assert!(decision.fast_zstd, "high-entropy sampled regions should skip HYBR");
+        assert!(decision.bypass, "high-entropy sampled regions should store RAW");
 
         let packed = compress_block_hybr_with_hint(&data, 9, BlockHint::Generic).unwrap();
-        assert!(packed.len() < data.len() / 2, "zstd -1 should retain long repeats");
+        assert_eq!(packed.len(), data.len() + 12 + 17 + 32, "RAW-контейнер");
         assert_eq!(decompress_block(&packed).unwrap(), data);
 
         // Раунд 58: сигнатура в начале блока больше не отменяет ранний обход —
@@ -2102,9 +2020,8 @@ mod tests {
         let sample = game_package_probe_sample(&data).expect("game probe sample");
         let entropy = byte_entropy(&sample);
         assert!(entropy > 7.5 && entropy <= RAW_PROBE_ENTROPY, "entropy={entropy}");
-        let zstd_ratio =
-            zstd::bulk::compress(&sample, 1).unwrap().len() as f64 / sample.len() as f64;
-        assert!(zstd_ratio > RAW_PROBE_ZSTD_RATIO);
+        let probe_ratio = crate::lz_split::sample_coded_len(&sample) as f64 / sample.len() as f64;
+        assert!(probe_ratio > RAW_PROBE_RATIO);
         assert!(!raw_probe_decision(&data).bypass);
         assert!(raw_probe_decision_for_hint(&data, BlockHint::GamePackage).bypass);
 
@@ -2237,7 +2154,7 @@ mod tests {
         .unwrap()
         .is_none());
         assert!(timing.fast_bypassed);
-        assert!(timing.fallback_ns > 0, "fast zstd fallback should be timed");
+        assert_eq!(timing.fallback_ns, 0, "zstd fallback removed from HYBR");
         assert_eq!(timing.split_lz_ns, 0, "Split-LZ must be bypassed");
 
         let packed = compress_block_hybr(&noise, 9).unwrap();

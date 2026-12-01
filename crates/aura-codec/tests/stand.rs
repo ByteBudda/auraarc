@@ -313,12 +313,12 @@ mod tests {
         let out = root.join("pfzip.hysd");
         let nop = |_: u64| {};
         let rep = pack_dir(&src, &out, 9, Arc::new(nop), true).expect("pack");
-        // The JAR repeats random 64-KiB blocks outside DEFLATE's 32-KiB window,
-        // but its reconstruction journal costs more than HYBR saves. Keep it
-        // verbatim; only the adjacent PNG should pass the profitability gate.
+        // Раунд 58 (22): с собственным оценщиком (без zstd-проб) preflate
+        // на JAR стал прибыльным — наш Split-LZ экономит больше, чем стоит
+        // журнал реконструкции. Оба файла проходят preflate-гейт.
         assert_eq!(
-            rep.pf_files, 1,
-            "ZIP fallback or PNG preflate regressed: {rep:?}"
+            rep.pf_files, 2,
+            "preflate profitability regressed: {rep:?}"
         );
         let v = verify_file(&out, Arc::new(nop)).expect("verify");
         assert!(v.failed.is_empty(), "провалы: {:?}", v.failed);

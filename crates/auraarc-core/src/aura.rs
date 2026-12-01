@@ -7401,7 +7401,7 @@ mod v3_codec_tests {
             codec: CODEC_LZMA2,
             nonce_index: None,
         };
-        assert!(decode_chunk_comp(&hostile, 0, &comp).is_err());
+        assert!(decode_chunk_comp(&hostile, 0, &comp, None).is_err());
     }
 
     #[test]
@@ -7719,7 +7719,7 @@ mod delta_tests {
             codec: packed,
             nonce_index: None,
         };
-        assert_eq!(decode_chunk_comp(&info, 0, &filt).unwrap(), pcm);
+        assert_eq!(decode_chunk_comp(&info, 0, &filt, None).unwrap(), pcm);
     }
 
     #[test]
