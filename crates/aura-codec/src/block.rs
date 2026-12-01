@@ -746,6 +746,23 @@ fn transform_inverse(data: Vec<u8>, id: u8) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Прямое применение трансформа (для истории декодера): дельта-цепочка
+/// чанка ссылается на трансформированную историю. Обратная операция к
+/// transform_inverse для семейства дельт; BCJ-семейство запрещено на
+/// блоках с историей (см. compress_block_hybr_unchecked).
+fn transform_encode(data: &[u8], id: u8) -> Result<Vec<u8>, String> {
+    match id {
+        TRANSFORM_NONE => Ok(data.to_vec()),
+        f if (TRANSFORM_DELTA1..=TRANSFORM_DELTA4).contains(&f) => {
+            Ok(delta_encode(data, (f - TRANSFORM_DELTA1 + 1) as usize))
+        }
+        TRANSFORM_WDELTA_U16 => Ok(delta_encode_word(data, 2)),
+        TRANSFORM_WDELTA_U32 => Ok(delta_encode_word(data, 4)),
+        TRANSFORM_WDELTA_U64 => Ok(delta_encode_word(data, 8)),
+        _ => Err(format!("HYBR: трансформ {id} не поддерживает историю")),
+    }
+}
+
 // ---------------------------------------------------------------------
 // Контейнер
 // ---------------------------------------------------------------------
@@ -1247,7 +1264,15 @@ fn compress_block_hybr_unchecked(
     // полных Split-LZ (BCJ2 впустую + дельта) — теперь BCJ2 проходит только
     // если его собственная дешёвая проба сэмпла обещает выигрыш.
     let delta_started = timing.as_ref().map(|_| std::time::Instant::now());
-    let (transformed, transform) = transform_apply_hybr(data, hint);
+    // Раунд 58 (23): на блоках с историей — только дельта-трансформы.
+    // BCJ-трансформы (x86 и BCJ2) контекстно зависят от тела целиком:
+    // декодер не может детерминированно восстановить трансформированную
+    // историю для join-префикса.
+    let (transformed, transform) = if history_len > 0 {
+        apply_best_delta(data)
+    } else {
+        transform_apply_hybr(data, hint)
+    };
     add_hybr_stage_time(&mut timing, delta_started, HybrStage::DeltaTransform);
     let delta_transformed = is_delta_transform(transform);
     if has_bcj2_signal && delta_transformed {
@@ -1469,6 +1494,16 @@ fn decompress_block_history_limited(
     if history_len > max_output {
         return Err("HYBR: история превышает лимит".into());
     }
+    // Раунд 58 (23): в join уходит ТРАНСФОРМИРОВАННАЯ история — дельта-цепочка
+    // чанка ссылается на неё. Дельта-трансформы детерминированы, декодер
+    // восстанавливает prefix сам. BCJ-трансформы на блоках с историей
+    // запрещены кодировщиком.
+    let history_t: Vec<u8> = if history_len > 0 {
+        transform_encode(history, transform)?
+    } else {
+        Vec::new()
+    };
+    let history = &history_t[..];
     let mut descs = Vec::with_capacity(cnt);
     for _ in 0..cnt {
         let end = pos
