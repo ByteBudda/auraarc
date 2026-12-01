@@ -1,10 +1,11 @@
 //! 4-way interleaved rANS (этап 03) — энтропийное кодирование потоков
 //! Split-LZ вместо zstd (схема ryg_rans, 32-битные состояния).
 //!
-//! Order-0 и legacy Order-1 (mode 0/1) делят поток round-robin; mode 1
-//! сохраняется для чтения существующих блоков. Новый Order-1 (mode 2)
-//! делит поток на N ≤ 4 непрерывных четверти и использует 64 контекста
-//! `prev >> 2` с явным граничным контекстом каждой четверти.
+//! Order-0 (mode 0) делит поток round-robin. Order-1 (mode 2) делит поток
+//! на N ≤ 4 непрерывных четверти и использует 64 контекста `prev >> 2`
+//! с явным граничным контекстом каждой четверти. Легаси mode 1
+//! (16 контекстов, round-robin) срезан: раунд 58 (26) — короткие
+//! Order-1-потоки уходят RAW (пакер сравнивает с RAW).
 //! tokens / offset_slots / extra_lens — Order-0.
 //! Декодирование чередует состояния подпотоков в одном цикле без создания
 //! OS-потоков на каждый HYBR-блок.
@@ -17,11 +18,10 @@
 //!
 //! Раскладка payload'а (little-endian):
 //! ```text
-//! u8 mode (0 = Order-0 round-robin; 1 = legacy Order-1 round-robin;
-//!         2 = Order-1 6-bit context / contiguous quarters),
+//! u8 mode (0 = Order-0 round-robin; 2 = Order-1 6-bit context /
+//!         contiguous quarters),
 //! u8 n_streams (0 = пустой вход)
-//! таблицы частот: mode 0 — 256 × u16; mode 1 — 16 × 256 × u16;
-//! mode 2 — 64 × 256 × u16
+//! таблицы частот: mode 0 — 256 × u16; mode 2 — 64 × 256 × u16
 //! Order-1: n_streams × u8 начальный контекст
 //! n_streams × u32 состояние (LE)      // после put, до эмиссий
 //! n_streams × u32 длина подпотока (байт)
@@ -40,13 +40,9 @@ const MAX_DECODE_LEN: usize = 1024 * 1024 * 1024;
 pub const N: usize = 4;
 /// Число контекстов нового Order-1 режима (prev >> 2).
 pub const ORDER1_CONTEXT_COUNT: usize = 64;
-const LEGACY_CONTEXT_COUNT: usize = 16;
 const MODE_ORDER0: u8 = 0;
-const MODE_ORDER1_LEGACY: u8 = 1;
 const MODE_ORDER1_6BIT: u8 = 2;
-const LEGACY_CONTEXT_SHIFT: u32 = 4;
 const CONTEXT_SHIFT: u32 = 2;
-const ORDER1_LEGACY_HEADER_LEN: usize = 2 + LEGACY_CONTEXT_COUNT * 512 + 9 * N;
 const ORDER1_6BIT_HEADER_LEN: usize = 2 + ORDER1_CONTEXT_COUNT * 512 + 9 * N;
 
 // ---------------------------------------------------------------------
@@ -167,13 +163,13 @@ fn contiguous_substream_range(total: usize, streams: usize, lane: usize) -> (usi
     (start, len)
 }
 
-fn encoder_mode(data_len: usize, order1: bool) -> u8 {
-    if !order1 {
-        MODE_ORDER0
-    } else if data_len > ORDER1_6BIT_HEADER_LEN {
+fn encoder_mode(_data_len: usize, order1: bool) -> u8 {
+    if order1 {
+        // Раунд 58 (26): mode 1 срезан — mode 2 для любого размера;
+        // короткие потоки зашиваются RAW на уровне pack_streams.
         MODE_ORDER1_6BIT
     } else {
-        MODE_ORDER1_LEGACY
+        MODE_ORDER0
     }
 }
 
@@ -188,14 +184,11 @@ pub fn can_compress(data_len: usize, order1: bool) -> bool {
     let n_streams = N.min(data_len);
     let table_count = match mode {
         MODE_ORDER0 => 1,
-        MODE_ORDER1_LEGACY => LEGACY_CONTEXT_COUNT,
         MODE_ORDER1_6BIT => ORDER1_CONTEXT_COUNT,
         _ => unreachable!(),
     };
     let context_bytes = if mode == MODE_ORDER0 { 0 } else { n_streams };
-    let minimum_payload = if n_streams == N && mode == MODE_ORDER1_LEGACY {
-        ORDER1_LEGACY_HEADER_LEN
-    } else if n_streams == N && mode == MODE_ORDER1_6BIT {
+    let minimum_payload = if n_streams == N && mode == MODE_ORDER1_6BIT {
         ORDER1_6BIT_HEADER_LEN
     } else {
         2 + table_count * 512 + context_bytes + n_streams * 8
@@ -214,27 +207,23 @@ pub fn encode(data: &[u8], order1: bool) -> Vec<u8> {
     let n_streams = N.min(data.len());
     let context_shift = match mode {
         MODE_ORDER0 => None,
-        MODE_ORDER1_LEGACY => Some(LEGACY_CONTEXT_SHIFT),
         MODE_ORDER1_6BIT => Some(CONTEXT_SHIFT),
         _ => unreachable!(),
     };
     let contiguous = mode == MODE_ORDER1_6BIT;
     let table_count = match mode {
         MODE_ORDER0 => 1,
-        MODE_ORDER1_LEGACY => LEGACY_CONTEXT_COUNT,
         MODE_ORDER1_6BIT => ORDER1_CONTEXT_COUNT,
         _ => unreachable!(),
     };
 
     // Частотные модели используют ровно ту зависимость, которую читает
-    // соответствующий lane: i-N для legacy round-robin, i-1 для новых
+    // соответствующий lane: i-1 для Order-1
     // непрерывных четвертей.
     let mut counts = vec![[0u32; 256]; table_count];
     for (i, &byte) in data.iter().enumerate() {
         let context = match mode {
             MODE_ORDER0 => 0,
-            MODE_ORDER1_LEGACY if i >= N => (data[i - N] >> LEGACY_CONTEXT_SHIFT) as usize,
-            MODE_ORDER1_LEGACY => 0,
             MODE_ORDER1_6BIT if i > 0 => (data[i - 1] >> CONTEXT_SHIFT) as usize,
             MODE_ORDER1_6BIT => 0,
             _ => unreachable!(),
@@ -381,7 +370,7 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
     }
     let (context_shift, n_tables, contiguous) = match payload[0] {
         MODE_ORDER0 => (None, 1usize, false),
-        MODE_ORDER1_LEGACY => (Some(LEGACY_CONTEXT_SHIFT), 16usize, false),
+        // Раунд 58 (26): легаси mode 1 срезан.
         MODE_ORDER1_6BIT => (Some(CONTEXT_SHIFT), ORDER1_CONTEXT_COUNT, true),
         mode => return Err(format!("rANS: неизвестный режим {mode}")),
     };
@@ -642,18 +631,7 @@ mod tests {
         payload
     }
 
-    #[test]
-    fn legacy_order1_payload_keeps_round_robin_layout() {
-        // Старый mode 1: stream 0 выдаёт два символа, остальные — по одному.
-        let mut symbols = vec![0u8; 16];
-        symbols[0] = 0x10;
-        symbols[1] = 0x11;
-        symbols[2] = 0x20;
-        symbols[3] = 0x30;
-        symbols[4] = 0x40;
-        let payload = deterministic_order1_payload(1, &symbols, &[0, 2, 3, 4]);
-        assert_eq!(decode(&payload, 5).unwrap(), [0x10, 0x20, 0x30, 0x40, 0x11]);
-    }
+
 
     #[test]
     fn six_bit_order1_uses_contiguous_quarters_and_boundary_contexts() {

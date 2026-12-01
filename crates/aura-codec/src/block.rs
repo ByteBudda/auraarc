@@ -22,7 +22,6 @@ pub const FORMAT_VERSION: u8 = 5;
 /// Раунд 58 (19): версия 4 (word-дельта) продолжает читаться; v5 добавляет
 /// поле history_len (u32 LE после заголовка) — блок может ссылаться на
 /// предыдущий чанк.
-const FORMAT_V4: u8 = 4;
 
 /// Кодек потока: сырые байты (не сжимались).
 pub const CODEC_RAW: u8 = 0;
@@ -1257,7 +1256,9 @@ fn decompress_block_history_limited(
         return Err("HYBR: неверная сигнатура".into());
     }
     let version = buf[4];
-    if !matches!(version, 1 | 2 | FORMAT_V4 | FORMAT_VERSION) {
+    if version != FORMAT_VERSION {
+        // Раунд 58 (26): легаси HYBR v1/v2/v4 срезаны — контейнеры v5
+        // единственные читаемые (v1/v2/v4 писались до формата с историей).
         return Err(format!("HYBR: версия {version} не поддерживается"));
     }
     let transform = buf[5];
@@ -1280,16 +1281,13 @@ fn decompress_block_history_limited(
         ));
     }
 
-    // В v2 последние 32 байта — digest, а не payload. Все размеры ниже
+    // Последние 32 байта — digest, а не payload. Все размеры ниже
     // проверяются относительно этой границы, чтобы таблица потоков не могла
     // захватить или обходить поле целостности.
-    let data_end = if version >= 2 {
-        buf.len()
-            .checked_sub(32)
-            .ok_or("HYBR: обрыв в поле BLAKE3")?
-    } else {
-        buf.len()
-    };
+    let data_end = buf
+        .len()
+        .checked_sub(32)
+        .ok_or("HYBR: обрыв в поле BLAKE3")?;
     let max_stream_total = match cnt {
         1 => max_output,
         5 => max_output
@@ -1305,8 +1303,8 @@ fn decompress_block_history_limited(
     };
     let max_stream_len = max_stream_total.min(DECOMP_CAP);
 
-    let mut pos = 8usize;
-    let history_len = if version == FORMAT_VERSION {
+    let mut pos = 12usize;
+    let history_len = {
         if buf.len() < 12 {
             return Err("HYBR: обрыв в поле history_len".into());
         }
@@ -1317,10 +1315,7 @@ fn decompress_block_history_limited(
                 history.len()
             ));
         }
-        pos = 12;
         h
-    } else {
-        0
     };
     if history_len > max_output {
         return Err("HYBR: история превышает лимит".into());
@@ -1399,6 +1394,7 @@ fn decompress_block_history_limited(
         streams.push(raw);
     }
     if pos != data_end {
+        if std::env::var_os("POS_DEBUG").is_some() { eprintln!("[POS] pos={pos} data_end={data_end} len={} cnt={cnt} t={transform}", buf.len()); }
         return Err("HYBR: лишние данные после потоков".into());
     }
 
@@ -1418,7 +1414,7 @@ fn decompress_block_history_limited(
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        let body = crate::lz_split::join_auto_limited_versioned_history(&s, history, max_output, version)?;
+        let body = crate::lz_split::join_auto_limited_versioned_history(&s, history, max_output, FORMAT_VERSION)?;
         let side_len = streams[5..side_end].iter().try_fold(0usize, |sum, side| {
             sum.checked_add(side.len())
                 .ok_or("HYBR: длина боковых потоков переполнена")
@@ -1440,7 +1436,7 @@ fn decompress_block_history_limited(
         } else {
             crate::bcj2::decode(&body, &streams[5], &streams[6], &streams[7], orig)?
         };
-        verify_hash(buf, version, history_len, &out)?;
+        verify_hash(buf, history_len, &out)?;
         return Ok(out);
     }
 
@@ -1453,7 +1449,7 @@ fn decompress_block_history_limited(
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        crate::lz_split::join_auto_limited_versioned_history(&s, history, max_output, version)?
+        crate::lz_split::join_auto_limited_versioned_history(&s, history, max_output, FORMAT_VERSION)?
     } else {
         streams.pop().ok_or("HYBR: поток потерян")?
     };
@@ -1461,36 +1457,26 @@ fn decompress_block_history_limited(
     if out.len() > max_output {
         return Err("HYBR: восстановленный блок превышает лимит".into());
     }
-    verify_hash(buf, version, history_len, &out)?;
+    verify_hash(buf, history_len, &out)?;
     Ok(out)
 }
 
 /// Проверка BLAKE3 исходных данных для v2-контейнера.
 /// BLAKE3 хранится от ЧАНКА (без истории); для history_len > 0 сверяем
 /// только хвост объединённого буфера.
-fn verify_hash(buf: &[u8], version: u8, history_len: usize, out: &[u8]) -> Result<(), String> {
-    if history_len > 0 {
-        if version != FORMAT_VERSION || out.len() < history_len {
-            return Err("HYBR: история против версии контейнера".into());
+fn verify_hash(buf: &[u8], history_len: usize, out: &[u8]) -> Result<(), String> {
+    let stored: &[u8; 32] = buf[buf.len() - 32..].try_into().unwrap();
+    let body = if history_len > 0 {
+        if out.len() < history_len {
+            return Err("HYBR: история против размера контейнера".into());
         }
-        let stored: &[u8; 32] = buf[buf.len() - 32..].try_into().unwrap();
-        if blake3(&out[history_len..]) != *stored {
-            return Err("HYBR: BLAKE3 блока не совпал (повреждение)".into());
-        }
-        return Ok(());
-    }
-    verify_v2(buf, version, out)
-}
-
-fn verify_v2(buf: &[u8], version: u8, out: &[u8]) -> Result<(), String> {
-    if version == FORMAT_VERSION {
-        if buf.len() < 32 {
-            return Err("HYBR: обрыв в поле BLAKE3".into());
-        }
-        let stored: &[u8; 32] = buf[buf.len() - 32..].try_into().unwrap();
-        if blake3(out) != *stored {
-            return Err("HYBR: BLAKE3 блока не совпал (повреждение)".into());
-        }
+        // хеш покрывает ЧАНК (без префикса истории)
+        &out[history_len..]
+    } else {
+        out
+    };
+    if blake3(body) != *stored {
+        return Err("HYBR: BLAKE3 блока не совпал (повреждение)".into());
     }
     Ok(())
 }
@@ -1526,12 +1512,15 @@ mod tests {
         }
     }
 
-    fn v1_block(transform: u8, streams: &[(u8, u64, &[u8])]) -> Vec<u8> {
+    // Раунд 58 (26): легаси v1 срезан — тестовые контейнеры собираются
+    // как v5 (с history_len=0 и digest ожидаемого вывода).
+    fn v5_block(transform: u8, streams: &[(u8, u64, &[u8])], expected: &[u8]) -> Vec<u8> {
         let mut block = Vec::new();
         block.extend_from_slice(&MAGIC);
-        block.push(1); // v1: no trailing BLAKE3 field
+        block.push(FORMAT_VERSION);
         block.push(transform);
         block.extend_from_slice(&(streams.len() as u16).to_le_bytes());
+        block.extend_from_slice(&0u32.to_le_bytes()); // history_len = 0
         for &(codec, orig_len, payload) in streams {
             block.push(codec);
             block.extend_from_slice(&orig_len.to_le_bytes());
@@ -1540,12 +1529,14 @@ mod tests {
         for &(_, _, payload) in streams {
             block.extend_from_slice(payload);
         }
+        block.extend_from_slice(&blake3(expected));
         block
     }
 
     #[test]
     fn bounded_decompression_limits_raw_and_split_lz_output() {
-        let oversized_raw = v1_block(TRANSFORM_NONE, &[(CODEC_RAW, 101, &[])]);
+        let oversized_raw =
+            v5_block(TRANSFORM_NONE, &[(CODEC_RAW, 101, &[])], &[0u8; 101]);
         assert!(decompress_block_limited(&oversized_raw, 100).is_err());
 
         let literals = [b'a'];
@@ -1560,7 +1551,8 @@ mod tests {
             (CODEC_RAW, 2, &extra_lens[..]),
             (CODEC_RAW, 0, offset_bits),
         ];
-        let split_block = v1_block(TRANSFORM_NONE, &streams);
+        let split_block =
+            v5_block(TRANSFORM_NONE, &streams, &[b'a'; 220]);
         assert!(decompress_block_limited(&split_block, 100).is_err());
         assert_eq!(decompress_block(&split_block).unwrap().len(), 220);
     }
@@ -1583,14 +1575,14 @@ mod tests {
         too_many_streams.extend_from_slice(&0u32.to_le_bytes());
         too_many_streams.extend_from_slice(&0u32.to_le_bytes());
         too_many_streams.extend_from_slice(&encoded[table_end + 8..]);
-        let block = v1_block(TRANSFORM_NONE, &[(CODEC_RANS_O0, 1, &too_many_streams)]);
+        let block = v5_block(TRANSFORM_NONE, &[(CODEC_RANS_O0, 1, &too_many_streams)], &[]);
         assert!(decompress_block(&block).is_err());
 
         let data = vec![b'a'; 33_000];
         let mut invalid_context = crate::rans::encode(&data, true);
         invalid_context[2 + crate::rans::ORDER1_CONTEXT_COUNT * 512] =
             crate::rans::ORDER1_CONTEXT_COUNT as u8;
-        let block = v1_block(TRANSFORM_NONE, &[(CODEC_RANS_O1, 1, &invalid_context)]);
+        let block = v5_block(TRANSFORM_NONE, &[(CODEC_RANS_O1, 1, &invalid_context)], &[]);
         assert!(decompress_block(&block).is_err());
 
         let literals: &[u8] = &[];
@@ -1605,7 +1597,7 @@ mod tests {
             (CODEC_RAW, 1, &extra_lens[..]),
             (CODEC_RAW, 0, offset_bits),
         ];
-        let block = v1_block(TRANSFORM_NONE, &split);
+        let block = v5_block(TRANSFORM_NONE, &split, &[]);
         assert!(decompress_block(&block).is_err());
     }
 
@@ -1621,7 +1613,6 @@ mod tests {
             state
         };
         for case in 0..256usize {
-            let version = if next() & 1 == 0 { 1 } else { FORMAT_VERSION };
             let transform = (next() % 8) as u8;
             let stream_count = if transform == TRANSFORM_BCJ2 {
                 8
@@ -1634,7 +1625,7 @@ mod tests {
             };
             let mut block = Vec::new();
             block.extend_from_slice(&MAGIC);
-            block.push(version);
+            block.push(FORMAT_VERSION);
             block.push(transform);
             block.extend_from_slice(&(stream_count as u16).to_le_bytes());
             let mut payloads = Vec::new();
@@ -1650,9 +1641,7 @@ mod tests {
                 }
             }
             block.extend_from_slice(&payloads);
-            if version == FORMAT_VERSION {
-                block.extend_from_slice(&[0; 32]);
-            }
+            block.extend_from_slice(&[0; 32]);
             let outcome = catch_unwind(AssertUnwindSafe(|| decompress_block(&block)));
             assert!(outcome.is_ok(), "HYBR malformed seed {case} panicked");
         }

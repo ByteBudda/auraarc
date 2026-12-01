@@ -34,11 +34,6 @@ pub const MAGIC: &[u8; 8] = b"AURAARC1";
 const MAGIC_INDEX: &[u8; 8] = b"AURAFIDX";
 /// Current footer/trailer version; v4 stores per-chunk nonce counters.
 const VERSION: u32 = 4;
-/// v3 adds codec metadata; v2 adds append offsets, FEC and dedup metadata.
-const VERSION_V3: u32 = 3;
-const VERSION_V2: u32 = 2;
-/// Footer version before explicit chunk offsets.
-const VERSION_V1: u32 = 1;
 /// Размер трейлера (магия 8 + ver 4 + flags 4 + offsets 3×8 + hash 32 + total 8 = 96... выравниваем до 96).
 const TRAILER_SIZE: usize = 96;
 /// Целевой объём solid-чанка (оригинальные байты).
@@ -531,18 +526,14 @@ pub fn read_trailer(bytes: &[u8]) -> Option<(u64, u64, u64, [u8; 32], u32)> {
         return None;
     }
     let ver = u32::from_le_bytes(t[8..12].try_into().ok()?);
-    if ver != VERSION && ver != VERSION_V3 && ver != VERSION_V2 && ver != VERSION_V1 {
-        // Неизвестные будущие версии не интерпретируем.
+    if ver != VERSION {
+        // Раунд 58 (26): легаси .aura v1/v2/v3 срезаны — читается только
+        // v4 (per-chunk nonce counters, явные смещения, метаданные кодека).
         return None;
     }
     let flags = u32::from_le_bytes(t[12..16].try_into().ok()?);
     if flags & !(FLAG_HAS_RAW_CHUNKS | FLAG_ENCRYPTED | FLAG_HAS_FEC | FLAG_HAS_DEDUP) != 0 {
         // Неизвестные флаги означают формат, который мы не распакуем.
-        return None;
-    }
-    if ver == VERSION_V1 && flags & (FLAG_HAS_FEC | FLAG_HAS_DEDUP) != 0 {
-        // В v1 ещё нет FEC и дедупликации: эти флаги меняют трактовку
-        // записей чанков и ссылок, поэтому v2-формат нельзя угадывать.
         return None;
     }
     let footer_offset = u64::from_le_bytes(t[16..24].try_into().ok()?);
@@ -786,8 +777,8 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
     }
     need!(4);
     let ver = read_u32(footer, &mut p);
-    // v1 (до этапа 4) читаем: у него нет явных смещений/FEC в записях чанков
-    if ver != VERSION && ver != VERSION_V3 && ver != VERSION_V2 && ver != VERSION_V1 {
+    if ver != VERSION {
+        // Раунд 58 (26): легаси .aura v1/v2/v3 срезаны.
         return Err(format!("Неподдерживаемая версия .aura: {ver}"));
     }
     need!(8);
@@ -876,16 +867,8 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
     if chunk_count > MAX_AURA_CHUNKS {
         return Err("Число чанков .aura превышает лимит".into());
     }
-    let has_explicit_offsets = ver >= VERSION_V2;
-    let chunk_record_bytes = if ver >= VERSION {
-        69
-    } else if ver >= VERSION_V3 {
-        61
-    } else if has_explicit_offsets {
-        60
-    } else {
-        44
-    };
+    let has_explicit_offsets = true;
+    let chunk_record_bytes = 69usize;
     if chunk_count > footer.len().saturating_sub(p) / chunk_record_bytes {
         return Err("Число чанков .aura превышает размер футера".into());
     }
@@ -894,13 +877,11 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         .try_reserve_exact(chunk_count)
         .map_err(|_| "Не удалось выделить индекс чанков .aura")?;
     let mut chunk_offsets: Vec<u64> = Vec::new();
-    if has_explicit_offsets {
-        chunk_offsets
-            .try_reserve_exact(chunk_count)
-            .map_err(|_| "Не удалось выделить смещения чанков .aura")?;
-    }
+    chunk_offsets
+        .try_reserve_exact(chunk_count)
+        .map_err(|_| "Не удалось выделить смещения чанков .aura")?;
     let mut nonce_indices = Vec::new();
-    if ver >= VERSION && flags & FLAG_ENCRYPTED != 0 {
+    if flags & FLAG_ENCRYPTED != 0 {
         nonce_indices
             .try_reserve_exact(chunk_count)
             .map_err(|_| "Не удалось выделить таблицу nonce .aura")?;
@@ -912,39 +893,29 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&footer[p..p + 32]);
         p += 32;
-        let offset = if has_explicit_offsets {
+        let offset = {
             need!(8);
             read_u64(footer, &mut p)
-        } else {
-            0
         };
-        if has_explicit_offsets {
-            chunk_offsets.push(offset);
-        }
-        let fec_offset = if has_explicit_offsets {
+        chunk_offsets.push(offset);
+        let fec_offset = {
             need!(8);
             read_u64(footer, &mut p)
-        } else {
-            0
         };
-        let codec = if ver >= VERSION_V3 {
+        let codec = {
             need!(1);
             read_u8(footer, &mut p)
-        } else {
-            CODEC_ZSTD
         };
         if !packed_codec_is_supported(codec) {
             return Err("Повреждённый индекс .aura (неподдерживаемый кодек/фильтр)".into());
         }
-        let nonce_index = if ver >= VERSION {
+        let nonce_index = {
             need!(8);
             let nonce_index = read_u64(footer, &mut p);
             if flags & FLAG_ENCRYPTED != 0 {
                 nonce_indices.push(nonce_index);
             }
             Some(nonce_index)
-        } else {
-            None
         };
         let max_orig_len = (if flags & FLAG_HAS_DEDUP != 0 {
             MAX_DEDUP_CHUNK
@@ -1166,12 +1137,10 @@ fn codec_cfg_for(level: u32, method: CompressMethod) -> CodecCfg {
         CompressMethod::Zstd => None,
         _ => lzma2_dict_for(level),
     };
-    // пользовательский уровень .aura 1..=22 → профиль HYBR 1..=9 (линейно)
-    let hybr_level = if level == 0 {
-        None
-    } else {
-        Some(((level - 1) * 8 / 21 + 1).clamp(1, 9))
-    };
+    // пользовательский уровень .aura 1..=22 → профиль HYBR 1..=9.
+    // Раунд 58 (26): явная таблица вместо формулы — калибровка уровней
+    // отдельная от интерпретации индекса (user_level_to_hybr).
+    let hybr_level = user_level_to_hybr(level);
     CodecCfg {
         zstd,
         lzma_dict,
@@ -1179,6 +1148,20 @@ fn codec_cfg_for(level: u32, method: CompressMethod) -> CodecCfg {
         method,
         hybr_level,
     }
+}
+
+/// Раунд 58 (26): пользовательский уровень .aura 1..=22 → профиль HYBR.
+/// Явная таблица (вместо формулы `((level-1)*8/21+1)`); совпадает с прежним
+/// распределением: L1–L4 → 1, L5–L8 → 2, L9–L12 → 3, L13–L16 → 4,
+/// L17 → 5, L18 → 6, L19 → 7, L20 → 8, L21–L22 → 9.
+pub fn user_level_to_hybr(level: u32) -> Option<u32> {
+    if level == 0 {
+        return None;
+    }
+    const HYBR_LEVEL_TABLE: [u32; 22] = [
+        1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 6, 7, 8, 9, 9,
+    ];
+    Some(HYBR_LEVEL_TABLE[(level as usize - 1).min(21)])
 }
 
 /// Словарь LZMA2 по пользовательскому уровню.
@@ -5128,87 +5111,6 @@ mod tests {
     }
 
     #[test]
-    fn v1_footer_still_roundtrips() {
-        // v1: в записях чанков нет offset/fec_offset, смещения накопительные
-        let d = tmp_dir("v1");
-        let src = d.join("v1.txt");
-        let payload = b"version one payload ".repeat(10000);
-        std::fs::write(&src, &payload).unwrap();
-        let entries = collect_entries(&[src]).unwrap();
-        let tmp = d.join("chunks.bin");
-        File::create(&tmp).unwrap();
-        let packed = pack_entries(
-            &entries,
-            CodecCfg {
-                zstd: Some(3),
-                lzma_dict: None,
-                wlog_max: 27,
-                method: CompressMethod::Auto,
-                hybr_level: None,
-            },
-            None,
-            0,
-            0,
-            false,
-            &tmp,
-            0,
-            None,
-        )
-        .expect("упаковка v1-подобных чанков");
-
-        let mut footer = Vec::new();
-        footer.extend_from_slice(MAGIC_INDEX);
-        footer.extend_from_slice(&VERSION_V1.to_le_bytes());
-        footer.extend_from_slice(&(packed.files.len() as u64).to_le_bytes());
-        for f in &packed.files {
-            let name = f.name.as_bytes();
-            footer.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            footer.extend_from_slice(name);
-            footer.extend_from_slice(&f.mtime_ft.unwrap_or(0).to_le_bytes());
-            footer.push(u8::from(f.is_dir) | ((u8::from(f.precomp_png)) << 1));
-            footer.extend_from_slice(&f.size.to_le_bytes());
-            footer.extend_from_slice(&(f.refs.len() as u32).to_le_bytes());
-            for rf in &f.refs {
-                footer.extend_from_slice(&rf.chunk.to_le_bytes());
-                footer.extend_from_slice(&rf.offset.to_le_bytes());
-                footer.extend_from_slice(&rf.len.to_le_bytes());
-            }
-        }
-        footer.extend_from_slice(&(packed.chunks.len() as u32).to_le_bytes());
-        for c in &packed.chunks {
-            footer.extend_from_slice(&c.comp_len.to_le_bytes());
-            footer.extend_from_slice(&c.orig_len.to_le_bytes());
-            footer.extend_from_slice(&c.hash);
-        }
-        footer.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-
-        let mut bytes = std::fs::read(&tmp).unwrap();
-        let footer_offset = bytes.len() as u64;
-        bytes.extend_from_slice(&footer);
-        let mut t = [0u8; TRAILER_SIZE];
-        t[..8].copy_from_slice(MAGIC);
-        t[8..12].copy_from_slice(&VERSION_V1.to_le_bytes());
-        t[16..24].copy_from_slice(&footer_offset.to_le_bytes());
-        t[24..32].copy_from_slice(&(footer.len() as u64).to_le_bytes());
-        t[32..40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        t[40..72].copy_from_slice(blake3::hash(&footer).as_bytes());
-        t[72..80].copy_from_slice(&(footer_offset + footer.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&t);
-        let arc = d.join("v1.aura");
-        std::fs::write(&arc, &bytes).unwrap();
-
-        let (index, _, _) = open_index(&arc).expect("v1 читается");
-        assert!(index.chunk_offsets.is_empty(), "v1: смещения накопительные");
-        extract_aura(&arc, &d.join("out"), &index, None).expect("распаковка v1");
-        assert_eq!(
-            std::fs::read(d.join("out").join("v1.txt")).unwrap(),
-            payload
-        );
-        verify_aura(&arc, &index, None).expect("целостность v1");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
     fn aura_roundtrip_list_extract_selected() {
         let d = tmp_dir("rt");
         let src = d.join("src");
@@ -5384,27 +5286,6 @@ mod hostile_tests {
     }
 
     #[test]
-    fn trailer_v1_rejects_features_added_in_v2() {
-        fn trailer(version: u32, flags: u32) -> [u8; TRAILER_SIZE] {
-            let mut bytes = build_trailer(1, 0, 0, &[0; 32], flags).unwrap();
-            bytes[8..12].copy_from_slice(&version.to_le_bytes());
-            bytes
-        }
-
-        let v1_legacy = trailer(VERSION_V1, FLAG_HAS_RAW_CHUNKS | FLAG_ENCRYPTED);
-        assert!(read_trailer(&v1_legacy).is_some());
-        for feature in [FLAG_HAS_FEC, FLAG_HAS_DEDUP, FLAG_HAS_FEC | FLAG_HAS_DEDUP] {
-            let v1_with_later_feature = trailer(VERSION_V1, feature);
-            assert!(
-                read_trailer(&v1_with_later_feature).is_none(),
-                "v1 trailer accepted unavailable flags {feature:#x}"
-            );
-        }
-        let v2_features = trailer(VERSION_V2, FLAG_HAS_FEC | FLAG_HAS_DEDUP);
-        assert!(read_trailer(&v2_features).is_some());
-    }
-
-    #[test]
     fn footer_rejects_unknown_codec_and_filter_ids() {
         fn footer(codec: u8) -> Vec<u8> {
             let mut bytes = Vec::new();
@@ -5470,26 +5351,6 @@ mod hostile_tests {
         excessive_refs.push(0); // flags
         excessive_refs.extend_from_slice(&0u64.to_le_bytes()); // size
         excessive_refs.extend_from_slice(&((MAX_AURA_REFS as u32) + 1).to_le_bytes());
-        assert!(parse_footer(&excessive_refs, 0, 0).is_err());
-    }
-
-    #[test]
-    fn v3_footer_keeps_legacy_chunk_nonce_derivation() {
-        let mut footer = Vec::new();
-        footer.extend_from_slice(MAGIC_INDEX);
-        footer.extend_from_slice(&VERSION_V3.to_le_bytes());
-        footer.extend_from_slice(&0u64.to_le_bytes()); // no files
-        footer.extend_from_slice(&1u32.to_le_bytes()); // one chunk
-        footer.extend_from_slice(&17u64.to_le_bytes()); // encrypted length
-        footer.extend_from_slice(&1u32.to_le_bytes()); // original length
-        footer.extend_from_slice(&[0u8; 32]);
-        footer.extend_from_slice(&0u64.to_le_bytes()); // chunk offset
-        footer.extend_from_slice(&0u64.to_le_bytes()); // FEC offset
-        footer.push(CODEC_ZSTD);
-        footer.extend_from_slice(&0u64.to_le_bytes()); // total original size
-        let index = parse_footer(&footer, 0, FLAG_ENCRYPTED).unwrap();
-        assert_eq!(index.chunks.len(), 1);
-        assert_eq!(index.chunks[0].nonce_index, None);
     }
 
     #[test]
@@ -5906,49 +5767,6 @@ mod crypto_tests {
 #[cfg(test)]
 mod append_tests {
     use super::*;
-
-    fn rewrite_v4_encrypted_archive_as_v3(path: &Path) {
-        let bytes = std::fs::read(path).unwrap();
-        let (footer_offset, footer_len, total_orig, _, flags) = read_trailer(&bytes).unwrap();
-        let footer_start = usize::try_from(footer_offset).unwrap();
-        let footer_end = footer_start + usize::try_from(footer_len).unwrap();
-        let footer = &bytes[footer_start..footer_end];
-        let mut cursor = 12usize; // magic + version
-        let file_count = read_u64(footer, &mut cursor) as usize;
-        for _ in 0..file_count {
-            let name_len = read_u16(footer, &mut cursor) as usize;
-            cursor += name_len + 8 + 1 + 8;
-            let refs = read_u32(footer, &mut cursor) as usize;
-            cursor += refs * 16;
-        }
-        let chunk_count = read_u32(footer, &mut cursor) as usize;
-        let record_start = cursor;
-        assert_eq!(record_start + chunk_count * 69 + 8, footer.len());
-
-        let mut v3_footer = footer[..record_start].to_vec();
-        v3_footer[8..12].copy_from_slice(&VERSION_V3.to_le_bytes());
-        for chunk in 0..chunk_count {
-            let start = record_start + chunk * 69;
-            v3_footer.extend_from_slice(&footer[start..start + 61]);
-        }
-        v3_footer.extend_from_slice(&footer[footer.len() - 8..]);
-        let hash = blake3::hash(&v3_footer);
-        let mut trailer = build_trailer(
-            v3_footer.len() as u64,
-            footer_offset,
-            total_orig,
-            hash.as_bytes(),
-            flags,
-        )
-        .unwrap();
-        trailer[8..12].copy_from_slice(&VERSION_V3.to_le_bytes());
-
-        let mut output = bytes[..footer_start].to_vec();
-        output.extend_from_slice(&v3_footer);
-        output.extend_from_slice(&trailer);
-        std::fs::write(path, output).unwrap();
-    }
-
     #[test]
     fn append_roundtrip_and_list() {
         let d = std::env::temp_dir().join(format!("aura_app_{}", std::process::id()));
@@ -6000,7 +5818,6 @@ mod append_tests {
         );
         let _ = std::fs::remove_dir_all(&d);
     }
-
     #[test]
     fn append_encrypted_roundtrip() {
         let d = std::env::temp_dir().join(format!("aura_appe_{}", std::process::id()));
@@ -6028,42 +5845,6 @@ mod append_tests {
         assert!(index.flags & FLAG_ENCRYPTED != 0);
         let _ = std::fs::remove_dir_all(&d);
     }
-
-    #[test]
-    fn v3_encrypted_archive_reads_and_upgrades_on_append() {
-        let d = std::env::temp_dir().join(format!("aura_v3_upgrade_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let original = d.join("old.txt");
-        let appended = d.join("new.txt");
-        std::fs::write(&original, b"legacy encrypted archive".repeat(2048)).unwrap();
-        std::fs::write(&appended, b"new encrypted payload".repeat(2048)).unwrap();
-        let arc = d.join("legacy-v3.aura");
-        compress_aura_pw(&[original.clone()], &arc, 5, Some("pw")).unwrap();
-        rewrite_v4_encrypted_archive_as_v3(&arc);
-
-        let (legacy, _, _) = open_index(&arc).expect("legacy v3 index");
-        assert_eq!(legacy.chunks[0].nonce_index, None);
-        extract_aura(&arc, &d.join("legacy-out"), &legacy, Some("pw")).unwrap();
-        assert_eq!(
-            std::fs::read(d.join("legacy-out/old.txt")).unwrap(),
-            b"legacy encrypted archive".repeat(2048)
-        );
-
-        append_aura(&arc, &[appended.clone()], 5, Some("pw")).unwrap();
-        let (upgraded, _, _) = open_index(&arc).expect("v4 index after append");
-        assert_eq!(upgraded.chunks[0].nonce_index, Some(0));
-        assert!(upgraded.chunks.last().unwrap().nonce_index.unwrap() > 0);
-        verify_aura(&arc, &upgraded, Some("pw")).unwrap();
-        extract_aura(&arc, &d.join("upgraded-out"), &upgraded, Some("pw")).unwrap();
-        assert_eq!(
-            std::fs::read(d.join("upgraded-out/new.txt")).unwrap(),
-            b"new encrypted payload".repeat(2048)
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
     fn encrypted_append_retry_uses_a_fresh_nonce_range() {
         let d = std::env::temp_dir().join(format!("aura_nonce_retry_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

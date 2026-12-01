@@ -978,3 +978,29 @@ Silesia/media roundtrip SHA-256 OK.
 
 Очередь: срезка легаси (HYBR v1/v2, rANS mode 1, .aura v1/v2, HYSD v1/v2) +
 явная таблица профилей уровней; tANS (11.6); two-pass ценовое DP.
+
+## Раунд 58 (26) — срезка легаси + явная таблица профилей уровней
+
+1. **Явная таблица уровней**: user_level_to_hybr() — таблица [u32; 22]
+   вместо формулы ((level-1)*8/21+1). Распределение прежнее; калибровка
+   теперь независима от форматной логики.
+2. **HYBR v1/v2/v4 срезаны**: декодер принимает только v5 (v5-заголовок
+   с history_len, digest всегда). verify_v2 удалён, verify_hash упрощён
+   (история > 0 → хеш чанка; иначе — полного вывода). join-версии фиксированы
+   на FORMAT_VERSION (rep-offsets всегда активны). v1/v2-миксы в тестах
+   сборщика мусора переписаны на v5.
+3. **rANS mode 1 срезан**: encoder_mode → Order-0 / Order-1-6bit (mode 2)
+   только. LEGACY_* константы удалены. Короткие Order-1-потоки теперь уходят
+   RAW (pack_streams сравнивает с RAW — can_compress честно скажет «нет»).
+   density: neutral (mode 1 покрывал только потоки < заголовка mode 2).
+4. **.aura v1/v2/v3 срезаны**: трейлер и футер — только v4 (per-chunk
+   nonce counters, явные смещения, метаданные кодека). Удалили ветки
+   chunk_record_bytes/has_explicit_offsets/codec-fallback. Legacy-тесты
+   (v1_footer_still_roundtrips, trailer_v1_rejects, v3_footer_keeps_ *,
+   v3_encrypted_archive_reads_and_upgrades, rewrite_v4_..._as_v3) удалены.
+5. HYSD — уже одноверсионный (STAND_VERSION) — ничего срезать.
+Тесты: codec 83+11, core 95, app 38+23i, aura-arc 38+3, 0 warnings.
+Silesia L22 31.3% SHA-256 OK; htest3 (швы + сквозное окно) 25.9% OK.
+
+Осталось по плану декодестрификации: zstd-зонд png_precomp → оценщик;
+tANS (11.6); two-pass ценовое DP. После tANS — бамп FORMAT_VERSION.
