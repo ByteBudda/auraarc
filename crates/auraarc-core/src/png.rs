@@ -24,7 +24,6 @@ pub const PRECOMP_RAW_MAX: usize = 32 * 1024 * 1024;
 /// IDAT raw + другие PNG chunks и компактный индекс сегментов.
 pub const PRECOMP_BLOB_MAX: usize = 128 * 1024 * 1024 + 512 * 1024;
 /// Уровень зондирующего сжатия (решение «выгодно ли»).
-const PROBE_LEVEL: i32 = 5;
 const RAW_CAP: usize = PRECOMP_RAW_MAX;
 
 const KIND_RAW: u8 = 0;
@@ -120,8 +119,11 @@ pub fn png_precomp(png: &[u8]) -> Option<Vec<u8>> {
     if raw.len() > RAW_CAP {
         return None;
     }
-    // зондирующее сжатие: выгодно ли Zstd против deflate PNG
-    let probe = zstd::bulk::compress(&raw, PROBE_LEVEL).ok()?;
+    // Раунд 58 (27): проба на собственном оценщике (жадный L9 + rANS-счёт)
+    // — пробы обязаны совпадать с финальным кодеком, а не с чужим.
+    // Оценщик по своим потокам не включает табличные оверхеды контейнера,
+    // поэтому добавляем консервативную плашку на заголовки/сегменты.
+    let probe = aura_codec::lz_split::sample_coded_len(&raw) as usize;
     let seg_bytes = scan.segments.iter().try_fold(0usize, |total, (kind, seg)| {
         total
             .checked_add(5)?
@@ -131,7 +133,7 @@ pub fn png_precomp(png: &[u8]) -> Option<Vec<u8>> {
         .checked_add(4)?
         .checked_add(seg_bytes)?
         .checked_add(8)?
-        .checked_add(probe.len())?;
+        .checked_add(probe.saturating_add(1024))?;
     if est >= png.len() * 97 / 100 {
         return None;
     }
