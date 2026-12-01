@@ -2104,8 +2104,9 @@ fn kem_of(secret: &AuraSecret) -> Result<&crate::kem::MlKemSecretKey, String> {
     }
 }
 
-/// Первая запись конверта ML-KEM: u8 alg, u8 count, затем записи
-/// фиксированной длины ct||sealed_dek.
+/// Валидация конверта ML-KEM: u8 alg, u8 count (1..=255), затем записи
+/// фиксированной длины ct||sealed_dek. Раунд 58 (37): мультикапсула —
+/// число получателей может быть любым.
 fn envelope_first_entry(payload: &[u8]) -> Result<&[u8], String> {
     if payload.len() < 2 || payload[0] != crate::kem::KEM_ALG_MLKEM768 || payload[1] == 0 {
         return Err("Повреждённая секция crypto-envelope".into());
@@ -3204,9 +3205,9 @@ pub fn compress_aura_kem(
     level: u32,
     method: CompressMethod,
     dedup: bool,
-    recipient: &crate::kem::MlKemPublicKey,
+    recipients: &[crate::kem::MlKemPublicKey],
 ) -> Result<(), String> {
-    let plan = plan_kem(recipient)?;
+    let plan = plan_kem(recipients)?;
     if dedup {
         return compress_aura_dedup_impl(files, out, level, Some(plan), method);
     }
@@ -3231,14 +3232,10 @@ fn plan_password(pw: &str) -> Result<CryptoPlan, String> {
     })
 }
 
-fn plan_kem(recipient: &crate::kem::MlKemPublicKey) -> Result<CryptoPlan, String> {
+fn plan_kem(recipients: &[crate::kem::MlKemPublicKey]) -> Result<CryptoPlan, String> {
     let params = CryptoParams::with_mode(CryptoMode::MlKem768)?;
-    let (dek, entry) = crate::kem::encap_dek(recipient, &params.salt)?;
-    // payload секции: u8 alg, u8 count, затем записи ct||sealed_dek
-    let mut envelope = Vec::with_capacity(2 + entry.len());
-    envelope.push(crate::kem::KEM_ALG_MLKEM768);
-    envelope.push(1); // получателей (мультикапсула — будущий раунд)
-    envelope.extend_from_slice(&entry);
+    // Раунд 58 (37): мультикапсула — payload u8 alg, u8 count, записи
+    let (dek, envelope) = crate::kem::build_envelope(recipients, &params.salt)?;
     Ok(CryptoPlan {
         params,
         key: dek,
@@ -4724,7 +4721,7 @@ fn chunk_crypto_ctx(
                 .kem_envelope
                 .as_ref()
                 .ok_or("В архиве нет конверта ML-KEM")?;
-            let dek = crate::kem::decap_dek(sk, &p.salt, envelope_first_entry(env)?)?;
+            let dek = crate::kem::decap_envelope(sk, &p.salt, env)?;
             Ok(Some((dek, p.nonce_base)))
         }
     }
@@ -5482,6 +5479,37 @@ pub fn verify_aura_secret(
             Err(errors.join("; "))
         }
     })
+}
+
+#[cfg(test)]
+mod multi_recipient_tests {
+    use super::*;
+
+    /// Раунд 58 (37): мультикапсула KEM на уровне kem.rs — несколько
+    /// получателей в одном payload, чужой ключ не декапсулирует.
+    #[test]
+    fn kem_envelope_multi_recipient() {
+        let (_sk1, pk1) = crate::kem::generate_pair().unwrap();
+        let (sk2, pk2) = crate::kem::generate_pair().unwrap();
+        let (_sk3, pk3) = crate::kem::generate_pair().unwrap();
+        let salt = [7u8; 16];
+        let (dek, payload) = crate::kem::build_envelope(&[pk1, pk2, pk3], &salt).unwrap();
+        assert_eq!(payload.len(), 2 + 3 * crate::kem::MLKEM_ENVELOPE_ENTRY_LEN);
+        // получатель 2 и 3 декапсулируют один и тот же DEK
+        assert_eq!(crate::kem::decap_envelope(&sk2, &salt, &payload).unwrap(), dek);
+        let (_sk3b, _) = crate::kem::generate_pair().unwrap();
+        // чужой ключ не декапсулирует ни одну запись
+        assert!(crate::kem::decap_envelope(&_sk3b, &salt, &payload).is_err());
+        // повреждённый count
+        let mut bad = payload.clone();
+        bad[1] = 0;
+        assert!(crate::kem::decap_envelope(&sk2, &salt, &bad).is_err());
+        let mut bad2 = payload.clone();
+        bad2[1] = 4;
+        assert!(crate::kem::decap_envelope(&sk2, &salt, &bad2).is_err());
+        // пустой список получателей отклонён
+        assert!(crate::kem::build_envelope(&[], &salt).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -6598,10 +6626,12 @@ mod append_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let (sk, pk) = crate::kem::generate_pair().unwrap();
+        // Раунд 58 (37): мультикапсула — второй получатель тоже в конверте
+        let (sk2, pk2) = crate::kem::generate_pair().unwrap();
         let a = d.join("a.txt");
         std::fs::write(&a, b"AAA".repeat(50_000)).unwrap();
         let arc = d.join("kem.aura");
-        compress_aura_kem(&[a.clone()], &arc, 4, CompressMethod::Hybr, false, &pk).unwrap();
+        compress_aura_kem(&[a.clone()], &arc, 4, CompressMethod::Hybr, false, &[pk, pk2.clone()]).unwrap();
 
         // пароль к KEM-архиву не подходит; нешифрованный? он зашифрован
         let (index, _, _) = open_index(&arc).unwrap();
@@ -6610,6 +6640,9 @@ mod append_tests {
         assert!(extract_aura(&arc, &d.join("out_bad"), &index, Some("pw")).is_err());
         let (sk_wrong, _) = crate::kem::generate_pair().unwrap();
         assert!(extract_aura_secret(&arc, &d.join("out_bad"), &index, Some(&AuraSecret::MlKem(sk_wrong))).is_err());
+        // оба получателя конверта распаковывают
+        extract_aura_secret(&arc, &d.join("out_r2"), &index, Some(&AuraSecret::MlKem(sk2.clone()))).unwrap();
+        assert_eq!(std::fs::read(d.join("out_r2").join("a.txt")).unwrap(), b"AAA".repeat(50_000));
 
         // владелец ключа распаковывает
         extract_aura_secret(&arc, &d.join("out"), &index, Some(&AuraSecret::MlKem(sk.clone()))).unwrap();

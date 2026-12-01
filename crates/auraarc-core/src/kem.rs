@@ -167,6 +167,67 @@ pub fn encap_dek(
     Ok((dek, entry))
 }
 
+/// Раунд 58 (37): мультикапсула — собрать payload конверта для нескольких
+/// получателей: u8 alg, u8 count, записи ct||sealed_dek. Один DEK на всех:
+/// содержимое шифруется один раз, каждый получатель оборачивает его своим
+/// KEM. Лимит 255 — count u8.
+pub fn build_envelope(
+    recipients: &[MlKemPublicKey],
+    salt: &[u8; 16],
+) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), String> {
+    if recipients.is_empty() || recipients.len() > u8::MAX as usize {
+        return Err("Неверное число получателей ML-KEM (1..=255)".into());
+    }
+    let mut payload = Vec::with_capacity(2 + recipients.len() * MLKEM_ENVELOPE_ENTRY_LEN);
+    payload.push(KEM_ALG_MLKEM768);
+    payload.push(recipients.len() as u8);
+    // DEK случайный на архив; каждая запись оборачивает его своим shared
+    let mut dek = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut dek[..]).map_err(|e| format!("getrandom (DEK): {e}"))?;
+    for pk in recipients {
+        let ek_arr = Array::from(pk.0);
+        let ek = ml_kem::EncapsulationKey::<MlKem768>::new(&ek_arr)
+            .map_err(|_| "Некорректный публичный ключ ML-KEM".to_string())?;
+        let (ct, shared) = ek.encapsulate();
+        let nonce = envelope_nonce(salt, ct.as_slice());
+        let sealed = crate::aura::aead_seal(
+            shared.as_slice().try_into().expect("shared key 32 байт"),
+            &nonce,
+            b"aura-kem-dek-v1",
+            &dek[..],
+        )?;
+        debug_assert_eq!(sealed.len(), 48);
+        payload.extend_from_slice(ct.as_slice());
+        payload.extend_from_slice(&sealed);
+    }
+    Ok((dek, payload))
+}
+
+/// Декапсулировать DEK из payload конверта (мультикапсула): перебор записей —
+/// чужой шифртекст декапсулируется с ошибкой (implicit rejection).
+pub fn decap_envelope(
+    sk: &MlKemSecretKey,
+    salt: &[u8; 16],
+    payload: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    if payload.len() < 2 || payload[0] != KEM_ALG_MLKEM768 || payload[1] == 0 {
+        return Err("Повреждённая секция crypto-envelope".into());
+    }
+    let cnt = payload[1] as usize;
+    if payload.len() != 2 + cnt * MLKEM_ENVELOPE_ENTRY_LEN {
+        return Err("Повреждённая секция crypto-envelope (длина)".into());
+    }
+    let mut last_err = String::from("Получатель не найден в конверте ML-KEM");
+    for i in 0..cnt {
+        let entry = &payload[2 + i * MLKEM_ENVELOPE_ENTRY_LEN..2 + (i + 1) * MLKEM_ENVELOPE_ENTRY_LEN];
+        match decap_dek(sk, salt, entry) {
+            Ok(dek) => return Ok(dek),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 /// Декапсулировать DEK из записи конверта.
 pub fn decap_dek(
     sk: &MlKemSecretKey,
