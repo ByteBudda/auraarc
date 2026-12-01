@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const STAND_MAGIC: [u8; 4] = *b"HYSD";
@@ -529,6 +529,25 @@ pub fn pack_dir_fec(
     let mut next = 0u32;
     let mut stats: (u64, u64, u64, u64) = (0, 0, 0, 0);
 
+    // Раунд 58 (31): preflate-скан (полная распаковка DEFLATE + pf_worthwhile)
+    // вынесен из читателя в параллельный пул — иначе на каталогах с большим
+    // числом .png/.docx/.jar/.apk пул сжатия простаивал в ожидании читателя.
+    // Кандидаты обрабатываются по порядку; результаты идут в канал
+    // (ёмкость 4 — bounded lookahead), читатель дожидается своего индекса.
+    let pf_size = |sf: &ScannedFile| -> u64 {
+        std::fs::metadata(&sf.path).map(|m| m.len()).unwrap_or(0)
+    };
+    let pf_cands: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, sf)| {
+            let sz = pf_size(sf);
+            pf_candidate(&sf.extension) && sz >= PF_MIN && sz <= PF_MAX
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let has_pf_cands = !pf_cands.is_empty();
+
     std::thread::scope(|s| -> Result<(), String> {
         // пул сжатия
         for _ in 0..n_workers {
@@ -558,6 +577,71 @@ pub fn pack_dir_fec(
         drop(job_rx);
         drop(res_tx);
 
+        // пул preflate-сканеров (по кандидату): (индекс файла, результат)
+        let (scan_tx, scan_rx) =
+            std::sync::mpsc::sync_channel::<(usize, Option<(Vec<u8>, [u8; 32], BlockHint)>)>(4);
+        let scan_next = Arc::new(AtomicUsize::new(0));
+        if has_pf_cands {
+            let n_scan = n_workers.min(4);
+            let pf_cands = Arc::new(pf_cands);
+            for _ in 0..n_scan {
+                let scan_next = scan_next.clone();
+                let scan_tx = scan_tx.clone();
+                let files_scan = files.clone();
+                let pf_cands = pf_cands.clone();
+                s.spawn(move || loop {
+                    let si = scan_next.fetch_add(1, Ordering::Relaxed);
+                    if si >= pf_cands.len() {
+                        break;
+                    }
+                    let fi = pf_cands[si];
+                    let scanned = &files_scan[fi];
+                    let mut result = None;
+                    if let Ok(mut f) = File::open(&scanned.path) {
+                        let fsize = f.metadata().map(|m| m.len()).unwrap_or(0);
+                        let mut bytes = Vec::with_capacity(fsize as usize);
+                        if f.read_to_end(&mut bytes).is_ok() {
+                            let sp = if scanned.extension == "png" {
+                                png_split_checked(&bytes)
+                            } else {
+                                zip_split_checked(&bytes)
+                            };
+                            if let Some(sp) = sp {
+                                let mut b =
+                                    Vec::with_capacity(sp.rec.len() + sp.raw.len() + 10);
+                                put_varint(&mut b, sp.rec.len() as u64);
+                                b.extend_from_slice(&sp.rec);
+                                b.extend_from_slice(&sp.raw);
+                                if pf_worthwhile(&bytes, &b) {
+                                    // Раунд 58 (31): переклассификация по
+                                    // содержимому sp.raw — иначе preflate-файлы
+                                    // унаследуют BlockHint::Deflate и распазнанные
+                                    // PNG-сканы (нужен Delta) и XML/байткод из ZIP
+                                    // клеились в один solid-блок с deflate-режимом.
+                                    let take = sp.raw.len().min(1 << 14);
+                                    let mut sample = Vec::with_capacity(take * 2);
+                                    sample.extend_from_slice(&sp.raw[..take]);
+                                    if sp.raw.len() > take {
+                                        let mid = sp.raw.len() / 2;
+                                        let end = (mid + take).min(sp.raw.len());
+                                        sample.extend_from_slice(&sp.raw[mid..end]);
+                                    }
+                                    let hint = classify_file_sample(&scanned.extension, &sample)
+                                        .block_hint();
+                                    let hash = *Hasher::new().update(&bytes).finalize().as_bytes();
+                                    result = Some((b, hash, hint));
+                                }
+                            }
+                        }
+                    }
+                    if scan_tx.send((fi, result)).is_err() {
+                        break;
+                    }
+                });
+            }
+        }
+        drop(scan_tx);
+
         // читатель: файлы → FastCDC → индекс дедупа → блоки в job_tx
         let files_c = files.clone();
         let files_out = stand_files.clone();
@@ -584,6 +668,39 @@ pub fn pack_dir_fec(
             let mut stats = (0u64, 0u64, 0u64); // chunks, dup_chunks, dup_bytes
             let mut cur: Vec<u8> = Vec::with_capacity(BLOCK_TARGET + (1 << 20));
             let mut block_idx = 0u32;
+            let cand_flag: Vec<bool> = files_c
+                .iter()
+                .map(|sf| {
+                    let sz = std::fs::metadata(&sf.path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    pf_candidate(&sf.extension) && sz >= PF_MIN && sz <= PF_MAX
+                })
+                .collect();
+            // результаты сканеров, пришедшие раньше очереди (буфер ≤ канала)
+            let mut pf_pending: HashMap<usize, Option<(Vec<u8>, [u8; 32], BlockHint)>> =
+                HashMap::new();
+            let mut scan_done = !has_pf_cands;
+            // дождаться результата preflate-скана файла fi (в порядке файлов)
+            let mut await_scan =
+                |pf_pending: &mut HashMap<usize, Option<(Vec<u8>, [u8; 32], BlockHint)>>,
+                 fi: usize|
+                 -> Result<Option<(Vec<u8>, [u8; 32], BlockHint)>, String> {
+                    loop {
+                        if let Some(r) = pf_pending.remove(&fi) {
+                            return Ok(r);
+                        }
+                        if scan_done {
+                            return Err("HYSD: preflate-сканер не отдал результат".into());
+                        }
+                        match scan_rx.recv() {
+                            Ok((i, r)) => {
+                                pf_pending.insert(i, r);
+                            }
+                            Err(_) => scan_done = true,
+                        }
+                    }
+                };
             let mut current_block_hint = BlockHint::Generic;
             let mut range_total = 0usize;
             // обработка чанка: дедуп + добавление в solid-блок; хеш файла —
@@ -639,31 +756,15 @@ pub fn pack_dir_fec(
                 let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
                 let size = f.metadata().map_err(|e| e.to_string())?.len();
                 raw_c.fetch_add(size, Ordering::Relaxed);
-                // preflate-попытка: png/zip-семейство 4 КиБ…256 МиБ,
-                // байт-точный раундтрип; при успехе хранится журнал + raw
-                // (откат при несовпадении)
+                // preflate: результат параллельного сканера (см. пул выше);
+                // неуспех → обычный режим с того же файла (курсор не тронут)
                 let mut pf: Option<(Vec<u8>, [u8; 32])> = None; // (stored, hash оригинала)
-                let ext = &scanned.extension;
-                if pf_candidate(ext) && size >= PF_MIN && size <= PF_MAX {
-                    let mut bytes = Vec::with_capacity(size as usize);
-                    f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                    let sp = if ext == "png" {
-                        png_split_checked(&bytes)
-                    } else {
-                        zip_split_checked(&bytes)
-                    };
-                    if let Some(sp) = sp {
-                        let mut b = Vec::with_capacity(sp.rec.len() + sp.raw.len() + 10);
-                        put_varint(&mut b, sp.rec.len() as u64);
-                        b.extend_from_slice(&sp.rec);
-                        b.extend_from_slice(&sp.raw);
-                        if pf_worthwhile(&bytes, &b) {
-                            let hash = *Hasher::new().update(&bytes).finalize().as_bytes();
-                            pf = Some((b, hash));
-                        }
+                let mut pf_hint = file_hint;
+                if cand_flag[fi] {
+                    if let Some((stored, hash, hint)) = await_scan(&mut pf_pending, fi)? {
+                        pf = Some((stored, hash));
+                        pf_hint = hint;
                     }
-                    // курсор вернулся в начало: неудача → обычный режим с того же файла
-                    f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
                 }
                 let mut hasher = Hasher::new();
                 let mut ranges: Vec<(u32, u64, u64)> = Vec::new();
@@ -674,7 +775,7 @@ pub fn pack_dir_fec(
                             &stored[o..o + l],
                             &mut ranges,
                             &mut hasher,
-                            file_hint,
+                            pf_hint,
                             &mut current_block_hint,
                         )?;
                     }

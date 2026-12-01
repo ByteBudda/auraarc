@@ -1037,3 +1037,18 @@ lz_split.rs:
   с sparse_mode.
 
 Тесты: codec 89, core 95, 0 warnings; media 99.8% @ 37 МиБ/с OK.
+
+## Раунд 58 (31) — stand.rs: параллельный preflate-скан и переклассификация
+
+pack_dir_fec: полная распаковка DEFLATE (png/zip_split_checked) и
+pf_worthwhile вынесены из единственного потока-читателя в пул из
+≤4 сканеров (кандидаты по порядку, канал ёмкостью 4 — bounded
+lookahead; читатель дожидается своего индекса, буфер ≤ 4 результатов).
+После успешного preflate файл переклассифицируется по содержимому
+sp.raw (classify_file_sample: первые 16 КиБ + середина) вместо
+наследованного BlockHint::Deflate — распакованные PNG-сканы (Delta)
+и XML/байткод из ZIP больше не клеятся в один solid-блок с
+deflate-режимом.
+
+Тесты: codec 89+11 (stand_preflate_png, zip-fallback OK), core 95;
+media 99.8% @ 39 МиБ/с, раундтрип OK.
