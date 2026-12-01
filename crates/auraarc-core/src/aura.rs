@@ -1650,6 +1650,7 @@ fn compress_chunk_owned(
                 let mut timing = aura_codec::block::HybrBlockTiming::default();
                 // Раунд 58 (20): история предыдущего чанка — объединённый
                 // буфер, пробы на чанке, полный путь через шов.
+                if std::env::var_os("AURA_HIST_DEBUG").is_some() { eprintln!("[HIST] history={:?} len={}", history.as_ref().map(|h| h.len()), data.len()); }
                 let result = match history.as_ref() {
                     Some(h) => {
                         let tail_len = h.len().min(HISTORY_TAIL);
@@ -1740,11 +1741,30 @@ fn compress_chunk_owned(
                 }
                 result?
             } else {
-                aura_codec::block::compress_block_hybr_if_smaller_with_hash(
-                    &data,
-                    level,
-                    &chunk_hash,
-                )?
+                // Раунд 58 (20): история должна работать и без профиля —
+                // иначе реальный пакер (без AURA_PROFILE) теряет швы.
+                match history.as_ref() {
+                    Some(h) => {
+                        let tail_len = h.len().min(HISTORY_TAIL);
+                        let tail = &h[h.len() - tail_len..];
+                        let mut combined = Vec::with_capacity(tail_len + data.len());
+                        combined.extend_from_slice(tail);
+                        combined.extend_from_slice(&data);
+                        let mut timing = aura_codec::block::HybrBlockTiming::default();
+                        aura_codec::block::compress_block_hybr_history_if_smaller(
+                            &combined,
+                            tail_len,
+                            level,
+                            &chunk_hash,
+                            &mut timing,
+                        )?
+                    }
+                    None => aura_codec::block::compress_block_hybr_if_smaller_with_hash(
+                        &data,
+                        level,
+                        &chunk_hash,
+                    )?,
+                }
             };
             if let Some(packed) = packed {
                 return Ok((packed, CODEC_HYBR, false, chunk_hash));
@@ -4537,9 +4557,10 @@ fn read_chunk_fh(
             None => zeroize::Zeroizing::new(raw.to_vec()),
         };
         // Раунд 58 (20): чанк с историей — по правилу v1 предшественник без
-        // истории; декодируем его inline и передаём как history.
-        let history: Option<zeroize::Zeroizing<Vec<u8>>> =
-            if aura_codec::block::container_history_len(&comp)? > 0 {
+        // истории; декодируем его inline и передаём ХВОСТ длиной history_len
+        // (в контейнере хранится длина истории, а не всего предшественника).
+        let want_hist = aura_codec::block::container_history_len(&comp)?;
+        let history: Option<zeroize::Zeroizing<Vec<u8>>> = if want_hist > 0 {
                 if ci == 0 {
                     return Err("Чанк 0 не может ссылаться на историю".into());
                 }
@@ -4561,12 +4582,12 @@ fn read_chunk_fh(
                 if aura_codec::block::container_history_len(&prev_comp)? > 0 {
                     return Err("Цепочка истории глубже 1 не поддерживается".into());
                 }
-                Some(zeroize::Zeroizing::new(decode_chunk_comp(
-                    prev,
-                    ci - 1,
-                    &prev_comp,
-                    None,
-                )?))
+                let mut prev_data = decode_chunk_comp(prev, ci - 1, &prev_comp, None)?;
+                if prev_data.len() < want_hist {
+                    return Err("Предшественник короче истории".into());
+                }
+                let start = prev_data.len() - want_hist;
+                Some(zeroize::Zeroizing::new(prev_data.split_off(start)))
             } else {
                 None
             };

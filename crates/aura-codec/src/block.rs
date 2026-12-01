@@ -718,32 +718,26 @@ fn best_delta_transform(data: &[u8]) -> Option<(usize, bool)> {
     if cands.is_empty() {
         return None;
     }
-    // Финал: честный замер zstd-19 на сэмпле 1 МиБ. Проба обязана совпадать
-    // с финальным кодеком: на x-ray byte-2 выигрывает у word-4 на уровнях
-    // 1-12 и ПРОИГРЫВАЕТ на 19-м — слабый зонд выбирает не тот вариант.
+    // Финал: собственный оценщик (жадный L9 + точный rANS-счёт на сэмпле).
+    // Проба обязана совпадать с финальным кодеком: byte-2 и word-4
+    // по-разному ранжируются у zstd и у нашего Split-LZ.
     // Кандидатов после энтропийного фильтра обычно 1-2 (текст/медиа — ноль),
     // зонд платят только структурные блоки.
     cands.sort_by(|a, b| a.2.total_cmp(&b.2));
-    let mut c19 = zstd::bulk::Compressor::new(19).ok()?;
-    let base = c19.compress(sample).map_or(sample.len(), |c| c.len());
-    let mut best: Option<(usize, bool, usize)> = None;
+    let base = crate::lz_split::sample_coded_len(sample);
+    let mut best: Option<(usize, bool, u64)> = None;
     for &(stride, word, _) in &cands {
         let d = if word {
             delta_encode_word(sample, stride)
         } else {
             delta_encode(sample, stride)
         };
-        if let Ok(z) = c19.compress(&d) {
-            if z.len() * 100 < base * 97 && best.map_or(true, |(_, _, bs)| z.len() < bs) {
-                best = Some((stride, word, z.len()));
-            }
+        let z = crate::lz_split::sample_coded_len(&d);
+        if z * 100 < base * 97 && best.map_or(true, |(_, _, bs)| z < bs) {
+            best = Some((stride, word, z));
         }
     }
-    let chosen = best.map(|(s, w, _)| (s, w));
-    if std::env::var_os("AURA_DELTA_DEBUG").is_some() {
-        eprintln!("[DELTA_DEBUG] base={base:?} best={chosen:?}");
-    }
-    chosen
+    best.map(|(s, w, _)| (s, w))
 
 }
 
@@ -1308,7 +1302,7 @@ fn compress_block_hybr_unchecked(
     // Раунд 58 (12/13): на максимальном HYBR-уровне fallback — сразу
     // zstd-19 (на текстах/БД его парсинг плотнее Split-LZ и zstd-9;
     // отдельный проход zstd-9 избыточен — zstd-19 всегда не крупнее).
-    let fallback = if level >= 9 {
+    let fallback = if level >= 9 && std::env::var_os("AURA_NO_ZSTD19").is_none() {
         let z19_started = timing.as_ref().map(|_| std::time::Instant::now());
         let z19 = compress_block_unchecked_with_hint(data, history_len, 19, src_hash, hint)?;
         add_hybr_stage_time(&mut timing, z19_started, HybrStage::Fallback);
@@ -1397,7 +1391,11 @@ fn compress_block_hybr_unchecked(
     // HYBR-парсинг нужен только при (a) трансформ-сигнале (дельта/BCJ2),
     // (b) структурных повторах, где zstd-19 оставил шанс (ratio > 0.55:
     // таблицы телестрима ~0.95), (c) низком уровне.
+    // Без zstd-19 (AURA_NO_ZSTD19=1) гейт открыт всегда: иначе плотный
+    // текст вообще не доходит до Split-LZ и честный нативный замер
+    // становится замером zstd-9.
     let want_split = level < 9
+        || std::env::var_os("AURA_NO_ZSTD19").is_some()
         || delta_transformed
         || fallback_len as f64 > data.len() as f64 * 0.55
         || std::env::var_os("AURA_SPLIT_ALWAYS").is_some();
