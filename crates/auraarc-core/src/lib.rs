@@ -5,6 +5,7 @@ pub mod archives;
 pub mod aura;
 mod extract_cache;
 mod extract_order;
+pub mod kem;
 pub mod png;
 pub mod sfx;
 pub mod volumes;

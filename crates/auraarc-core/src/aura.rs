@@ -352,6 +352,9 @@ pub struct AuraIndex {
     /// Прочие секции футера (crypto-envelope под ML-KEM и будущие):
     /// хранятся без интерпретации и переносятся при append как есть.
     pub sections: Vec<FooterSection>,
+    /// Payload секции crypto-envelope (kind 2) — используется при
+    /// декапсуляции DEK; в sections остаётся копия для переноса при append.
+    pub kem_envelope: Option<Vec<u8>>,
 }
 
 impl AuraIndex {
@@ -1091,9 +1094,17 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
                 return Err("Повреждённая секция tombstones .aura (хвост)".into());
             }
         } else {
+            if kind == FOOTER_SEC_CRYPTO_ENVELOPE {
+                // первичная валидация конверта: записи фиксированной длины
+                envelope_first_entry(&payload)?;
+            }
             sections.push(FooterSection { kind, payload });
         }
     }
+    let kem_envelope = sections
+        .iter()
+        .find(|s| s.kind == FOOTER_SEC_CRYPTO_ENVELOPE)
+        .map(|s| s.payload.clone());
     tombstones.sort_unstable();
     tombstones.dedup();
     // Применение tombstones: записи с такими именами вычеркиваются из
@@ -1147,6 +1158,7 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         chunks,
         tombstones,
         sections,
+        kem_envelope,
         // v1: смещения вычисляются накопительно (prepare_chunks); v2: явные
         chunk_offsets: if has_explicit_offsets {
             chunk_offsets
@@ -1908,6 +1920,8 @@ fn fec_recover_comp(
 /// параметы Argon2id + соль + базовый nonce. Чанки начинаются после него.
 pub const CRYPTO_HDR_SIZE: u64 = 64;
 const CRYPTO_MAGIC: &[u8; 8] = b"AURACR01";
+/// v2 (Раунд 58 (33)): ML-KEM-768 режим.
+const CRYPTO_MAGIC_V2: &[u8; 8] = b"AURACR02";
 /// KDF limits: memory ceiling 256 MiB and aggregate work ceiling 1 GiB-pass.
 const AURA_ARGON2_MAX_MEMORY_KIB: u32 = 256 * 1024;
 const AURA_ARGON2_MAX_TIME_COST: u32 = 16;
@@ -1933,9 +1947,19 @@ fn argon2_costs_within_budget(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> bool
 /// Производный ключ в zeroize-обёртке: зануляется при уничтожении.
 type AuraKey = zeroize::Zeroizing<[u8; 32]>;
 
+/// Режим защиты архива (Раунд 58 (33)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CryptoMode {
+    /// Пароль → Argon2id → ключ чанков (v1, magic AURACR01).
+    Argon2,
+    /// ML-KEM-768 конверт случайного DEK в футере (v2, magic AURACR02).
+    MlKem768,
+}
+
 /// Параметры KDF/AEAD зашифрованного архива.
 #[derive(Clone, Debug)]
 pub struct CryptoParams {
+    pub mode: CryptoMode,
     pub salt: [u8; 16],
     pub nonce_base: [u8; 24],
     pub m_cost_kib: u32,
@@ -1945,12 +1969,17 @@ pub struct CryptoParams {
 
 impl CryptoParams {
     pub fn new() -> Result<Self, String> {
+        Self::with_mode(CryptoMode::Argon2)
+    }
+
+    pub fn with_mode(mode: CryptoMode) -> Result<Self, String> {
         let mut salt = [0u8; 16];
         let mut nonce_base = [0u8; 24];
         // сбой генератора не должен молча дать нулевую соль/nonce
         getrandom::getrandom(&mut salt).map_err(|e| format!("getrandom (соль): {e}"))?;
         getrandom::getrandom(&mut nonce_base).map_err(|e| format!("getrandom (nonce): {e}"))?;
         Ok(Self {
+            mode,
             salt,
             nonce_base,
             // OWASP: 19 МиБ, t=2, p=1
@@ -1962,38 +1991,71 @@ impl CryptoParams {
 
     fn to_bytes(&self) -> [u8; 64] {
         let mut b = [0u8; 64];
-        b[..8].copy_from_slice(CRYPTO_MAGIC);
-        b[8..12].copy_from_slice(&1u32.to_le_bytes()); // версия заголовка
-        b[12..16].copy_from_slice(&self.m_cost_kib.to_le_bytes());
-        b[16..20].copy_from_slice(&self.t_cost.to_le_bytes());
-        b[20..24].copy_from_slice(&self.p_cost.to_le_bytes());
+        match self.mode {
+            CryptoMode::Argon2 => {
+                // v1 — байт-в-байт прежняя раскладка (совместимость)
+                b[..8].copy_from_slice(CRYPTO_MAGIC);
+                b[8..12].copy_from_slice(&1u32.to_le_bytes()); // версия заголовка
+                b[12..16].copy_from_slice(&self.m_cost_kib.to_le_bytes());
+                b[16..20].copy_from_slice(&self.t_cost.to_le_bytes());
+                b[20..24].copy_from_slice(&self.p_cost.to_le_bytes());
+            }
+            CryptoMode::MlKem768 => {
+                // v2: magic AURACR02, ver 2, mode, резерв, salt, nonce_base
+                b[..8].copy_from_slice(CRYPTO_MAGIC_V2);
+                b[8..12].copy_from_slice(&2u32.to_le_bytes());
+                b[12] = 2; // mode = mlkem768
+            }
+        }
         b[24..40].copy_from_slice(&self.salt);
         b[40..64].copy_from_slice(&self.nonce_base);
         b
     }
 
     fn parse(b: &[u8]) -> Option<Self> {
-        if b.len() < 64 || b[..8] != *CRYPTO_MAGIC {
+        if b.len() < 64 {
             return None;
         }
         // версия заголовка KDF: чужие версии не интерпретируем
-        let ver = u32::from_le_bytes(b[8..12].try_into().ok()?);
-        if ver != 1 {
-            return None;
+        if b[..8] == *CRYPTO_MAGIC {
+            let ver = u32::from_le_bytes(b[8..12].try_into().ok()?);
+            if ver != 1 {
+                return None;
+            }
+            let m_cost_kib = u32::from_le_bytes(b[12..16].try_into().ok()?);
+            let t_cost = u32::from_le_bytes(b[16..20].try_into().ok()?);
+            let p_cost = u32::from_le_bytes(b[20..24].try_into().ok()?);
+            if !argon2_costs_within_budget(m_cost_kib, t_cost, p_cost) {
+                return None;
+            }
+            return Some(Self {
+                mode: CryptoMode::Argon2,
+                m_cost_kib,
+                t_cost,
+                p_cost,
+                salt: b[24..40].try_into().ok()?,
+                nonce_base: b[40..64].try_into().ok()?,
+            });
         }
-        let m_cost_kib = u32::from_le_bytes(b[12..16].try_into().ok()?);
-        let t_cost = u32::from_le_bytes(b[16..20].try_into().ok()?);
-        let p_cost = u32::from_le_bytes(b[20..24].try_into().ok()?);
-        if !argon2_costs_within_budget(m_cost_kib, t_cost, p_cost) {
-            return None;
+        if b[..8] == *CRYPTO_MAGIC_V2 {
+            let ver = u32::from_le_bytes(b[8..12].try_into().ok()?);
+            if ver != 2 {
+                return None;
+            }
+            let mode = match b[12] {
+                2 => CryptoMode::MlKem768,
+                _ => return None,
+            };
+            return Some(Self {
+                mode,
+                m_cost_kib: 0,
+                t_cost: 0,
+                p_cost: 0,
+                salt: b[24..40].try_into().ok()?,
+                nonce_base: b[40..64].try_into().ok()?,
+            });
         }
-        Some(Self {
-            m_cost_kib,
-            t_cost,
-            p_cost,
-            salt: b[24..40].try_into().ok()?,
-            nonce_base: b[40..64].try_into().ok()?,
-        })
+        None
     }
 }
 
@@ -2010,6 +2072,51 @@ fn derive_key(pw: &str, p: &CryptoParams) -> Result<AuraKey, String> {
     Ok(key)
 }
 
+/// Способ доступа к зашифрованному архиву (Раунд 58 (33)).
+#[derive(Clone)]
+pub enum AuraSecret {
+    /// Пароль (режим v1: Argon2id).
+    Password(String),
+    /// Секретный ключ ML-KEM-768 (режим v2: конверт в футере).
+    MlKem(crate::kem::MlKemSecretKey),
+}
+
+impl std::fmt::Debug for AuraSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password(_) => write!(f, "AuraSecret::Password(***)"),
+            Self::MlKem(_) => write!(f, "AuraSecret::MlKem(***)"),
+        }
+    }
+}
+
+fn password_of(secret: &AuraSecret) -> Result<&str, String> {
+    match secret {
+        AuraSecret::Password(pw) => Ok(pw),
+        AuraSecret::MlKem(_) => Err("Архив защищён паролем — ML-KEM-ключ не подходит".into()),
+    }
+}
+
+fn kem_of(secret: &AuraSecret) -> Result<&crate::kem::MlKemSecretKey, String> {
+    match secret {
+        AuraSecret::MlKem(sk) => Ok(sk),
+        AuraSecret::Password(_) => Err("Архив защищён ML-KEM — пароль не подходит".into()),
+    }
+}
+
+/// Первая запись конверта ML-KEM: u8 alg, u8 count, затем записи
+/// фиксированной длины ct||sealed_dek.
+fn envelope_first_entry(payload: &[u8]) -> Result<&[u8], String> {
+    if payload.len() < 2 || payload[0] != crate::kem::KEM_ALG_MLKEM768 || payload[1] == 0 {
+        return Err("Повреждённая секция crypto-envelope".into());
+    }
+    let cnt = payload[1] as usize;
+    if payload.len() != 2 + cnt * crate::kem::MLKEM_ENVELOPE_ENTRY_LEN {
+        return Err("Повреждённая секция crypto-envelope (длина)".into());
+    }
+    Ok(&payload[2..2 + crate::kem::MLKEM_ENVELOPE_ENTRY_LEN])
+}
+
 /// Nonce чанка: базовый nonce, первые 8 байт — счётчик BE (+ index).
 fn chunk_nonce(base: &[u8; 24], ci: u64) -> [u8; 24] {
     let mut n = *base;
@@ -2020,7 +2127,7 @@ fn chunk_nonce(base: &[u8; 24], ci: u64) -> [u8; 24] {
 
 /// Зашифровать/расшифровать чанк XChaCha20-Poly1305; AAD — BLAKE3-хеш
 /// чанка (из футера): подмена чанка в архиве не проходит AEAD.
-fn aead_seal(
+pub(crate) fn aead_seal(
     key: &[u8; 32],
     nonce: &[u8; 24],
     aad: &[u8],
@@ -2036,7 +2143,7 @@ fn aead_seal(
         .map_err(|_| "Не удалось зашифровать чанк".to_string())
 }
 
-fn aead_open(
+pub(crate) fn aead_open(
     key: &[u8; 32],
     nonce: &[u8; 24],
     aad: &[u8],
@@ -3069,17 +3176,91 @@ pub fn compress_aura_m(
     method: CompressMethod,
     dedup: bool,
 ) -> Result<(), String> {
+    let secret = password.map(|pw| AuraSecret::Password(pw.to_string()));
+    compress_aura_secret(files, out, level, secret.as_ref(), method, dedup)
+}
+
+/// Раунд 58 (33): упаковка с явным секретом (пароль или ML-KEM-режим).
+pub fn compress_aura_secret(
+    files: &[PathBuf],
+    out: &Path,
+    level: u32,
+    secret: Option<&AuraSecret>,
+    method: CompressMethod,
+    dedup: bool,
+) -> Result<(), String> {
+    let plan = plan_from_secret(secret)?;
     if dedup {
-        return compress_aura_dedup_impl(files, out, level, password, method);
+        return compress_aura_dedup_impl(files, out, level, plan, method);
     }
-    compress_aura_pw_m(files, out, level, password, method)
+    compress_aura_pw_m(files, out, level, plan, method)
+}
+
+/// Раунд 58 (33): упаковка, защищённая ML-KEM-768: случайный DEK заворачивается
+/// в конверт получателя (секция футера kind 2); содержимое — XChaCha20-Poly1305.
+pub fn compress_aura_kem(
+    files: &[PathBuf],
+    out: &Path,
+    level: u32,
+    method: CompressMethod,
+    dedup: bool,
+    recipient: &crate::kem::MlKemPublicKey,
+) -> Result<(), String> {
+    let plan = plan_kem(recipient)?;
+    if dedup {
+        return compress_aura_dedup_impl(files, out, level, Some(plan), method);
+    }
+    compress_aura_pw_m(files, out, level, Some(plan), method)
+}
+
+/// План шифрования упаковки (Раунд 58 (33)): ключ чанков + параметры
+/// заголовка + конверт ML-KEM (если режим KEM).
+struct CryptoPlan {
+    params: CryptoParams,
+    key: AuraKey,
+    envelope: Option<Vec<u8>>,
+}
+
+fn plan_password(pw: &str) -> Result<CryptoPlan, String> {
+    let params = CryptoParams::new()?; // Argon2
+    let key = derive_key(pw, &params)?;
+    Ok(CryptoPlan {
+        params,
+        key,
+        envelope: None,
+    })
+}
+
+fn plan_kem(recipient: &crate::kem::MlKemPublicKey) -> Result<CryptoPlan, String> {
+    let params = CryptoParams::with_mode(CryptoMode::MlKem768)?;
+    let (dek, entry) = crate::kem::encap_dek(recipient, &params.salt)?;
+    // payload секции: u8 alg, u8 count, затем записи ct||sealed_dek
+    let mut envelope = Vec::with_capacity(2 + entry.len());
+    envelope.push(crate::kem::KEM_ALG_MLKEM768);
+    envelope.push(1); // получателей (мультикапсула — будущий раунд)
+    envelope.extend_from_slice(&entry);
+    Ok(CryptoPlan {
+        params,
+        key: dek,
+        envelope: Some(envelope),
+    })
+}
+
+fn plan_from_secret(secret: Option<&AuraSecret>) -> Result<Option<CryptoPlan>, String> {
+    match secret {
+        None => Ok(None),
+        Some(AuraSecret::Password(pw)) => Ok(Some(plan_password(pw)?)),
+        Some(AuraSecret::MlKem(_)) => Err(
+            "Для упаковки нужен публичный ключ получателя (compress_aura_kem)".into(),
+        ),
+    }
 }
 
 fn compress_aura_dedup_impl(
     files: &[PathBuf],
     out: &Path,
     level: u32,
-    password: Option<&str>,
+    plan: Option<CryptoPlan>,
     method: CompressMethod,
 ) -> Result<(), String> {
     if files.is_empty() {
@@ -3092,19 +3273,16 @@ fn compress_aura_dedup_impl(
         ka.cmp(&kb).then_with(|| a.0.cmp(&b.0))
     });
     let codec_cfg = codec_cfg_for(level, method);
-    let crypto_params = match password {
-        Some(_) => Some(CryptoParams::new()?),
-        None => None,
-    };
+    let crypto_params = plan.as_ref().map(|p| p.params.clone());
     let crypto_flags = if crypto_params.is_some() {
         FLAG_ENCRYPTED
     } else {
         0
     };
-    let crypto_ctx: Option<(AuraKey, [u8; 24])> = match (&crypto_params, password) {
-        (Some(p), Some(pw)) => Some((derive_key(pw, p)?, p.nonce_base)),
-        _ => None,
-    };
+    let crypto_ctx: Option<(AuraKey, [u8; 24])> = plan
+        .as_ref()
+        .map(|p| (p.key.clone(), p.params.nonce_base));
+    let kem_envelope = plan.as_ref().and_then(|p| p.envelope.clone());
 
     let tmp = tmp_aura_path(out);
     let _ = std::fs::remove_file(&tmp);
@@ -3170,7 +3348,19 @@ fn compress_aura_dedup_impl(
         packed.end_pos,
     );
     let mut output_pos = packed.end_pos;
-    let footer = build_footer(&packed.files, &packed.chunks, &[], &[])?;
+    // Раунд 58 (33): конверт ML-KEM переносится в футер как секция kind 2
+    let carried_env = kem_envelope
+        .as_ref()
+        .map(|payload| FooterSection {
+            kind: FOOTER_SEC_CRYPTO_ENVELOPE,
+            payload: payload.clone(),
+    });
+    let footer = build_footer(
+        &packed.files,
+        &packed.chunks,
+        &[],
+        carried_env.as_slice(),
+    )?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
@@ -3743,14 +3933,14 @@ pub fn compress_aura_pw(
     level: u32,
     password: Option<&str>,
 ) -> Result<(), String> {
-    compress_aura_pw_m(files, out, level, password, CompressMethod::Hybr)
+    compress_aura_pw_m(files, out, level, password.map(plan_password).transpose()?, CompressMethod::Hybr)
 }
 
 fn compress_aura_pw_m(
     files: &[PathBuf],
     out: &Path,
     level: u32,
-    password: Option<&str>,
+    plan: Option<CryptoPlan>,
     method: CompressMethod,
 ) -> Result<(), String> {
     if files.is_empty() {
@@ -3768,19 +3958,16 @@ fn compress_aura_pw_m(
     let codec_cfg = codec_cfg_for(level, method);
     // Этап 3: шифрование — заголовок KDF пишется в НАЧАЛО файла, чанки
     // зашифровываются в воркерах; криптоконтекст передаётся в пул.
-    let crypto_params = match password {
-        Some(_) => Some(CryptoParams::new()?),
-        None => None,
-    };
+    let crypto_params = plan.as_ref().map(|p| p.params.clone());
     let crypto_flags = if crypto_params.is_some() {
         FLAG_ENCRYPTED
     } else {
         0
     };
-    let crypto_ctx: Option<(AuraKey, [u8; 24])> = match (&crypto_params, password) {
-        (Some(p), Some(pw)) => Some((derive_key(pw, p)?, p.nonce_base)),
-        _ => None,
-    };
+    let crypto_ctx: Option<(AuraKey, [u8; 24])> = plan
+        .as_ref()
+        .map(|p| (p.key.clone(), p.params.nonce_base));
+    let kem_envelope = plan.as_ref().and_then(|p| p.envelope.clone());
 
     // атомарная запись: пишем во временный файл и переименовываем в конце.
     // Иначе обрыв упаковки (сбой/закрытие процесса) оставляет битый .aura
@@ -3840,7 +4027,19 @@ fn compress_aura_pw_m(
         packed.end_pos,
     );
     let mut output_pos = packed.end_pos;
-    let footer = build_footer(&packed.files, &packed.chunks, &[], &[])?;
+    // Раунд 58 (33): конверт ML-KEM переносится в футер как секция kind 2
+    let carried_env = kem_envelope
+        .as_ref()
+        .map(|payload| FooterSection {
+            kind: FOOTER_SEC_CRYPTO_ENVELOPE,
+            payload: payload.clone(),
+    });
+    let footer = build_footer(
+        &packed.files,
+        &packed.chunks,
+        &[],
+        carried_env.as_slice(),
+    )?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
@@ -4078,7 +4277,7 @@ fn append_aura_dedup(
     path: &Path,
     files: &[PathBuf],
     level: u32,
-    password: Option<&str>,
+    secret: Option<&AuraSecret>,
     method: CompressMethod,
     index: AuraIndex,
     (fo, fl): (u64, u64),
@@ -4091,23 +4290,11 @@ fn append_aura_dedup(
     // Раунд 58 (32): удаление-only (без новых файлов) не требует ключа —
     // футер в зашифрованном архиве хранится открытым текстом.
     let crypto: Option<(AuraKey, [u8; 24])> = if new_entries.is_empty() {
-        if password.is_some() && index.crypto.is_none() {
-            return Err("Архив не зашифрован — пароль не применяется".into());
-        }
+        // удаление-only: ключ не нужен — только валидация секрета
+        validate_secret_mode(&index, secret)?;
         None
     } else {
-        match &index.crypto {
-            Some(p) => {
-                let pw = password.ok_or("Требуется пароль")?;
-                Some((derive_key(pw, p)?, p.nonce_base))
-            }
-            None => {
-                if password.is_some() {
-                    return Err("Архив не зашифрован — пароль не применяется".into());
-                }
-                None
-            }
-        }
+        resolve_index_key(&index, secret)?
     };
     let codec_cfg = codec_cfg_for(level, method);
     let fec = index.flags & FLAG_HAS_FEC != 0;
@@ -4148,7 +4335,7 @@ fn append_aura_dedup(
         let mut f = super::volumes::AuraReader::open(path)?;
         let file_len = f.total_len()?;
         let offsets = prepare_chunks(&index, file_len)?;
-        let ctx = chunk_crypto_ctx(&index, password)?;
+        let ctx = chunk_crypto_ctx(&index, secret)?;
         for (ci, c) in index.chunks.iter().enumerate() {
             let comp = read_chunk_fh(&mut f, &index, ci, &offsets, ctx.as_ref())?;
             let raw = decode_chunk_comp(c, ci, &comp, None)?;
@@ -4284,33 +4471,35 @@ pub fn append_aura_m_with_removals(
     method: CompressMethod,
     remove: &[String],
 ) -> Result<(), String> {
+    let secret = password.map(|pw| AuraSecret::Password(pw.to_string()));
+    append_aura_secret_m_with_removals(path, files, level, secret.as_ref(), method, remove)
+}
+
+/// Раунд 58 (33): то же с явным секретом (пароль или ML-KEM-ключ).
+pub fn append_aura_secret_m_with_removals(
+    path: &Path,
+    files: &[PathBuf],
+    level: u32,
+    secret: Option<&AuraSecret>,
+    method: CompressMethod,
+    remove: &[String],
+) -> Result<(), String> {
     let remove = normalize_tombstone_names(remove)?;
     // (fo, fl) — ПРИНЯТЫЙ трейлер (последний в файле или найденный
     // backscan'ом): по нему append обрежет хвост оборванного добавления
     let (index, fo, fl) = open_index(path)?;
     // этап 6: дедуп-архив — чанки дедуплицируются против чанк-стора
     if index.flags & FLAG_HAS_DEDUP != 0 {
-        return append_aura_dedup(path, files, level, password, method, index, (fo, fl), &remove);
+        return append_aura_dedup(path, files, level, secret, method, index, (fo, fl), &remove);
     }
-    // криптоконтекст: зашифрованный архив требует тот же пароль
-    let crypto: Option<(AuraKey, [u8; 24])> = match &index.crypto {
-        Some(p) => {
-            let pw = password.ok_or("Требуется пароль")?;
-            Some((derive_key(pw, p)?, p.nonce_base))
-        }
-        None => {
-            if password.is_some() {
-                return Err("Архив не зашифрован — пароль не применяется".into());
-            }
-            None
-        }
-    };
     let new_entries = collect_entries(files)?;
     if new_entries.is_empty() {
         if remove.is_empty() {
             return Ok(());
         }
-        // удаление-only: перезапись футера на месте (чанки не трогаем);
+        // удаление-only: ключ не нужен — только валидация секрета
+        validate_secret_mode(&index, secret)?;
+        // перезапись футера на месте (чанки не трогаем);
         // prepare_append уже зафиксировал старый футер как резервную копию
         let (_, _, sink_start) =
             prepare_append(path, &index, (fo, fl))?;
@@ -4332,6 +4521,8 @@ pub fn append_aura_m_with_removals(
         );
     }
     let codec_cfg = codec_cfg_for(level, method);
+    // криптоконтекст: зашифрованный архив требует секрет правильного типа
+    let crypto: Option<(AuraKey, [u8; 24])> = resolve_index_key(&index, secret)?;
 
     // 0-1) сохранить crash-tail, добавить резервную копию и fsync
     let (nonce_start_index, old_trailer, sink_start) =
@@ -4480,16 +4671,61 @@ fn prepare_chunks(index: &AuraIndex, file_len: u64) -> Result<Vec<u64>, String> 
 
 /// Контекст расшифровки: ключ + базовый nonce. Требует пароль, если архив
 /// зашифрован. `pw_override` — пароль, переданный вызывающим кодом.
+/// Раунд 58 (33): ключ чанков с проверкой соответствия секрета режиму:
+/// нешифрованный архив отвергает любой секрет, зашифрованный требует
+/// секрет правильного типа (пароль или ML-KEM).
+fn resolve_index_key(
+    index: &AuraIndex,
+    secret: Option<&AuraSecret>,
+) -> Result<Option<(AuraKey, [u8; 24])>, String> {
+    if index.crypto.is_none() {
+        if secret.is_some() {
+            return Err("Архив не зашифрован — пароль/ключ не применяются".into());
+        }
+        return Ok(None);
+    }
+    chunk_crypto_ctx(index, secret)
+}
+
+/// Раунд 58 (33): только ВАЛИДАЦИЯ секрета (без резолва ключа) — для
+/// операций, не требующих доступа к чанкам (удаление-only append).
+fn validate_secret_mode(index: &AuraIndex, secret: Option<&AuraSecret>) -> Result<(), String> {
+    if index.crypto.is_none() {
+        if secret.is_some() {
+            return Err("Архив не зашифрован — пароль/ключ не применяются".into());
+        }
+        return Ok(());
+    }
+    let mode = &index.crypto.as_ref().unwrap().mode;
+    match (mode, secret) {
+        (CryptoMode::Argon2, Some(AuraSecret::Password(_)))
+        | (CryptoMode::MlKem768, Some(AuraSecret::MlKem(_))) => Ok(()),
+        (_, Some(_)) => Err("Секрет не соответствует режиму защиты архива".into()),
+        (_, None) => Ok(()),
+    }
+}
+
 fn chunk_crypto_ctx(
     index: &AuraIndex,
-    pw_override: Option<&str>,
+    secret: Option<&AuraSecret>,
 ) -> Result<Option<(AuraKey, [u8; 24])>, String> {
-    match &index.crypto {
-        None => Ok(None),
-        Some(p) => {
-            let pw = pw_override.ok_or("Требуется пароль")?;
+    let Some(p) = &index.crypto else {
+        return Ok(None);
+    };
+    match p.mode {
+        CryptoMode::Argon2 => {
+            let pw = password_of(secret.ok_or("Требуется пароль")?)?;
             let key = derive_key(pw, p)?;
             Ok(Some((key, p.nonce_base)))
+        }
+        CryptoMode::MlKem768 => {
+            let sk = kem_of(secret.ok_or("Требуется ML-KEM-ключ")?)?;
+            let env = index
+                .kem_envelope
+                .as_ref()
+                .ok_or("В архиве нет конверта ML-KEM")?;
+            let dek = crate::kem::decap_dek(sk, &p.salt, envelope_first_entry(env)?)?;
+            Ok(Some((dek, p.nonce_base)))
         }
     }
 }
@@ -4692,10 +4928,21 @@ pub fn extract_aura(
     index: &AuraIndex,
     password: Option<&str>,
 ) -> Result<(), String> {
+    let secret = password.map(|pw| AuraSecret::Password(pw.to_string()));
+    extract_aura_secret(path, dir, index, secret.as_ref())
+}
+
+/// Раунд 58 (33): распаковка с явным секретом (пароль или ML-KEM-ключ).
+pub fn extract_aura_secret(
+    path: &Path,
+    dir: &Path,
+    index: &AuraIndex,
+    secret: Option<&AuraSecret>,
+) -> Result<(), String> {
     let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // этап 6: дедуп — чанки нужны в произвольном порядке (кэш по требованию)
     if index.flags & FLAG_HAS_DEDUP != 0 {
-        return extract_aura_dedup(path, &root, index, password);
+        return extract_aura_dedup(path, &root, index, secret);
     }
     // 1. Каталоги (пути нейтрализуются: zip-slip невозможен)
     for f in &index.files {
@@ -4723,7 +4970,7 @@ pub fn extract_aura(
     let chunk_total = used_chunks.len();
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
     let offsets = std::sync::Arc::new(prepare_chunks(index, file_len)?);
-    let crypto = std::sync::Arc::new(chunk_crypto_ctx(index, password)?);
+    let crypto = std::sync::Arc::new(chunk_crypto_ctx(index, secret)?);
     std::thread::scope(|s| -> Result<(), String> {
         // Раунд 58: финализация файлов (flush + mtime + commit/rename) — в
         // отдельном потоке. На корпусах из тысяч мелких файлов это перекрывает
@@ -4896,7 +5143,7 @@ fn extract_aura_dedup(
     path: &Path,
     root: &SafeDir,
     index: &AuraIndex,
-    password: Option<&str>,
+    secret: Option<&AuraSecret>,
 ) -> Result<(), String> {
     // каталоги
     for f in &index.files {
@@ -4913,7 +5160,7 @@ fn extract_aura_dedup(
     }
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
     let offsets = prepare_chunks(index, file_len)?;
-    let crypto = chunk_crypto_ctx(index, password)?;
+    let crypto = chunk_crypto_ctx(index, secret)?;
     let mut fh = super::volumes::AuraReader::open(path)?;
     const CACHE_CAP: usize = 160 * 1024 * 1024;
     let mut cache = FifoChunkCache::new(CACHE_CAP);
@@ -5044,6 +5291,18 @@ pub fn extract_selected_aura(
     indices: &[u32],
     password: Option<&str>,
 ) -> Result<(), String> {
+    let secret = password.map(|pw| AuraSecret::Password(pw.to_string()));
+    extract_selected_aura_secret(path, dir, index, indices, secret.as_ref())
+}
+
+/// Раунд 58 (33): выборочная распаковка с явным секретом.
+pub fn extract_selected_aura_secret(
+    path: &Path,
+    dir: &Path,
+    index: &AuraIndex,
+    indices: &[u32],
+    secret: Option<&AuraSecret>,
+) -> Result<(), String> {
     let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let need: Vec<&AuraFileRef> = indices
         .iter()
@@ -5067,7 +5326,7 @@ pub fn extract_selected_aura(
     // output, so memory scaled with the entire selected archive.
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
     let offsets = prepare_chunks(index, file_len)?;
-    let crypto = chunk_crypto_ctx(index, password)?;
+    let crypto = chunk_crypto_ctx(index, secret)?;
     let mut fh = super::volumes::AuraReader::open(path)?;
     const CACHE_CAP: usize = 160 * 1024 * 1024;
     let mut cache = FifoChunkCache::new(CACHE_CAP);
@@ -5144,6 +5403,16 @@ pub fn extract_selected_aura(
 
 /// Проверка целостности: BLAKE3 всех чанков (параллельно, гигабайты/с).
 pub fn verify_aura(path: &Path, index: &AuraIndex, password: Option<&str>) -> Result<(), String> {
+    let secret = password.map(|pw| AuraSecret::Password(pw.to_string()));
+    verify_aura_secret(path, index, secret.as_ref())
+}
+
+/// Раунд 58 (33): проверка целостности с явным секретом (пароль/ML-KEM).
+pub fn verify_aura_secret(
+    path: &Path,
+    index: &AuraIndex,
+    secret: Option<&AuraSecret>,
+) -> Result<(), String> {
     // проверяем только достижимые чанки (после append в индексе остаются
     // чанки заменённых файлов, которые никто не читает)
     let mut used_chunks: Vec<usize> = index
@@ -5156,7 +5425,7 @@ pub fn verify_aura(path: &Path, index: &AuraIndex, password: Option<&str>) -> Re
     let used_chunks = std::sync::Arc::new(used_chunks);
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
     let offsets = std::sync::Arc::new(prepare_chunks(index, file_len)?);
-    let crypto = std::sync::Arc::new(chunk_crypto_ctx(index, password)?);
+    let crypto = std::sync::Arc::new(chunk_crypto_ctx(index, secret)?);
     std::thread::scope(|s| -> Result<(), String> {
         // локальный счётчик (см. extract_aura: глобальный static — гонка)
         let next_chunk = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6000,6 +6269,7 @@ mod crypto_tests {
     fn argon2_header_is_rejected_outside_memory_and_work_budgets() {
         let header = |m_cost_kib, t_cost, p_cost| {
             CryptoParams {
+                mode: CryptoMode::Argon2,
                 salt: [0; 16],
                 nonce_base: [0; 24],
                 m_cost_kib,
@@ -6285,9 +6555,12 @@ mod append_tests {
             mtime_ft: None,
             refs: Vec::new(),
         };
+        // структурно валидный конверт: alg=1, count=1, запись фиксированной длины
+        let mut env_payload = vec![crate::kem::KEM_ALG_MLKEM768, 1];
+        env_payload.resize(2 + crate::kem::MLKEM_ENVELOPE_ENTRY_LEN, 0xAA);
         let env = FooterSection {
             kind: FOOTER_SEC_CRYPTO_ENVELOPE,
-            payload: vec![0xAA, 0xBB, 0xCC, 0xDD],
+            payload: env_payload.clone(),
         };
         let footer = build_footer(&[file0.clone()], &[], &["gone.txt".to_string()], &[env]).unwrap();
         let index = parse_footer(&footer, 0, 0).expect("парсер v5");
@@ -6295,7 +6568,14 @@ mod append_tests {
         assert_eq!(index.tombstones, vec!["gone.txt".to_string()]);
         assert_eq!(index.sections.len(), 1);
         assert_eq!(index.sections[0].kind, FOOTER_SEC_CRYPTO_ENVELOPE);
-        assert_eq!(index.sections[0].payload, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(index.kem_envelope.as_deref(), Some(env_payload.as_slice()));
+        // битый конверт (короткий payload) отвергается
+        let bad = FooterSection {
+            kind: FOOTER_SEC_CRYPTO_ENVELOPE,
+            payload: vec![0xAA, 0xBB, 0xCC, 0xDD],
+        };
+        let footer_bad = build_footer(&[file0.clone()], &[], &[], &[bad]).unwrap();
+        assert!(parse_footer(&footer_bad, 0, 0).is_err());
 
         // обратная совместимость: футер без секций с версией 4 читается
         let plain = build_footer(&[file0], &[], &[], &[]).unwrap();
@@ -6306,6 +6586,68 @@ mod append_tests {
         let mut v3 = plain.clone();
         v3[8..12].copy_from_slice(&3u32.to_le_bytes());
         assert!(parse_footer(&v3, 0, 0).is_err());
+    }
+
+    #[test]
+    fn mlkem_roundtrip_append_and_tombstone() {
+        // Раунд 58 (33): полный цикл KEM-архива — упаковка под публичный
+        // ключ получателя, распаковка/verify по секретному ключу, отказ
+        // чужому ключу и паролю, append и удаление без перепаковки,
+        // перенос конверта через append
+        let d = std::env::temp_dir().join(format!("aura_kem_arc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (sk, pk) = crate::kem::generate_pair().unwrap();
+        let a = d.join("a.txt");
+        std::fs::write(&a, b"AAA".repeat(50_000)).unwrap();
+        let arc = d.join("kem.aura");
+        compress_aura_kem(&[a.clone()], &arc, 4, CompressMethod::Hybr, false, &pk).unwrap();
+
+        // пароль к KEM-архиву не подходит; нешифрованный? он зашифрован
+        let (index, _, _) = open_index(&arc).unwrap();
+        assert!(index.crypto.is_some());
+        assert!(index.kem_envelope.is_some());
+        assert!(extract_aura(&arc, &d.join("out_bad"), &index, Some("pw")).is_err());
+        let (sk_wrong, _) = crate::kem::generate_pair().unwrap();
+        assert!(extract_aura_secret(&arc, &d.join("out_bad"), &index, Some(&AuraSecret::MlKem(sk_wrong))).is_err());
+
+        // владелец ключа распаковывает
+        extract_aura_secret(&arc, &d.join("out"), &index, Some(&AuraSecret::MlKem(sk.clone()))).unwrap();
+        assert_eq!(std::fs::read(d.join("out").join("a.txt")).unwrap(), b"AAA".repeat(50_000));
+        verify_aura_secret(&arc, &index, Some(&AuraSecret::MlKem(sk.clone()))).unwrap();
+
+        // append (дедуп=false → обычный путь) с ML-KEM-ключом
+        let b = d.join("b.txt");
+        std::fs::write(&b, b"BBB".repeat(1000)).unwrap();
+        append_aura_secret_m_with_removals(
+            &arc,
+            &[b.clone()],
+            4,
+            Some(&AuraSecret::MlKem(sk.clone())),
+            CompressMethod::Hybr,
+            &[],
+        )
+        .unwrap();
+        let (index2, _, _) = open_index(&arc).unwrap();
+        assert!(index2.kem_envelope.is_some(), "конверт пережил append");
+        extract_aura_secret(&arc, &d.join("out2"), &index2, Some(&AuraSecret::MlKem(sk.clone()))).unwrap();
+        assert_eq!(std::fs::read(d.join("out2").join("b.txt")).unwrap(), b"BBB".repeat(1000));
+        assert_eq!(std::fs::read(d.join("out2").join("a.txt")).unwrap(), b"AAA".repeat(50_000));
+
+        // удаление без перепаковки тоже работает без ключа
+        append_aura_m_with_removals(
+            &arc,
+            &[],
+            4,
+            None,
+            CompressMethod::Hybr,
+            &["b.txt".to_string()],
+        )
+        .unwrap();
+        let (index3, _, _) = open_index(&arc).unwrap();
+        assert!(!index3.files.iter().any(|f| f.name == "b.txt"));
+        verify_aura_secret(&arc, &index3, Some(&AuraSecret::MlKem(sk))).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
     fn append_encrypted_roundtrip() {

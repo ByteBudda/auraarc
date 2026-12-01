@@ -24,4 +24,6 @@ argon2 = "0.5"
 getrandom = "0.2"
 # Этап 3: зануление производного ключа и расшифрованных чанков
 zeroize = "1"
+# Этап 3+: ML-KEM-768 (FIPS 203) — post-quantum конверт ключа архива
+ml-kem = { version = "0.3", features = ["getrandom"] }
 lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "encoder"] }

@@ -1077,3 +1077,32 @@ API: append_aura_m_with_removals(path, files, ..., remove) — добавить
 Тесты: tombstone (обычный + дедуп-архив, включая дедуп против
 удалённых чанков), секции/v4-совместимость; core 98, codec 89;
 media 99.8% @ 39 МиБ/с OK.
+
+## Раунд 58 (33) — ML-KEM-768 (FIPS 203): post-quantum защита архива
+
+Новый модуль kem.rs (крейт ml-kem 0.3, RustCrypto, чистый Rust):
+- generate_pair / save_pair_file / load_pair_file (формат AURAKEM1:
+  ek 1184 Б + SEED 64 Б (d||z), seed зануляется — Zeroizing);
+- encap_dek / decap_dek: DEK (случайные 32 Б) заворачивается
+  XChaCha20-Poly1305 на shared secret KEM; nonce конверта =
+  BLAKE3("aura-kem-nonce-v1" || соль архива || ct) — привязка
+  к архиву, подмена записи не проходит AEAD.
+
+Формат:
+- crypto-заголовок v2 (AURACR02, 64 Б): mode=2 (mlkem768), соль,
+  базовый nonce чанков. v1 (AURACR01/Argon2) читается как раньше.
+- секция футера crypto-envelope (kind 2, Раунд 58 (32) уже резервила):
+  payload = alg u8, count u8, записи ct[1088]||sealed_dek[48].
+  Структурная валидация при парсинге; мультикапсула — следующий шаг.
+- содержимое чанков: как раньше XChaCha20-Poly1305 + nonce-счётчики,
+  но ключ — DEK из конверта, а не Argon2-деривация.
+
+API: AuraSecret { Password | MlKem } + compress_aura_kem,
+extract_aura_secret / extract_selected_aura_secret, verify_aura_secret,
+append_aura_secret_m_with_removals. Парольные сигнатуры сохранены
+(обёртки), GUI без изменений. Удаление-only append не требует ключа
+(только валидация соответствия режима, если секрет дан).
+
+Тесты: kem (keypair/файл/encap-decap/чужой ключ/подмена), полный цикл
+KEM-архива (pack→extract→verify→append→tombstone, перенос конверта,
+отказ чужому ключу и паролю); core 100, codec 89; media 99.8% OK.
