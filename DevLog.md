@@ -1141,3 +1141,7 @@ KEM-архива (pack→extract→verify→append→tombstone, перенос �
 - state.rs: settings.kem_keyfile (путь .key), ленивый кэш kem_secret(), kem_gate (toast-подсказка без ключа); ветки KEM в: open_archive (листинг без ключа — футер открыт), extract_flow, ow_replace, ow_rename_step2, test_flow, delete (tombstone без ключа), add_into_archive; диалоги пароля для KEM-архивов не показываются.
 - settings.rs + страница настроек: панель «Защита · ML-KEM» — выбрать файл ключа (с проверкой чтения до сохранения) / сбросить.
 - Тесты: core 101 (включая мультикапсулу и оба получателя), codec 91, stand 11, app 38; workspace без warnings; media-раундтрип 0 расхождений.
+
+## Раунд 58 (40): измерение two-pass DP (AURA_OPT_ITER) с ценами low-бит раунда (36)
+- htest3 (38.9 МиБ): выигрыш 0 Б; alpine.iso (209 МиБ): −2 292 Б (−0.001%) за ~60% времени матчера.
+- Вывод: повторный DP по своим ценам остаётся неоправданным — по умолчанию выключен (AURA_OPT_ITER), запись для истории. Плотность дальше только через новые модели, не через итерации цен.
