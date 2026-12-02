@@ -744,6 +744,70 @@ pub fn run_test(path: PathBuf) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| run_test_job(&tx, &slot, &cancel, &pause, path, None))
 }
 
+/// Раунд 58 (41): GC tombstones — перепаковка архива без удалённых записей.
+fn run_gc_job(
+    tx: &mpsc::Sender<OpEvent>,
+    slot: &crate::cliwin::CancelSlot,
+    cancel: &CancelToken,
+    pause: &PauseToken,
+    path: PathBuf,
+    secret: Option<auraarc_core::aura::AuraSecret>,
+) {
+    let _guard = install_progress(tx.clone(), "Сжатие (GC)", None, None, cancel, pause);
+    let res = run_tracked(cancel, slot, || {
+        auraarc_core::aura::gc_aura_secret(
+            &path,
+            &path,
+            6,
+            secret.as_ref(),
+            auraarc_core::archives::CompressMethod::Hybr,
+        )
+        .map(|(new_b, old_b)| {
+            format!(
+                "Сжато: {} → {}",
+                auraarc_ui::fmt::fmt_size(old_b),
+                auraarc_ui::fmt::fmt_size(new_b)
+            )
+        })
+    });
+    let _ = tx.send(OpEvent::Done(res));
+}
+
+/// GC без секрета (незашифрованный архив).
+pub fn run_gc(path: PathBuf) -> OpHandle {
+    spawn_job(move |tx, slot, cancel, pause| {
+        run_gc_job(&tx, &slot, &cancel, &pause, path, None)
+    })
+}
+
+/// GC с паролем.
+pub fn run_gc_pw(path: PathBuf, password: String) -> OpHandle {
+    spawn_job(move |tx, slot, cancel, pause| {
+        run_gc_job(
+            &tx,
+            &slot,
+            &cancel,
+            &pause,
+            path,
+            Some(auraarc_core::aura::AuraSecret::Password(password)),
+        )
+    })
+}
+
+/// GC с ML-KEM-ключом.
+pub fn run_gc_secret(path: PathBuf, sk: auraarc_core::kem::MlKemSecretKey) -> OpHandle {
+    spawn_job(move |tx, slot, cancel, pause| {
+        run_gc_job(
+            &tx,
+            &slot,
+            &cancel,
+            &pause,
+            path,
+            Some(auraarc_core::aura::AuraSecret::MlKem(sk)),
+        )
+    })
+}
+
 /// Проверка целостности с паролем.
 pub fn run_test_pw(path: PathBuf, password: String) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {

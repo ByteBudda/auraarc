@@ -48,6 +48,7 @@ impl AuraApp {
             crate::state::PwMode::Browse => "Введите пароль архива",
             crate::state::PwMode::Delete => "Удаление: введите пароль архива",
             crate::state::PwMode::Add => "Добавление: введите пароль архива",
+            crate::state::PwMode::Gc => "Сжатие (GC): введите пароль архива",
         };
         // текст шифрования — по формату архива (аудит: раньше был неверный
         // текст про 7z/zip даже для .aura и режимов Delete/Add)
@@ -72,6 +73,7 @@ impl AuraApp {
             crate::state::PwMode::Extract => "Извлечь",
             crate::state::PwMode::Test => "Проверить",
             crate::state::PwMode::Delete => "Удалить",
+            crate::state::PwMode::Gc => "Сжать",
             crate::state::PwMode::Add => "Продолжить",
             crate::state::PwMode::Browse => "Открыть",
         };

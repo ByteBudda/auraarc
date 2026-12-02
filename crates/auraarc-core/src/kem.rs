@@ -87,6 +87,19 @@ pub fn generate_pair() -> Result<(MlKemSecretKey, MlKemPublicKey), String> {
     Ok((MlKemSecretKey::from_seed(seed), MlKemPublicKey(ek_bytes)))
 }
 
+/// Раунд 58 (41): публичный ключ из секретного (seed → детерминированная
+/// пара). Нужен GC: при перепаковке конверт создаётся заново под того же
+/// получателя, а в руках только секретный ключ.
+pub fn public_of(sk: &MlKemSecretKey) -> Result<MlKemPublicKey, String> {
+    use ml_kem::kem::KeyExport as _;
+    let seed_arr = Array::from(*sk.seed());
+    let dk = ml_kem::DecapsulationKey::<MlKem768>::from_seed(seed_arr);
+    let ek = dk.encapsulation_key();
+    let mut ek_bytes = [0u8; MLKEM768_EK_LEN];
+    ek_bytes.copy_from_slice(ek.to_bytes().as_slice());
+    Ok(MlKemPublicKey(ek_bytes))
+}
+
 const KEYFILE_MAGIC: &[u8; 8] = b"AURAKEM1";
 
 /// Сохранить пару ключей в файл (публичный + SEED). Файл содержит секрет —

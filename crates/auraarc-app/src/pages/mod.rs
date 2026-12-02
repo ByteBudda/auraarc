@@ -327,6 +327,14 @@ impl AuraApp {
                 false,
                 cx,
             ))
+            .child(self.browse_toolbar_button(
+                "browse-gc",
+                gpui_kit_assets::IconName::Recycle,
+                "Сжать (GC)",
+                has_archive,
+                false,
+                cx,
+            ))
     }
 
     fn browse_toolbar_button(
@@ -349,6 +357,8 @@ impl AuraApp {
                 "browse-extract-all" => this.extract_flow(None, window, cx),
                 "browse-test" => this.test_flow(window, cx),
                 "browse-add" => this.add_to_archive_flow(window, cx),
+                // Раунд 58 (41): GC tombstones — физическая перепаковка
+                "browse-gc" => this.gc_flow(window, cx),
                 _ => {}
             }),
         )

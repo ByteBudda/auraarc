@@ -4626,6 +4626,222 @@ pub fn append_aura_secret_m_with_removals(
     Ok(())
 }
 
+/// Раунд 58 (41): GC tombstones — перепаковать архив без удалённых записей.
+/// Живые записи извлекаются во временный каталог (precomp-PNG и mtimes
+/// корректны) и перепаковываются с нуля тем же режимом (solid →
+/// pack_entries, dedup → pack_dedup): чанки-сироты физически исчезают,
+/// tombstones после GC пусты, refs строятся заново без ручной перепривязки
+/// (refs solid-архивов — произвольные диапазоны, а не CDC-сегменты, поэтому
+/// отображение «старый ref → новое место» ненадёжно; полная перепаковка
+/// живого содержимого корректна в обоих режимах). Для зашифрованных
+/// архивов нужен секрет правильного типа (KEM-конверт создаётся заново,
+/// публичный ключ выводится из seed).
+/// `out` может совпадать с `path`: временный файл + атомарный rename.
+/// Возвращает (новый размер, старый размер).
+pub fn gc_aura_secret(
+    path: &Path,
+    out: &Path,
+    level: u32,
+    secret: Option<&AuraSecret>,
+    method: CompressMethod,
+) -> Result<(u64, u64), String> {
+    let (index, _fo, _fl) = open_index(path)?;
+    if index.tombstones.is_empty() {
+        return Err("В архиве нет tombstones — GC нечего чистить".into());
+    }
+    // криптоконтекст старого архива (ошибка секретного ключа видна сразу)
+    let _old_crypto = chunk_crypto_ctx(&index, secret)?;
+    let pre_gc_bytes = std::fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| e.to_string())?;
+
+    // 1) живые записи (не tombstone)
+    let removed: std::collections::HashSet<&String> = index.tombstones.iter().collect();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut live: Vec<(&AuraFileRef, PathBuf)> = Vec::new();
+    for (i, f) in index.files.iter().enumerate() {
+        if removed.contains(&f.name) {
+            continue;
+        }
+        indices.push(i as u32);
+        let rel = safe_rel(Path::new(""), &f.name)
+            .ok_or_else(|| format!("GC: недопустимое имя записи {}", f.name))?;
+        live.push((f, rel));
+    }
+
+    // 2) извлечь живые записи во временный каталог: read_chunk_fh проверит
+    // BLAKE3 чанков, precomp-PNG восстановится, mtime сохранится
+    let exdir = tempfile::tempdir().map_err(|e| format!("GC: tempdir: {e}"))?;
+    extract_selected_aura_secret(path, exdir.path(), &index, &indices, secret)?;
+    let entries: Vec<(String, bool, PathBuf, Option<u64>)> = live
+        .iter()
+        .map(|(f, rel)| {
+            (
+                f.name.clone(),
+                f.is_dir,
+                exdir.path().join(rel),
+                f.mtime_ft,
+            )
+        })
+        .collect();
+
+    // 3) криптоплан нового архива: тот же режим защиты; свежая соль/DEK
+    // (чанки переписываются, старые nonce неприменимы). KEM: публичный ключ
+    // выводится из seed секретного.
+    let plan = match secret {
+        None => None,
+        Some(AuraSecret::Password(pw)) => Some(plan_password(pw)?),
+        Some(AuraSecret::MlKem(sk)) => {
+            let pk = crate::kem::public_of(sk)?;
+            Some(plan_kem(&[pk])?)
+        }
+    };
+    let crypto_params = plan.as_ref().map(|p| p.params.clone());
+    let crypto_flags = if crypto_params.is_some() { FLAG_ENCRYPTED } else { 0 };
+    let crypto_ctx: Option<(AuraKey, [u8; 24])> =
+        plan.as_ref().map(|p| (p.key.clone(), p.params.nonce_base));
+    let kem_envelope = plan.as_ref().and_then(|p| p.envelope.clone());
+
+    // 4) перепаковка тем же режимом (solid ↔ dedup сохраняются)
+    let tmp = tmp_aura_path(out);
+    let _ = std::fs::remove_file(&tmp);
+    let header_len: u64 = if crypto_params.is_some() { CRYPTO_HDR_SIZE } else { 0 };
+    {
+        let mut tf = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        use std::io::Write as _;
+        if let Some(cp) = &crypto_params {
+            tf.write_all(&cp.to_bytes()).map_err(|e| e.to_string())?;
+        }
+    }
+    struct TmpGuard(std::path::PathBuf);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let guard = TmpGuard(tmp.clone());
+    let cfg = codec_cfg_for(level, method);
+    let fec = index.flags & FLAG_HAS_FEC != 0;
+    let is_dedup = index.flags & FLAG_HAS_DEDUP != 0;
+    // pack_dedup (DedupPacked) и pack_entries (PackedOut) — разные типы с
+    // одинаковым набором полей: приводим к общей форме для футера
+    struct GcPacked {
+        files: Vec<AuraFileRef>,
+        chunks: Vec<AuraChunkInfo>,
+        has_raw: bool,
+        has_fec: bool,
+        end_pos: u64,
+    }
+    let packed = if is_dedup {
+        let p = pack_dedup(
+            &entries,
+            cfg,
+            crypto_ctx,
+            0,
+            0,
+            fec,
+            Default::default(),
+            &tmp,
+            header_len,
+            None,
+        )?;
+        GcPacked {
+            files: p.files,
+            chunks: p.chunks,
+            has_raw: p.has_raw,
+            has_fec: p.has_fec,
+            end_pos: p.end_pos,
+        }
+    } else {
+        let p = pack_entries(&entries, cfg, crypto_ctx, 0, 0, fec, &tmp, header_len, None)?;
+        GcPacked {
+            files: p.files,
+            chunks: p.chunks,
+            has_raw: p.has_raw,
+            has_fec: p.has_fec,
+            end_pos: p.end_pos,
+        }
+    };
+    drop(exdir);
+    let new_files = packed.files;
+
+    // 5) футер + трейлер + rename
+    let carried_env = kem_envelope.as_ref().map(|payload| FooterSection {
+        kind: FOOTER_SEC_CRYPTO_ENVELOPE,
+        payload: payload.clone(),
+    });
+    let total_orig = total_original_size(&new_files)?;
+    let flags = crypto_flags
+        | if packed.has_fec { FLAG_HAS_FEC } else { 0 }
+        | if is_dedup { FLAG_HAS_DEDUP } else { 0 }
+        | if packed.has_raw {
+            FLAG_HAS_RAW_CHUNKS
+        } else {
+            0
+        };
+    let footer = build_footer(&new_files, &packed.chunks, &[], carried_env.as_slice())?;
+    let footer_hash = blake3::hash(&footer);
+    let footer_offset = packed.end_pos;
+    let trailer = build_trailer(
+        footer.len() as u64,
+        footer_offset,
+        total_orig,
+        footer_hash.as_bytes(),
+        flags,
+    )?;
+    {
+        let mut out_f = File::options()
+            .append(true)
+            .open(&guard.0)
+            .map_err(|e| format!("{}: {e}", guard.0.display()))?;
+        profiled_write_all(&mut out_f, &footer).map_err(|e| e.to_string())?;
+        profiled_write_all(&mut out_f, &trailer).map_err(|e| e.to_string())?;
+        archive_sync_all(&out_f).map_err(|e| e.to_string())?;
+    }
+    let new_bytes = std::fs::metadata(&guard.0).map(|m| m.len()).unwrap_or(0);
+    if out != path {
+        std::fs::rename(&guard.0, out)
+            .map_err(|e| format!("{} → {}: {e}", tmp.display(), out.display()))?;
+        std::mem::forget(guard);
+    } else {
+        // атомарная замена: rename поверх открытого исходника на Windows
+        // невозможен — переименовываем исходник в .old, новый на место
+        let old = tmp_aura_path(Path::new(&format!("{}.old", path.display())));
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(path, &old)
+            .map_err(|e| format!("{} → {}: {e}", path.display(), old.display()))?;
+        if let Err(e) = std::fs::rename(&guard.0, path) {
+            let _ = std::fs::rename(&old, path); // откат
+            return Err(format!("{} → {}: {e}", tmp.display(), path.display()));
+        }
+        std::mem::forget(guard);
+        let _ = std::fs::remove_file(&old);
+    }
+    report_progress(
+        &out
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "Сборка мусора",
+        None,
+        true,
+    );
+    Ok((new_bytes, pre_gc_bytes))
+}
+
+pub fn gc_aura(
+    path: &Path,
+    out: &Path,
+    level: u32,
+    password: Option<&str>,
+    method: CompressMethod,
+) -> Result<(u64, u64), String> {
+    let secret = password.map(|pw| AuraSecret::Password(pw.to_string()));
+    gc_aura_secret(path, out, level, secret.as_ref(), method)
+}
+
+// ---------------------------------------------------------------------
+// Распаковка
 // ---------------------------------------------------------------------
 // Распаковка
 // ---------------------------------------------------------------------
@@ -6568,6 +6784,63 @@ mod append_tests {
         let names2: Vec<&str> = index2.files.iter().map(|f| f.name.as_str()).collect();
         assert!(names2.contains(&"dup2.txt") && !names2.contains(&"dup.txt"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gc_tombstones_roundtrip() {
+        // Раунд 58 (41): GC tombstones — перепаковка без удалённых записей.
+        // 1) создаю архив из 3 файлов, 2 дедуплицируются (тот же контент)
+        // 2) удаляю один файл (tombstone)
+        // 3) gc_aura: живые чанки перепаковываются, сироты исчезают,
+        //    tombstones после GC пусты
+        // 4) размер уменьшился, содержимое распаковывается и совпадает
+        let d = std::env::temp_dir().join(format!("aura_gc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        let c = d.join("c.txt");
+        std::fs::write(&a, b"AAA".repeat(50_000)).unwrap();
+        std::fs::write(&b, b"AAA".repeat(50_000)).unwrap(); // тот же контент — дедуп
+        std::fs::write(&c, b"CCC".repeat(50_000)).unwrap();
+        let arc = d.join("gc.aura");
+        compress_aura(&[a.clone(), b.clone(), c.clone()], &arc, 4).unwrap();
+        let size_before = std::fs::metadata(&arc).unwrap().len();
+
+        // удаление b.txt (tombstone)
+        append_aura_m_with_removals(
+            &arc,
+            &[],
+            4,
+            None,
+            CompressMethod::Hybr,
+            &["b.txt".to_string()],
+        )
+        .unwrap();
+        let size_tomb = std::fs::metadata(&arc).unwrap().len();
+
+        // GC: живые чанки перепаковываются, сироты исчезают
+        let out = d.join("gc_out.aura");
+        let (new_bytes, pre_bytes) = gc_aura(&arc, &out, 4, None, CompressMethod::Hybr).unwrap();
+        assert!(new_bytes < pre_bytes, "GC должен уменьшить архив: {} → {}", pre_bytes, new_bytes);
+        assert!(new_bytes < size_tomb, "GC должен быть меньше tombstone-версии");
+
+        // архив после GC валиден: b.txt отсутствует, остальное на месте
+        let (index, _, _) = open_index(&out).unwrap();
+        let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"a.txt") && names.contains(&"c.txt"));
+        assert!(!names.contains(&"b.txt"));
+        assert!(index.tombstones.is_empty(), "tombstones после GC пусты");
+        extract_aura(&out, &d.join("gc_out"), &index, None).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("gc_out").join("a.txt")).unwrap(),
+            b"AAA".repeat(50_000)
+        );
+        assert_eq!(
+            std::fs::read(d.join("gc_out").join("c.txt")).unwrap(),
+            b"CCC".repeat(50_000)
+        );
+        verify_aura(&out, &index, None).expect("целостность после GC");
     }
 
     #[test]

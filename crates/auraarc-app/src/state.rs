@@ -178,6 +178,8 @@ pub enum PwMode {
     Delete,
     /// Добавить файлы (пути в extra).
     Add,
+    /// Раунд 58 (41): GC tombstones — физическая перепаковка.
+    Gc,
 }
 
 /// Данные оверлея ввода пароля.
@@ -2083,6 +2085,97 @@ impl AuraApp {
         self.begin_op_w("Проверка целостности…", handle, gw, cx);
     }
 
+    /// Раунд 58 (41): GC tombstones — физически убрать удалённое.
+    pub fn gc_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.arc_path.clone() else {
+            return;
+        };
+        if !auraarc_core::archives::is_aura(&path) {
+            self.toast_err("GC доступен только для архивов .aura", window, cx);
+            return;
+        }
+        // tombstones видны без ключа (футер открыт)
+        let has_tombstones = auraarc_core::aura::open_index(&path)
+            .map(|(idx, _, _)| !idx.tombstones.is_empty())
+            .unwrap_or(false);
+        if !has_tombstones {
+            self.toast_err("В архиве нет удалённых записей — сжимать нечего", window, cx);
+            return;
+        }
+        if auraarc_core::archives::aura_is_kem(&path) {
+            let Some(sk) = self.kem_gate(&path, window, cx) else {
+                return;
+            };
+            let subtitle = path.to_string_lossy().to_string();
+            let result_dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+            let handle = ops::run_gc_secret(path, sk);
+            let gw = crate::cliwin::gui_open(
+                "AuraArc — Сжатие",
+                "Сжатие архива (удалённое — физически)",
+                &subtitle,
+                handle.cleanup.clone(),
+                handle.cancel.clone(),
+                handle.pause.clone(),
+                self.settings.dark_theme,
+                cx,
+            );
+            self.begin_op_edited_result_w(
+                "Сжатие архива (GC)…",
+                handle,
+                gw,
+                result_dir,
+                cx,
+            );
+            return;
+        }
+        if auraarc_core::archives::password_required(&path) {
+            match self.last_password.clone() {
+                Some(pw) => {
+                    let subtitle = path.to_string_lossy().to_string();
+                    let result_dir =
+                        path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+                    let handle = ops::run_gc_pw(path, pw);
+                    let gw = crate::cliwin::gui_open(
+                        "AuraArc — Сжатие",
+                        "Сжатие архива (удалённое — физически)",
+                        &subtitle,
+                        handle.cleanup.clone(),
+                        handle.cancel.clone(),
+                        handle.pause.clone(),
+                        self.settings.dark_theme,
+                        cx,
+                    );
+                    self.begin_op_edited_result_w(
+                        "Сжатие архива (GC)…",
+                        handle,
+                        gw,
+                        result_dir,
+                        cx,
+                    );
+                }
+                None => {
+                    let dir = std::env::temp_dir();
+                    self.ask_password(PwMode::Gc, path, dir, None, cx);
+                }
+            }
+            return;
+        }
+        let subtitle = path.to_string_lossy().to_string();
+        let result_dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+        let handle = ops::run_gc(path);
+        let gw = crate::cliwin::gui_open(
+            "AuraArc — Сжатие",
+            "Сжатие архива (удалённое — физически)",
+            &subtitle,
+            handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
+            self.settings.dark_theme,
+            cx,
+        );
+        self.begin_op_edited_result_w("Сжатие архива (GC)…", handle, gw, result_dir, cx);
+    }
+
     // ------------------------------------------------------------------
     // Пароль зашифрованного архива (оверлей)
     // ------------------------------------------------------------------
@@ -2297,6 +2390,10 @@ impl AuraApp {
                     Some(pass.clone()),
                 ),
             ),
+            PwMode::Gc => (
+                "Сжатие архива (GC)…",
+                ops::run_gc_pw(prompt.path.clone(), pass.clone()),
+            ),
             PwMode::Browse => return, // обрабатывается отдельно
         };
         let (title, header, subtitle) = match prompt.mode {
@@ -2324,6 +2421,11 @@ impl AuraApp {
                 "Изменение архива",
                 prompt.path.to_string_lossy().to_string(),
             ),
+            PwMode::Gc => (
+                "AuraArc — Сжатие",
+                "Сжатие архива (удалённое — физически)",
+                prompt.path.to_string_lossy().to_string(),
+            ),
             PwMode::Browse => return,
         };
         let gw = crate::cliwin::gui_open(
@@ -2339,7 +2441,7 @@ impl AuraApp {
         match prompt.mode {
             PwMode::Extract => self.begin_op_result_w(label, handle, gw, prompt.dir.clone(), cx),
             PwMode::Test => self.begin_op_w(label, handle, gw, cx),
-            PwMode::Delete | PwMode::Add => {
+            PwMode::Delete | PwMode::Add | PwMode::Gc => {
                 let result_dir = prompt
                     .path
                     .parent()
