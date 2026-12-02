@@ -18,8 +18,8 @@ fn map_rar(e: UnrarError) -> Error {
     }
 }
 
-fn open_listing<'a>(
-    archive_file: &'a PathBuf,
+fn open_listing(
+    archive_file: &PathBuf,
     password: Option<&str>,
 ) -> unrar::error::UnrarResult<unrar::OpenArchive<unrar::List, unrar::CursorBeforeHeader>> {
     match password {
@@ -60,7 +60,7 @@ impl ToteExtractor for Extractor {
                 .to_str()
                 .unwrap_or("unknown")
                 .to_string();
-            let unpacked = header.entry().unpacked_size as u64;
+            let unpacked = header.entry().unpacked_size;
             file = if let Some(relative) = safe_relative(&name).filter(|_| header.entry().is_file())
             {
                 log::info!("extracting {} ({} bytes)", name, unpacked);

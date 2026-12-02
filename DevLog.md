@@ -1200,3 +1200,14 @@ KEM-архива (pack→extract→verify→append→tombstone, перенос �
 - Clippy-косметика по тронутому: collapsible_match в sfx-парсере, and_then вместо map().flatten() в ico_first_image.
 - Тесты: workspace зелёный (codec 91, stand 11, core 105 (+installer_stream), sfx 1, app 23+38); media-раундтрип 0 расхождений; exe установлен.
 - Остаток: полный K-9 (стриминг внутри форматов сжатия), A-3 (panic! → Result), S-9, U-1/U-2, B-1, C-6/C-7, V-2, K-11/K-12, A-5..A-9, clippy-косметика всего дерева.
+
+## Раунд 58 (45): аудит — третья партия (мелкие Medium/Low + vendor clippy в ноль)
+- **K-11**: порядок RunProgram2..N при разборе конфига — по номеру суффикса, а не по порядку строк (ручная правка конфига больше не меняет порядок запуска).
+- **U-2**: тема применялась дважды (update → change → update) — лишний проход и возможное мерцание; остался один update после change.
+- **U-1**: light_of для цвета вне таблицы больше не оставляет тёмный в светлой теме: lighten_for_light — тёмные осветляются примесью белого 80%.
+- **C-7 (часть)**: `!var_os(..).is_some()` → `var_os(..).is_none()` (nonminimal_bool) в block.rs/aura.rs.
+- **T-2**: warnings cargo check сняты: unused test fn в aura.rs (#allow(dead_code) с комментарием), `let _unused_prev` → явный drop, `_size_before`; vendor sevenz_ref.rs отсутствует (не актуально).
+- **V-1**: vendor/aura-arc — clippy 0 warnings (collapsed if-ы и let-chains в progress.rs, io::Error::other, init OBJECT_ATTRIBUTES struct-литералом, cast в lha/rar, lifetime rar.rs).
+- **A-8**: перепроверено — copy_tree теперь пропускает reparse-точки (K-2), source_totals тоже: прогресс и копирование согласованы.
+- Не тронуто (осознанно): **T-3** (debug-assertions=true — нужен gpui-pre-windows для компиляции HLSL на машине пользователя; конкретное переполнение из аудита закрыто в K-6); **T-4** (target-cpu=native — производительность против переносимости SFX; решение за владельцем); **C-6** (stand.rs — параллельный формат, решение о вырезании за владельцем); **K-12** (safe_rel маскирует кривые имена — сейчас безопасно, изменение сделало бы ошибки нечитаемыми); **A-3/V-2** (panic!-отмена → threading Result через vendor-читатели — большой рефакторинг); **A-5..A-7** (мелочи UX); **B-2** (info).
+- Тесты: workspace зелёный (codec 91, stand 11, core 105, sfx 1, app 23+38, vendor 38); media-раундтрип 0 расхождений.

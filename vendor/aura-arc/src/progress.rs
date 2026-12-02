@@ -185,24 +185,22 @@ fn report(file: &str, stage: &str, file_size: Option<u64>, file_bytes_done: u64,
     } else {
         INDEX.load(Ordering::Relaxed)
     };
-    if done {
-        if let Some(size) = file_size {
-            BYTES.fetch_add(size, Ordering::Relaxed);
-        }
+    if done && let Some(size) = file_size {
+        BYTES.fetch_add(size, Ordering::Relaxed);
     }
     let bytes_done = BYTES.load(Ordering::Relaxed);
-    if let Ok(slot) = HANDLER.read() {
-        if let Some(handler) = slot.as_ref() {
-            handler(&ProgressInfo {
-                file: file.to_string(),
-                stage: stage.to_string(),
-                index,
-                bytes_done,
-                file_size,
-                file_bytes_done,
-                done,
-            });
-        }
+    if let Ok(slot) = HANDLER.read()
+        && let Some(handler) = slot.as_ref()
+    {
+        handler(&ProgressInfo {
+            file: file.to_string(),
+            stage: stage.to_string(),
+            index,
+            bytes_done,
+            file_size,
+            file_bytes_done,
+            done,
+        });
     }
 }
 
@@ -219,10 +217,8 @@ fn report_scoped(
     } else {
         state.index.load(Ordering::Relaxed)
     };
-    if done {
-        if let Some(size) = file_size {
-            state.bytes.fetch_add(size, Ordering::Relaxed);
-        }
+    if done && let Some(size) = file_size {
+        state.bytes.fetch_add(size, Ordering::Relaxed);
     }
     (state.handler)(&ProgressInfo {
         file: file.to_string(),
@@ -283,10 +279,7 @@ impl<R: Read> Read for ProgressReader<R> {
             .and_then(|state| state.cancel_check.as_ref())
             .is_some_and(|check| check())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "operation cancelled",
-            ));
+            return Err(io::Error::other("operation cancelled"));
         }
         let read = self.inner.read(buffer)?;
         if self
@@ -295,10 +288,7 @@ impl<R: Read> Read for ProgressReader<R> {
             .and_then(|state| state.cancel_check.as_ref())
             .is_some_and(|check| check())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "operation cancelled",
-            ));
+            return Err(io::Error::other("operation cancelled"));
         }
         if read > 0 {
             self.bytes_read = self.bytes_read.saturating_add(read as u64);

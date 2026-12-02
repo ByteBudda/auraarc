@@ -59,7 +59,7 @@ fn write_data_impl(reader: &mut LhaDecodeReader<File>, root: &SafeDir) -> Result
     let header = reader.header();
     let name = header.parse_pathname();
     let is_directory = header.is_directory();
-    let original_size = header.original_size as u64;
+    let original_size = header.original_size;
     let compression = header.compression;
     let Some(relative) = safe_relative(&name.to_string_lossy()) else {
         return Ok(());

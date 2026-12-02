@@ -213,6 +213,10 @@ impl SfxConfig {
     pub fn parse(block: &str) -> Self {
         // нейтральное состояние разбора: отсутствующая строка не должна
         // наследовать «умные» дефолты модели (run_wait=true, overwrite=1…)
+        // Раунд 58 (44): аудит K-11 — нумерованные RunProgram2..N собираются
+        // по номеру, а не по порядку строк в конфиге (ручная правка не
+        // меняет порядок запуска)
+        let mut indexed_rps: Vec<(usize, String)> = Vec::new();
         let mut s = Self {
             title: String::new(),
             begin_prompt: String::new(),
@@ -262,16 +266,14 @@ impl SfxConfig {
                 "InstallPath" => s.install_path = value,
                 "RunProgram" => {
                     if !value.is_empty() {
-                        s.run_programs.push(value);
+                        indexed_rps.push((1, value));
                     }
                 }
-                _ if key
-                    .strip_prefix("RunProgram")
-                    .and_then(|suffix| suffix.parse::<usize>().ok())
-                    .is_some_and(|index| index >= 2) =>
-                {
-                    if !value.is_empty() {
-                        s.run_programs.push(value);
+                _ if key.starts_with("RunProgram") && key != "RunProgramWait" => {
+                    if let Some(n) = key.strip_prefix("RunProgram").and_then(|suffix| suffix.parse::<usize>().ok()) {
+                        if n >= 2 && !value.is_empty() {
+                            indexed_rps.push((n, value));
+                        }
                     }
                 }
                 "RunProgramWait" => s.run_wait = value == "1",
@@ -321,6 +323,9 @@ impl SfxConfig {
                 _ => {}
             }
         }
+        // порядок запуска — по номеру суффикса (RunProgram = 1)
+        indexed_rps.sort_by_key(|(index, _)| *index);
+        s.run_programs = indexed_rps.into_iter().map(|(_, v)| v).collect();
         if !light_seen {
             // старые конфиги: классический модуль был светлым
             s.light = s.module == "classic";

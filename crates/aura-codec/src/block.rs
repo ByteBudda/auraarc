@@ -1141,7 +1141,7 @@ fn compress_block_hybr_unchecked(
     let bcj2_allowed = history_len == 0
         && matches!(hint, BlockHint::Generic | BlockHint::Code);
     let mut has_bcj2_signal =
-        bcj2_allowed && !std::env::var_os("AURA_NO_BCJ").is_some() && code_like(data);
+        bcj2_allowed && std::env::var_os("AURA_NO_BCJ").is_none() && code_like(data);
     // Дельта-трансформ считаем ДО BCJ2-ветки: он на порядки дешевле любого
     // Split-LZ, а его результат решает, оправдан ли вообще второй полный
     // Split-LZ на BCJ2-теле. PCM-подобные данные, ошибочно признанные кодом

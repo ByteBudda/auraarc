@@ -310,11 +310,13 @@ fn open_relative(
         MaximumLength: byte_len,
         Buffer: wide.as_mut_ptr(),
     };
-    let mut attributes = OBJECT_ATTRIBUTES::default();
-    attributes.Length = size_of::<OBJECT_ATTRIBUTES>() as u32;
-    attributes.RootDirectory = parent.as_raw_handle() as HANDLE;
-    attributes.ObjectName = &name;
-    attributes.Attributes = OBJ_CASE_INSENSITIVE;
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle() as HANDLE,
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
 
     let mut io_status = IO_STATUS_BLOCK::default();
     let mut handle = std::ptr::null_mut();
@@ -341,8 +343,7 @@ fn open_relative(
         return Err(status_to_io_error(status, "NtCreateFile"));
     }
     if handle.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             "NtCreateFile succeeded without returning a handle",
         ));
     }

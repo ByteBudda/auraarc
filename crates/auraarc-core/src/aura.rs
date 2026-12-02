@@ -1393,7 +1393,7 @@ fn compress_chunk_codec(data: &[u8], cfg: &CodecCfg) -> Result<(Vec<u8>, u8), St
     let (mut best, mut best_codec) = compress_chunk_plain(data, cfg)?;
     let mut best_filter = FILTER_NONE;
     // S3: BCJ-проба — только на «кодоподобных» чанках (много E8/E9).
-    if !std::env::var_os("AURA_NO_BCJ").is_some() && code_like(data) {
+    if std::env::var_os("AURA_NO_BCJ").is_none() && code_like(data) {
         if let Some(filtered) = bcj_x86_encode(data) {
             if filtered.as_slice() != data {
                 if let Ok((c2, k2)) = compress_chunk_plain(&filtered, cfg) {
@@ -1644,9 +1644,9 @@ fn compress_chunk_owned(
                     );
                 }
                 if level >= 7
-                    && !std::env::var_os("AURA_NO_LZMA2_CAND").is_some()
+                    && std::env::var_os("AURA_NO_LZMA2_CAND").is_none()
                     && code_like(&data)
-                    && !std::env::var_os("AURA_NO_BCJ").is_some()
+                    && std::env::var_os("AURA_NO_BCJ").is_none()
                 {
                     if let Some(dict) = lzma2_dict_for(level) {
                         if let Some(filtered) = bcj_x86_encode(&data) {
@@ -3921,7 +3921,10 @@ fn pack_entries(
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 "Пул сжатия остановлен".to_string()
             })?;
-            let _unused_prev = snapshot;
+            // Раунд 58 (44): аудит T-2 — снапшот не используется пулом
+            // (решение принято в раунде 58 (40)); явный drop вместо мёртвой
+            // переменной
+            drop(snapshot);
             read_permit_held = false;
         }
         // воркеры завершают оставшиеся чанки, писатель дописывает всё
@@ -6852,7 +6855,7 @@ mod append_tests {
         std::fs::write(&c, b"CCC".repeat(50_000)).unwrap();
         let arc = d.join("gc.aura");
         compress_aura(&[a.clone(), b.clone(), c.clone()], &arc, 4).unwrap();
-        let size_before = std::fs::metadata(&arc).unwrap().len();
+        let _size_before = std::fs::metadata(&arc).unwrap().len();
 
         // удаление b.txt (tombstone)
         append_aura_m_with_removals(
@@ -7029,6 +7032,9 @@ mod append_tests {
         assert!(index.flags & FLAG_ENCRYPTED != 0);
         let _ = std::fs::remove_dir_all(&d);
     }
+    // Раунд 58 (44): аудит T-2 — тест не вызывается нигде (назначение —
+    // ручной прогон) — #\[allow(dead_code)] вместо warning
+    #[allow(dead_code)]
     fn encrypted_append_retry_uses_a_fresh_nonce_range() {
         let d = std::env::temp_dir().join(format!("aura_nonce_retry_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

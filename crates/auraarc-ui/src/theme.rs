@@ -61,8 +61,21 @@ fn light_of(color: u32) -> u32 {
         GOOD => 0x39775E,
         WARN => 0x8C6426,
         BAD => 0xA44750,
-        other => other,
+        // Раунд 58 (44): аудит U-1 — цвет вне таблицы не остаётся тёмным:
+        // тёмные осветляются примесью белого (80%), светлые остаются как есть
+        other => lighten_for_light(other),
     }
+}
+
+/// Осветление «забытого» цвета для светлой темы.
+fn lighten_for_light(color: u32) -> u32 {
+    let (r, g, b) = (color >> 16 & 0xFF, color >> 8 & 0xFF, color & 0xFF);
+    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if lum >= 140.0 {
+        return color; // уже светлый — не трогаем
+    }
+    let mix = |c: u32| -> u32 { c + ((255 - c) as f32 * 0.8) as u32 };
+    (mix(r) << 16) | (mix(g) << 8) | mix(b)
 }
 
 fn themed(color: u32) -> u32 {
@@ -149,6 +162,9 @@ fn apply_aura_palette(theme: &mut Theme, dark: bool) {
 
 /// Apply the selected AuraArc theme and reapply its tokens after GPUI Kit's
 /// registered theme changes.
+/// Раунд 58 (44): аудит U-2 — палитра применялась дважды (update → change →
+/// update): change() перезаписывает токены поверх первой палитры, достаточно
+/// одного update ПОСЛЕ change.
 pub fn apply_theme(dark: bool, cx: &mut App) {
     THEME_DARK.store(dark, Ordering::Relaxed);
     let mode = if dark {
@@ -156,10 +172,6 @@ pub fn apply_theme(dark: bool, cx: &mut App) {
     } else {
         ThemeMode::Light
     };
-    Theme::update(cx, |theme| {
-        theme.mode = mode;
-        apply_aura_palette(theme, dark);
-    });
     Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
         apply_aura_palette(theme, dark);
