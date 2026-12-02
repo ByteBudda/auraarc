@@ -128,6 +128,24 @@ pub fn sfx_progress_scope(bytes_total: u64, entries_total: u64) -> aura_arc::pro
     aura_arc::progress::ProgressSession::with_cancel_check(handler, Some(cancel_check)).enter()
 }
 
+/// Раунд 58 (48): payload стаба — всегда .aura (раунд 54): распаковка
+/// напрямую через собственный движок. Генерический extract (aura-arc:
+/// 7z/zip/rar/tar) в стаб не нужен — fat-LTO выбрасывает его из бинарника.
+pub fn extract_sfx_payload(
+    arc: &std::path::Path,
+    target: &std::path::Path,
+    password: Option<&str>,
+) -> Result<(), String> {
+    let (index, _, _) =
+        auraarc_core::aura::open_index(arc).map_err(|e| e.to_string())?;
+    auraarc_core::aura::extract_aura(
+        arc,
+        target,
+        &index,
+        password,
+    )
+}
+
 /// Краткий размер (КиБ/МиБ) для подписи прогресса.
 pub fn fmt_bytes(v: u64) -> String {
     if v >= 1024 * 1024 {
@@ -182,17 +200,18 @@ pub fn extract_with_progress_ui(
         std::thread::spawn(move || {
             // SFX-03: детерминированный прогресс (по числу записей);
             // раунд 54: процент по байтам (гладкий) при известном объёме
-            let totals = auraarc_core::archives::list_totals(&arc2, None);
+            // Раунд 58 (48): totals напрямую из индекса .aura (без list_totals,
+            // тянущего aura-arc)
+            let totals = auraarc_core::aura::open_index(&arc2).ok().and_then(|(idx, _, _)| {
+                let files = idx.files.iter().filter(|f| !f.is_dir);
+                let bytes: u64 = files.clone().map(|f| f.size).sum();
+                Some((bytes, files.count() as u64))
+            });
             let (bytes_total, entries_total) = totals.unwrap_or((0, 0));
             // страж сессии держит scoped-обработчик до конца распаковки
             let _progress_scope = sfx_progress_scope(bytes_total, entries_total);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match pass_owned.as_deref() {
-                    Some(p) => {
-                        auraarc_core::archives::extract_with_password(&arc2, &target2, Some(p))
-                    }
-                    None => auraarc_core::archives::extract(&arc2, &target2),
-                }
+                extract_sfx_payload(&arc2, &target2, pass_owned.as_deref())
             }))
             .unwrap_or_else(|_| {
                 if installer_ui::progress_cancelled() {
@@ -213,10 +232,7 @@ pub fn extract_with_progress_ui(
             .recv()
             .unwrap_or_else(|_| Err("Поток распаковки завершился аварийно".into()))
     } else {
-        match password {
-            Some(p) => auraarc_core::archives::extract_with_password(temp_arc, target, Some(p)),
-            None => auraarc_core::archives::extract(temp_arc, target),
-        }
+        extract_sfx_payload(temp_arc, target, password)
     }
 }
 

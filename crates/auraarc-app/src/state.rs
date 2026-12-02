@@ -942,9 +942,11 @@ impl AuraApp {
                                                     cx,
                                                 );
                                             }
-                                            _ if auraarc_core::archives::password_required(
-                                                &path,
-                                            ) =>
+                                            // Раунд 58 (48): KEM-архив — удаление
+                                            // tombstone'ом ключа не требует
+                                            // (футер открыт), не спрашиваем пароль
+                                            _ if auraarc_core::archives::password_required(&path)
+                                                && !auraarc_core::archives::aura_is_kem(&path) =>
                                             {
                                                 // пароль неизвестен — запрос через оверлей
                                                 if this.busy_notify(cx) {
@@ -3310,8 +3312,15 @@ impl AuraApp {
     }
 
     /// Раунд 58 (39): выбрать файл ключа ML-KEM для GUI (KEM-архивы).
+    /// Раунд 58 (48): фильтр «Файлы ключа (*.key)» вместо фильтра архивов.
     pub fn pick_kem_keyfile_flow(&mut self, window: &Window, cx: &Context<Self>) {
-        let rx = dialog::open_archive_dialog("Файл ключа ML-KEM (.key)");
+        let rx = dialog::open_file_dialog_filtered(
+            "Файл ключа ML-KEM (.key)",
+            &[
+                ("Файлы ключа ML-KEM", "*.key"),
+                ("Все файлы", "*.*"),
+            ],
+        );
         cx.spawn_in(window, async move |_, mut cx| {
             match dialog::await_dialog(rx, &mut cx).await {
                 Ok(Some(file)) => {

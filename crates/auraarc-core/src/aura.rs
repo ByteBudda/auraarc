@@ -3319,9 +3319,13 @@ fn plan_from_secret(secret: Option<&AuraSecret>) -> Result<Option<CryptoPlan>, S
     match secret {
         None => Ok(None),
         Some(AuraSecret::Password(pw)) => Ok(Some(plan_password(pw)?)),
-        Some(AuraSecret::MlKem(_)) => Err(
-            "Для упаковки нужен публичный ключ получателя (compress_aura_kem)".into(),
-        ),
+        // Раунд 58 (48): упаковка по секретному ключу — публичный выводится
+        // из seed (как при перепаковке GC). Раньше здесь была ошибка
+        // «нужен публичный ключ» и ML-KEM-архив нельзя было создать из GUI.
+        Some(AuraSecret::MlKem(sk)) => {
+            let pk = crate::kem::public_of(sk)?;
+            Ok(Some(plan_kem(&[pk])?))
+        }
     }
 }
 

@@ -35,20 +35,21 @@ fn main() {
         None => String::new(),
     };
 
-    // payload — как в реальном потоке страницы SFX: принудительно 7z
+    // payload — как в реальном потоке страницы SFX (раунд 54): свой
+    // движок .aura; стабы распаковывают только его (без 7z-экстрактора)
     let archive = compress_to_bytes(
         &[PathBuf::from(&args[1])],
         &CompressOptions {
         auth: None,
-            format: Format::SevenZip,
+            format: Format::Aura,
             level: 9,
             password: None,
             dedup: false,
-            method: auraarc_core::aura::CompressMethod::Auto,
+            method: auraarc_core::aura::CompressMethod::Hybr,
             volume_size: None,
         },
     )
-    .expect("сжатие 7z");
+    .expect("сжатие .aura");
 
     let cfg = SfxConfig {
     password_hint: String::new(),

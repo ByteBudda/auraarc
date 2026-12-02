@@ -211,8 +211,12 @@ fn run() -> i32 {
         );
     }
 
-    // 5. Пароль payload (зашифрованный архив): спросить до распаковки
-    let need_pw = auraarc_core::archives::password_required(&temp_arc);
+    // 5. Пароль payload (зашифрованный архив): спросить до распаковки.
+    // Раунд 58 (48): payload стаба — всегда .aura (раунд 54): проверяем
+    // только флаг трейлера (aura_encrypted). Генерический password_required
+    // тянет aura-arc (7z/cab/tar-экстракторы) в бинарник — стаб разжирался
+    // вдвое против полного установщика.
+    let need_pw = auraarc_core::archives::aura_encrypted(&temp_arc);
     let payload_pass: Option<String> = if !need_pw {
         None
     } else {

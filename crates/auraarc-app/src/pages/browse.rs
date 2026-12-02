@@ -9,7 +9,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
-    menu::ContextMenuExt,
+    menu::{ContextMenuExt, PopupMenuItem},
     v_flex, Icon, IconName, InteractiveElementExt as _, Sizable, StyledExt as _,
 };
 
@@ -575,21 +575,85 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
     }
     // контекстное меню — в конце цепочки (обёртка ContextMenu не умеет hover);
     // «Просмотреть» только для файлов — для папок пункт ничего не делал
+    // Раунд 58 (48): пункты с прямыми on_click-обработчиками вместо action:
+    // dispatch_action идёт по focus-пути popup-меню и не доходил до
+    // on_action-обработчиков страницы — «Удалить из архива» и
+    // «Просмотреть» ничего не делали.
     let row = row.context_menu(move |menu, _window, _cx| {
         let menu = if is_dir {
             menu
         } else {
-            menu.menu("Просмотреть", Box::new(crate::state::BrowsePreview))
+            menu.item(
+                PopupMenuItem::new("Просмотреть").on_click(move |_, _window, cx| {
+                    if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                        if let Some(entity) = appref.0.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                let indices: Vec<u32> =
+                                    this.selected.iter().copied().collect();
+                                if !indices.is_empty() {
+                                    this.preview_entries(indices, cx);
+                                }
+                            });
+                        }
+                    }
+                }),
+            )
         };
-        menu.menu(
-            "Извлечь выделенные…",
-            Box::new(crate::state::BrowseExtractSel),
+        menu.item(
+            PopupMenuItem::new("Извлечь выделенные…").on_click(move |_, window, cx| {
+                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        let indices: Vec<u32> = entity
+                            .read(cx)
+                            .selected
+                            .iter()
+                            .copied()
+                            .collect();
+                        if !indices.is_empty() {
+                            entity.update(cx, |this, cx| {
+                                this.extract_flow(Some(indices), window, cx);
+                            });
+                        }
+                    }
+                }
+            }),
         )
         .separator()
-        .menu("Удалить из архива", Box::new(crate::state::BrowseDelete))
+        .item(
+            PopupMenuItem::new("Удалить из архива").on_click(move |_, window, cx| {
+                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.delete_selected_flow(window, cx);
+                        });
+                    }
+                }
+            }),
+        )
         .separator()
-        .menu("Выделить всё", Box::new(crate::state::BrowseSelectAll))
-        .menu("Назад", Box::new(crate::state::BrowseBack))
+        .item(
+            PopupMenuItem::new("Выделить всё").on_click(|_, _, cx| {
+                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.select_all_visible();
+                            cx.notify();
+                        });
+                    }
+                }
+            }),
+        )
+        .item(
+            PopupMenuItem::new("Назад").on_click(|_, _, cx| {
+                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.nav_back(cx);
+                        });
+                    }
+                }
+            }),
+        )
     });
     row.into_any_element()
 }

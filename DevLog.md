@@ -1224,3 +1224,22 @@ KEM-архива (pack→extract→verify→append→tombstone, перенос �
 - examples (aura_bench, aura_bench2, mkarc, pass_probe, sfx_probe, sfx_full, flat_probe, addprobe, dedup_probe, restore_zip, icon_probe): CompressOptions + auth: None
 - Тесты: 274 passed / 0 failed; media-раундтрип OK (бит-в-бит); exe установлен
 - Раунд 58 (47) (`e38f88c`): ML-KEM чекбокс в «Создать», генерация ключей в настройках, панель сжатия SFX
+
+## Раунд 58 (48) — удаление из архива, ML-KEM-создание, лёгкие стабы SFX
+- **Удаление из архива работало, но пункты контекстного меню не диспатчились**:
+  action шёл по focus-пути popup-меню, не доходя до on_action страницы.
+  Все пункты меню строки — прямые on_click-обработчики через AppRef
+  (Просмотреть / Извлечь / Удалить / Выделить всё / Назад).
+- **KEM-удаление**: tombstone не требует ключа — не спрашиваем пароль.
+- **ML-KEM создание**: plan_from_secret выводит публичный ключ из seed
+  секрета (была ошибка «нужен публичный ключ»); диалог ключа — фильтр
+  *.key вместо фильтра архивов; генерация ключей в настройках (58 (47)).
+- **Стабы SFX ×8 легче**: payload стаба — всегда .aura → extract_sfx_payload
+  (прямой extract_aura) вместо генерического extract; totals из индекса.
+  Лайт: aura_encrypted вместо password_required (тянул 7z/cab/tar-экстракторы
+  aura-arc — стаб был вдвое тяжелее полного). Профили sfxlite (abort) /
+  sfxfull (unwind для catch_unwind): opt-level z + fat LTO + 1 CGU.
+  Итог: lite 10,6→1,23 МиБ, full 10,7→1,33 МиБ; SFX-установщики втрое легче.
+- sfx_probe: payload .aura (реальный поток раунда 54), smoke-тесты обоих
+  стабов — exit 0; sfx_full: RunProgram/ярлыки/пароль — OK.
+- Тесты 274 passed; media-раундтрип OK; стабы установлены рядом с AuraArc.exe
