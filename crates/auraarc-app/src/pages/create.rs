@@ -402,7 +402,22 @@ impl AuraApp {
                                         rgb_h(MUTED)
                                     })
                                     .child(if self.volume_mib > 0 {
-                                        format!("{} → data-1.aura…", vol_name(self.volume_mib))
+                                        // Раунд 58 (49): аудит M4 — реальное
+                                        // имя: <имя архива>-1.aura
+                                        let stem = self
+                                            .out
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        let stem = std::path::Path::new(&stem)
+                                            .file_stem()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "архив".into());
+                                        format!(
+                                            "{} → {}-1.aura…",
+                                            vol_name(self.volume_mib),
+                                            stem
+                                        )
                                     } else {
                                         "Нет — один файл".to_string()
                                     }),

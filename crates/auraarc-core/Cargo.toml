@@ -11,6 +11,10 @@ chrono = { workspace = true }
 # base64 для фоновых картинок SFX (пример sfx_probe)
 base64 = "0.22"
 
+# Раунд 58 (49): хранилище ключей ML-KEM (vault.bin) — сериализация payload
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 # Формат .aura (этап 2): чанковый Zstd + BLAKE3 + индекс в футере
 zstd = { version = "0.14", features = ["zstdmt", "experimental"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

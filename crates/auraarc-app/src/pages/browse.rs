@@ -486,16 +486,24 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                 if let Some(entity) = appref.0.upgrade() {
                     entity.update(cx, |this, _| {
                         if let Some((archive, indices, paths)) = this.drag_data(pos) {
-                            let password = if auraarc_core::archives::password_required(&archive) {
+                            // Раунд 58 (49): аудит K5 — KEM-архив драгался
+                            // без ключа (тихий провал); ключ берём из
+                            // привязки/активного и передаём в drag-out
+                            let is_kem = auraarc_core::archives::aura_is_kem(&archive);
+                            let password = if auraarc_core::archives::password_required(&archive)
+                                && !is_kem
+                            {
                                 this.last_password.clone()
                             } else {
                                 None
                             };
+                            let kem_sk = if is_kem { this.kem_secret_for(&archive) } else { None };
                             this.drag_pending = Some(crate::state::DragPending {
                                 archive,
                                 indices,
                                 paths,
                                 password,
+                                kem_sk,
                                 start_x: start.x.as_f32(),
                                 start_y: start.y.as_f32(),
                             });

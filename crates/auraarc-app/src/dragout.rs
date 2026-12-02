@@ -23,6 +23,8 @@ struct DragReq {
     indices: Vec<u32>,
     archive: PathBuf,
     password: Option<String>,
+    /// Раунд 58 (49): аудит K5 — ML-KEM-ключ для KEM-архивов.
+    kem_sk: Option<auraarc_core::kem::MlKemSecretKey>,
 }
 
 static DRAG_QUEUE: Mutex<Option<DragReq>> = Mutex::new(None);
@@ -42,6 +44,7 @@ pub fn run_drag_out(
     indices: Vec<u32>,
     archive: PathBuf,
     password: Option<String>,
+    kem_sk: Option<auraarc_core::kem::MlKemSecretKey>,
 ) -> bool {
     if let Err(e) = DRAG_QUEUE.lock().map(|mut q| {
         *q = Some(DragReq {
@@ -49,6 +52,7 @@ pub fn run_drag_out(
             indices,
             archive,
             password,
+            kem_sk,
         });
     }) {
         startup::log(&format!("drag: очередь занята: {e}"));
@@ -137,7 +141,7 @@ unsafe extern "system" fn drag_helper_wndproc(
         let req = DRAG_QUEUE.lock().ok().and_then(|mut q| q.take());
         if let Some(req) = req {
             DRAG_ACTIVE.store(true, Ordering::SeqCst);
-            run_drag_out_impl(req.paths, req.indices, req.archive, req.password);
+            run_drag_out_impl(req.paths, req.indices, req.archive, req.password, req.kem_sk);
             DRAG_ACTIVE.store(false, Ordering::SeqCst);
         }
         return windows::Win32::Foundation::LRESULT(0);
@@ -152,6 +156,7 @@ fn run_drag_out_impl(
     indices: Vec<u32>,
     archive: PathBuf,
     password: Option<String>,
+    kem_sk: Option<auraarc_core::kem::MlKemSecretKey>,
 ) -> bool {
     cleanup_old_drag_dirs();
     let temp = std::env::temp_dir().join(format!(
@@ -172,12 +177,21 @@ fn run_drag_out_impl(
     ));
     // плоское извлечение: перетаскиваются сами файлы без структуры;
     // зашифрованные архивы — с паролем текущего сеанса
-    let res = auraarc_core::archives::extract_selected_flat(
-        &archive,
-        &temp,
-        &indices,
-        password.as_deref(),
-    );
+    let res = match kem_sk {
+        Some(sk) => auraarc_core::archives::extract_selected_flat_with_secret(
+            &archive,
+            &temp,
+            &indices,
+            &sk,
+            false,
+        ),
+        None => auraarc_core::archives::extract_selected_flat(
+            &archive,
+            &temp,
+            &indices,
+            password.as_deref(),
+        ),
+    };
     if let Err(e) = res {
         startup::log(&format!("drag: извлечение не удалось: {e}"));
         let _ = std::fs::remove_dir_all(&temp);

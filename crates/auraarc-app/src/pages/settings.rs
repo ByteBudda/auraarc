@@ -5,13 +5,15 @@ use gpui::{
     SharedString, Styled,
 };
 use gpui_component::{
-    button::Button, h_flex, scroll::ScrollableElement, switch::Switch, v_flex, Disableable,
+    button::{Button, ButtonVariants}, h_flex, scroll::ScrollableElement, switch::Switch, v_flex, Disableable,
     IconName, Sizable, StyledExt as _,
 };
 
 use crate::state::AuraApp;
 use auraarc_ui::fmt::level_name;
-use auraarc_ui::theme::{glass, rgb_h, tint, CYAN, LABEL_W, TEXT, TEXT_DIM, TEXT_FAINT};
+use auraarc_ui::theme::{
+    glass, rgb_h, tint, ACCENT, CYAN, LABEL_W, TEXT, TEXT_DIM, TEXT_FAINT,
+};
 use auraarc_ui::widgets::{glass_panel, kv, page_title, section_title, seg_button};
 
 impl AuraApp {
@@ -204,6 +206,10 @@ impl AuraApp {
                             .p(px(12.0))
                             .gap(px(10.0))
                             .child(section_title("Защита · ML-KEM"))
+                            // Раунд 58 (49): контейнер ключей — свои и чужие
+                            // ключи; активный подставляется автоматически,
+                            // привязка «архив → ключ» помнит, кто чем открыл
+                            .child(container_keys_list(self, cx))
                             .child(
                                 h_flex()
                                     .gap(px(12.0))
@@ -453,4 +459,82 @@ impl AuraApp {
             )
             .into_any_element()
     }
+}
+
+/// Раунд 58 (49): список ключей контейнера (активный — отмечен;
+/// кнопки: активировать / убрать из контейнера).
+fn container_keys_list(
+    this: &crate::state::AuraApp,
+    cx: &mut gpui::Context<crate::state::AuraApp>,
+) -> gpui::AnyElement {
+    let keys = this.settings.kem_keys.clone();
+    let active = this.settings.kem_keyfile.clone();
+    if keys.is_empty() {
+        return auraarc_ui::widgets::hint(
+            "Контейнер ключей пуст — добавьте свой или чужой ключ кнопкой «Выбрать…»; ключи сохраняются с ограниченным доступом (DACL).",
+        )
+        .into_any_element();
+    }
+    let mut list = v_flex().gap(px(4.0));
+    for (index, key) in keys.iter().enumerate() {
+        let key2 = key.clone();
+        let key3 = key.clone();
+        let is_active = active.as_deref() == Some(key.as_str());
+        list = list.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(10.0))
+                        .font_family("Cascadia Code")
+                        .text_color(if is_active {
+                            rgb_h(ACCENT)
+                        } else {
+                            rgb_h(TEXT_FAINT)
+                        })
+                        .truncate()
+                        .child(if is_active {
+                            format!("● {key}")
+                        } else {
+                            format!("○ {key}")
+                        }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("kem-activate-{index}")))
+                        .label("Активировать")
+                        .small()
+                        .disabled(is_active)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.activate_kem_key(&key2, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("kem-remove-{index}")))
+                        .label("Убрать")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_key_from_container(&key3, cx);
+                        })),
+                ),
+        );
+    }
+    div()
+        .v_flex()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb_h(TEXT_DIM))
+                .child("Контейнер ключей"),
+        )
+        .child(list)
+        .child(auraarc_ui::widgets::hint(
+            "Каждому архиву запоминается ключ, которым он открывался, — подстановка при нескольких ключах автоматическая.",
+        ))
+        .into_any_element()
 }

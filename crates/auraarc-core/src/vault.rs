@@ -1,0 +1,655 @@
+//! Раунд 58 (49): защищённый контейнер ключей ML-KEM (vault.bin).
+//!
+//! Модель (продуктовый план):
+//! - KeyEntry — карточка ключа: человекочитаемое имя («ООО «Аура»,
+//!   «ИП Сидоров»»), отпечаток BLAKE3(public_key)[..16], роль, ключи;
+//! - ArchiveBinding — привязка «архив → ключ» по отпечатку ключа
+//!   (переименование ключа не ломает привязки);
+//! - файл vault.bin: magic + версия + параметры KDF + соль + nonce,
+//!   payload (JSON карточек и привязок) под ChaCha20-Poly1305;
+//!   AAD — все байты заголовка (защита параметров KDF от подмены);
+//! - вывод ключа: Argon2id(мастер-пароль, соль) → BLAKE3-derive_key
+//!   («aura-vault-v1») — 32 байта для AEAD;
+//! - атомарная запись: vault.bin.tmp → fsync → rename;
+//! - приватные ключи в памяти — Zeroizing (обнуляются при drop).
+
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+/// Магия и версия формата хранилища.
+pub const VAULT_MAGIC: [u8; 8] = *b"AURAVLT\x01";
+/// Версия схемы (u16 LE).
+pub const VAULT_VERSION: u16 = 1;
+/// Режим KDF: 0 — мастер-пароль (Argon2id); 1 — системный keychain (резерв).
+pub const KDF_MODE_PASSWORD: u8 = 0;
+/// Размер отпечатка ключа (первые байты BLAKE3 от публичного ключа).
+pub const FINGERPRINT_LEN: usize = 16;
+/// Размер UID архива (случайный, для узнавания архива после переноса).
+pub const ARCHIVE_UID_LEN: usize = 16;
+
+/// Роль карточки: что лежит в хранилище.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRole {
+    /// Есть приватный и публичный (свой ключ, полное владение).
+    Keypair,
+    /// Только публичный (для шифрования контрагенту).
+    PublicOnly,
+    /// Только приватный (нестандартно; публичный выводится из seed).
+    PrivateOnly,
+}
+
+/// Карточка ключа ML-KEM-768.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct KeyEntry {
+    /// Внутренний стабильный идентификатор (16 байт, hex).
+    pub id: String,
+    /// Отображаемое имя («ООО «Аура»», «ИП Сидоров»).
+    pub label: String,
+    /// Отпечаток публичного ключа — стабильная ссылка для привязок.
+    pub fingerprint: String,
+    /// ML-KEM-768 (единственный поддержанный набор параметров).
+    pub param_set: String,
+    /// Что хранится: пара / только публичный / только приватный.
+    pub role: KeyRole,
+    /// Публичный ключ инкапсуляции (нужен и для fingerprint).
+    #[serde(with = "b64_bytes")]
+    pub public_key: Vec<u8>,
+    /// Приватный ключ (seed-форма); None для PublicOnly.
+    #[serde(default, with = "b64_bytes_opt")]
+    pub private_key: Option<Zeroizing<Vec<u8>>>,
+    /// Unix-время создания (сек).
+    pub created_at: u64,
+    /// Unix-время последнего использования (сек).
+    pub last_used_at: u64,
+    /// Ключ по умолчанию для новых архивов.
+    pub is_default: bool,
+    /// Короткая заметка («Договор №14, бухгалтерия»).
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Привязка архива к ключу: по отпечатку ключа (не по имени).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ArchiveBinding {
+    /// Случайный UID архива (секция футера .aura, kind 3).
+    pub archive_uid: String,
+    /// Последний известный путь (fallback/отображение).
+    pub last_known_path: String,
+    /// Отпечаток ключа получателя.
+    pub key_fingerprint: String,
+    /// Unix-время последнего открытия/обновления (сек).
+    pub updated_at: u64,
+}
+
+/// Данные хранилища (то, что шифруется).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct VaultData {
+    pub entries: Vec<KeyEntry>,
+    pub bindings: Vec<ArchiveBinding>,
+}
+
+/// Хранилище в памяти (только в разблокированном состоянии).
+#[derive(Clone, Debug)]
+pub struct Vault {
+    pub data: VaultData,
+}
+
+/// Параметры KDF (для отображения и проверки совместимости).
+#[derive(Clone, Copy, Debug)]
+pub struct KdfParams {
+    pub m_cost: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl Default for KdfParams {
+    fn default() -> Self {
+        // умеренные параметры: разблокировка — интерактивная операция
+        Self {
+            m_cost: 64 * 1024,
+            t_cost: 3,
+            p_cost: 2,
+        }
+    }
+}
+
+/// Заголовок хранилища (AAD для AEAD).
+#[derive(Clone, Debug)]
+pub struct VaultHeader {
+    pub version: u16,
+    pub kdf_mode: u8,
+    pub kdf: KdfParams,
+    pub salt: [u8; 16],
+    pub nonce: [u8; 12],
+}
+
+impl VaultHeader {
+    /// 8 + 2 + 1 + 12 + 16 + 12 = 51 байт.
+    pub const LEN: usize = 8 + 2 + 1 + 12 + 16 + 12;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.extend_from_slice(&VAULT_MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.push(self.kdf_mode);
+        out.extend_from_slice(&self.kdf.m_cost.to_le_bytes());
+        out.extend_from_slice(&self.kdf.t_cost.to_le_bytes());
+        out.extend_from_slice(&self.kdf.p_cost.to_le_bytes());
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.nonce);
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < Self::LEN {
+            return Err("Повреждённый хранилище ключей (короткий заголовок)".into());
+        }
+        if bytes[..8] != VAULT_MAGIC {
+            return Err("Это не хранилище ключей AuraArc (магия не совпала)".into());
+        }
+        let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        if version > VAULT_VERSION {
+            return Err(format!(
+                "Хранилище ключей новее этой версии (формат {version})"
+            ));
+        }
+        let kdf_mode = bytes[10];
+        if kdf_mode != KDF_MODE_PASSWORD {
+            return Err("Режим хранилища не поддерживается (только мастер-пароль)".into());
+        }
+        let m = u32::from_le_bytes(bytes[11..15].try_into().unwrap());
+        let t = u32::from_le_bytes(bytes[15..19].try_into().unwrap());
+        let p = u32::from_le_bytes(bytes[19..23].try_into().unwrap());
+        if m == 0 || t == 0 || p == 0 {
+            return Err("Повреждённое хранилище ключей (параметры KDF)".into());
+        }
+        let salt: [u8; 16] = bytes[23..39].try_into().unwrap();
+        let nonce: [u8; 12] = bytes[39..51].try_into().unwrap();
+        Ok(Self {
+            version,
+            kdf_mode,
+            kdf: KdfParams { m_cost: m, t_cost: t, p_cost: p },
+            salt,
+            nonce,
+        })
+    }
+
+    fn aad(&self) -> Vec<u8> {
+        self.to_bytes()
+    }
+}
+
+/// Вывод ключа шифрования: Argon2id(пароль, соль, параметры) →
+/// BLAKE3 derive_key("aura-vault-v1") — 32 байта.
+fn vault_key(
+    password: &str,
+    salt: &[u8; 16],
+    kdf: &KdfParams,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let params = Params::new(kdf.m_cost, kdf.t_cost, kdf.p_cost, Some(32))
+        .map_err(|e| format!("argon2: {e}"))?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    argon
+        .hash_password_into(password.as_bytes(), salt, out.as_mut())
+        .map_err(|e| format!("argon2: {e}"))?;
+    let mut derived = Zeroizing::new([0u8; 32]);
+    let hash = blake3::derive_key("aura-vault-v1", out.as_slice());
+    derived.copy_from_slice(&hash);
+    Ok(derived)
+}
+
+/// Отпечаток ключа: первые 16 байт BLAKE3(public_key), hex.
+pub fn fingerprint_of(public_key: &[u8]) -> String {
+    hex(&blake3::hash(public_key).as_bytes()[..FINGERPRINT_LEN])
+}
+
+/// Случайный UID архива (16 байт), hex.
+pub fn random_uid() -> String {
+    let mut bytes = [0u8; ARCHIVE_UID_LEN];
+    getrandom::getrandom(&mut bytes).expect("RNG");
+    hex(&bytes)
+}
+
+/// Случайный идентификатор карточки ключа (16 байт), hex.
+fn random_id() -> String {
+    random_uid()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+mod b64_bytes {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(d)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(s.as_bytes())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+mod b64_bytes_opt {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(v: &Option<Zeroizing<Vec<u8>>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(b) => {
+                s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(b.as_slice()))
+            }
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, D::Error> {
+        let opt: Option<String> = Option::deserialize(d)?;
+        match opt {
+            None => Ok(None),
+            Some(s) => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(s.as_bytes())
+                    .map_err(serde::de::Error::custom)?;
+                Ok(Some(Zeroizing::new(bytes)))
+            }
+        }
+    }
+}
+
+/// Создать новую карточку ключа (пара).
+pub fn make_keypair_entry(
+    label: &str,
+    sk: &crate::kem::MlKemSecretKey,
+    pk: &crate::kem::MlKemPublicKey,
+    now: u64,
+    is_default: bool,
+) -> KeyEntry {
+    let pk_bytes = pk.as_bytes().to_vec();
+    let sk_bytes = sk.seed().to_vec();
+    KeyEntry {
+        id: random_id(),
+        label: label.trim().to_string(),
+        fingerprint: fingerprint_of(&pk_bytes),
+        param_set: "ML-KEM-768".into(),
+        role: KeyRole::Keypair,
+        public_key: pk_bytes,
+        private_key: Some(Zeroizing::new(sk_bytes)),
+        created_at: now,
+        last_used_at: now,
+        is_default,
+        notes: String::new(),
+    }
+}
+
+impl Vault {
+    /// Пустое хранилище.
+    pub fn new() -> Self {
+        Self { data: VaultData::default() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.entries.is_empty()
+    }
+
+    /// Карточка по отпечатку.
+    pub fn by_fingerprint(&self, fingerprint: &str) -> Option<&KeyEntry> {
+        self.data.entries.iter().find(|e| e.fingerprint == fingerprint)
+    }
+
+    /// Отпечаток → приватный ключ (Keypair/PrivateOnly).
+    pub fn secret_by_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> Option<crate::kem::MlKemSecretKey> {
+        let entry = self.by_fingerprint(fingerprint)?;
+        let sk = entry.private_key.as_ref()?;
+        let seed: [u8; crate::kem::MLKEM768_SEED_LEN] =
+            sk.as_slice().try_into().ok()?;
+        Some(crate::kem::MlKemSecretKey::from_seed(seed))
+    }
+
+    /// Привязка архива: по UID, затем по пути.
+    pub fn binding_for(&self, archive_uid: Option<&str>, path: &str) -> Option<&ArchiveBinding> {
+        if let Some(uid) = archive_uid {
+            if let Some(b) = self
+                .data
+                .bindings
+                .iter()
+                .find(|b| b.archive_uid == uid)
+            {
+                return Some(b);
+            }
+        }
+        let norm = path.to_lowercase();
+        self.data
+            .bindings
+            .iter()
+            .find(|b| b.last_known_path.to_lowercase() == norm)
+    }
+
+    /// Записать/обновить привязку архива.
+    pub fn bind_archive(
+        &mut self,
+        archive_uid: Option<&str>,
+        path: &str,
+        key_fingerprint: &str,
+        now: u64,
+    ) {
+        let uid = archive_uid
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("path:{path}"));
+        if let Some(b) = self
+            .data
+            .bindings
+            .iter_mut()
+            .find(|b| b.archive_uid == uid || b.last_known_path == path)
+        {
+            b.archive_uid = uid.clone();
+            b.last_known_path = path.to_string();
+            b.key_fingerprint = key_fingerprint.to_string();
+            b.updated_at = now;
+            return;
+        }
+        self.data.bindings.push(ArchiveBinding {
+            archive_uid: uid,
+            last_known_path: path.to_string(),
+            key_fingerprint: key_fingerprint.to_string(),
+            updated_at: now,
+        });
+    }
+
+    /// Привязки, использующие отпечаток (для предупреждения при удалении).
+    pub fn bindings_using(&self, fingerprint: &str) -> Vec<&ArchiveBinding> {
+        self.data
+            .bindings
+            .iter()
+            .filter(|b| b.key_fingerprint == fingerprint)
+            .collect()
+    }
+
+    /// Добавить/обновить карточку; is_default — снять флаг с других.
+    pub fn upsert_entry(&mut self, entry: KeyEntry, now: u64) {
+        if let Some(old) = self
+            .data
+            .entries
+            .iter_mut()
+            .find(|e| e.fingerprint == entry.fingerprint)
+        {
+            let fp = old.fingerprint.clone();
+            old.label = entry.label;
+            old.notes = entry.notes;
+            old.last_used_at = now;
+            if old.role != KeyRole::PublicOnly && entry.role == KeyRole::Keypair {
+                old.role = entry.role;
+                old.private_key = entry.private_key.clone();
+            }
+            if entry.is_default {
+                self.set_default_by_fingerprint(&fp);
+            }
+            return;
+        }
+        let is_default = entry.is_default || self.data.entries.is_empty();
+        let fp = entry.fingerprint.clone();
+        self.data.entries.push(entry);
+        if is_default {
+            self.set_default_by_fingerprint(&fp);
+        }
+    }
+
+    pub fn set_default_by_fingerprint(&mut self, fingerprint: &str) {
+        for e in &mut self.data.entries {
+            e.is_default = e.fingerprint == fingerprint;
+        }
+    }
+
+    /// Отпечаток ключа по умолчанию.
+    pub fn default_fingerprint(&self) -> Option<&str> {
+        self.data
+            .entries
+            .iter()
+            .find(|e| e.is_default)
+            .map(|e| e.fingerprint.as_str())
+    }
+
+    /// Удалить карточку; вернёт число затронутых привязок (они снимаются).
+    pub fn remove_entry(&mut self, fingerprint: &str) -> usize {
+        self.data.entries.retain(|e| e.fingerprint != fingerprint);
+        let before = self.data.bindings.len();
+        self.data
+            .bindings
+            .retain(|b| b.key_fingerprint != fingerprint);
+        before - self.data.bindings.len()
+    }
+
+    pub fn touch(&mut self, fingerprint: &str, now: u64) {
+        if let Some(e) = self
+            .data
+            .entries
+            .iter_mut()
+            .find(|e| e.fingerprint == fingerprint)
+        {
+            e.last_used_at = now;
+        }
+    }
+
+    // --- шифрование/файлы ---
+
+    /// Зашифровать и записать атомарно (tmp → fsync → rename).
+    pub fn save_to_file(&self, path: &std::path::Path, password: &str) -> Result<(), String> {
+        let header = VaultHeader {
+            version: VAULT_VERSION,
+            kdf_mode: KDF_MODE_PASSWORD,
+            kdf: KdfParams::default(),
+            salt: fresh_salt(),
+            nonce: fresh_salt12(),
+        };
+        self.save_with_header(path, password, header)
+    }
+
+    /// То же с заданным заголовком (для смены пароля с сохранением соли).
+    pub fn save_with_header(
+        &self,
+        path: &std::path::Path,
+        password: &str,
+        header: VaultHeader,
+    ) -> Result<(), String> {
+        let key = vault_key(password, &header.salt, &header.kdf)?;
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+        let payload = serde_json::to_vec(&self.data).map_err(|e| e.to_string())?;
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&header.nonce),
+                Payload { msg: &payload, aad: &header.aad() },
+            )
+            .map_err(|_| "Не удалось зашифровать хранилище".to_string())?;
+        let tmp_path = tmp_sibling(path);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("{}: {e}", tmp_path.display()))?;
+            f.write_all(&header.to_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(&ct).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        // rename поверх существующего: на Windows File::rename падает при
+        // существующем назначении — удаляем, окно между fsync и rename
+        // закрывается старым файлом
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp_path, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// Прочитать и расшифровать (возвращает также заголовок для
+    /// сохранения без смены соли/параметров).
+    pub fn load_from_file(
+        path: &std::path::Path,
+        password: &str,
+    ) -> Result<(Self, VaultHeader), String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.len() < VaultHeader::LEN {
+            return Err("Повреждённое хранилище ключей (короткий файл)".into());
+        }
+        let header = VaultHeader::parse(&bytes[..VaultHeader::LEN])?;
+        let ct = &bytes[VaultHeader::LEN..];
+        let key = vault_key(password, &header.salt, &header.kdf)?;
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(&header.nonce),
+                Payload { msg: ct, aad: &header.aad() },
+            )
+            .map_err(|_| {
+                "Неверный мастер-пароль или хранилище повреждено".to_string()
+            })?;
+        let data: VaultData =
+            serde_json::from_slice(&pt).map_err(|e| format!("Повреждённое хранилище: {e}"))?;
+        Ok((Self { data }, header))
+    }
+
+    /// Заголовок хранилища без расшифровки (для UI: есть ли файл вообще).
+    pub fn read_header(path: &std::path::Path) -> Result<VaultHeader, String> {
+        let mut bytes = Vec::new();
+        use std::io::Read as _;
+        std::fs::File::open(path)
+            .and_then(|mut f| f.take(VaultHeader::LEN as u64).read_to_end(&mut bytes))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        VaultHeader::parse(&bytes)
+    }
+}
+
+fn fresh_salt() -> [u8; 16] {
+    let mut s = [0u8; 16];
+    getrandom::getrandom(&mut s).expect("RNG");
+    s
+}
+
+fn fresh_salt12() -> [u8; 12] {
+    let mut s = [0u8; 12];
+    getrandom::getrandom(&mut s).expect("RNG");
+    s
+}
+
+fn tmp_sibling(path: &std::path::Path) -> std::path::PathBuf {
+    let stem = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vault.bin".into());
+    path.with_file_name(format!("{stem}.tmp"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn vault_roundtrip_wrong_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut vault = Vault::new();
+        let (sk, pk) = crate::kem::generate_pair().unwrap();
+        vault.upsert_entry(make_keypair_entry("ООО «Аура»", &sk, &pk, now(), true), now());
+        vault.save_to_file(&path, "мастер-пароль").unwrap();
+
+        // неверный пароль — честная ошибка, не паника
+        assert!(Vault::load_from_file(&path, "неверный").is_err());
+        // верный — данные на месте
+        let (back, header) = Vault::load_from_file(&path, "мастер-пароль").unwrap();
+        assert_eq!(back.data.entries.len(), 1);
+        assert_eq!(back.data.entries[0].label, "ООО «Аура»");
+        assert!(back.data.entries[0].private_key.is_some());
+        // флаг по умолчанию — единственный
+        assert_eq!(
+            back.default_fingerprint().unwrap(),
+            back.data.entries[0].fingerprint
+        );
+        // заголовок: версия/режим корректны
+        assert_eq!(header.version, VAULT_VERSION);
+        assert_eq!(header.kdf_mode, KDF_MODE_PASSWORD);
+    }
+
+    #[test]
+    fn vault_bindings_by_fingerprint_survive_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut vault = Vault::new();
+        let (sk, pk) = crate::kem::generate_pair().unwrap();
+        let entry = make_keypair_entry("ИП Сидоров", &sk, &pk, now(), true);
+        let fp = entry.fingerprint.clone();
+        vault.upsert_entry(entry, now());
+        let uid: String = "abcd".into();
+        vault.bind_archive(Some(uid.as_str()), "D:/a/arch.aura", &fp, now());
+        vault.save_to_file(&path, "p").unwrap();
+        let (mut back, _) = Vault::load_from_file(&path, "p").unwrap();
+
+        // переименование карточки не ломает привязку
+        if let Some(e) = back.data.entries.first_mut() {
+            e.label = "ООО «Аура Плюс»".into();
+        }
+        let binding = back.binding_for(Some("abcd"), "X:/new/place.aura").unwrap();
+        assert_eq!(binding.key_fingerprint, fp);
+        assert!(back.secret_by_fingerprint(&fp).is_some());
+    }
+
+    #[test]
+    fn vault_corrupt_header_and_aad() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let vault = Vault::new();
+        vault.save_to_file(&path, "pw").unwrap();
+
+        // подмена параметров KDF (заголовок = AAD) → AEAD не расшифрует
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[11] ^= 0xFF; // m_cost
+        let tampered = dir.path().join("t.bin");
+        std::fs::write(&tampered, &bytes).unwrap();
+        assert!(Vault::load_from_file(&tampered, "pw").is_err());
+
+        // чужая магия
+        bytes[..8].copy_from_slice(b"NOTVAULT");
+        std::fs::write(&tampered, &bytes).unwrap();
+        assert!(Vault::load_from_file(&tampered, "pw").is_err());
+    }
+
+    #[test]
+    fn vault_remove_entry_drops_bindings() {
+        let mut vault = Vault::new();
+        let (sk, pk) = crate::kem::generate_pair().unwrap();
+        let entry = make_keypair_entry("A", &sk, &pk, now(), true);
+        let fp = entry.fingerprint.clone();
+        vault.upsert_entry(entry, now());
+        let u1: String = "u1".into();
+        vault.bind_archive(Some(u1.as_str()), "a.aura", &fp, now());
+        vault.bind_archive(None, "b.aura", &fp, now());
+        assert_eq!(vault.bindings_using(&fp).len(), 2);
+        assert_eq!(vault.remove_entry(&fp), 2);
+        assert!(vault.data.bindings.is_empty());
+        assert!(vault.by_fingerprint(&fp).is_none());
+    }
+}

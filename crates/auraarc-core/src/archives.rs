@@ -846,6 +846,15 @@ pub fn extract_selected_with_secret(
     extract_selected_with_auth(path, dir, indices, Some(&AuraAuth::MlKem(sk.clone())))
 }
 
+pub fn extract_selected_with_auth_ref(
+    path: &Path,
+    dir: &Path,
+    indices: &[u32],
+    auth: Option<&AuraAuth>,
+) -> Result<()> {
+    extract_selected_with_auth(path, dir, indices, auth)
+}
+
 fn extract_selected_with_auth(
     path: &Path,
     dir: &Path,

@@ -1243,3 +1243,28 @@ KEM-архива (pack→extract→verify→append→tombstone, перенос �
 - sfx_probe: payload .aura (реальный поток раунда 54), smoke-тесты обоих
   стабов — exit 0; sfx_full: RunProgram/ярлыки/пароль — OK.
 - Тесты 274 passed; media-раундтрип OK; стабы установлены рядом с AuraArc.exe
+
+## Раунд 58 (49) — контейнер ключей ML-KEM, хранилище vault.bin, аудит UI↔бэкенд
+- **Аудит сабагентом** (аналитический): отчёт K1–K7/M1–M9/L1–L6, ключевой паттерн —
+  KEM-авторизация не во всех точках доступа. Записан в AUDIT_2026-12-03.md.
+- **Исправлено (критика аудита)**:
+  - K1: многотомный .aura создавался БЕЗ ML-KEM/пароля (auth игнорировался) →
+    compress_aura_volumes_secret с secret из opts.auth
+  - K2: превью брало кэш kem_key (пуст после старта) → kem_secret_for + remember
+  - K3: «Пропустить существующие» в KEM-архиве шло без ключа → ветка с ключом
+  - K4: KEM-архив из Проводника зря спрашивал пароль → !aura_is_kem
+  - K5: drag-out из KEM тихо падал → DragPending.kem_sk + extract_flat_with_secret
+  - K6: «Подтверждать перезапись» для KEM молча не работал → конфликты считаются
+  - K7: ow_replace/ow_rename — ключ архива (привязка), не активный
+- **Быстрые**: M7 тост «Ничего не выделено»; M8 Enter в оверлее пароля;
+  M9 пароль не читается при ML-KEM; M4 подпись томов «<имя>-1.aura»
+- **Контейнер ключей (UI+настройки)**: kem_keys (список), kem_archive_keys
+  (карта архив→ключ); активация/удаление ключа; pick/generate добавляют ключ;
+  kem_gate — ключ архива из привязки, автозапоминание; список в настройках
+- **Этап 1 плана хранилища**: crates/auraarc-core/src/vault.rs — KeyEntry
+  (label «ООО «Аура»», fingerprint BLAKE3(pk)[..16], роль, Zeroizing),
+  ArchiveBinding, vault.bin (AURAVLT\x01, Argon2id→BLAKE3-derive, ChaCha20-
+  Poly1305, AAD=заголовок, атомарная запись tmp→fsync→rename); 4 теста
+  (roundtrip/неверный пароль, привязки переживают переименование, подмена
+  AAD/магия, удаление снимает привязки)
+- Тесты 278 passed; media-раундтрип OK

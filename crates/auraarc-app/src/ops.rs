@@ -935,11 +935,25 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
             let res = run_tracked(cancel, slot, || {
                 std::fs::create_dir(&stage_dir)
                     .map_err(|error| format!("Не удалось создать временный каталог: {error}"))?;
-                let volume_count = auraarc_core::aura::compress_aura_volumes_m(
+                // Раунд 58 (49): аудит K1 — auth (ML-KEM) учитывался только
+                // однотомной веткой: многотомник молча создавался без шифрования
+                let secret: Option<auraarc_core::aura::AuraSecret> = match &opts.auth {
+                    Some(auraarc_core::archives::AuraAuth::MlKem(sk)) => {
+                        Some(auraarc_core::aura::AuraSecret::MlKem(sk.clone()))
+                    }
+                    Some(auraarc_core::archives::AuraAuth::Password(p)) => {
+                        Some(auraarc_core::aura::AuraSecret::Password(p.clone()))
+                    }
+                    None => opts
+                        .password
+                        .as_deref()
+                        .map(|pw| auraarc_core::aura::AuraSecret::Password(pw.to_string())),
+                };
+                let volume_count = auraarc_core::aura::compress_aura_volumes_secret(
                     &files,
                     &stage_base,
                     opts.level,
-                    opts.password.as_deref(),
+                    secret.as_ref(),
                     opts.method,
                     opts.dedup,
                     opts.volume_size.unwrap(),

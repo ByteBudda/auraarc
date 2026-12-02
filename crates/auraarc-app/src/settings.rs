@@ -1,7 +1,7 @@
 //! Настройки AuraArc: JSON-файл в %APPDATA%/AuraArc/settings.json.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
@@ -31,6 +31,15 @@ pub struct Settings {
     /// нужен для распаковки/добавления в KEM-архивы из GUI.
     #[serde(default)]
     pub kem_keyfile: Option<String>,
+    /// Раунд 58 (49): контейнер ключей — все .key, добавленные в
+    /// приложение (свои и чужие). Файлы хранятся с защищённым DACL
+    /// (save_pair_file); активный — kem_keyfile.
+    #[serde(default)]
+    pub kem_keys: Vec<String>,
+    /// Раунд 58 (49): память «архив → ключ»: нормализованный путь архива
+    /// → путь файла ключа; подставляется автоматически при операциях.
+    #[serde(default)]
+    pub kem_archive_keys: std::collections::HashMap<String, String>,
 }
 
 fn default_sfx_module() -> String {
@@ -50,9 +59,23 @@ impl Default for Settings {
             sfx_module: "glass".into(),
             recent: Vec::new(),
             kem_keyfile: None,
+            kem_keys: Vec::new(),
+            kem_archive_keys: std::collections::HashMap::new(),
         }
     }
 }
+
+/// Раунд 58 (49): каталог-контейнер ключей ML-KEM — защищённое хранилище
+/// (файлы с ограниченным DACL из save_pair_file).
+pub fn kem_keys_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| settings_path().parent().unwrap_or(Path::new(".")).to_path_buf());
+    let dir = base.join("AuraArc").join("keys");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 
 fn settings_path() -> PathBuf {
     let base = std::env::var("APPDATA")

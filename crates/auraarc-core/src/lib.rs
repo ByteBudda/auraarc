@@ -8,6 +8,7 @@ mod extract_order;
 pub mod kem;
 pub mod png;
 pub mod sfx;
+pub mod vault;
 pub mod volumes;
 
 pub type Result<T> = std::result::Result<T, String>;

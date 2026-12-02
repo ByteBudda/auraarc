@@ -118,6 +118,7 @@ impl Render for AuraApp {
                                 dp.indices,
                                 dp.archive,
                                 dp.password,
+                                dp.kem_sk,
                             );
                         });
                     }
