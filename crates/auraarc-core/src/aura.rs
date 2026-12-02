@@ -1627,6 +1627,53 @@ fn compress_chunk_owned(
                 result?
             };
             if let Some(packed) = packed {
+                // Раунд 58 (42): сильный кандидат на машинном коде —
+                // BCJ1 x86 + LZMA2 (BT4, nice_len 273). Замер exe 65 МиБ:
+                // HYBR L9 21–22 МиБ против LZMA2 16–17 МиБ при том же
+                // словаре (с BCJ1 — 14.7 МиБ); матчер Split-LZ+tANS
+                // проигрывает LZMA на коде. Проба только на высоких
+                // профилях (L7..=9) и кодоподобных чанках, чтобы не
+                // замедлять текст/медиа низких уровней.
+                let lz_debug = std::env::var("AURA_LZMA2_DEBUG").is_ok();
+                if lz_debug {
+                    eprintln!(
+                        "[LZMA2_CAND] hybr={level} packed_len={}? code_like={:?} dict={:?}",
+                        packed.len(),
+                        code_like(&data),
+                        lzma2_dict_for(level),
+                    );
+                }
+                if level >= 7
+                    && !std::env::var_os("AURA_NO_LZMA2_CAND").is_some()
+                    && code_like(&data)
+                    && !std::env::var_os("AURA_NO_BCJ").is_some()
+                {
+                    if let Some(dict) = lzma2_dict_for(level) {
+                        if let Some(filtered) = bcj_x86_encode(&data) {
+                            if filtered.as_slice() != data.as_slice() {
+                                if let Some(lz) = lzma2_compress(&filtered, dict) {
+                                    if lz_debug {
+                                        eprintln!(
+                                            "[LZMA2_CAND] lz={} vs packed={}",
+                                            lz.len(),
+                                            packed.len()
+                                        );
+                                    }
+                                    if lz.len() < packed.len()
+                                        && lz.len() < data.len() * 97 / 100
+                                    {
+                                        return Ok((
+                                            lz,
+                                            pack_codec(CODEC_LZMA2, FILTER_BCJ_X86),
+                                            false,
+                                            chunk_hash,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 return Ok((packed, CODEC_HYBR, false, chunk_hash));
             }
         }

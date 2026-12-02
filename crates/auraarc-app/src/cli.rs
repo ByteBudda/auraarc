@@ -186,6 +186,125 @@ pub fn run_extract(args: &[String]) -> i32 {
     code
 }
 
+/// Раунд 58 (42): собрать спецификацию операции сжатия по выбору из диалога
+/// (формат, уровень, том, пароль) — вызывается cliwin::run_compress_dialog.
+fn build_compress_op(
+    items: Vec<PathBuf>,
+    arg_vol: Option<u64>,
+) -> Box<dyn FnOnce(&crate::fmtchooser::Choice) -> cliwin::CompressOpSpec + Send> {
+    Box::new(move |choice: &crate::fmtchooser::Choice| {
+        let (fmt, lvl, vol, pw) = choice;
+        let vol = *vol;
+        let fmt = *fmt;
+        let lvl = *lvl;
+        let opts = CompressOptions {
+            format: fmt,
+            level: lvl.min(auraarc_ui::fmt::max_level_for(fmt)),
+            password: pw
+                .clone()
+                .filter(|_| auraarc_ui::fmt::supports_password(fmt)),
+            dedup: false,
+            method: auraarc_core::aura::CompressMethod::Hybr,
+            volume_size: arg_vol
+                .or_else(|| if fmt == Format::Aura { Some(vol) } else { None })
+                .filter(|v| *v > 0)
+                .map(|v| v * 1024 * 1024),
+        };
+        let first = &items[0];
+        let parent = first.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let stem = first
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "архив".into());
+        let out = unique_dest(&parent, &stem, &format!(".{}", fmt.ext()));
+
+        // итоги для окна прогресса: рекурсивный обход источников
+        let (mut bytes_total, mut entries_total) = (0u64, 0u64);
+        for it in &items {
+            if it.is_file() {
+                entries_total += 1;
+                bytes_total += std::fs::metadata(it).map(|m| m.len()).unwrap_or(0);
+            } else if let Ok(md) = walkdir_total(it) {
+                bytes_total += md.0;
+                entries_total += md.1;
+            }
+        }
+        // сжимаем во временный подкаталог «.part»: при отмене/сбое не остаётся
+        // архива с настоящим именем; при успехе переносим результат на место
+        let part_dir = out.with_extension(format!("{}_part", fmt.ext()));
+        let _ = std::fs::create_dir_all(&part_dir);
+        let out_part =
+            part_dir.join(out.file_name().unwrap_or_else(|| std::ffi::OsStr::new("архив.7z")));
+        let out2 = out_part.clone();
+        let out_final = out.clone();
+        let part_dir2 = part_dir.clone();
+        let multi = opts.volume_size.is_some();
+        let opts2 = opts.clone();
+        let items2 = items.clone();
+        let subtitle = if items.len() <= 3 {
+            items
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            format!(
+                "{} и ещё {}",
+                items[0]
+                    .file_name()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default(),
+                items.len() - 1
+            )
+        } + &format!(" → {}", out.display());
+        cliwin::CompressOpSpec {
+            header: "Сжатие архива".to_string(),
+            subtitle,
+            bytes_total,
+            entries_total,
+            cleanup: cliwin::CancelCleanup::Files(vec![part_dir.clone()]),
+            work: Box::new(move || {
+                let part_dir = part_dir2.clone();
+                let result = (|| -> Result<(), String> {
+                    archives::compress(&items2, &out2, &opts2)?;
+                    if multi {
+                    let stem = out_final
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let parent = out_final.parent().unwrap_or(std::path::Path::new("."));
+                    let mut moved = 0usize;
+                    for e in std::fs::read_dir(&part_dir).map_err(|e| e.to_string())? {
+                        let e = e.map_err(|e| e.to_string())?;
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with(&stem) && name.ends_with(".aura") {
+                            std::fs::rename(e.path(), parent.join(&name))
+                                .map_err(|er| format!("не удалось перенести {name}: {er}"))?;
+                            moved += 1;
+                        }
+                    }
+                    if moved == 0 {
+                        return Err("тома не найдены во временном каталоге".into());
+                    }
+                    Ok(())
+                } else {
+                    std::fs::rename(&out2, &out_final)
+                        .map_err(|e| format!("не удалось переименовать результат: {e}"))
+                }
+                })();
+                // раунд 58 (42): каталог .part удаляется после переноса
+                // результата (в диалоговом пути очистка вне make_op нет)
+                let _ = std::fs::remove_dir_all(&part_dir);
+                result
+            }),
+        }
+    })
+}
+
 /// `AuraArc.exe --compress путь [путь…]` — сжать в архив рядом с первым
 /// элементом. Формат и уровень берутся из настроек (default_format/default_level).
 /// Результат сбора мультивыбора.
@@ -347,15 +466,19 @@ pub fn run_compress(args: &[String]) -> i32 {
             arg_vol = v.trim_matches('"').parse::<u64>().ok();
         }
     }
+    let env_pw = std::env::var("AURA_CLI_PW").ok().filter(|p| !p.is_empty());
     let (fmt, lvl, vol, pw) = match (arg_fmt, arg_lvl) {
-        (Some(f), Some(l)) => (f, l, arg_vol.unwrap_or(0), None),
-        (Some(f), None) => (f, def_lvl, arg_vol.unwrap_or(0), None),
-        (None, Some(l)) => (def_fmt, l, arg_vol.unwrap_or(0), None),
-        (None, None) => match crate::fmtchooser::choose(def_fmt, def_lvl) {
-            // раунд 55: диалог возвращает также том (МиБ) и пароль
-            Some((f, l, vol, pw)) => (f, l, vol, pw),
-            None => return 0, // отмена
-        },
+        (Some(f), Some(l)) => (f, l, arg_vol.unwrap_or(0), env_pw),
+        (Some(f), None) => (f, def_lvl, arg_vol.unwrap_or(0), env_pw),
+        (None, Some(l)) => (def_fmt, l, arg_vol.unwrap_or(0), env_pw),
+        (None, None) => {
+            // Раунд 58 (42): диалог и окно прогресса — ОДНО GPUI-окно со
+            // сменой контента (второе application().run() в процессе не
+            // поднимает окно прогресса). Спецификацию операции собирает
+            // замыкание make_op после подтверждения диалога.
+            let make_op = build_compress_op(items.clone(), arg_vol.filter(|v| *v > 0));
+            return cliwin::run_compress_dialog((def_fmt, def_lvl), make_op);
+        }
     };
     let opts = CompressOptions {
         format: fmt,

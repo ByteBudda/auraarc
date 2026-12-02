@@ -1217,9 +1217,20 @@ pub fn compress(files: &[PathBuf], out: &Path, opts: &CompressOptions) -> Result
     // и параллельный поток мог бы вернуть «своё» cwd под наш stage
     let _cwd_lock = cwd_process_lock();
     let _cwd = CwdGuard::save();
+    // Раунд 58 (42): prepare_targets меняет cwd (каталог источников или
+    // stage-tempdir) — относительный путь назначения резолвился бы
+    // относительно НОВОГО cwd и архив уходил бы в tempdir. Абсолютизируем
+    // до смены cwd.
+    let out_abs = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("current_dir: {e}"))?
+            .join(out)
+    };
     let stage = prepare_targets(files)?;
     let cfg = ArchiveConfig::builder()
-        .dest(out)
+        .dest(out_abs)
         .overwrite(true)
         .level(opts.level.min(9) as u8)
         .password(opts.password.clone())
@@ -1267,14 +1278,20 @@ struct Stage {
 }
 
 fn prepare_targets(files: &[PathBuf]) -> Result<Stage> {
-    // 1. Все источники в одном каталоге — копирование не требуется
-    let first_parent = files[0].parent().map(|p| p.to_path_buf());
-    let same_parent = first_parent.is_some()
-        && files.iter().all(|p| {
-            p.parent()
-                .map(|x| x == first_parent.as_deref().unwrap())
-                .unwrap_or(false)
-        });
+    // 1. Все источники в одном каталоге — копирование не требуется.
+    // Раунд 58 (42): «a.txt» (относительный путь без каталога) даёт parent =
+    // "" — пустая строка уводила set_current_dir в os error 123 и роняла
+    // упаковку (контекстное меню: только _part-каталог). Пустой/отсутствующий
+    // родитель — это текущий каталог процесса.
+    let first_parent = files[0]
+        .parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty());
+    let same_parent = files.iter().all(|p| {
+        p.parent()
+            .map(|x| x.as_os_str().is_empty() == first_parent.is_none())
+            .unwrap_or(false)
+    });
     if let Some(common) = &first_parent {
         if same_parent {
             std::env::set_current_dir(common)

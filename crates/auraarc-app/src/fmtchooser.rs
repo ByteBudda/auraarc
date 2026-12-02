@@ -2,22 +2,19 @@
 //! The dialog runs before the main application window and returns the chosen
 //! format, compression level, volume size, and optional password to `cli`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Div, Entity, FontWeight,
-    IntoElement, ParentElement, Render, SharedString, Stateful, Styled, Window, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowOptions,
+    div, prelude::*, px, App, Context, Div, Entity, FontWeight,
+    IntoElement, ParentElement, Render, SharedString, Stateful, Styled, Window,
+    WindowControlArea,
 };
+use gpui_component::init as init_ui;
 use gpui_component::{
-    init as init_ui,
     input::{Input, InputState},
     slider::{Slider, SliderEvent, SliderState},
     h_flex, v_flex,
 };
-use gpui_kit_assets::AllAssets;
-use gpui_platform::application;
 
 use auraarc_core::archives::Format;
 use auraarc_ui::fmt::{level_name, max_level_for, supports_password, FORMAT_LIST};
@@ -44,21 +41,25 @@ const VOLUME_PRESETS: [(u64, &str); 6] = [
 
 pub(crate) type Choice = (Format, u32, u64, Option<String>);
 
-struct FormatChooser {
+pub(crate) struct FormatChooser {
     format: Format,
     level: u32,
     level_slider: Entity<SliderState>,
     volume_mib: u64,
     password: Entity<InputState>,
-    result: Arc<Mutex<Option<Choice>>>,
+    /// Раунд 58 (42): одиночное окно — после «Сжать» содержимое окна
+    /// заменяется видом прогресса (cliwin::run_compress_dialog), нового
+    /// GPUI-приложения не создаётся (второе application().run() в процессе
+    /// не поднимает окно).
+    on_confirm: Arc<dyn Fn(Choice, &mut Window, &mut App) + 'static>,
 }
 
 impl FormatChooser {
-    fn new(
+    pub(crate) fn new(
         format: Format,
         level: u32,
         window: &mut Window,
-        result: Arc<Mutex<Option<Choice>>>,
+        on_confirm: Arc<dyn Fn(Choice, &mut Window, &mut App) + 'static>,
         cx: &mut Context<Self>,
     ) -> Self {
         let level = level.min(max_level_for(format));
@@ -75,7 +76,7 @@ impl FormatChooser {
             level_slider,
             volume_mib: 0,
             password,
-            result,
+            on_confirm,
         }
     }
 
@@ -118,13 +119,13 @@ impl FormatChooser {
         } else {
             0
         };
-        *self.result.lock().unwrap() = Some((
+        let choice = (
             self.format,
             self.level.min(max_level_for(self.format)),
             volume_mib,
             password,
-        ));
-        window.remove_window();
+        );
+        (self.on_confirm.clone())(choice, window, cx);
     }
 
     fn format_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -452,61 +453,12 @@ fn apply_chooser_theme(cx: &mut App) {
     });
 }
 
-/// Open the GPUI Kit chooser and block until the user confirms or cancels.
-pub(crate) fn choose(default_format: Format, default_level: u32) -> Option<Choice> {
-    if let Err(error) = crate::startup::preflight() {
-        crate::startup::log("fmtchooser: предпусковая проверка GPUI не пройдена");
-        crate::startup::log(&error);
-        crate::startup::fatal("AuraArc", &error);
-        return None;
-    }
+/// Раунд 58 (42): размер окна диалога (для cliwin::run_compress_dialog).
+pub(crate) const CHOOSER_SIZE: (f32, f32) = (540.0, 414.0);
 
-    let result = Arc::new(Mutex::new(None));
-    let result_for_app = result.clone();
-    let opened = Arc::new(AtomicBool::new(false));
-    let opened_for_app = opened.clone();
-
-    application().with_assets(AllAssets).run(move |cx: &mut App| {
-        apply_chooser_theme(cx);
-        let bounds = Bounds::centered(None, size(px(540.0), px(414.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(500.0), px(390.0))),
-            is_resizable: false,
-            is_minimizable: false,
-            titlebar: None,
-            window_decorations: Some(WindowDecorations::Client),
-            ..WindowOptions::default()
-        };
-        let result_for_window = result_for_app.clone();
-        match cx.open_window(options, move |window, cx| {
-            window.set_window_title("AuraArc — Сжать в архив");
-            window.on_window_should_close(cx, |_, _| true);
-            cx.new(|cx| {
-                FormatChooser::new(
-                    default_format,
-                    default_level,
-                    window,
-                    result_for_window,
-                    cx,
-                )
-            })
-        }) {
-            Ok(_) => {
-                opened_for_app.store(true, Ordering::SeqCst);
-                cx.activate(true);
-            }
-            Err(error) => {
-                crate::startup::log(&format!("fmtchooser: не удалось открыть GPUI-окно: {error}"));
-            }
-        }
-    });
-
-    if !opened.load(Ordering::SeqCst) {
-        crate::startup::fatal("AuraArc", "Не удалось открыть окно выбора формата архива.");
-    }
-    let choice = result.lock().unwrap().take();
-    choice
+/// Тема диалога (переиспользуется cliwin'ом для единого окна).
+pub(crate) fn apply_dialog_theme(cx: &mut App) {
+    apply_chooser_theme(cx);
 }
 
 #[cfg(test)]
