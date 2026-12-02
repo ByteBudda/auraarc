@@ -346,6 +346,11 @@ pub struct AuraApp {
     pub out: Entity<InputState>,
     pub level: Entity<SliderState>,
     pub level_value: u32,
+    /// Раунд 58 (54), аудит K-12: СВОЙ слайдер для SFX с фиксированной
+    /// шкалой .aura 0–22 (общий слайдер зажимается форматом страницы
+    /// «Создать»: 7z/zip → 9, и уровень 10–22 был недостижим).
+    pub sfx_level: Entity<SliderState>,
+    pub sfx_level_value: u32,
     /// Метод сжатия (только .aura): Авто = best-of zstd+LZMA2 на чанк.
     pub compress_method: CompressMethod,
     /// Раунд 58 (51): правка готового SFX — путь установщика и его
@@ -558,6 +563,22 @@ impl AuraApp {
             this.on_level_release(ev, cx);
         })
         .detach();
+        // Раунд 58 (54), аудит K-12: свой слайдер SFX, шкала всегда 0–22
+        let sfx_level_value = settings.default_level.min(22);
+        let sfx_level = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(22.0)
+                .step(1.0)
+                .default_value(sfx_level_value as f32)
+        });
+        cx.subscribe(&sfx_level, |this, _, ev: &SliderEvent, cx| {
+            if let SliderEvent::Release(v) = ev {
+                this.sfx_level_value = v.start().round() as u32;
+                cx.notify();
+            }
+        })
+        .detach();
         // Раунд 55: слайдер томов (.aura) 0..8 ГиБ шагом 32 МиБ.
         let volume = cx.new(|_| {
             SliderState::new()
@@ -633,10 +654,12 @@ impl AuraApp {
             fmt: fmt_default,
             out,
             level,
+            sfx_level,
+            sfx_level_value,
             level_value,
             compress_method: CompressMethod::Hybr,
             dedup: false,
-            encrypt_ml_kem: false,
+            
             create_kem_pick: None,
             sfx_edit_path: None,
             sfx_edit_cfg: None,
@@ -671,6 +694,8 @@ impl AuraApp {
             silent: false,
             elevation: false,
             plain_sfx: settings.plain_sfx,
+            // Раунд 58 (54), аудит K-18: чекбокс ML-KEM переживает рестарт
+            encrypt_ml_kem: settings.create_ml_kem,
             sfx_module: settings.sfx_module.clone(),
             settings,
             operations: HashMap::new(),
@@ -2406,7 +2431,7 @@ impl AuraApp {
     /// Раунд 58 (50): для архивов с uid — ТОЛЬКО uid-привязка (переживает
     /// перенос/переименование, и счётчик архивов не задваивается);
     /// для старых архивов без uid — по нормализованному пути.
-    fn remember_kem_key_for(&mut self, archive: &std::path::Path) {
+    pub(crate) fn remember_kem_key_for(&mut self, archive: &std::path::Path) {
         let Some(keyfile) = self.kem_key_from.clone() else {
             return;
         };
@@ -2519,6 +2544,12 @@ impl AuraApp {
             }
         })
         .detach();
+        // Раунд 58 (54), аудит K-18: при активном поиске строка с формой
+        // переименования исчезала из отфильтрованного списка — форма
+        // «зависала». Сбрасываем поиск на время правки.
+        self.key_search_text.clear();
+        self.key_search.update(cx, |s, cx| s.set_value("", window, cx));
+        input.update(cx, |s, cx| s.focus(window, cx));
         self.key_rename = Some((keyfile.to_string(), input));
         cx.notify();
     }
@@ -3541,7 +3572,7 @@ impl AuraApp {
                 replace: self.sfx_replace.clone(),
                 add: self.sfx_add.clone(),
             };
-            let level = self.level_value.min(22);
+            let level = self.sfx_level_value;
             let password = self.sfx_pw_pw(cx);
             ops::run_edit_sfx_payload(path, cfg, level, password, edit)
         } else {
@@ -3745,7 +3776,7 @@ impl AuraApp {
         // SFX не участвуют. Шкала уровней — .aura 0..=22.
         let opts = CompressOptions {
             format: Format::Aura,
-            level: self.level_value.min(22),
+            level: self.sfx_level_value,
             password: self.sfx_pw_pw(cx),
             auth: None,
             dedup: false,

@@ -37,6 +37,15 @@ use unix as platform;
 use windows as platform;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+/// Раунд 58 (54), аудит K-15: бэкапы перезаписи (x.bak) включены по
+/// умолчанию; приложение может отключить настройкой.
+static OVERWRITE_BACKUPS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Раунд 58 (54): включить/выключить бэкапы перезаписанных файлов.
+pub fn set_overwrite_backups(enabled: bool) {
+    OVERWRITE_BACKUPS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
 
 #[derive(Debug)]
 struct IoContext {
@@ -254,20 +263,24 @@ impl SafeFile {
         // Раунд 58 (50): аудит A-1 ч.2 — перезаписанный файл не теряется:
         // перед заменой переносится в `<имя>.bak` рядом (с суффиксом при
         // коллизии). Ошибка бэкапа НЕ срывает извлечение, только лог.
-        match platform::backup_existing(&self.parent, &self.destination_name) {
-            Ok(Some(backup)) => {
-                eprintln!(
-                    "[aura] перезаписан: {} → бэкап {}",
-                    destination,
-                    backup.to_string_lossy()
-                );
-            }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!(
-                    "[aura] бэкап {} не создан: {error} — файл будет перезаписан",
-                    destination
-                );
+        // Раунд 58 (54), аудит K-15: бэкапы можно отключить (настройка
+        // приложения); по умолчанию включены.
+        if OVERWRITE_BACKUPS.load(std::sync::atomic::Ordering::Relaxed) {
+            match platform::backup_existing(&self.parent, &self.destination_name) {
+                Ok(Some(backup)) => {
+                    eprintln!(
+                        "[aura] перезаписан: {} → бэкап {}",
+                        destination,
+                        backup.to_string_lossy()
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!(
+                        "[aura] бэкап {} не создан: {error} — файл будет перезаписан",
+                        destination
+                    );
+                }
             }
         }
         #[cfg(unix)]

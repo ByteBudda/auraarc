@@ -22,6 +22,14 @@ pub struct Settings {
     /// Обычный SFX — только распаковка (без шагов установки).
     #[serde(default)]
     pub plain_sfx: bool,
+    /// Раунд 58 (54), аудит K-18: чекбокс «Шифрование ML-KEM» на странице
+    /// «Создать» сохраняется между сеансами.
+    #[serde(default)]
+    pub create_ml_kem: bool,
+    /// Раунд 58 (54), аудит K-15: бэкапы перезаписанных файлов при
+    /// извлечении (x.bak) — можно отключить.
+    #[serde(default = "default_true")]
+    pub overwrite_backups: bool,
     /// SFX-модуль карточек установщика: "glass" | "classic".
     #[serde(default = "default_sfx_module")]
     pub sfx_module: String,
@@ -48,6 +56,10 @@ pub struct Settings {
     pub kem_key_labels: std::collections::HashMap<String, String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_sfx_module() -> String {
     "glass".into()
 }
@@ -62,6 +74,8 @@ impl Default for Settings {
             confirm_overwrite: true,
             extract_full_paths: false,
             plain_sfx: false,
+            create_ml_kem: false,
+            overwrite_backups: true,
             sfx_module: "glass".into(),
             recent: Vec::new(),
             kem_keyfile: None,

@@ -306,6 +306,30 @@ impl AuraApp {
                                         })),
                                 ),
                         );
+                        // Раунд 58 (54), аудит K-15: бэкапы перезаписи (x.bak)
+                        panel = panel.child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(rgb_h(TEXT_DIM))
+                                        .child("Бэкапы перезаписи при извлечении (.bak рядом с файлом)"),
+                                )
+                                .child(
+                                    Switch::new("overwrite-backups")
+                                        .checked(self.settings.overwrite_backups)
+                                        .on_change(cx.listener(|this, v: &bool, _, cx| {
+                                            if this.settings.overwrite_backups != *v {
+                                                this.settings.overwrite_backups = *v;
+                                                this.settings.save();
+                                                aura_arc::extractor::safe_fs::set_overwrite_backups(*v);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        );
                         panel = panel.child(
                             h_flex()
                                 .justify_between()

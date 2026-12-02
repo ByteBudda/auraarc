@@ -388,9 +388,9 @@ impl AuraApp {
             .gap(px(12.0))
             .child(protection_panel);
 
-        // Раунд 58 (47): настройка степени сжатия payload SFX (.aura 0–22);
-        // общий слайдер уровня из «Создать» (self.level)
-        let level_num = self.level.read(cx).value().start();
+        // Раунд 58 (54), аудит K-12: свой слайдер SFX — фиксированная
+        // шкала .aura 0–22 (общий зажимался форматом страницы «Создать»)
+        let level_num = self.sfx_level.read(cx).value().start();
         let level = (level_num.round() as u32).min(22);
         let compression_panel = glass_panel()
             .w_full()
@@ -403,7 +403,7 @@ impl AuraApp {
                     .w_full()
                     .items_center()
                     .gap(px(10.0))
-                    .child(Slider::new(&self.level).w(px(220.0)))
+                    .child(Slider::new(&self.sfx_level).w(px(220.0)))
                     .child(
                         div()
                             .font_family("Cascadia Code")
@@ -430,21 +430,17 @@ impl AuraApp {
                             seg_button(
                                 id,
                                 label,
-                                self.level_value == value,
+                                self.sfx_level_value == value,
                                 cx.listener(move |this, _, window, cx| {
                                     this.compress_method = CompressMethod::Hybr;
-                                    this.level_value = value;
-                                    this.level.update(cx, |slider, cx| {
+                                    this.sfx_level_value = value;
+                                    this.sfx_level.update(cx, |slider, cx| {
                                         slider.set_value(
                                             SliderValue::Single(value as f32),
                                             window,
                                             cx,
                                         );
                                     });
-                                    if this.settings.default_level != value {
-                                        this.settings.default_level = value;
-                                        this.settings.save();
-                                    }
                                     cx.notify();
                                 }),
                             )

@@ -497,7 +497,17 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                             } else {
                                 None
                             };
-                            let kem_sk = if is_kem { this.kem_secret_for(&archive) } else { None };
+                            let kem_sk = if is_kem {
+                                let sk = this.kem_secret_for(&archive);
+                                // Раунд 58 (54), аудит K-18: drag-out тоже
+                                // запоминает привязку «архив → ключ»
+                                if sk.is_some() {
+                                    this.remember_kem_key_for(&archive);
+                                }
+                                sk
+                            } else {
+                                None
+                            };
                             this.drag_pending = Some(crate::state::DragPending {
                                 archive,
                                 indices,

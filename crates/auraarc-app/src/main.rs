@@ -148,6 +148,8 @@ fn main() {
     }
 
     let settings = settings::Settings::load();
+    // Раунд 58 (54), аудит K-15: бэкапы перезаписи (x.bak) — по настройке
+    aura_arc::extractor::safe_fs::set_overwrite_backups(settings.overwrite_backups);
     // Открыть архив из аргумента командной строки (ассоциация файлов)
     let cli_archive: Option<std::path::PathBuf> = std::env::args()
         .nth(1)

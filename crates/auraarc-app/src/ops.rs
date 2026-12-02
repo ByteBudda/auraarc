@@ -933,7 +933,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
             *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![stage_dir.clone()]);
             let mut backups = Vec::new();
             let mut volume_count = 0u32; // для записи uid после commit
-            let res = run_tracked(cancel, slot, || {
+            let mut res = run_tracked(cancel, slot, || {
                 std::fs::create_dir(&stage_dir)
                     .map_err(|error| format!("Не удалось создать временный каталог: {error}"))?;
                 // Раунд 58 (49): аудит K1 — auth (ML-KEM) учитывался только
@@ -989,6 +989,12 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                     &volume_output_path(&out, volume_count),
                     uid,
                 ) {
+                    // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
+                    if let Ok(msg) = &res {
+                        let mut note = msg.clone();
+                        note.push_str(&format!(" — примечание: без uid (привязка по пути): {e}"));
+                        res = Ok(note);
+                    }
                     crate::startup::log(&format!("uid тома {volume_count}: {e}"));
                 }
             }
@@ -1002,7 +1008,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
         let temporary = unique_sibling_path(&out, "partial", Some(opts.format.ext()));
         *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![temporary.clone()]);
         let mut backups = Vec::new();
-        let res = run_tracked(cancel, slot, || {
+        let mut res = run_tracked(cancel, slot, || {
             auraarc_core::archives::compress(&files, &temporary, &opts)?;
             let old_volumes = if opts.format == auraarc_core::archives::Format::Aura {
                 existing_volume_paths(&out)
@@ -1024,6 +1030,12 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                 let mut uid = [0u8; 16];
                 let _ = getrandom::getrandom(&mut uid);
                 if let Err(e) = auraarc_core::aura::set_archive_uid(&out, uid) {
+                    // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
+                    if let Ok(msg) = &res {
+                        let mut note = msg.clone();
+                        note.push_str(&format!(" — примечание: без uid (привязка по пути): {e}"));
+                        res = Ok(note);
+                    }
                     crate::startup::log(&format!("uid архива: {e}"));
                 }
             }

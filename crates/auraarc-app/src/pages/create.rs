@@ -534,6 +534,11 @@ fn panel_child_ml_kem_switch(
                 .checked(this.encrypt_ml_kem)
                 .on_change(cx.listener(|this, value: &bool, _, cx| {
                     this.encrypt_ml_kem = *value;
+                    // Раунд 58 (54), аудит K-18: сохраняется между сеансами
+                    if this.settings.create_ml_kem != *value {
+                        this.settings.create_ml_kem = *value;
+                        this.settings.save();
+                    }
                     cx.notify();
                 })),
         )

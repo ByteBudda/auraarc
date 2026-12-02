@@ -49,7 +49,7 @@ mod cpio;
 mod lha;
 #[cfg(feature = "rar")]
 mod rar;
-mod safe_fs;
+pub mod safe_fs;
 mod sevenz;
 mod tar;
 mod zip;
