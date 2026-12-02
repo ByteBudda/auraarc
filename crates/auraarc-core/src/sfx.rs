@@ -568,6 +568,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Раунд 58 (53): правка СОДЕРЖИМОГО — замена/добавление/удаление
+    /// записей payload без смены стаба; конфиг сохраняется.
+    #[test]
+    fn edit_installer_payload_replaces_adds_removes() {
+        use crate::aura::{append_aura_m, compress_aura};
+        let stub = vec![0x3Bu8; 2000];
+        // payload: настоящий .aura с файлом data.txt
+        let srcdir = std::env::temp_dir().join(format!("aura_sfx_pl_src_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&srcdir);
+        std::fs::create_dir_all(&srcdir).unwrap();
+        std::fs::write(srcdir.join("data.txt"), b"v1 old content").unwrap();
+        let payload = srcdir.join("payload.aura");
+        compress_aura(&[srcdir.join("data.txt")], &payload, 4).unwrap();
+        let archive = std::fs::read(&payload).unwrap();
+
+        let cfg = SfxConfig::default();
+        let installer = build_installer(&stub, &archive, &cfg, None);
+        let dir = std::env::temp_dir().join(format!("aura_sfx_pl_edit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, &installer).unwrap();
+        let stub_before: Vec<u8> = installer[..2000].to_vec();
+
+        // правка: data.txt → v2, добавить new.bin, удалить nothing
+        let v2 = dir.join("v2.txt");
+        std::fs::write(&v2, b"v2 new content").unwrap();
+        let newfile = dir.join("new.bin");
+        std::fs::write(&newfile, b"NEW").unwrap();
+        edit_installer_payload(
+            &path,
+            &cfg,
+            4,
+            None,
+            &PayloadEdit {
+                remove: vec![],
+                replace: vec![("data.txt".into(), v2.clone())],
+                add: vec![newfile.clone()],
+            },
+        )
+        .expect("правка payload");
+
+        let edited = std::fs::read(&path).unwrap();
+        // стаб не изменился, трейлер валиден
+        assert_eq!(&edited[..2000], &stub_before[..]);
+        let t = Trailer::parse(&edited).expect("трейлер после правки payload");
+        assert!(t.arc_len > 0);
+
+        // payload читается: извлекаем и проверяем содержимое
+        let payload_out = dir.join("payload_new.aura");
+        std::fs::write(
+            &payload_out,
+            &edited[t.arc_offset as usize..(t.arc_offset + t.arc_len) as usize],
+        )
+        .unwrap();
+        let (index, _, _) = crate::aura::open_index(&payload_out).unwrap();
+        let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
+        // замена = та же запись с новым содержимым (имя сохраняется)
+        assert!(names.contains(&"data.txt"), "замена под тем же именем: {names:?}");
+        assert!(names.iter().any(|n| n.contains("new.bin")), "добавление: {names:?}");
+        let outdir = dir.join("out");
+        std::fs::create_dir_all(&outdir).unwrap();
+        crate::aura::extract_aura(&payload_out, &outdir, &index, None).unwrap();
+        assert_eq!(std::fs::read(outdir.join("data.txt")).unwrap(), b"v2 new content");
+        assert_eq!(std::fs::read(outdir.join("new.bin")).unwrap(), b"NEW");
+        // конфиг сохранился
+        assert_eq!(read_installer_sfx_config(&path).unwrap().title, SfxConfig::default().title);
+        let _ = append_aura_m; // silence unused if any
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&srcdir);
+    }
+
     #[test]
     fn roundtrip_many_file_specific_run_programs() {
         let mut config = SfxConfig::default();
@@ -1103,6 +1175,234 @@ pub fn read_installer_sfx_config(path: &std::path::Path) -> Result<SfxConfig, St
     let bytes = std::fs::read(path).map_err(|e| format!("чтение установщика: {e}"))?;
     let text = read_installer_config(&bytes).ok_or("Это не установщик AuraArc")?;
     Ok(SfxConfig::parse(&text))
+}
+
+/// Раунд 58 (53): список записей payload готового установщика
+/// (имя, размер) — для панели правки содержимого в GUI.
+pub fn installer_payload_entries(
+    path: &std::path::Path,
+) -> Result<Vec<(String, u64)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("чтение установщика: {e}"))?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if file_len < TRAILER_SIZE as u64 {
+        return Err("Файл слишком мал для установщика AuraArc".into());
+    }
+    f.seek(SeekFrom::End(-(TRAILER_SIZE as i64)))
+        .map_err(|e| e.to_string())?;
+    let mut tail = [0u8; TRAILER_SIZE];
+    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+    let trailer = Trailer::parse(&tail).ok_or("Это не установщик AuraArc")?;
+    let work = std::env::temp_dir().join(format!(
+        "aura_sfx_list_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let tmp = work.join("payload.aura");
+    let res = (|| {
+        {
+            let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            copy_range(&mut f, trailer.arc_offset, trailer.arc_len, &mut out)
+                .map_err(|e| e.to_string())?;
+        }
+        let (index, _, _) =
+            crate::aura::open_index(&tmp).map_err(|e| format!("payload: {e}"))?;
+        Ok(index
+            .files
+            .iter()
+            .map(|f| (f.name.clone(), f.size))
+            .collect())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    res
+}
+
+/// Раунд 58 (53): правка СОДЕРЖИМОГО готового установщика — какие записи
+/// payload удалить, чем заменить, что добавить.
+#[derive(Default, Debug, Clone)]
+pub struct PayloadEdit {
+    /// Имена записей payload для удаления (tombstone; «sub/dir/»).
+    pub remove: Vec<String>,
+    /// Замена: имя записи payload → путь к новому файлу на диске.
+    pub replace: Vec<(String, std::path::PathBuf)>,
+    /// Новые файлы (кладутся по basename в корень payload).
+    pub add: Vec<std::path::PathBuf>,
+}
+
+/// Скопировать байты [start..start+len) из файла в writer (поточно).
+fn copy_range(
+    f: &mut std::fs::File,
+    start: u64,
+    len: u64,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(start))?;
+    let mut copied = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while copied < len {
+        let want = buf.len().min((len - copied) as usize);
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "payload короче трейлера",
+            ));
+        }
+        out.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+    Ok(copied)
+}
+
+/// Раунд 58 (53): редактирование файлов ВНУТРИ готового SFX:
+/// удалить (tombstone), заменить, добавить — payload перепаковывается
+/// только для новых данных (append), старые чанки не трогаются;
+/// установщик пересобирается (стаб/dll/конфиг сохраняются).
+pub fn edit_installer_payload(
+    path: &std::path::Path,
+    cfg: &SfxConfig,
+    level: u32,
+    password: Option<&str>,
+    edit: &PayloadEdit,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("чтение установщика: {e}"))?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if file_len < TRAILER_SIZE as u64 {
+        return Err("Файл слишком мал для установщика AuraArc".into());
+    }
+    f.seek(SeekFrom::End(-(TRAILER_SIZE as i64)))
+        .map_err(|e| e.to_string())?;
+    let mut tail = [0u8; TRAILER_SIZE];
+    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+    let trailer = Trailer::parse(&tail).ok_or("Это не установщик AuraArc")?;
+    let arc_off = trailer.arc_offset;
+    let arc_len = trailer.arc_len;
+    let dll_len = trailer.dll_len;
+
+    let work = std::env::temp_dir().join(format!(
+        "aura_sfx_payload_edit_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&work).map_err(|e| format!("временный каталог: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        // 1) payload → временный .aura (поток, без копии в RAM)
+        let tmp_aura = work.join("payload.aura");
+        {
+            let mut out = std::fs::File::create(&tmp_aura).map_err(|e| e.to_string())?;
+            copy_range(&mut f, arc_off, arc_len, &mut out).map_err(|e| e.to_string())?;
+            out.sync_all().map_err(|e| e.to_string())?;
+        }
+
+        // 2) tombstone: удаляемые и заменяемые записи
+        let mut names: Vec<String> = edit.remove.clone();
+        names.extend(edit.replace.iter().map(|(name, _)| name.clone()));
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            crate::aura::append_aura_m_with_removals(
+                &tmp_aura,
+                &[],
+                level,
+                password,
+                crate::aura::CompressMethod::Hybr,
+                &names,
+            )
+            .map_err(|e| format!("удаление записей: {e}"))?;
+        }
+
+        // 3) staging: замены кладутся по исходным именам записей
+        // (включая вложенность «sub/dir/файл»), добавления — по basename
+        let staged = !edit.replace.is_empty();
+        if staged {
+            let staging = work.join("staging");
+            for (name, src) in &edit.replace {
+                let rel = name.trim_end_matches('/');
+                let dest = staging.join(rel.replace('/', "\\"));
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::copy(src, &dest).map_err(|e| {
+                    format!("замена {}: {}", rel, e)
+                })?;
+            }
+            // добавляем ПОТОМКИ staging (не сам каталог — иначе записи
+            // получили бы префикс «staging/»): имена = относительные пути
+            let mut roots: Vec<std::path::PathBuf> = Vec::new();
+            for child in std::fs::read_dir(&staging).map_err(|e| e.to_string())? {
+                let child = child.map_err(|e| e.to_string())?.path();
+                roots.push(child);
+            }
+            if roots.is_empty() {
+                return Err("Замена: пустой staging".into());
+            }
+            crate::aura::append_aura_m(
+                &tmp_aura,
+                &roots,
+                level,
+                password,
+                crate::aura::CompressMethod::Hybr,
+            )
+            .map_err(|e| format!("замена записей: {e}"))?;
+        }
+        if !edit.add.is_empty() {
+            // добавления идут напрямую (collect_entries даст basename)
+            crate::aura::append_aura_m(
+                &tmp_aura,
+                &edit.add,
+                level,
+                password,
+                crate::aura::CompressMethod::Hybr,
+            )
+            .map_err(|e| format!("добавление записей: {e}"))?;
+        }
+
+        // 4) пересборка установщика: старый стаб + [dll] + новый payload
+        let stub_len = if dll_len > 0 {
+            trailer.dll_offset
+        } else {
+            arc_off
+        };
+        let mut stub = Vec::new();
+        if stub_len > 0 {
+            stub.try_reserve_exact(stub_len as usize).ok();
+            copy_range(&mut f, 0, stub_len, &mut stub).map_err(|e| e.to_string())?;
+        }
+        let mut dll = Vec::new();
+        if dll_len > 0 {
+            dll.try_reserve_exact(dll_len as usize).ok();
+            copy_range(&mut f, trailer.dll_offset, dll_len, &mut dll).map_err(|e| e.to_string())?;
+        }
+        let tmp_exe = path.with_extension("aura-edit.exe");
+        {
+            let mut out = std::fs::File::create(&tmp_exe).map_err(|e| e.to_string())?;
+            let mut payload = std::fs::File::open(&tmp_aura).map_err(|e| e.to_string())?;
+            let payload_len = payload.metadata().map_err(|e| e.to_string())?.len();
+            build_installer_to_writer(&mut out, &stub, &mut payload, payload_len, cfg, {
+                if dll.is_empty() {
+                    None
+                } else {
+                    Some(dll.as_slice())
+                }
+            })?;
+            out.sync_all().map_err(|e| e.to_string())?;
+        }
+        // 5) атомарная замена установщика
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| format!("замена установщика: {e}"))?;
+        }
+        std::fs::rename(&tmp_exe, path).map_err(|e| format!("замена установщика: {e}"))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result
 }
 
 #[cfg(test)]

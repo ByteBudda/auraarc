@@ -33,6 +33,7 @@ pub enum Page {
     Create,
     Sfx,
     Settings,
+    Keys,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -351,6 +352,12 @@ pub struct AuraApp {
     /// исходный конфиг (база для обновления). None — обычная сборка.
     pub sfx_edit_path: Option<std::path::PathBuf>,
     pub sfx_edit_cfg: Option<auraarc_core::sfx::SfxConfig>,
+    /// Раунд 58 (53): правка содержимого payload — список записей и
+    /// отложенные изменения (замены/добавления/удаления).
+    pub sfx_payload_files: Vec<(String, u64)>,
+    pub sfx_replace: Vec<(String, std::path::PathBuf)>,
+    pub sfx_add: Vec<std::path::PathBuf>,
+    pub sfx_remove: Vec<String>,
     /// Этап 6: дедупликация FastCDC (только для .aura).
     pub dedup: bool,
     /// Раунд 58 (47): шифрование ML-KEM вместо пароля (только .aura,
@@ -633,6 +640,10 @@ impl AuraApp {
             create_kem_pick: None,
             sfx_edit_path: None,
             sfx_edit_cfg: None,
+            sfx_payload_files: Vec::new(),
+            sfx_replace: Vec::new(),
+            sfx_add: Vec::new(),
+            sfx_remove: Vec::new(),
             volume_mib: 0,
             volume,
             sfx_title,
@@ -2635,10 +2646,33 @@ impl AuraApp {
         self.settings
             .kem_archive_keys
             .retain(|_, v| normalize_archive_key(std::path::Path::new(v)) != norm);
-        if self.settings.kem_keyfile.as_deref() == Some(keyfile) {
+        // Раунд 58 (53), жалоба «ключ удалил — архив открывается»: у ключа
+        // может быть несколько КОПИЙ в контейнере (тот же отпечаток);
+        // привязки к копиям тоже снимаем — после «Убрать» архив этого
+        // ключа не должен открываться
+        if let Ok((_, pk)) = auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
+            let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
+            self.settings
+                .kem_archive_keys
+                .retain(|_, v| {
+                    match auraarc_core::kem::load_pair_file(std::path::Path::new(v)) {
+                        Ok((_, pk2)) => auraarc_core::vault::fingerprint_of(pk2.as_bytes()) != fp,
+                        Err(_) => true,
+                    }
+                });
+        }
+        // Раунд 58 (53), жалоба «ключ удалил — архив открывается»: кэш ключа
+        // в памяти мог быть загружен по ПРИВЯЗКЕ из удаляемого файла, а не
+        // через активный (kem_keyfile): тогда архив продолжал открываться
+        // до рестарта. Чистим кэш при любом совпадении источника.
+        if self.settings.kem_keyfile.as_deref() == Some(keyfile)
+            || self.kem_key_from.as_deref() == Some(keyfile)
+        {
             self.kem_key = None;
             self.kem_key_from = None;
-            self.settings.kem_keyfile = None;
+            if self.settings.kem_keyfile.as_deref() == Some(keyfile) {
+                self.settings.kem_keyfile = None;
+            }
         }
         // Раунд 58 (52), аудит K-3/K-10: выбор на «Создать» и кэш
         // отпечатков не должны переживать удаление ключа
@@ -3334,6 +3368,12 @@ impl AuraApp {
             match dialog::await_dialog(rx, &mut cx).await {
                 Ok(Some(path)) => {
                     let loaded = auraarc_core::sfx::read_installer_sfx_config(&path);
+                    // Раунд 58 (53): список записей payload — в фоне
+                    let path2 = path.clone();
+                    let files = std::thread::spawn(move || {
+                        auraarc_core::sfx::installer_payload_entries(&path2)
+                    });
+                    let files = files.join().unwrap_or_else(|_| Err("поток".into()));
                     with_app(&mut cx, |app_entity, window, app| {
                         app_entity.update(app, |this, cx| match loaded {
                             Ok(cfg) => {
@@ -3355,8 +3395,13 @@ impl AuraApp {
                                 this.auto_start = cfg.auto_start;
                                 this.run_wait = cfg.run_wait;
                                 this.sfx_module = cfg.module.clone();
+                                // Раунд 58 (53): список payload + сброс отложенных правок
+                                this.sfx_payload_files = files.unwrap_or_default();
+                                this.sfx_replace.clear();
+                                this.sfx_add.clear();
+                                this.sfx_remove.clear();
                                 this.toast_ok(
-                                    "Конфиг загружен — измените параметры и нажмите «Обновить установщик»",
+                                    "Конфиг загружен — можно править параметры и содержимое (Заменить/Добавить/Удалить)",
                                     window,
                                     cx,
                                 );
@@ -3382,6 +3427,82 @@ impl AuraApp {
     pub fn cancel_sfx_edit(&mut self, cx: &mut Context<Self>) {
         self.sfx_edit_path = None;
         self.sfx_edit_cfg = None;
+        self.sfx_payload_files.clear();
+        self.sfx_replace.clear();
+        self.sfx_add.clear();
+        self.sfx_remove.clear();
+        cx.notify();
+    }
+
+    /// Раунд 58 (53): выбрать файл-замену для записи payload.
+    pub fn sfx_pick_replace(&mut self, name: String, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::open_file_dialog_filtered(
+            &format!("Заменить «{name}» — выберите новый файл"),
+            &[("Все файлы", "*.*")],
+        );
+        cx.spawn_in(window, async move |_, mut cx| {
+            match dialog::await_dialog(rx, &mut cx).await {
+                Ok(Some(src)) => {
+                    with_app(&mut cx, |app_entity, _window, app| {
+                        app_entity.update(app, |this, cx| {
+                            this.sfx_replace.retain(|(n, _)| n != &name);
+                            this.sfx_replace.push((name.clone(), src));
+                            cx.notify();
+                        });
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(&mut cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
+    /// Раунд 58 (53): добавить файлы в payload.
+    pub fn sfx_pick_add(&mut self, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::open_files_dialog("Добавить файлы в установщик");
+        cx.spawn_in(window, async move |_, mut cx| {
+            match dialog::await_dialog(rx, &mut cx).await {
+                Ok(Some(paths)) if !paths.is_empty() => {
+                    with_app(&mut cx, |app_entity, _window, app| {
+                        app_entity.update(app, |this, cx| {
+                            for p in paths {
+                                if !this.sfx_add.contains(&p) {
+                                    this.sfx_add.push(p);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+                Ok(_) => {}
+                Err(msg) => show_dialog_error(&mut cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
+    /// Раунд 58 (53): пометить запись payload на удаление (переключаемо).
+    pub fn sfx_toggle_remove(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.sfx_remove.contains(&name) {
+            self.sfx_remove.retain(|n| n != &name);
+        } else {
+            self.sfx_replace.retain(|(n, _)| n != &name);
+            self.sfx_remove.push(name);
+        }
+        cx.notify();
+    }
+
+    /// Раунд 58 (53): снять отложенную правку записи payload.
+    pub fn sfx_clear_edit_for(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.sfx_replace.retain(|(n, _)| n != name);
+        self.sfx_add.retain(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy() != name)
+                .unwrap_or(true)
+        });
+        self.sfx_remove.retain(|n| n != name);
         cx.notify();
     }
 
@@ -3410,7 +3531,22 @@ impl AuraApp {
         cfg.module = self.sfx_module.clone();
         cfg.light = self.sfx_light_for_module();
         cfg.progress = !self.silent;
-        let handle = ops::run_update_sfx(path, cfg);
+        // Раунд 58 (53): если есть правки содержимого — payload тоже
+        let pending_payload = !self.sfx_replace.is_empty()
+            || !self.sfx_add.is_empty()
+            || !self.sfx_remove.is_empty();
+        let handle = if pending_payload {
+            let edit = auraarc_core::sfx::PayloadEdit {
+                remove: self.sfx_remove.clone(),
+                replace: self.sfx_replace.clone(),
+                add: self.sfx_add.clone(),
+            };
+            let level = self.level_value.min(22);
+            let password = self.sfx_pw_pw(cx);
+            ops::run_edit_sfx_payload(path, cfg, level, password, edit)
+        } else {
+            ops::run_update_sfx(path, cfg)
+        };
         let subtitle = self
             .sfx_edit_path
             .as_ref()

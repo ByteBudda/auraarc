@@ -587,7 +587,25 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
     // dispatch_action идёт по focus-пути popup-меню и не доходил до
     // on_action-обработчиков страницы — «Удалить из архива» и
     // «Просмотреть» ничего не делали.
-    let row = row.context_menu(move |menu, _window, _cx| {
+    let entry_index = entry.index;
+    let row = row.context_menu(move |menu, _window, cx| {
+        // Раунд 58 (53), аудит K-13 и жалоба «удаление не работает»:
+        // ПКМ по невыделенной строке ВЫДЕЛЯЕТ её (как в Проводнике).
+        // Раньше пункты меню работали со старым выделением — при клике
+        // по невыделенному файлу «Удалить из архива» давал тост
+        // «Ничего не выделено», а «Просмотреть» показывал другой файл.
+        if !selected {
+            if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                if let Some(entity) = appref.0.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.selected.clear();
+                        this.selected.insert(entry_index);
+                        this.anchor = Some(pos);
+                        cx.notify();
+                    });
+                }
+            }
+        }
         let menu = if is_dir {
             menu
         } else {

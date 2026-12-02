@@ -5,6 +5,7 @@ use gpui::{
     SharedString, Styled,
 };
 use gpui_component::{
+    WindowExt as _,
     button::{Button, ButtonVariants}, h_flex, scroll::ScrollableElement, switch::Switch, v_flex, Disableable,
     IconName, Sizable, StyledExt as _,
 };
@@ -206,10 +207,32 @@ impl AuraApp {
                             .p(px(12.0))
                             .gap(px(10.0))
                             .child(section_title("Защита · ML-KEM"))
-                            // Раунд 58 (49): контейнер ключей — свои и чужие
-                            // ключи; активный подставляется автоматически,
-                            // привязка «архив → ключ» помнит, кто чем открыл
-                            .child(container_keys_list(self, cx))
+                            // Раунд 58 (53): менеджер ключей переехал на
+                            // отдельную страницу «Менеджер ключей» — в
+                            // Настройках осталась сводка и переход
+                            .child(
+                                h_flex()
+                                    .gap(px(12.0))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb_h(TEXT_DIM))
+                                            .child(format!(
+                                                "Ключей в контейнере: {} · привязок архивов: {}",
+                                                self.settings.kem_keys.len(),
+                                                self.settings.kem_archive_keys.len(),
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("open-keys-page")
+                                            .label("Открыть менеджер ключей…")
+                                            .small()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_page(crate::state::Page::Keys, cx);
+                                            })),
+                                    ),
+                            )
                             .child(
                                 h_flex()
                                     .gap(px(12.0))
@@ -459,6 +482,32 @@ impl AuraApp {
             )
             .into_any_element()
     }
+
+    /// Раунд 58 (53): полноценная страница «Менеджер ключей» — раньше
+    /// контейнер был в глубине Настроек и пользователь его не находил.
+    pub fn render_keys(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .id("page-keys")
+            .size_full()
+            .items_center()
+            .overflow_y_scrollbar()
+            .p(px(16.0))
+            .gap(px(14.0))
+            .child(page_title(
+                "Менеджер ключей",
+                "ML-KEM-ключи: свои и чужие; привязка «архив → ключ» по uid переживает перенос файла",
+            ))
+            .child(
+                glass_panel()
+                    .v_flex()
+                    .p(px(12.0))
+                    .gap(px(10.0))
+                    .w_full()
+                    .max_w(px(1200.0))
+                    .child(container_keys_list(self, cx)),
+            )
+            .into_any_element()
+    }
 }
 
 /// Раунд 58 (50): менеджер ключей — карточки с человекочитаемым именем,
@@ -619,8 +668,33 @@ fn container_keys_list(
                         .small()
                         .ghost()
                         .disabled(renaming)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_key_from_container(&key5, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // Раунд 58 (53), аудит K-6: подтверждение с числом
+                            // затронутых архивов (после убирания ключа его
+                            // архивы перестанут открываться — это и есть цель,
+                            // но пользователь должен видеть, что происходит)
+                            let count = this.kem_key_archives_count(&key5);
+                            let key6 = key5.clone();
+                            window.open_alert_dialog(cx, move |alert, _window, _cx| {
+                                let keyfile = key6.clone();
+                                alert
+                                    .title("Убрать ключ из контейнера")
+                                    .description(format!(
+                                        "Убрать ключ? Привязки {count} арх. будут сняты — архивы этого ключа перестанут открываться (файл ключа останется на диске)."
+                                    ))
+                                    .ok_text("Убрать")
+                                    .cancel_text("Отмена")
+                                    .on_ok(move |_, _, app| {
+                                        if let Some(r) = app.try_global::<crate::state::AppRef>() {
+                                            if let Some(entity) = r.0.upgrade() {
+                                                let _ = entity.update(app, |this, cx| {
+                                                    this.remove_key_from_container(&keyfile, cx);
+                                                });
+                                            }
+                                        }
+                                        true
+                                    })
+                            });
                         })),
                 ),
         );

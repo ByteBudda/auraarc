@@ -646,6 +646,9 @@ impl AuraApp {
                             .child(right_column),
                     )
                     .child(compression_panel)
+                    // Раунд 58 (53): правка содержимого payload в режиме правки
+                    .children(editing
+                        .then(|| payload_edit_panel(self, cx)))
                     .child(output_panel)
                     // Раунд 58 (51): правка готового установщика — баннер
                     // режима + кнопки редактирования/отмены
@@ -872,4 +875,141 @@ fn field(label: &str, control: impl IntoElement) -> impl IntoElement {
                 .child(label.to_string()),
         )
         .child(control)
+}
+
+/// Раунд 58 (53): панель правки содержимого готового установщика —
+/// список записей payload, замена/удаление по кнопке, добавление файлов.
+fn payload_edit_panel(
+    this: &mut AuraApp,
+    cx: &mut Context<AuraApp>,
+) -> gpui::AnyElement {
+    glass_panel()
+        .v_flex()
+        .p(px(12.0))
+        .gap(px(8.0))
+        .w_full()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(section_title("Содержимое установщика"))
+                .child(
+                    Button::new("sfx-payload-add")
+                        .label("Добавить файлы…")
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.sfx_pick_add(window, cx);
+                        })),
+                ),
+        )
+        .children(std::iter::once({
+            let mut list = v_flex().gap(px(2.0));
+            for (name, size) in this.sfx_payload_files.clone() {
+                let replaced = this.sfx_replace.iter().any(|(n, _)| n == &name);
+                let removed = this.sfx_remove.contains(&name);
+                let pending = if replaced {
+                    "→ заменён"
+                } else if removed {
+                    "→ удалён"
+                } else {
+                    ""
+                };
+                let name2 = name.clone();
+                let name3 = name.clone();
+                let name4 = name.clone();
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(10.0))
+                                .font_family("Cascadia Code")
+                                .text_color(if removed {
+                                    rgb_h(TEXT_FAINT)
+                                } else if replaced {
+                                    tint(ACCENT, 0.9)
+                                } else {
+                                    rgb_h(TEXT_DIM)
+                                })
+                                .truncate()
+                                .child(if pending.is_empty() {
+                                    name.clone()
+                                } else {
+                                    format!("{name}  {pending}")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb_h(TEXT_FAINT))
+                                .child(fmt_size(size)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("sfx-repl-{name}")))
+                                .label(if replaced { "Отменить" } else { "Заменить…" })
+                                .small()
+                                .ghost()
+                                .disabled(removed)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if replaced {
+                                        this.sfx_clear_edit_for(&name2, cx);
+                                    } else {
+                                        this.sfx_pick_replace(name3.clone(), window, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("sfx-del-{name}")))
+                                .label(if removed { "Вернуть" } else { "Удалить" })
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sfx_toggle_remove(name4.clone(), cx);
+                                })),
+                        ),
+                );
+            }
+            // отложенные добавления
+            for p in this.sfx_add.clone() {
+                let bn = std::path::Path::new(&p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let pn = bn.clone();
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(10.0))
+                                .font_family("Cascadia Code")
+                                .text_color(tint(ACCENT, 0.9))
+                                .truncate()
+                                .child(format!("{bn}  → добавлен")),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("sfx-unadd-{bn}")))
+                                .label("Отменить")
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sfx_clear_edit_for(&pn, cx);
+                                })),
+                        ),
+                );
+            }
+            list
+        }))
+        .child(auraarc_ui::widgets::hint(
+            "Замена кладёт новый файл под тем же именем записи; удаления и замены применяются при «Обновить установщик». Если payload зашифрован паролем — введите его в поле выше.",
+        ))
+        .into_any_element()
 }

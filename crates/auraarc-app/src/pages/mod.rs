@@ -28,6 +28,7 @@ impl Render for AuraApp {
             Page::Create => self.render_create(cx),
             Page::Sfx => self.render_sfx(cx),
             Page::Settings => self.render_settings(cx),
+            Page::Keys => self.render_keys(cx),
         };
 
         v_flex()
@@ -247,6 +248,17 @@ impl AuraApp {
             ))
             .child(div().mt(px(5.0)).h(px(1.0)).w_full().bg(rgb_h(LINE)))
             .child(sidebar_section("ПРИЛОЖЕНИЕ"))
+            // Раунд 58 (53): «Менеджер ключей» — отдельная видимая страница
+            // (раньше контейнер был в глубине Настроек и пользователь его
+            // не находил)
+            .child(sidebar_item(
+                "sidebar-keys",
+                "Менеджер ключей",
+                gpui_kit_assets::IconName::Key,
+                self.page == Page::Keys,
+                (!self.settings.kem_keys.is_empty()).then(|| self.settings.kem_keys.len().to_string()),
+                cx.listener(|this, _, _, cx| this.set_page(Page::Keys, cx)),
+            ))
             .child(sidebar_item(
                 "sidebar-settings",
                 "Настройки",
@@ -393,6 +405,11 @@ impl AuraApp {
                 }
             ),
             Page::Settings => "Настройки".to_string(),
+            Page::Keys => format!(
+                "Менеджер ключей · {} ключей · {} привязок",
+                self.settings.kem_keys.len(),
+                self.settings.kem_archive_keys.len()
+            ),
         };
 
         let mut bar = h_flex()
