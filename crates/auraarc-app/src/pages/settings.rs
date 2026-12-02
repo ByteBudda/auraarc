@@ -439,7 +439,7 @@ impl AuraApp {
                                 "GPUI Kit 0.10 (gpui-pre 0.3.12, GPU-рендер)",
                             ))
                             .child(kv("Движок архивов", "aura-arc — чистый Rust: чтение 12 форматов, запись 7"))
-                            .child(kv("SFX-модуль", "выбор дизайна карточек установщика"))
+                            .child(kv("Автор", "ByteBudda"))
                             .child(kv("Система", format!("Windows · {}", std::env::consts::ARCH))),
                     ),
             )

@@ -73,16 +73,12 @@ pub fn stream_range_crc(
     Ok(())
 }
 
-/// Хук прогресса воркера: обновляет окно и проверяет отмену (по образцу
-/// cliwin.rs: отмена прерывает работу развёртыванием паники, пойманной
-/// catch_unwind в extract_with_progress).
-pub fn sfx_progress_hook(bytes_total: u64, entries_total: u64) {
-    aura_arc::progress::set_progress_handler(Some(std::sync::Arc::new(
+/// Хук прогресса воркера: обновляет окно; отмена — через scoped-сессию с
+/// cancel_check (раунд 58 (46): аудит A-3/V-2 — без паники: читатели
+/// aura-arc прерываются честной io::Error). Возвращает страж сессии.
+pub fn sfx_progress_scope(bytes_total: u64, entries_total: u64) -> aura_arc::progress::ProgressScope {
+    let handler: aura_arc::progress::ProgressHandler = std::sync::Arc::new(
         move |info: &aura_arc::progress::ProgressInfo| {
-            if installer_ui::progress_cancelled() {
-                // граница файлов — рабочая точка прерывания, как в cliwin.rs
-                panic!("AuraArc: установка отменена пользователем");
-            }
             // раунд 54: процент по байтам (гладкий), подпись — файл + байты
             let permille = if bytes_total > 0 {
                 (info.bytes_done.min(bytes_total) * 1000 / bytes_total) as u32
@@ -126,7 +122,10 @@ pub fn sfx_progress_hook(bytes_total: u64, entries_total: u64) {
                 &text,
             );
         },
-    )));
+    );
+    let cancel_check: aura_arc::progress::CancelCheck =
+        std::sync::Arc::new(|| installer_ui::progress_cancelled());
+    aura_arc::progress::ProgressSession::with_cancel_check(handler, Some(cancel_check)).enter()
 }
 
 /// Краткий размер (КиБ/МиБ) для подписи прогресса.
@@ -185,7 +184,8 @@ pub fn extract_with_progress_ui(
             // раунд 54: процент по байтам (гладкий) при известном объёме
             let totals = auraarc_core::archives::list_totals(&arc2, None);
             let (bytes_total, entries_total) = totals.unwrap_or((0, 0));
-            sfx_progress_hook(bytes_total, entries_total);
+            // страж сессии держит scoped-обработчик до конца распаковки
+            let _progress_scope = sfx_progress_scope(bytes_total, entries_total);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match pass_owned.as_deref() {
                     Some(p) => {

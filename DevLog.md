@@ -1211,3 +1211,8 @@ KEM-архива (pack→extract→verify→append→tombstone, перенос �
 - **A-8**: перепроверено — copy_tree теперь пропускает reparse-точки (K-2), source_totals тоже: прогресс и копирование согласованы.
 - Не тронуто (осознанно): **T-3** (debug-assertions=true — нужен gpui-pre-windows для компиляции HLSL на машине пользователя; конкретное переполнение из аудита закрыто в K-6); **T-4** (target-cpu=native — производительность против переносимости SFX; решение за владельцем); **C-6** (stand.rs — параллельный формат, решение о вырезании за владельцем); **K-12** (safe_rel маскирует кривые имена — сейчас безопасно, изменение сделало бы ошибки нечитаемыми); **A-3/V-2** (panic!-отмена → threading Result через vendor-читатели — большой рефакторинг); **A-5..A-7** (мелочи UX); **B-2** (info).
 - Тесты: workspace зелёный (codec 91, stand 11, core 105, sfx 1, app 23+38, vendor 38); media-раундтрип 0 расхождений.
+
+## Раунд 58 (46): аудит — отмена без паники (A-3/V-2 завершена)
+- cliwin: attach_progress_handler → scoped-сессия ProgressSession::with_cancel_check (страж сессии живёт до конца работы воркера); колбэки cancel_check ждут выход из паузы и возвращают true при cancel — читатели aura-arc прерываются честной io::Error вместо развёртывания паники через worker-потоки.
+- sfx/common: sfx_progress_hook → sfx_progress_scope (та же схема); catch_unwind в extract_with_progress оставлен как предохранитель, но в штатном потоке паники больше нет.
+- Тесты: workspace зелёный (codec 91, stand 11, core 105, sfx 1, app 23+38, vendor 38); media-раундтрип 0 расхождений; exe установлен.

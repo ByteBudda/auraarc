@@ -129,13 +129,12 @@ pub(crate) fn install_progress_journal(
         }
         cancel.load(std::sync::atomic::Ordering::SeqCst)
     });
-    let handler_cancel_check = cancel_check.clone();
+    // Раунд 58 (46): аудит A-3 — отмена в обработчике больше НЕ паника:
+    // читатели прерываются сами через cancel_check сессии (io::Error),
+    // ядро .aura — через ProgressReporter::is_cancelled. Паника из
+    // колбэка, вызванного в worker-потоке пула сжатия, выходила за
+    // границу scoped-потока и роняла процесс.
     let handler: aura_arc::progress::ProgressHandler = Arc::new(move |info| {
-        // Пауза/отмена также доступны внутренним worker-потокам через
-        // ProgressReporter; при отмене callback прерывает синхронные readers.
-        if handler_cancel_check() {
-            panic!("AuraArc: операция отменена пользователем");
-        }
         // Раунд 58 (43): журналируем имя записи для очистки отмены
         if let Some(j) = &journal {
             if !info.file.is_empty() {

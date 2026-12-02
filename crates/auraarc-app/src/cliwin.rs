@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
-use aura_arc::progress::{set_progress_handler, ProgressHandler, ProgressInfo};
+use aura_arc::progress::{ProgressHandler, ProgressInfo};
 
 use crate::progress_window::ProgressView;
 use crate::startup;
@@ -985,7 +985,16 @@ fn fmt_mmss(secs: u64) -> String {
 }
 
 /// Установить обработчик прогресса aura-arc → состояние окна.
-fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total: u64) {
+/// Раунд 58 (46): аудит A-3 — вместо глобального обработчика с паникой
+/// устанавливается scoped-сессия с cancel_check: читатели aura-arc
+/// прерываются честной io::Error при отмене, ядро .aura — через
+/// ProgressReporter::is_cancelled. Возвращает страж сессии (держать до
+/// конца работы).
+fn attach_progress_handler(
+    shared: &Arc<Shared>,
+    bytes_total: u64,
+    entries_total: u64,
+) -> aura_arc::progress::ProgressScope {
     let live = {
         set_live();
         LIVE.lock().unwrap().clone()
@@ -998,20 +1007,16 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
     }
 
     let s = shared.clone();
+    let s_cancel = shared.clone();
     let handler: ProgressHandler = Arc::new(move |info: &ProgressInfo| {
-        if s.cancel.load(Ordering::SeqCst) {
-            panic!("AuraArc: операция отменена пользователем");
-        }
-        // пауза между файлами: ждём возобновления
+        // пауза между файлами: ждём возобновления (без паники — читатель
+        // сам прервётся на следующем cancel_check)
         if s.pause.load(Ordering::SeqCst) {
             s.ui.lock().unwrap().paused = true;
             while s.pause.load(Ordering::SeqCst) && !s.cancel.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
             s.ui.lock().unwrap().paused = false;
-            if s.cancel.load(Ordering::SeqCst) {
-                panic!("AuraArc: операция отменена пользователем");
-            }
         }
         // Раунд 58 (43): аудит A-1 — журналируем запись операции (имя
         // архива-относительное), очистка отмены удаляет только её
@@ -1019,7 +1024,17 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
         s.apply_progress(info);
         live.update(info.bytes_done);
     });
-    set_progress_handler(Some(handler));
+    let cancel_check: aura_arc::progress::CancelCheck = Arc::new(move || {
+        // пауза читателя — как в ops.rs install_progress
+        while s_cancel.pause.load(Ordering::SeqCst) {
+            if s_cancel.cancel.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        s_cancel.cancel.load(Ordering::SeqCst)
+    });
+    aura_arc::progress::ProgressSession::with_cancel_check(handler, Some(cancel_check)).enter()
 }
 
 /// Запустить контекстную операцию с тем же GPUI-окном прогресса, что и GUI.
@@ -1160,11 +1175,12 @@ fn run_with_progress_gpui(
         let worker_shared = shared_in_app.clone();
         let worker = std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                attach_progress_handler(&worker_shared, bytes_total, entries_total);
+                // страж сессии держит scoped-обработчик до конца работы
+                let _progress_scope =
+                    attach_progress_handler(&worker_shared, bytes_total, entries_total);
                 work()
             }))
             .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
-            set_progress_handler(None);
             let result = if worker_shared.try_claim_completion() {
                 result
             } else {
@@ -1377,7 +1393,7 @@ pub(crate) fn run_compress_dialog(
                         std::thread::spawn(move || {
                             let result = std::panic::catch_unwind(
                                 std::panic::AssertUnwindSafe(|| {
-                                    attach_progress_handler(
+                                    let _progress_scope = attach_progress_handler(
                                         &worker_shared,
                                         bytes_total,
                                         entries_total,
@@ -1386,7 +1402,6 @@ pub(crate) fn run_compress_dialog(
                                 }),
                             )
                             .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
-                            set_progress_handler(None);
                             let result = if worker_shared.try_claim_completion() {
                                 result
                             } else {
@@ -1543,11 +1558,10 @@ fn run_with_progress_win32(
     let shared2 = shared.clone();
     let worker = std::thread::spawn(move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            attach_progress_handler(&shared2, bytes_total, entries_total);
+            let _progress_scope = attach_progress_handler(&shared2, bytes_total, entries_total);
             work()
         }))
         .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
-        set_progress_handler(None);
         let res = if shared2.try_claim_completion() {
             res
         } else {

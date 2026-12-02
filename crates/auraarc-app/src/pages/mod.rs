@@ -270,13 +270,13 @@ impl AuraApp {
                         .text_size(px(10.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb_h(ACCENT))
-                        .child("AA"),
+                        .child("ByteBudda"),
                 )
                 .child(
                     div()
                         .text_size(px(10.0))
                         .text_color(rgb_h(MUTED))
-                        .child("· AuraArc · Архиватор"),
+                        .child("· AuraArc ·"),
                 ),
         )
     }
