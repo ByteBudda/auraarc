@@ -460,6 +460,9 @@ pub fn run_compress(args: &[String]) -> i32 {
     let mut arg_lvl: Option<u32> = None;
     // раунд 54: --vol=<МиБ> — разбить .aura на тома data-N.aura
     let mut arg_vol: Option<u64> = None;
+    // Раунд 58 (54), аудит K-16: --kem=<файл.key> — пост-квантовое
+    // шифрование ML-KEM из CLI/контекстного меню
+    let mut arg_kem: Option<PathBuf> = None;
     for a in std::env::args().skip(1) {
         let lower = a.to_lowercase();
         if let Some(v) = lower.strip_prefix("--fmt=") {
@@ -468,6 +471,8 @@ pub fn run_compress(args: &[String]) -> i32 {
             arg_lvl = v.trim().parse::<u32>().ok();
         } else if let Some(v) = lower.strip_prefix("--vol=") {
             arg_vol = v.trim_matches('"').parse::<u64>().ok();
+        } else if let Some(v) = a.strip_prefix("--kem=") {
+            arg_kem = Some(PathBuf::from(v.trim_matches('"')));
         }
     }
     let env_pw = std::env::var("AURA_CLI_PW").ok().filter(|p| !p.is_empty());
@@ -484,13 +489,34 @@ pub fn run_compress(args: &[String]) -> i32 {
             return cliwin::run_compress_dialog((def_fmt, def_lvl), make_op);
         }
     };
+    // Раунд 58 (54), аудит K-16: ML-KEM-ключ (--kem=файл.key) — только
+    // .aura; недействительный ключ → понятная ошибка вместо архива,
+    // который нельзя открыть
+    let auth = match arg_kem {
+        Some(ref keyfile) if fmt == Format::Aura => {
+            match auraarc_core::kem::load_pair_file(keyfile) {
+                Ok((sk, _pk)) => Some(auraarc_core::archives::AuraAuth::MlKem(sk)),
+                Err(e) => {
+                    mb_error(&format!("Ключ ML-KEM не загружен: {e}"));
+                    return 1;
+                }
+            }
+        }
+        Some(_) => {
+            mb_error("--kem доступен только для формата .aura (--fmt=aura).");
+            return 1;
+        }
+        None => None,
+    };
     let opts = CompressOptions {
         format: fmt,
         level: lvl,
         // раунд 55: пароль из диалога (контекстное меню); шифрование —
         // только для форматов, которые его поддерживают
-        password: pw.filter(|_| auraarc_ui::fmt::supports_password(fmt)),
-        auth: None,
+        password: pw
+            .filter(|_| auraarc_ui::fmt::supports_password(fmt))
+            .filter(|_| auth.is_none()),
+        auth,
         dedup: false,
         method: auraarc_core::aura::CompressMethod::Hybr,
         // раунд 54: многотомность (.aura), --vol=<МиБ> или ползунок диалога

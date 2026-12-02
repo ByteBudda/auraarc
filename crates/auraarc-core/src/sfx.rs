@@ -1269,7 +1269,7 @@ pub fn edit_installer_payload(
     password: Option<&str>,
     edit: &PayloadEdit,
 ) -> Result<(), String> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).map_err(|e| format!("чтение установщика: {e}"))?;
     let file_len = f.metadata().map_err(|e| e.to_string())?.len();
     if file_len < TRAILER_SIZE as u64 {
