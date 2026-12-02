@@ -190,10 +190,15 @@ pub enum CancelCleanup {
         replacements: Vec<FileReplacement>,
     },
     /// Извлечение: каталог назначения; `keep` — пути, существовавшие
-    /// до операции (относительные), они не удаляются никогда.
+    /// до операции (относительные), они не удаляются никогда;
+    /// `journal` — имена записей, которые ОПЕРАЦИЯ фактически писала
+    /// (из обработчика прогресса): при отмене удаляются только
+    /// неизменянные И созданные нами — файлы параллельных операций
+    /// (аудит A-1) не удаляются.
     Dest {
         dir: PathBuf,
         keep: Arc<std::collections::HashSet<PathBuf>>,
+        journal: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     },
 }
 
@@ -208,7 +213,20 @@ pub fn new_cancel_slot() -> CancelSlot {
 /// Снапшот существующего содержимого каталога (относительные пути).
 pub fn snapshot_dest(dir: &Path) -> std::collections::HashSet<PathBuf> {
     let mut out = std::collections::HashSet::new();
-    fn walk(base: &Path, cur: &Path, out: &mut std::collections::HashSet<PathBuf>) {
+    // Раунд 58 (43): аудит A-2 — junction/symlink НЕ разворачиваются
+    // (symlink_metadata + reparse-атрибут, is_symlink() не ловит junction),
+    // глубина ограничена — junction-петля (Steam-библиотеки) роняла
+    // приложение переполнением стека до начала распаковки.
+    const SNAP_MAX_DEPTH: u32 = 64;
+    fn walk(
+        base: &Path,
+        cur: &Path,
+        depth: u32,
+        out: &mut std::collections::HashSet<PathBuf>,
+    ) {
+        if depth > SNAP_MAX_DEPTH {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(cur) else {
             return;
         };
@@ -218,22 +236,75 @@ pub fn snapshot_dest(dir: &Path) -> std::collections::HashSet<PathBuf> {
                 continue;
             };
             out.insert(rel.to_path_buf());
-            let link = p
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
-            if !link && p.is_dir() {
-                walk(base, &p, out);
+            if !crate::ops::is_reparse(&p) && p.is_dir() {
+                walk(base, &p, depth + 1, out);
             }
         }
     }
-    walk(dir, dir, &mut out);
+    walk(dir, dir, 0, &mut out);
     out
+}
+
+/// Раунд 58 (43): аудит A-1 — журнал записей операции: индекс по полному
+/// имени (win-нормализованному) и по листу имени (плоский режим).
+struct JournalIndex {
+    paths: std::collections::HashSet<String>,
+    leaves: std::collections::HashSet<String>,
+    /// журнал не пуст → правило «удалять только созданные нами» активно
+    active: bool,
+}
+
+impl JournalIndex {
+    fn build(journal: &std::collections::HashSet<String>) -> Self {
+        let mut leaves = std::collections::HashSet::new();
+        for e in journal {
+            if let Some(l) = e.rsplit(['/', '\\']).next() {
+                if !l.is_empty() {
+                    leaves.insert(l.to_string());
+                }
+            }
+        }
+        Self {
+            paths: journal.clone(),
+            leaves,
+            active: !journal.is_empty(),
+        }
+    }
+
+    fn contains(&self, rel: &std::path::Path, is_file: bool) -> bool {
+        let norm = rel.to_string_lossy().replace('/', "\\");
+        if self.paths.contains(&norm) {
+            return true;
+        }
+        // плоский режим: на диске записывается лист имени архива;
+        // сравнение по листу только для файлов, чтобы не зацепить каталоги
+        is_file
+            && rel
+                .file_name()
+                .map(|l| self.leaves.contains(&*l.to_string_lossy()))
+                .unwrap_or(false)
+    }
 }
 
 /// Удалить в каталоге только то, чего не было в снапшоте (созданное
 /// операцией). Каталоги удаляются снизу вверх и только пустые.
-fn delete_untracked(base: &Path, dir: &Path, keep: &std::collections::HashSet<PathBuf>) {
+/// Раунд 58 (43): аудит A-1 — при активном журнале удаляются ТОЛЬКО файлы
+/// из журнала (созданные нами); файлы параллельных операций не трогаем.
+/// Пустой журнал = «ничего не писали» → файлы не удаляются вовсе.
+fn delete_untracked(
+    base: &Path,
+    dir: &Path,
+    depth: u32,
+    keep: &std::collections::HashSet<PathBuf>,
+    journal: &JournalIndex,
+) {
+    // Раунд 58 (43): аудит A-2 — junction/symlink удаляются как записи
+    // (remove_file/remove_dir на самой точке), внутрь не заходим;
+    // глубина ограничена.
+    const DEL_MAX_DEPTH: u32 = 64;
+    if depth > DEL_MAX_DEPTH {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -242,24 +313,31 @@ fn delete_untracked(base: &Path, dir: &Path, keep: &std::collections::HashSet<Pa
         let Ok(rel) = p.strip_prefix(base) else {
             continue;
         };
-        let rel_ok = keep.contains(rel);
-        let link = p
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        if rel_ok {
+        let is_file = p.is_file();
+        let reparse = crate::ops::is_reparse(&p);
+        if keep.contains(rel) {
             // прежний каталог не удаляем, но обходим вглубь: внутри могли
-            // появиться файлы, созданные операцией
-            if !link && p.is_dir() {
-                delete_untracked(base, &p, keep);
+            // появиться созданные операцией файлы
+            if !reparse && p.is_dir() {
+                delete_untracked(base, &p, depth + 1, keep, journal);
             }
             continue;
         }
-        if link {
-            let _ = std::fs::remove_file(&p);
+        if reparse {
+            // junction/symlink: снести саму точку, содержимое не трогать
+            let _ = if p.is_dir() {
+                std::fs::remove_dir(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
         } else if p.is_dir() {
-            delete_untracked(base, &p, keep);
+            delete_untracked(base, &p, depth + 1, keep, journal);
             let _ = std::fs::remove_dir(&p);
+        } else if !journal.active || !journal.contains(rel, true) {
+            // Раунд 58 (43): аудит A-1 — файл не из журнала операции:
+            // либо журнал пуст (ничего не писали), либо это файл
+            // параллельной операции — не трогаем
+            continue;
         } else {
             let _ = std::fs::remove_file(&p);
         }
@@ -302,7 +380,10 @@ fn run_cleanup(plan: &CancelCleanup) {
                 remove_owned_path(path);
             }
         }
-        CancelCleanup::Dest { dir, keep } => delete_untracked(dir, dir, keep),
+        CancelCleanup::Dest { dir, keep, journal } => {
+            let index = JournalIndex::build(&journal.lock().unwrap());
+            delete_untracked(dir, dir, 0, keep, &index)
+        }
     }
 }
 
@@ -332,6 +413,9 @@ pub(crate) struct Shared {
     hover: std::sync::atomic::AtomicI32,
     last_wh: Mutex<(i32, i32)>,
     finished_at: Mutex<Option<std::time::Instant>>,
+    // Раунд 58 (43): журнал записей текущей операции Dest (аудит A-1);
+    // заполняется обработчиком прогресса, читается очисткой отмены.
+    journal: std::sync::Mutex<Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
 }
 
 impl Shared {
@@ -382,6 +466,9 @@ impl Shared {
             cur_file_bytes: Mutex::new(0),
             cur_start: Mutex::new(std::time::Instant::now()),
             started: std::time::Instant::now(),
+            journal: std::sync::Mutex::new(Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            ))),
             cleanup: std::sync::Mutex::new(new_cancel_slot()),
             gui,
             hover: std::sync::atomic::AtomicI32::new(0),
@@ -400,6 +487,26 @@ impl Shared {
 
     pub(crate) fn snapshot(&self) -> UiState {
         self.ui.lock().unwrap().clone()
+    }
+
+    /// Раунд 58 (43): подменить журнал операции (из плана очистки Dest).
+    pub(crate) fn set_journal(
+        &self,
+        j: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    ) {
+        *self.journal.lock().unwrap() = j;
+    }
+
+    /// Записать имя записи в журнал операции (win-нормализация).
+    fn journal_entry(&self, file: &str) {
+        if !file.is_empty() {
+            self.journal
+                .lock()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .insert(file.replace('/', "\\"));
+        }
     }
 
     /// Применить независимое событие прогресса текущей операции.
@@ -907,6 +1014,9 @@ fn attach_progress_handler(shared: &Arc<Shared>, bytes_total: u64, entries_total
                 panic!("AuraArc: операция отменена пользователем");
             }
         }
+        // Раунд 58 (43): аудит A-1 — журналируем запись операции (имя
+        // архива-относительное), очистка отмены удаляет только её
+        s.journal_entry(&info.file);
         s.apply_progress(info);
         live.update(info.bytes_done);
     });
@@ -974,12 +1084,17 @@ fn run_with_progress_gpui(
 
     let shared = Shared::new(false);
     let plan = match &cleanup {
-        CancelCleanup::Dest { dir, .. } => CancelCleanup::Dest {
+        CancelCleanup::Dest { dir, journal, .. } => CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(snapshot_dest(dir)),
+            journal: journal.clone(),
         },
         other => other.clone(),
     };
+    // журнал передаётся обработчику прогресса через Shared (раунд 58 (43))
+    if let CancelCleanup::Dest { journal, .. } = &plan {
+        shared.set_journal(journal.clone());
+    }
     let slot = shared.cleanup.lock().unwrap().clone();
     *slot.lock().unwrap() = plan;
     shared.ui.lock().unwrap().stage = "Подготовка…".to_string();
@@ -1225,12 +1340,16 @@ pub(crate) fn run_compress_dialog(
                         let subtitle = op.subtitle;
                         // план очистки — как в run_with_progress_gpui
                         let plan = match &op.cleanup {
-                            CancelCleanup::Dest { dir, .. } => CancelCleanup::Dest {
+                            CancelCleanup::Dest { dir, journal, .. } => CancelCleanup::Dest {
                                 dir: dir.clone(),
                                 keep: Arc::new(snapshot_dest(dir)),
+                                journal: journal.clone(),
                             },
                             other => other.clone(),
                         };
+                        if let CancelCleanup::Dest { journal, .. } = &plan {
+                            confirm_shared2.set_journal(journal.clone());
+                        }
                         let slot = confirm_shared2.cleanup.lock().unwrap().clone();
                         *slot.lock().unwrap() = plan;
                         confirm_shared2.ui.lock().unwrap().stage = "Подготовка…".to_string();
@@ -1394,12 +1513,16 @@ fn run_with_progress_win32(
     set_shared(shared.clone());
     // снапшот назначения делаем ДО начала работы (CLI: здесь же)
     let plan = match &cleanup {
-        CancelCleanup::Dest { dir, .. } => CancelCleanup::Dest {
+        CancelCleanup::Dest { dir, journal, .. } => CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(snapshot_dest(dir)),
+            journal: journal.clone(),
         },
         other => other.clone(),
     };
+    if let CancelCleanup::Dest { journal, .. } = &plan {
+        shared.set_journal(journal.clone());
+    }
     let slot = shared.cleanup.lock().unwrap().clone();
     *slot.lock().unwrap() = plan;
 
@@ -2627,6 +2750,12 @@ mod cancel_cleanup_tests {
         let plan = CancelCleanup::Dest {
             dir: d.clone(),
             keep: Arc::new(keep),
+            // журнал операции: созданные НАМИ записи (win-нормализованные)
+            journal: Arc::new(std::sync::Mutex::new(
+                ["partial2.bin".to_string(), "new\\sub\\partial.bin".to_string()]
+                    .into_iter()
+                    .collect(),
+            )),
         };
         run_cleanup(&plan);
 
@@ -2664,6 +2793,9 @@ mod cancel_cleanup_tests {
         run_cleanup(&CancelCleanup::Dest {
             dir: d.clone(),
             keep: Arc::new(keep),
+            // Раунд 58 (43): аудит A-1 — без журнала (файл не писался
+            // операцией) ничего не удаляется: защита параллельных операций
+            journal: Arc::new(std::sync::Mutex::new(Default::default())),
         });
 
         assert!(
@@ -2671,8 +2803,20 @@ mod cancel_cleanup_tests {
             "каталог из снапшота не должен удаляться"
         );
         assert!(
+            d.join("docs/extracted.txt").exists(),
+            "файл параллельной операции (не в журнале) не удаляется"
+        );
+        // а с журналом — удаляется
+        run_cleanup(&CancelCleanup::Dest {
+            dir: d.clone(),
+            keep: Arc::new(Default::default()),
+            journal: Arc::new(std::sync::Mutex::new(
+                ["docs\\extracted.txt".to_string()].into_iter().collect(),
+            )),
+        });
+        assert!(
             !d.join("docs/extracted.txt").exists(),
-            "созданное в существующем каталоге удаляется"
+            "созданное в существующем каталоге удаляется по журналу"
         );
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -925,9 +925,12 @@ fn pack_streams(
         } else {
             crate::tans::encode(&p)
         };
-        let tans_wins = tans_payload
-            .as_ref()
-            .is_some_and(|t| t.len() <= rans_payload.len());
+        // Раунд 58 (43): аудит C-3 — tANS сравнивать не только с rANS, но
+        // и с сырым потоком: на несжимаемых Order-0 данных tANS+заголовок
+        // раздувал блок (у rANS-ветки сравнение с p.len() уже было).
+        let tans_wins = tans_payload.as_ref().is_some_and(|t| {
+            t.len() <= rans_payload.len() && t.len() < p.len()
+        });
         if tans_wins {
             let t = tans_payload.unwrap();
             descs.push((CODEC_TANS, p.len() as u64, t.len() as u64));
@@ -990,7 +993,13 @@ fn transform_apply_simple(data: &[u8]) -> (Vec<u8>, u8) {
 
 /// Применить лучший дельта-трансформ (байт- или word-вариант).
 fn apply_best_delta(data: &[u8]) -> (Vec<u8>, u8) {
-    match best_delta_transform(data) {
+    apply_delta_with(data, best_delta_transform(data))
+}
+
+/// Раунд 58 (43): применить ЗАДАННОЕ решение (полученное по чанку) к
+/// буферу, возможно большему, чем сэмпл решения (история + чанк).
+fn apply_delta_with(data: &[u8], decision: Option<(usize, bool)>) -> (Vec<u8>, u8) {
+    match decision {
         Some((stride, false)) => (
             delta_encode(data, stride),
             TRANSFORM_DELTA1 + stride as u8 - 1,
@@ -1095,6 +1104,14 @@ pub fn compress_block_hybr_history_if_smaller(
     level: u32,
     src_hash: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, String> {
+    // Раунд 58 (43): аудит C-5 — история длиннее буфера = ошибка вызывающего,
+    // честная ошибка вместо паники среза публичного API.
+    if history_len > data.len() {
+        return Err(format!(
+            "HYBR: history_len ({history_len}) больше буфера ({})",
+            data.len()
+        ));
+    }
     let chunk = &data[history_len..];
     let decision = hybr_raw_probe_decision(chunk, BlockHint::Generic);
     if decision.bypass {
@@ -1135,8 +1152,19 @@ fn compress_block_hybr_unchecked(
     // BCJ-трансформы (x86 и BCJ2) контекстно зависят от тела целиком:
     // декодер не может детерминированно восстановить трансформированную
     // историю для join-префикса.
+    // Раунд 58 (43): аудит C-2 — решение по дельта-трансформу на блоках
+    // с историей должно приниматься по ЧАНКУ (сэмпл best_delta_transform
+    // берёт с начала буфера = ИСТОРИЯ), сам трансформ применяется ко
+    // всему буферу (декодер восстанавливает prefix из history_t).
+    // Аудит C-4: word-дельта на стыке строит слово из байтов истории И
+    // чанка; декодер же кодирует history_t отдельно — если history_len
+    // не кратен слову, последний частичный кодируется иначе → провал
+    // BLAKE3. Не кратен — дельту не берём.
     let (transformed, transform) = if history_len > 0 {
-        apply_best_delta(data)
+        let decision = best_delta_transform(&data[history_len..]).filter(|&(word, is_word)| {
+            !is_word || history_len % word == 0
+        });
+        apply_delta_with(data, decision)
     } else {
         transform_apply_hybr(data, hint)
     };
@@ -1193,10 +1221,14 @@ fn compress_block_hybr_unchecked(
     // Без zstd-19 (AURA_NO_ZSTD19=1) гейт открыт всегда: иначе плотный
     // текст вообще не доходит до Split-LZ и честный нативный замер
     // становится замером zstd-9.
+    // Раунд 58 (43): аудит C-2 — ratio-гейт сравнивает fallback с ЧАНКОМ
+    // (fallback — RAW-хранение чанка); сравнение с data.len() (= история +
+    // чанк) при истории 16 МиБ + чанке 32 МиБ выполнялось всегда и
+    // отключало гейт.
     let want_split = level < 9
         || std::env::var_os("AURA_NO_ZSTD19").is_some()
         || delta_transformed
-        || fallback_len as f64 > data.len() as f64 * 0.55
+        || fallback_len as f64 > (data.len() - history_len) as f64 * 0.55
         || std::env::var_os("AURA_SPLIT_ALWAYS").is_some();
     if want_split {
     let s = split_ws_history(&transformed, history_len, hybr_level);

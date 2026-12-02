@@ -212,7 +212,12 @@ fn run() -> i32 {
             return 1602;
         }
         let mut tries = 0usize;
-        while !ok {
+        // Раунд 58 (43): clippy while_immutable_condition (deny) — `ok`
+        // не меняется в цикле; цикл от записи через неудачные попытки.
+        loop {
+            if ok {
+                break;
+            }
             let Some(input) = installer_ui::input_card(
                 &setup.title,
                 "Для установки введите лицензионный ключ:",

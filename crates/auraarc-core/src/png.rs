@@ -28,11 +28,14 @@ const RAW_CAP: usize = PRECOMP_RAW_MAX;
 
 const KIND_RAW: u8 = 0;
 const KIND_IDAT: u8 = 1;
+/// Раунд 58 (43): аудит K-7 — хвост после IEND (0..7 байт) хранится как
+/// есть, восстановление байт-в-байт.
+const KIND_TRAIL: u8 = 2;
 const MAX_SEGMENTS: usize = 65_536;
 
 /// Похож ли файл на PNG (магия + разумный размер).
 pub fn png_candidate(size: u64, head: Option<&[u8]>) -> bool {
-    if size > PRECOMP_MAX || size < 8 + 25 {
+    if !(8 + 25..=PRECOMP_MAX).contains(&size) {
         return false;
     }
     match head {
@@ -58,10 +61,11 @@ fn scan_png(png: &[u8]) -> Option<PngScan> {
     let mut seen_idat = false;
     while p + 8 <= png.len() {
         let len = u32::from_be_bytes(png[p..p + 4].try_into().ok()?) as usize;
-        // имя чанка — ровно 4 заглавные латинские буквы (png_restore
-        // собирает кандидатуру только из таких чанков)
+        // Раунд 58 (43): аудит K-7 — ancillary-чанки (gAMA, pHYs, tEXt,
+        // iCCP, tIME, bKGD…) содержат строчные буквы в имени; они и так
+        // копируются как RAW, запрет не нужен. Требуем 4 ASCII-буквы.
         let ty = &png[p + 4..p + 8];
-        if !ty.iter().all(|b| b.is_ascii_uppercase()) {
+        if !ty.iter().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
         let end = p.checked_add(12 + len)?;
@@ -93,6 +97,10 @@ fn scan_png(png: &[u8]) -> Option<PngScan> {
     }
     if !seen_iend || idat.is_empty() {
         return None;
+    }
+    // Раунд 58 (43): аудит K-7 — хвост < 8 байт после IEND не отбрасываем
+    if p < png.len() {
+        segments.push((KIND_TRAIL, png[p..].to_vec()));
     }
     Some(PngScan { segments, idat })
 }
@@ -127,7 +135,7 @@ pub fn png_precomp(png: &[u8]) -> Option<Vec<u8>> {
     let seg_bytes = scan.segments.iter().try_fold(0usize, |total, (kind, seg)| {
         total
             .checked_add(5)?
-            .checked_add(if *kind == KIND_RAW { seg.len() } else { 0 })
+            .checked_add(if *kind == KIND_IDAT { 0 } else { seg.len() })
     })?;
     let est = 8usize
         .checked_add(4)?
@@ -153,7 +161,7 @@ pub fn png_precomp(png: &[u8]) -> Option<Vec<u8>> {
     for (kind, seg) in &scan.segments {
         blob.push(*kind);
         blob.extend_from_slice(&(seg.len() as u32).to_le_bytes());
-        if *kind == KIND_RAW {
+        if *kind != KIND_IDAT {
             blob.extend_from_slice(seg);
         }
     }
@@ -198,7 +206,7 @@ pub(crate) fn png_restore_limited(blob: &[u8], max_output: usize) -> Result<Vec<
         let len = u32::from_le_bytes(blob[p + 1..header_end].try_into().unwrap()) as usize;
         p = header_end;
         match kind {
-            KIND_RAW => {
+            KIND_RAW | KIND_TRAIL => {
                 let segment_end = p
                     .checked_add(len)
                     .filter(|&end| end <= blob.len())
@@ -336,6 +344,41 @@ mod tests {
         }
         split.extend_from_slice(&png[png.len() - 12..]);
         assert!(scan_png(&split).is_none(), "второй IDAT → None");
+    }
+
+    #[test]
+    fn ancillary_chunks_and_trail_roundtrip() {
+        // Раунд 58 (43): аудит K-7 — ancillary-чанки и хвост после IEND
+        // не мешают precomp, восстановление байт-в-байт
+        let mut seed = 0x0BEE_F00Du64;
+        let mut pattern = Vec::with_capacity(64 * 1024);
+        for _ in 0..64 * 1024 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            pattern.push((seed >> 32) as u8);
+        }
+        let mut raw = Vec::with_capacity(pattern.len() * 4);
+        for _ in 0..4 {
+            raw.extend_from_slice(&pattern);
+        }
+        let png = make_test_png(&raw, 256, 256);
+        let mut with_extra = png.clone();
+        // вставляем tEXt после IHDR
+        let text: &[u8] = b"Comment\0AuraArc audit K-7";
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"tEXt");
+        chunk.extend_from_slice(text);
+        let crc = crate::sfx::crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        let at = 8 + 12 + 13; // после IHDR
+        with_extra.splice(at..at, chunk.iter().copied());
+        // хвост после IEND
+        with_extra.extend_from_slice(b"\x00\x01\x02\x03");
+        let blob = png_precomp(&with_extra).expect("ancillary не должен блокировать precomp");
+        let restored = png_restore(&blob).expect("restore");
+        assert_eq!(restored, with_extra, "байт-в-байт");
     }
 }
 

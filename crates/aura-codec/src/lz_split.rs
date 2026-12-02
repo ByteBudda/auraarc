@@ -301,7 +301,9 @@ impl LzWorkspace {
         }
         self.ldm_on = ldm;
         if ldm {
-            if self.ldm_head.len() != LDM_BITS as usize * 0 + (1usize << LDM_BITS) {
+            // Раунд 58 (43): было «LDM_BITS as usize * 0 + …» — clippy
+            // erasing_op (deny) не пропускал сборку линтером (аудит C-1).
+            if self.ldm_head.len() != 1usize << LDM_BITS {
                 self.ldm_head = vec![SENTINEL; 1usize << LDM_BITS];
             } else {
                 self.ldm_head.fill(SENTINEL);

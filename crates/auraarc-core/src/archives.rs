@@ -1192,6 +1192,12 @@ pub fn compress(files: &[PathBuf], out: &Path, opts: &CompressOptions) -> Result
     }
     // собственный формат — не через aura-arc
     if opts.format == Format::Aura {
+        // Раунд 58 (43): аудит K-3 — .aura-путь сам cwd не меняет, но
+        // относительные пути должны резолвиться в неизменном cwd: берём тот
+        // же мьютекс, что и не-aura ветка, чтобы параллельный упаковщик в
+        // stage-каталоге не сменил CWD под наши относительные пути.
+        let _cwd_lock = cwd_process_lock();
+        let _cwd = CwdGuard::save();
         if let Some(vs) = opts.volume_size {
             return crate::aura::compress_aura_volumes_m(
                 files,
@@ -1463,18 +1469,48 @@ fn split_ext(name: &str) -> (String, Option<String>) {
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    // Раунд 58 (43): аудит K-2 — junction/symlink НЕ разворачиваются
+    // (p.is_dir() следует по ним: копирование вне дерева, бесконечная
+    // рекурсия), глубина ограничена 64 уровнями.
+    copy_tree_limited(src, dst, 0)
+}
+
+const COPY_TREE_MAX_DEPTH: u32 = 64;
+
+fn copy_tree_limited(src: &Path, dst: &Path, depth: u32) -> Result<()> {
+    if depth > COPY_TREE_MAX_DEPTH {
+        return Err(format!("{}: слишком глубокое дерево (≥{COPY_TREE_MAX_DEPTH})", src.display()));
+    }
     std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let p = entry.path();
         let d = dst.join(entry.file_name());
+        if is_reparse_point(&p) {
+            // точка повторной обработки копируется как файл-заглушка не
+            // должна: пропускаем с предупреждением (раскладка сохраняется)
+            eprintln!(
+                "aura: пропускаю ссылку/точку повторной обработки: {}",
+                p.display()
+            );
+            continue;
+        }
         if p.is_dir() {
-            copy_tree(&p, &d)?;
+            copy_tree_limited(&p, &d, depth + 1)?;
         } else {
             copy_staged_file(&p, &d, &p.to_string_lossy())?;
         }
     }
     Ok(())
+}
+
+/// Раунд 58 (43): репарс-точка (junction/symlink/special link)?
+fn is_reparse_point(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .unwrap_or(false)
 }
 
 fn copy_staged_file(src: &Path, dst: &Path, display: &str) -> Result<u64> {

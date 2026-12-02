@@ -147,6 +147,9 @@ pub fn run_extract(args: &[String]) -> i32 {
             cliwin::CancelCleanup::Dest {
                 dir: dest.clone(),
                 keep: Arc::new(std::collections::HashSet::new()),
+                // Раунд 58 (43): аудит A-1 — журнал заполняется
+                // обработчиком прогресса через Shared (run_with_progress)
+                journal: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             },
             move || match password {
                 Some(p) => archives::extract_with_password(&path2, &dest2, Some(&p)),

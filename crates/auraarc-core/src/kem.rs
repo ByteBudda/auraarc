@@ -102,6 +102,102 @@ pub fn public_of(sk: &MlKemSecretKey) -> Result<MlKemPublicKey, String> {
 
 const KEYFILE_MAGIC: &[u8; 8] = b"AURAKEM1";
 
+/// Раунд 58 (43): аудит K-8 — ограничить ACL файла ключей: DACL заменяется
+/// на защищённый (наследование обрублено) с полным доступом только для
+/// текущего пользователя, SYSTEM и Администраторов.
+#[cfg(windows)]
+fn restrict_keyfile_acl(path: &std::path::Path) -> Result<(), String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree, BOOL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, DACL_SECURITY_INFORMATION, ACL,
+        PSECURITY_DESCRIPTOR, PROTECTED_DACL_SECURITY_INFORMATION, TokenUser, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use std::os::windows::ffi::OsStrExt as _;
+    unsafe {
+        // SID текущего пользователя из токена процесса
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("kem: токен пользователя: {e}"))?;
+        // токен закрывается в конце через явный LocalFree-подобный путь не нужен:
+        // HANDLE без прав на дублирование; закрытие CloseHandle
+        let mut len = 0u32;
+        // проба размера (ожидаем ошибку INSUFFICIENT_BUFFER с нужной длиной)
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        if len == 0 {
+            return Err("kem: не удалось определить SID пользователя".into());
+        }
+        let mut tbuf = vec![0u8; len as usize];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(tbuf.as_mut_ptr().cast()),
+            len,
+            &mut len,
+        )
+        .map_err(|e| format!("kem: SID пользователя: {e}"))?;
+        let tu = &*(tbuf.as_ptr() as *const TOKEN_USER);
+        let mut sid_str = PWSTR::null();
+        ConvertSidToStringSidW(tu.User.Sid, &mut sid_str)
+            .map_err(|e| format!("kem: SID в строку: {e}"))?;
+        let user_sid = sid_str.to_string().unwrap_or_default();
+        let _ = LocalFree(HLOCAL(sid_str.0 as _));
+        if user_sid.is_empty() {
+            return Err("kem: пустой SID пользователя".into());
+        }
+        // защищённый DACL: только текущий пользователь, SYSTEM, Администраторы
+        let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})");
+        let sddl_w: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            1, // SDDL_REVISION_1
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("kem: дескриптор безопасности: {e}"))?;
+        let mut present = BOOL::default();
+        let mut defaulted = BOOL::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let _ = GetSecurityDescriptorDacl(PSECURITY_DESCRIPTOR(sd.0), &mut present, &mut dacl, &mut defaulted);
+        if present.as_bool() && !dacl.is_null() {
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let err = SetNamedSecurityInfoW(
+                PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl.cast()),
+                None,
+            );
+            let _ = LocalFree(HLOCAL(sd.0));
+            if err.0 != 0 {
+                return Err(format!("kem: ACL файла ключей: ошибка {:#x}", err.0));
+            }
+            Ok(())
+        } else {
+            let _ = LocalFree(HLOCAL(sd.0));
+            Err("kem: DACL дескриптора безопасности".into())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn restrict_keyfile_acl(_path: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
 /// Сохранить пару ключей в файл (публичный + SEED). Файл содержит секрет —
 /// вызывающий отвечает за права доступа.
 pub fn save_pair_file(
@@ -111,6 +207,7 @@ pub fn save_pair_file(
 ) -> Result<(), String> {
     use std::io::Write as _;
     let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    restrict_keyfile_acl(path)?; // до записи секрета
     f.write_all(KEYFILE_MAGIC).map_err(|e| e.to_string())?;
     f.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?;
     f.write_all(pk.as_bytes()).map_err(|e| e.to_string())?;
@@ -121,7 +218,9 @@ pub fn save_pair_file(
 /// Загрузить пару ключей из файла `save_pair_file`.
 pub fn load_pair_file(path: &std::path::Path) -> Result<(MlKemSecretKey, MlKemPublicKey), String> {
     use std::io::Read as _;
-    let mut buf = Vec::new();
+    // Раунд 58 (43): аудит K-8 — буфер файла (и копия seed на стеке)
+    // зануляется на любом выходе
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
     std::fs::File::open(path)
         .and_then(|mut f| f.read_to_end(&mut buf))
         .map_err(|e| e.to_string())?;
@@ -134,9 +233,10 @@ pub fn load_pair_file(path: &std::path::Path) -> Result<(MlKemSecretKey, MlKemPu
     }
     let mut ek = [0u8; MLKEM768_EK_LEN];
     ek.copy_from_slice(&buf[10..10 + MLKEM768_EK_LEN]);
-    let mut seed = [0u8; MLKEM768_SEED_LEN];
+    let mut seed = zeroize::Zeroizing::new([0u8; MLKEM768_SEED_LEN]);
     seed.copy_from_slice(&buf[10 + MLKEM768_EK_LEN..]);
-    Ok((MlKemSecretKey::from_seed(seed), MlKemPublicKey(ek)))
+    let sk = MlKemSecretKey::from_seed(*seed);
+    Ok((sk, MlKemPublicKey(ek)))
 }
 
 /// Nonce конверта: привязан к соли архива и к шифртексту KEM

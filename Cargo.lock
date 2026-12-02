@@ -500,6 +500,7 @@ dependencies = [
  "ml-kem",
  "reed-solomon-erasure",
  "tempfile",
+ "windows 0.58.0",
  "zeroize",
  "zstd 0.14.5",
 ]

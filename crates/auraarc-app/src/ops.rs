@@ -92,6 +92,31 @@ pub(crate) fn install_progress(
     cancel: &CancelToken,
     pause: &PauseToken,
 ) -> ProgressGuard {
+    install_progress_journal(
+        tx,
+        _stage,
+        bytes_total,
+        entries_total,
+        cancel,
+        pause,
+        None,
+    )
+}
+
+/// Раунд 58 (43): аудит A-1 — как install_progress, но с журналом записей
+/// операции (имена записей из обработчика прогресса) для очистки отмены
+/// извлечения: удаляются только созданные НАМИ, не файлы параллельных
+/// операций.
+pub(crate) type ExtractJournal = Arc<Mutex<std::collections::HashSet<String>>>;
+pub(crate) fn install_progress_journal(
+    tx: mpsc::Sender<OpEvent>,
+    _stage: &'static str,
+    bytes_total: Option<u64>,
+    entries_total: Option<u64>,
+    cancel: &CancelToken,
+    pause: &PauseToken,
+    journal: Option<ExtractJournal>,
+) -> ProgressGuard {
     let last = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
     let cancel = cancel.clone();
     let pause = pause.clone();
@@ -110,6 +135,14 @@ pub(crate) fn install_progress(
         // ProgressReporter; при отмене callback прерывает синхронные readers.
         if handler_cancel_check() {
             panic!("AuraArc: операция отменена пользователем");
+        }
+        // Раунд 58 (43): журналируем имя записи для очистки отмены
+        if let Some(j) = &journal {
+            if !info.file.is_empty() {
+                j.lock()
+                    .unwrap()
+                    .insert(info.file.replace('/', "\\"));
+            }
         }
         let mut send = false;
         if let Ok(mut last_sent) = last.lock() {
@@ -454,18 +487,22 @@ fn run_extract_job(
 ) {
     // общий объём для процентов (если список читается без пароля — и с ним)
     let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-    let _guard = install_progress(
+    // Раунд 58 (43): аудит A-1 — журнал записей операции для очистки отмены
+    let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let _guard = install_progress_journal(
         tx.clone(),
         "Извлечение",
         totals.map(|t| t.0),
         totals.map(|t| t.1),
         cancel,
         pause,
+        Some(journal.clone()),
     );
     // политика отмены: снапшот назначения — удаляем только созданное
     *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
         dir: dir.clone(),
         keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+        journal,
     };
     let res = run_tracked(cancel, slot, || {
         match password {
@@ -509,18 +546,22 @@ pub fn run_extract_selected_secret_ex(
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         let totals = auraarc_core::archives::list_totals(&path, None);
-        let _guard = install_progress(
+        // Раунд 58 (43): аудит A-1 — журнал записей операции
+        let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let _guard = install_progress_journal(
             tx.clone(),
             "Извлечение",
             totals.map(|t| t.0),
             totals.map(|t| t.1),
             cancel,
             pause,
+            Some(journal.clone()),
         );
         let n = indices.len();
         *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+            journal,
         };
         let res = run_tracked(cancel, slot, || {
             if flat {
@@ -599,19 +640,23 @@ pub fn run_extract_selected_ex(
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-        let _guard = install_progress(
+        // Раунд 58 (43): аудит A-1 — журнал записей операции
+        let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let _guard = install_progress_journal(
             tx.clone(),
             "Извлечение",
             totals.map(|t| t.0),
             totals.map(|t| t.1),
             cancel,
             pause,
+            Some(journal.clone()),
         );
         let n = indices.len();
         // политика отмены: снапшот назначения — удаляем только созданное
         *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+            journal,
         };
         let res = run_tracked(cancel, slot, || {
             match (&password, flat) {
@@ -665,19 +710,23 @@ pub fn run_extract_rename_ex(
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
-        let _guard = install_progress(
+        // Раунд 58 (43): аудит A-1 — журнал записей операции
+        let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let _guard = install_progress_journal(
             tx.clone(),
             "Извлечение",
             totals.map(|t| t.0),
             totals.map(|t| t.1),
             cancel,
             pause,
+            Some(journal.clone()),
         );
         let n = indices.len();
         // политика отмены: снапшот назначения — удаляем только созданное
         *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+            journal,
         };
         let res = run_tracked(cancel, slot, || {
             // Раунд 58 (39): KEM-ключ перекрывает пароль (только .aura)

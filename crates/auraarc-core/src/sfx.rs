@@ -173,10 +173,10 @@ impl SfxConfig {
             s.push_str("Elevation=\"1\"\r\n");
         }
         if self.progress {
-            s.push_str(
-                "Progress=\"1\"
-",
-            );
+            // Раунд 58 (43): \r\n обязателен — голый \n приклеивал следующую
+            // строку (Module=) к значению Progress, парсер терял оба ключа и
+            // окно прогресса SFX не включалось никогда (аудит K-1).
+            s.push_str("Progress=\"1\"\r\n");
         }
         if !self.module.is_empty() {
             add_line(&mut s, "Module", &self.module);
@@ -459,6 +459,23 @@ mod tests {
     fn roundtrip_default() {
         let c = SfxConfig::default();
         assert_eq!(SfxConfig::parse(&c.serialize()), c);
+    }
+
+    // Раунд 58 (43), аудит K-1: Progress должен заканчиваться \r\n, иначе
+    // следующая строка (Module) приклеивается и теряется при разборе.
+    #[test]
+    fn progress_line_does_not_glue_next_key() {
+        let mut c = SfxConfig::default();
+        c.progress = true;
+        c.module = "classic".into();
+        let text = c.serialize();
+        assert!(
+            text.contains("Progress=\"1\"\r\n"),
+            "Progress без \\r\\n: {text:?}"
+        );
+        let parsed = SfxConfig::parse(&text);
+        assert!(parsed.progress, "Progress потерян при разборе");
+        assert_eq!(parsed.module, "classic", "Module приклеился к Progress");
     }
 
     #[test]

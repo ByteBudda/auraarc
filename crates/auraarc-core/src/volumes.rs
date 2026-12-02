@@ -206,6 +206,23 @@ pub fn find_volumes(any_path: &Path) -> Result<(Vec<(PathBuf, u64)>, u32), Strin
 /// всплывают отсюда же.
 pub fn resolve_archive_file(path: &Path) -> Result<PathBuf, String> {
     if parse_volume_name(path).is_some() {
+        // Раунд 58 (43): аудит K-5 — имя `-N.aura` лишь ПОДСКАЗКА. Если
+        // футер трейлера лежит целиком внутри этого файла — это
+        // самостоятельный архив (независимые backup-1.aura и
+        // backup-2.aura), склеивать их в один логический томник нельзя.
+        // Для последнего тома настоящего набора (n ≥ 2) data_end
+        // глобально и не влезает в этот том (тома ≥ 4 КиБ каждый).
+        if let Some(tr) = crate::aura::read_trailer_file(path) {
+            let in_this_file = tr
+                .0
+                .checked_add(tr.1)
+                .is_some_and(|end| {
+                    end <= std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+                });
+            if in_this_file {
+                return Ok(path.to_path_buf());
+            }
+        }
         let (vols, _) = find_volumes(path)?;
         vols.last()
             .map(|(p, _)| p.clone())
@@ -263,18 +280,29 @@ impl AuraReader {
         if buf.is_empty() {
             return Ok(());
         }
+        // Раунд 58 (43): аудит K-6 — offset из футера не доверенный:
+        // переполнение off + len крафнутым томником давало панику
+        // (debug-assertions в release), а не честную ошибку.
+        let want = off
+            .checked_add(buf.len() as u64)
+            .ok_or("Повреждённый индекс .aura (смещение чанка переполнено)")?;
+        if want > self.total_len()? {
+            return Err(format!(
+                "Повреждённый индекс .aura (чтение за пределами архива: {}..{} из ...)",
+                off,
+                want
+            ));
+        }
         match self {
             Self::Single(f) => {
                 f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
                 f.read_exact(buf).map_err(|e| e.to_string())
             }
             Self::Multi { vols, ends, cur } => {
-                if off + buf.len() as u64 > *ends.last().unwrap_or(&0) {
+                let total = *ends.last().unwrap_or(&0);
+                if want > total {
                     return Err(format!(
-                        "чтение за пределами томов: {}..{} из {}",
-                        off,
-                        off + buf.len() as u64,
-                        ends.last().unwrap_or(&0)
+                        "чтение за пределами томов: {off}..{want} из {total}"
                     ));
                 }
                 let mut done = 0usize;
