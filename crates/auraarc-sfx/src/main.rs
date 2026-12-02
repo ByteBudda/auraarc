@@ -317,8 +317,23 @@ fn run() -> i32 {
 
     // 8. Распаковка: архив из тела установщика → временный файл (потоково,
     //    блоками — SFX-02) → totebag
+    // Раунд 58 (44): аудит L-1 — tempfile с уникальным именем (TOCTOU,
+    // конфликт параллельных экземпляров); TempPath удаляет файл сам
     let ext = archive_format_ext(&arc_head);
-    let temp_arc = std::env::temp_dir().join(format!("AuraArcSfx_{}.{}", std::process::id(), ext));
+    let temp_arc_path = match tempfile::Builder::new()
+        .prefix("AuraArcSfx.")
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(std::env::temp_dir())
+    {
+        Ok(f) => f.into_temp_path(),
+        Err(e) => {
+            return fail(
+                &setup.title,
+                &format!("Не удалось создать временный файл: {e}"),
+            )
+        }
+    };
+    let temp_arc = temp_arc_path.to_path_buf();
     if let Err(e) = stream_range_crc(
         &mut exe_f,
         trailer.arc_offset,
@@ -341,6 +356,8 @@ fn run() -> i32 {
     // Снапшот нужен только там, где отмена возможна (окно прогресса);
     // в тихом режиме обход цели не делаем.
     let cancellable = !silent && setup.progress;
+    // Раунд 58 (44): аудит L-4 — сброс флага отмены перед операцией
+    installer_ui::reset_progress_cancelled();
     let keep = std::sync::Arc::new(if cancellable {
         snapshot_dest(&target)
     } else {
@@ -349,11 +366,21 @@ fn run() -> i32 {
     let result = if overwrite_mode == 1 {
         extract_with_progress(&temp_arc2, &target, silent, &setup, payload_pass.as_deref())
     } else {
-        let staging = std::env::temp_dir().join(format!(
-            "AuraArcSfxOut_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&staging);
+        // Раунд 58 (44): аудит L-1 — staging-каталог уникальный (TempDir
+        // удаляется сам при выходе из области видимости)
+        let staging_dir = match tempfile::Builder::new()
+            .prefix("AuraArcSfxOut.")
+            .tempdir_in(std::env::temp_dir())
+        {
+            Ok(d) => d,
+            Err(e) => {
+                return fail(
+                    &setup.title,
+                    &format!("Не удалось создать временный каталог: {e}"),
+                )
+            }
+        };
+        let staging = staging_dir.path().to_path_buf();
         let res = extract_with_progress(&temp_arc2, &staging, silent, &setup, payload_pass.as_deref());
         if let Err(e) = res {
             let _ = std::fs::remove_dir_all(&staging);

@@ -229,7 +229,12 @@ pub fn dir_has_files(dir: &std::path::Path) -> bool {
 
 /// Осиротевшие временные файлы прошлых установок (AuraArcSfx*): удаляем
 /// всё старше часа — живая установка не пишет их дольше.
+/// Раунд 58 (44): аудит S-6 — staging работающей установки (>1 ч) не
+/// трогаем: если внутри каталога есть файл, записанный за последние
+/// 15 минут, установка жива и пишет — пропускаем. Открытые файлы
+/// (временный архив) Windows и так не даёт удалить (sharing mode).
 pub fn cleanup_stale_sfx_temp() {
+    const LIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
     let tmp = std::env::temp_dir();
     if let Ok(rd) = std::fs::read_dir(&tmp) {
         for e in rd.flatten() {
@@ -249,6 +254,9 @@ pub fn cleanup_stale_sfx_temp() {
             }
             let p = e.path();
             if p.is_dir() {
+                if dir_recently_written(&p, LIVE_WINDOW, 0) {
+                    continue;
+                }
                 let _ = std::fs::remove_dir_all(&p);
             } else {
                 let _ = std::fs::remove_file(&p);
@@ -257,27 +265,118 @@ pub fn cleanup_stale_sfx_temp() {
     }
 }
 
+/// Есть ли в каталоге (с ограниченной глубиной) файл, записанный недавно.
+fn dir_recently_written(dir: &std::path::Path, window: std::time::Duration, depth: u32) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let fresh = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|age| age < window)
+                    .unwrap_or(false);
+                if fresh {
+                    return true;
+                }
+                if e.path().is_dir() {
+                    return dir_recently_written(&e.path(), window, depth + 1);
+                }
+                false
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Разнести файлы из staging в target: skip=true — существующие пропускаются.
+/// Раунд 58 (44): аудит L-3 — ошибка переноса больше не оставляет цель
+/// частично обновлённой: перезаписанные файлы заранее переименовываются в
+/// бэкап-имя рядом, при ошибке созданное удаляется, бэкапы возвращаются;
+/// при успехе бэкапы стираются.
 pub fn stage_move(
     staging: &std::path::Path,
     target: &std::path::Path,
     skip_existing: bool,
 ) -> Result<(), String> {
-    fn rec(src: &std::path::Path, dst: &std::path::Path, skip_existing: bool) -> Result<(), String> {
+    struct Undo {
+        created: Vec<std::path::PathBuf>,
+        created_dirs: Vec<std::path::PathBuf>,
+        // (бэкап-файл, цель) — цель была перезаписана, бэкап содержит оригинал
+        backups: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+        next_bak: u64,
+    }
+    fn rec(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        skip_existing: bool,
+        undo: &mut Undo,
+    ) -> Result<(), String> {
         for e in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
             let d = dst.join(e.file_name());
             if e.path().is_dir() {
+                let existed = d.exists();
                 std::fs::create_dir_all(&d).map_err(|err| format!("{}: {err}", d.display()))?;
-                rec(&e.path(), &d, skip_existing)?;
+                if !existed {
+                    undo.created_dirs.push(d.clone());
+                }
+                rec(&e.path(), &d, skip_existing, undo)?;
             } else if !(skip_existing && d.exists()) {
+                if d.exists() {
+                    // перезапись: оригинал сначала в бэкап (rename рядом)
+                    let bak = d.with_file_name(format!(
+                        "{}.aura_sfx_bak_{}",
+                        e.file_name().to_string_lossy(),
+                        undo.next_bak
+                    ));
+                    undo.next_bak += 1;
+                    let _ = std::fs::remove_file(&bak);
+                    std::fs::rename(&d, &bak).map_err(|err| {
+                        format!("бэкап {}: {err}", d.display())
+                    })?;
+                    undo.backups.push((bak, d.clone()));
+                }
                 std::fs::copy(e.path(), &d)
                     .map_err(|err| format!("{}: {err}", e.path().display()))?;
+                undo.created.push(d);
             }
         }
         Ok(())
     }
     std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-    rec(staging, target, skip_existing)
+    let mut undo = Undo {
+        created: Vec::new(),
+        created_dirs: Vec::new(),
+        backups: Vec::new(),
+        next_bak: std::process::id() as u64,
+    };
+    match rec(staging, target, skip_existing, &mut undo) {
+        Ok(()) => {
+            // успех: бэкапы больше не нужны
+            for (bak, _) in &undo.backups {
+                let _ = std::fs::remove_file(bak);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            // откат: скопированное удаляем, оригиналы возвращаем,
+            // созданные каталоги снимаем снизу вверх (пустые)
+            for p in &undo.created {
+                let _ = std::fs::remove_file(p);
+            }
+            for (bak, d) in &undo.backups {
+                let _ = std::fs::remove_file(d);
+                let _ = std::fs::rename(bak, d);
+            }
+            for dir in undo.created_dirs.iter().rev() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            Err(err)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -340,5 +439,71 @@ pub fn delete_untracked(
         } else {
             let _ = std::fs::remove_file(&p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "aura_sfx_stage_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn stage_move_rollback_restores_overwritten() {
+        // Раунд 58 (44): аудит L-3 — ошибка переноса откатывает и созданное,
+        // и перезаписанное
+        let base = tmp("rb");
+        let staging = base.join("staging");
+        let target = base.join("target");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        // прежний файл пользователя
+        std::fs::write(target.join("a.txt"), b"original").unwrap();
+        // в staging: перезапись a.txt + новый b.txt
+        std::fs::write(staging.join("a.txt"), b"new content").unwrap();
+        std::fs::write(staging.join("b.txt"), b"created").unwrap();
+
+        // 1) счастливый путь: перенос проходит, бэкапы стираются
+        let res = stage_move(&staging, &target, false);
+        assert!(res.is_ok(), "перенос должен пройти: {res:?}");
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"new content");
+        assert!(
+            !target
+                .join(format!("a.txt.aura_sfx_bak_{}", std::process::id()))
+                .exists(),
+            "бэкап удалён после успеха"
+        );
+        assert_eq!(std::fs::read(target.join("b.txt")).unwrap(), b"created");
+
+        // 2) ошибка посреди переноса: в target уже есть ФАЙЛ sub, а в
+        // staging — каталог sub (create_dir_all падает); откат должен
+        // вернуть перезаписанный файл и удалить созданное
+        std::fs::write(staging.join("a.txt"), b"v2").unwrap();
+        std::fs::create_dir_all(staging.join("sub")).unwrap();
+        std::fs::write(staging.join("sub").join("c.bin"), b"x").unwrap();
+        std::fs::write(target.join("sub"), b"not a dir").unwrap();
+        let res = stage_move(&staging, &target, false);
+        assert!(res.is_err(), "перенос должен упасть на sub");
+        assert_eq!(
+            std::fs::read(target.join("a.txt")).unwrap(),
+            b"new content",
+            "перезаписанный a.txt восстановлен из бэкапа"
+        );
+        assert!(
+            target.join("b.txt").exists(),
+            "откат вернул состояние ДО этого переноса: b.txt существовал (из 1-го переноса)"
+        );
+        assert_eq!(std::fs::read(target.join("sub")).unwrap(), b"not a dir");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

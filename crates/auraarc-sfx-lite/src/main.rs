@@ -58,6 +58,9 @@ fn run() -> i32 {
     if let Err(e) = stream_range_crc(&mut exe_f, trailer.arc_offset, trailer.arc_len, &mut crc_state, None) {
         return fail("AuraArc", &e);
     }
+    // Раунд 58 (44): аудит L-5 — CRC только по архиву (состояние до
+    // конфига) запоминаем: им проверяется временная копия при записи
+    let arc_only_crc = auraarc_core::sfx::crc32_finish(crc_state);
     if let Err(e) = stream_range_crc(&mut exe_f, trailer.cfg_offset, trailer.cfg_len, &mut crc_state, None) {
         return fail("AuraArc", &e);
     }
@@ -87,7 +90,27 @@ fn run() -> i32 {
         if lower == "/s" || lower == "--silent" || lower == "-s" {
             silent = true;
         } else if lower.starts_with("/d=") {
-            dir_override = Some(PathBuf::from(&a[3..]));
+            // Раунд 58 (44): аудит L-2 — снимаем кавычки (/D="C:\dir"),
+            // отбрасываем пустые значения, относительный путь резолвим
+            // от каталога установщика (при elevate CWD — System32)
+            let raw = a[3..].trim();
+            let unquoted = raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw);
+            if unquoted.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(unquoted);
+            if p.is_absolute() {
+                dir_override = Some(p);
+            } else {
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                dir_override = Some(exe_dir.join(p));
+            }
         } else if lower.starts_with("/p=") || lower.starts_with("/password=") {
             let eq = a.find('=').unwrap_or(0);
             arg_password = Some(a[eq + 1..].to_string());
@@ -153,17 +176,39 @@ fn run() -> i32 {
     }
 
     // 4. Архив из тела установщика → временный файл (потоково)
+    // Раунд 58 (44): аудит L-1 — предсказуемое имя AuraArcSfx_<pid> —
+    // TOCTOU и конфликт параллельных экземпляров; tempfile с уникальным
+    // именем, файл удаляется сам при выходе (в т.ч. при панике)
     let ext = archive_format_ext(&arc_head);
-    let temp_arc = std::env::temp_dir().join(format!("AuraArcSfx_{}.{}", std::process::id(), ext));
+    // TempPath живёт до конца main: удаляет файл на выходе/панике
+    let temp_arc_path = match tempfile::Builder::new()
+        .prefix("AuraArcSfx.")
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(std::env::temp_dir())
+    {
+        Ok(f) => f.into_temp_path(),
+        Err(e) => return fail(&extraction_title, &format!("Не удалось создать временный файл: {e}")),
+    };
+    let temp_arc = temp_arc_path.to_path_buf();
+    // Раунд 58 (44): аудит L-5 — CRC копии сверяется с контрольной суммой
+    // архивного диапазона, а не пишется в нулевой буфер впустую
+    let mut arc_copy_crc = auraarc_core::sfx::crc32_begin();
     if let Err(e) = stream_range_crc(
         &mut exe_f,
         trailer.arc_offset,
         trailer.arc_len,
-        &mut 0,
+        &mut arc_copy_crc,
         Some(&temp_arc),
     ) {
         let _ = std::fs::remove_file(&temp_arc);
         return fail(&extraction_title, &format!("Не удалось создать временный файл: {e}"));
+    }
+    if auraarc_core::sfx::crc32_finish(arc_copy_crc) != arc_only_crc {
+        let _ = std::fs::remove_file(&temp_arc);
+        return fail(
+            &extraction_title,
+            "Файл установщика повреждён (не совпала контрольная сумма копии архива).",
+        );
     }
 
     // 5. Пароль payload (зашифрованный архив): спросить до распаковки
@@ -210,6 +255,9 @@ fn run() -> i32 {
     //    идут через staging-каталог с ручным разносом.
     let overwrite_mode = setup.overwrite.min(2);
     let cancellable = !silent && setup.progress;
+    // Раунд 58 (44): аудит L-4 — старый флаг отмены не трактуется как
+    // отмена новой операции
+    installer_ui::reset_progress_cancelled();
     let keep = if cancellable {
         snapshot_dest(&target)
     } else {
@@ -226,8 +274,18 @@ fn run() -> i32 {
             "Подготовка распаковки…",
         )
     } else {
-        let staging = std::env::temp_dir().join(format!("AuraArcSfxOut_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&staging);
+        // Раунд 58 (44): аудит L-1 — staging-каталог тоже уникальный
+        let staging_dir = tempfile::Builder::new()
+            .prefix("AuraArcSfxOut.")
+            .tempdir_in(std::env::temp_dir());
+        let staging_dir = match staging_dir {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp_arc);
+                return fail(&extraction_title, &format!("Не удалось создать временный каталог: {e}"));
+            }
+        };
+        let staging = staging_dir.path().to_path_buf();
         let res = extract_with_progress_ui(
             &temp_arc,
             &staging,

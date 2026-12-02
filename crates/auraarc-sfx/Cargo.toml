@@ -12,6 +12,7 @@ name = "auraarc-sfx"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = { workspace = true }
 auraarc-core = { workspace = true }
 aura-arc = { workspace = true }
 windows = { workspace = true, features = [

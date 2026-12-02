@@ -313,7 +313,6 @@ fn delete_untracked(
         let Ok(rel) = p.strip_prefix(base) else {
             continue;
         };
-        let is_file = p.is_file();
         let reparse = crate::ops::is_reparse(&p);
         if keep.contains(rel) {
             // прежний каталог не удаляем, но обходим вглубь: внутри могли

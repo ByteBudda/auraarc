@@ -315,10 +315,8 @@ impl SfxConfig {
                 "Readme" => s.readme = value,
                 "License" => s.license = value,
                 "PasswordHint" => s.password_hint = value,
-                "LicenseKey" => {
-                    if !value.is_empty() {
-                        s.license_keys.push(value.to_lowercase());
-                    }
+                "LicenseKey" if !value.is_empty() => {
+                    s.license_keys.push(value.to_lowercase());
                 }
                 _ => {}
             }
@@ -476,6 +474,36 @@ mod tests {
         let parsed = SfxConfig::parse(&text);
         assert!(parsed.progress, "Progress потерян при разборе");
         assert_eq!(parsed.module, "classic", "Module приклеился к Progress");
+    }
+
+    #[test]
+    fn installer_stream_matches_in_memory_build() {
+        // Раунд 58 (44), аудит K-9: потоковая сборка (архив из Read) должна
+        // давать БАЙТ-В-БАЙТ тот же установщик, что и сборка в памяти
+        let stub = vec![0x4Au8; 7000];
+        let archive: Vec<u8> = (0..250_000u32)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let cfg = SfxConfig {
+            title: "Тест".into(),
+            ..SfxConfig::default()
+        };
+        let expected = build_installer(&stub, &archive, &cfg, None);
+        let mut streamed = Vec::new();
+        let len = build_installer_to_writer(
+            &mut streamed,
+            &stub,
+            &mut std::io::Cursor::new(&archive),
+            archive.len() as u64,
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(len as usize, expected.len());
+        assert_eq!(streamed, expected, "потоковая сборка == сборке в памяти");
+        // трейлер парсится и CRC совпадает
+        let trailer = Trailer::parse(&streamed).expect("трейлер");
+        assert_eq!(trailer.arc_len as usize, archive.len());
     }
 
     #[test]
@@ -798,8 +826,7 @@ pub fn build_group_icon(entries: &[IcoEntry], first_id: u16) -> Vec<u8> {
 /// или PNG) — для HICON в окнах установщика через CreateIconFromResourceEx.
 pub fn ico_first_image(ico: &[u8]) -> Option<Vec<u8>> {
     parse_ico(ico)
-        .map(|v| v.into_iter().next().map(|e| e.data))
-        .flatten()
+        .and_then(|v| v.into_iter().next().map(|e| e.data))
 }
 
 // ---------------------------------------------------------------------------
@@ -854,38 +881,76 @@ pub fn build_installer(
     cfg: &SfxConfig,
     embed_dll: Option<&[u8]>,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    build_installer_to_writer(
+        &mut out,
+        stub,
+        &mut std::io::Cursor::new(archive),
+        archive.len() as u64,
+        cfg,
+        embed_dll,
+    )
+    .expect("запись установщика в память не падает");
+    out
+}
+
+/// Раунд 58 (44): аудит K-9/A-4 — сборка установщика БЕЗ удержания всего
+/// архива в памяти: архив идёт потоком из Read, CRC считается на лету.
+/// Возвращает длину записанного установщика.
+pub fn build_installer_to_writer<W: std::io::Write>(
+    out: &mut W,
+    stub: &[u8],
+    archive: &mut dyn std::io::Read,
+    archive_len: u64,
+    cfg: &SfxConfig,
+    embed_dll: Option<&[u8]>,
+) -> Result<u64, String> {
     let cfg_text = cfg.serialize().into_bytes();
     let dll = embed_dll.unwrap_or(&[]);
 
-    let mut out =
-        Vec::with_capacity(stub.len() + dll.len() + archive.len() + cfg_text.len() + TRAILER_SIZE);
-    out.extend_from_slice(stub);
+    out.write_all(stub).map_err(|e| format!("стаб: {e}"))?;
 
-    let dll_offset = if dll.is_empty() { 0 } else { out.len() as u64 };
-    out.extend_from_slice(dll);
-    let arc_offset = out.len() as u64;
-    out.extend_from_slice(archive);
-    let cfg_offset = out.len() as u64;
-    out.extend_from_slice(&cfg_text);
-
-    let mut crc_data = Vec::with_capacity(dll.len() + archive.len() + cfg_text.len());
-    crc_data.extend_from_slice(dll);
-    crc_data.extend_from_slice(archive);
-    crc_data.extend_from_slice(&cfg_text);
+    let dll_offset = if dll.is_empty() { 0 } else { stub.len() as u64 };
+    out.write_all(dll).map_err(|e| format!("dll: {e}"))?;
+    let arc_offset = (stub.len() + dll.len()) as u64;
+    // CRC по dll+архиву+конфигу — на лету, без копии всего архива
+    let mut crc_state = crc32_begin();
+    crc32_feed(&mut crc_state, dll);
+    let mut copied = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while copied < archive_len {
+        let want = buf.len().min((archive_len - copied) as usize);
+        let n = archive
+            .read(&mut buf[..want])
+            .map_err(|e| format!("архив: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "архив короче заголовка: {copied} из {archive_len}"
+            ));
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("запись архива: {e}"))?;
+        crc32_feed(&mut crc_state, &buf[..n]);
+        copied += n as u64;
+    }
+    let cfg_offset = (stub.len() + dll.len()) as u64 + archive_len;
+    out.write_all(&cfg_text).map_err(|e| format!("конфиг: {e}"))?;
+    crc32_feed(&mut crc_state, &cfg_text);
 
     let flags = if dll.is_empty() { 0 } else { FLAG_EMBED_DLL };
     let trailer = Trailer {
         dll_offset,
         dll_len: dll.len() as u64,
         arc_offset,
-        arc_len: archive.len() as u64,
+        arc_len: archive_len,
         cfg_offset,
         cfg_len: cfg_text.len() as u64,
         flags,
-        crc32: crc32(&crc_data),
+        crc32: crc32_finish(crc_state),
     };
-    out.extend_from_slice(&trailer.to_bytes());
-    out
+    out.write_all(&trailer.to_bytes())
+        .map_err(|e| format!("трейлер: {e}"))?;
+    Ok(cfg_offset + cfg_text.len() as u64 + TRAILER_SIZE as u64)
 }
 
 /// Прочитать конфиг из файла установщика (для отображения в GUI).

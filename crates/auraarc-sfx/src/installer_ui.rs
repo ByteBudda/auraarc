@@ -496,13 +496,18 @@ unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 );
             }
             // подпись: файл + процент (в потоке окна — безопасно)
+            // Раунд 58 (44): аудит S-1 — кортеж-паттерн вычислял второй
+            // элемент всегда: label.unwrap() паниковал при None внутри
+            // оконной процедуры (abort). Проверяем по шагам.
             let label = *PROG_LABEL.lock().unwrap();
             let text = PROG_TEXT.lock().unwrap().clone();
-            if let (Some(l), true) = (label, IsWindow(HWND(label.unwrap() as *mut _)).as_bool()) {
-                let _ = SetWindowTextW(
-                    HWND(l as *mut core::ffi::c_void),
-                    PCWSTR::from_raw(wide(&text).as_ptr()),
-                );
+            if let Some(l) = label {
+                if IsWindow(HWND(l as *mut core::ffi::c_void)).as_bool() {
+                    let _ = SetWindowTextW(
+                        HWND(l as *mut core::ffi::c_void),
+                        PCWSTR::from_raw(wide(&text).as_ptr()),
+                    );
+                }
             }
             LRESULT(0)
         }
@@ -596,7 +601,21 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             hinstance,
             None,
         )
-        .expect("progress window");
+        .unwrap_or_default();
+        // Раунд 58 (44): аудит S-3 — .expect() в релизном установщике
+        // паниковал вместо сообщения; окно может не создаться (нет comctl,
+        // исчерпаны хэндлы) — тогда показываем MessageBox и работаем без
+        // окна прогресса
+        if hwnd.is_invalid() {
+            let msg = wide("Не удалось открыть окно прогресса.\nУстановка продолжится без него.");
+            let _ = MessageBoxW(
+                None,
+                PCWSTR::from_raw(msg.as_ptr()),
+                PCWSTR::from_raw(wide(title).as_ptr()),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+            return (HWND::default(), HWND::default());
+        }
         // раунд 57: иконка окон установщика (WM_SETICON из конфига)
         apply_window_icon(hwnd);
 
@@ -623,8 +642,12 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
                 hinstance,
                 None,
             )
-            .expect("cancel button");
-            *PROG_CANCEL_BTN.lock().unwrap() = Some(cancel.0 as isize);
+            .unwrap_or_default();
+            // Раунд 58 (44): аудит S-3 — без кнопки «Отмена» работаем,
+            // но окно остаётся; отмена доступна закрытием окна
+            if !cancel.is_invalid() {
+                *PROG_CANCEL_BTN.lock().unwrap() = Some(cancel.0 as isize);
+            }
         }
 
         // заголовок и скруглённые углы (Win10/11): тема по настройке
@@ -657,8 +680,13 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             hinstance,
             None,
         )
-        .expect("label");
-        *PROG_LABEL.lock().unwrap() = Some(label_hwnd.0 as isize);
+        .unwrap_or_default();
+        // Раунд 58 (44): аудит S-3 — метка не создалась: текст пойдёт в
+        // заголовок окна (SetWindowTextW по hwnd в post_progress и так
+        // дублирует file+процент)
+        if !label_hwnd.is_invalid() {
+            *PROG_LABEL.lock().unwrap() = Some(label_hwnd.0 as isize);
+        }
 
         let prog = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -674,7 +702,13 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             hinstance,
             None,
         )
-        .expect("progress bar");
+        .unwrap_or_default();
+        // Раунд 58 (44): аудит S-3 — полоса не создалась: продолжаем с
+        // заголовком/меткой (PROG_BAR остаётся None, WM_APP игнорирует)
+        if prog.is_invalid() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            return (hwnd, HWND::default());
+        }
         SendMessageW(prog, PBM_SETRANGE32 as u32, WPARAM(0), LPARAM(1000));
         // фирменная полоса: цвета по теме (цвета — в BBGGRR)
         let (bar, track) = if light {
@@ -683,7 +717,9 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             (0xF8C838, 0x301B10) // циан 0x38C8F8, тёмный трек 0x101B30
         };
         SendMessageW(prog, 0x0409 as u32 /* PBM_SETBARCOLOR */, WPARAM(0), LPARAM(bar));
-        SendMessageW(prog, 0x0408 as u32 /* PBM_SETBKCOLOR */, WPARAM(0), LPARAM(track));
+        // Раунд 58 (44): аудит S-4 — был послан 0x0408 (PBM_GETPOS),
+        // цвет трека никогда не применялся; PBM_SETBKCOLOR = 0x0401
+        SendMessageW(prog, 0x0401 as u32 /* PBM_SETBKCOLOR */, WPARAM(0), LPARAM(track));
         // запоминаем HWND полосы: WM_APP_PROGRESS из worker-потока
         // обновляет её через proc-обработчик
         *PROG_BAR.lock().unwrap() = Some(prog.0 as isize);
@@ -732,6 +768,13 @@ pub fn progress_cancelled() -> bool {
     PROG_CANCEL.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Раунд 58 (44): аудит L-4 — сброс флага отмены перед новой операцией:
+/// старый флаг без сброса трактовал ошибку после прошлого «Отмена» как
+/// отмену и удалял созданные файлы.
+pub fn reset_progress_cancelled() {
+    PROG_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Обновить полосу прогресса (потокобезопасно через SendMessage).
 #[allow(dead_code)]
 pub fn set_progress(prog: HWND, done: u64, total: u64) {
@@ -774,6 +817,9 @@ pub fn close_window(hwnd: HWND) {
     unsafe {
         *PROG_BAR.lock().unwrap() = None;
         *PROG_CANCEL_BTN.lock().unwrap() = None;
+        // Раунд 58 (44): аудит S-1 — метка окна прогресса тоже сбрасывается,
+        // иначе следующая установка может отправить текст в мёртвый HWND
+        *PROG_LABEL.lock().unwrap() = None;
         let _ = DestroyWindow(hwnd);
     }
 }
@@ -883,6 +929,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     // кисть фона для WM_CTLCOLORSTATIC окна прогресса (кешируется один раз)
     static PROG_BG_BRUSH: std::cell::RefCell<Option<(bool, windows::Win32::Graphics::Gdi::HBRUSH)>> =
+        const { std::cell::RefCell::new(None) };
+    // Раунд 58 (44): аудит S-2 — кисть EDIT-поля окна ввода ключа/пароля
+    // (кешируется, иначе GDI-утечка на каждый WM_CTLCOLOREDIT)
+    static IC_EDIT_BRUSH: std::cell::RefCell<Option<windows::Win32::Graphics::Gdi::HBRUSH>> =
         const { std::cell::RefCell::new(None) };
     // шрифт EDIT-поля карточки: создаётся в card_dialog, удаляется там же
     static CARD_EDIT_FONT: std::cell::Cell<Option<windows::Win32::Graphics::Gdi::HFONT>> =
@@ -2075,8 +2125,15 @@ unsafe extern "system" fn input_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             let hdc = windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut core::ffi::c_void);
             SetTextColor(hdc, col(text));
             SetBkColor(hdc, col(field));
-            let brush = CreateSolidBrush(col(field));
-            LRESULT(brush.0 as isize)
+            // Раунд 58 (44): аудит S-2 — кисть кешируется (thread_local):
+            // новая на каждый WM_CTLCOLOREDIT утекала GDI-хэндл при вводе
+            IC_EDIT_BRUSH.with(|b| {
+                let mut slot = b.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(CreateSolidBrush(col(field)));
+                }
+                LRESULT(slot.unwrap().0 as isize)
+            })
         }
         DM_GETDEFID => LRESULT(
             ((DC_HASDEFID as isize) << 16) | (IC_ID_OK as isize),

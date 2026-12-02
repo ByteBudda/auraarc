@@ -37,7 +37,10 @@ fn res_id(name: PCWSTR) -> Option<u16> {
 }
 
 /// Первый ID группы RT_GROUP_ICON и её язык (для замены именно её).
-unsafe fn find_group(hmod: HMODULE) -> Option<(u16, u16)> {
+/// Раунд 58 (44): аудит S-5 — ошибка перечисления теперь честная ошибка
+/// (раньше `let _ =` молча давал None → создавалась вторая группа с ID 1,
+/// исходная иконка осиротевала, а сборка сообщала об успехе).
+unsafe fn find_group(hmod: HMODULE) -> Result<Option<(u16, u16)>, String> {
     // EnumResourceNamesW не даёт язык, поэтому два прохода: имена, затем
     // языки первой найденной группы.
     unsafe extern "system" fn name_proc(
@@ -68,18 +71,28 @@ unsafe fn find_group(hmod: HMODULE) -> Option<(u16, u16)> {
     }
     let mut first: Option<u16> = None;
     let cb: ENUMRESNAMEPROCW = Some(name_proc);
-    let _ = EnumResourceNamesW(hmod, RT_GROUP_ICON, cb, &mut first as *mut Option<u16> as isize);
-    let id = first?;
+    let listed = EnumResourceNamesW(hmod, RT_GROUP_ICON, cb, &mut first as *mut Option<u16> as isize);
+    if !listed.as_bool() {
+        let le = windows::Win32::Foundation::GetLastError();
+        // ERROR_RESOURCE_TYPE_NOT_FOUND (1813) — группы нет вообще: это
+        // норма для лайт-стаба, новая группа создаётся с ID 1
+        if le.0 == 1813 {
+            return Ok(None);
+        }
+        return Err(format!("EnumResourceNamesW(RT_GROUP_ICON): ошибка {:#x}", le.0));
+    }
+    let id = first.ok_or("RT_GROUP_ICON со строковым именем — замена не поддерживается")?;
     let mut lang: Option<u16> = None;
     let lc: ENUMRESLANGPROCW = Some(lang_proc);
-    let _ = EnumResourceLanguagesW(
+    EnumResourceLanguagesW(
         hmod,
         RT_GROUP_ICON,
         PCWSTR(id as *const u16),
         lc,
         &mut lang as *mut Option<u16> as isize,
-    );
-    Some((id, lang.unwrap_or(0)))
+    )
+    .map_err(|e| format!("EnumResourceLanguagesW: {e}"))?;
+    Ok(Some((id, lang.unwrap_or(0))))
 }
 
 /// Все (ID, язык) ресурсов RT_ICON — для удаления перед вставкой новых.
@@ -149,7 +162,7 @@ pub fn embed_icon_in_exe(exe: &std::path::Path, ico: &[u8]) -> Result<(), String
         wide.push(0);
         let hmod = LoadLibraryExW(PCWSTR::from_raw(wide.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE)
             .map_err(|e| format!("LoadLibraryExW: {e}"))?;
-        let group = find_group(hmod);
+        let group = find_group(hmod)?;
         let old_icons = enum_icon_resources(hmod);
         let _ = windows::Win32::Foundation::FreeLibrary(hmod);
 
@@ -226,7 +239,7 @@ pub fn has_group_icon(exe: &std::path::Path) -> bool {
         else {
             return false;
         };
-        let found = find_group(hmod).is_some();
+        let found = find_group(hmod).map(|g| g.is_some()).unwrap_or(false);
         let _ = windows::Win32::Foundation::FreeLibrary(hmod);
         found
     }

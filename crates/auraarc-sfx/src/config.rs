@@ -46,20 +46,27 @@ pub struct SfxSetup {
 
 impl From<sfx::SfxConfig> for SfxSetup {
     fn from(c: sfx::SfxConfig) -> Self {
+        // Раунд 58 (44): аудит S-7 — битый base64 не глотается молча:
+        // диагностика на stderr (видна в silent-логе/консоли), ресурс
+        // пропускается (пустое значение — системная иконка/без фона)
+        let decode_res = |field: &str, s: &str| -> Vec<u8> {
+            base64::engine::general_purpose::STANDARD
+                .decode(s.trim())
+                .unwrap_or_else(|e| {
+                    eprintln!("AuraArcSfx: битая base64 в поле {field}: {e}");
+                    Vec::new()
+                })
+        };
         let image_bmp = if c.image.is_empty() {
             Vec::new()
         } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(c.image.trim())
-                .unwrap_or_default()
+            decode_res("image", &c.image)
         };
         // раунд 57: иконка окон (base64 PNG/ICO → байты)
         let icon_bytes = if c.icon.is_empty() {
             Vec::new()
         } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(c.icon.trim())
-                .unwrap_or_default()
+            decode_res("icon", &c.icon)
         };
         Self {
             title: c.title,

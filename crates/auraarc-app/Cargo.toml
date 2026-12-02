@@ -8,6 +8,7 @@ name = "AuraArc"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = { workspace = true }
 auraarc-core = { workspace = true }
 # Раунд 57: вставка .ico в exe установщика (UpdateResourceW)
 auraarc-sfx = { workspace = true }

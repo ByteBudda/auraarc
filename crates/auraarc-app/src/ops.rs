@@ -420,58 +420,90 @@ fn check_cancel_pause(cancel: &CancelToken, pause: &PauseToken) -> Result<(), St
     }
 }
 
-fn write_output_with_progress(
+/// Раунд 58 (44): аудит K-9 — сборка установщика БЕЗ удержания архива в
+/// памяти: стаб + потоковый архив из файла + конфиг + трейлер, прогресс и
+/// отмена по блокам (аналог прежней write_output_with_progress (удалена — единственный её вызов перешёл на потоковую сборку)).
+fn write_installer_stream_with_progress(
     tx: &mpsc::Sender<OpEvent>,
     path: &Path,
     display_path: &Path,
-    bytes: &[u8],
+    stub: &[u8],
+    archive_path: &Path,
+    archive_len: u64,
+    cfg: &auraarc_core::sfx::SfxConfig,
     cancel: &CancelToken,
     pause: &PauseToken,
 ) -> Result<(), String> {
-    use std::io::Write;
-    let total = bytes.len() as u64;
+    use std::io::{Read, Write};
     let name = display_path.to_string_lossy().to_string();
+    let cfg_text = cfg.serialize().into_bytes();
+    let total = stub.len() as u64 + archive_len + cfg_text.len() as u64
+        + auraarc_core::sfx::TRAILER_SIZE as u64;
     let mut output = std::fs::File::create(path)
         .map_err(|error| format!("Не удалось создать {}: {error}", path.display()))?;
-    let mut offset = 0usize;
+    let mut archive = std::fs::File::open(archive_path)
+        .map_err(|error| format!("{}: {error}", archive_path.display()))?;
+    let mut offset = 0u64;
     let mut last_reported = Instant::now() - Duration::from_secs(1);
-    const CHUNK: usize = 1024 * 1024;
-    while offset < bytes.len() {
-        check_cancel_pause(cancel, pause)?;
-        let end = offset.saturating_add(CHUNK).min(bytes.len());
-        output
-            .write_all(&bytes[offset..end])
-            .map_err(|error| format!("Не удалось записать {}: {error}", path.display()))?;
-        offset = end;
-        if last_reported.elapsed() >= Duration::from_millis(100) {
+    let mut report = |offset: u64, done: bool| {
+        if last_reported.elapsed() >= Duration::from_millis(100) || done {
             last_reported = Instant::now();
             let _ = tx.send(OpEvent::Progress(ProgressMsg {
                 stage: "Сборка".into(),
                 file: name.clone(),
-                index: 0,
-                bytes_done: 0,
+                index: u64::from(done),
+                bytes_done: if done { total } else { 0 },
                 file_size: Some(total),
-                file_bytes_done: offset as u64,
-                done: false,
+                file_bytes_done: offset,
+                done,
                 bytes_total: Some(total),
                 entries_total: Some(1),
             }));
         }
+    };
+    let mut write_report = |chunk: &[u8], offset: &mut u64| -> Result<(), String> {
+        output
+            .write_all(chunk)
+            .map_err(|error| format!("Не удалось записать {}: {error}", path.display()))?;
+        *offset += chunk.len() as u64;
+        report(*offset, false);
+        Ok(())
+    };
+    check_cancel_pause(cancel, pause)?;
+    write_report(stub, &mut offset)?;
+    // dll не встраивается (None): crc32_feed на пустом срезе корректен
+    let mut crc_state = auraarc_core::sfx::crc32_begin();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut copied = 0u64;
+    while copied < archive_len {
+        check_cancel_pause(cancel, pause)?;
+        let want = buf.len().min((archive_len - copied) as usize);
+        archive
+            .read_exact(&mut buf[..want])
+            .map_err(|error| format!("{}: {error}", archive_path.display()))?;
+        write_report(&buf[..want], &mut offset)?;
+        auraarc_core::sfx::crc32_feed(&mut crc_state, &buf[..want]);
+        copied += want as u64;
     }
+    write_report(&cfg_text, &mut offset)?;
+    auraarc_core::sfx::crc32_feed(&mut crc_state, &cfg_text);
+    let flags = 0u32; // dll не встраивается
+    let trailer = auraarc_core::sfx::Trailer {
+        dll_offset: 0,
+        dll_len: 0,
+        arc_offset: stub.len() as u64,
+        arc_len: archive_len,
+        cfg_offset: stub.len() as u64 + archive_len,
+        cfg_len: cfg_text.len() as u64,
+        flags,
+        crc32: auraarc_core::sfx::crc32_finish(crc_state),
+    };
+    check_cancel_pause(cancel, pause)?;
+    write_report(&trailer.to_bytes(), &mut offset)?;
     output.flush().map_err(|error| error.to_string())?;
     output.sync_all().map_err(|error| error.to_string())?;
     drop(output);
-    let _ = tx.send(OpEvent::Progress(ProgressMsg {
-        stage: "Сборка".into(),
-        file: name,
-        index: 1,
-        bytes_done: total,
-        file_size: Some(total),
-        file_bytes_done: total,
-        done: true,
-        bytes_total: Some(total),
-        entries_total: Some(1),
-    }));
+    report(total, true);
     Ok(())
 }
 
@@ -1005,8 +1037,16 @@ pub fn run_build_sfx(
         let mut backups = Vec::new();
         let res = run_tracked(cancel, slot, || {
             (|| -> Result<String, String> {
+                // Раунд 58 (44): аудит K-9/A-4 — архив НЕ держится в памяти:
+                // упаковка идёт в файл во временном каталоге (tempfile с
+                // уникальным именем), сборка установщика — потоково из файла
                 let (bytes, count) = source_totals(&files, cancel, pause)?;
-                let archive = {
+                let temp_arc_dir = tempfile::Builder::new()
+                    .prefix("AuraArcSfxBuild.")
+                    .tempdir()
+                    .map_err(|e| e.to_string())?;
+                let temp_arc = temp_arc_dir.path().join(format!("payload.{}", opts.format.ext()));
+                {
                     let _guard = install_progress(
                         tx.clone(),
                         "Упаковка",
@@ -1015,8 +1055,8 @@ pub fn run_build_sfx(
                         cancel,
                         pause,
                     );
-                    auraarc_core::archives::compress_to_bytes(&files, &opts)?
-                };
+                    auraarc_core::archives::compress(&files, &temp_arc, &opts)?;
+                }
                 let _ = tx.send(OpEvent::Progress(ProgressMsg {
                     stage: "Сборка".into(),
                     file: out_path.display().to_string(),
@@ -1031,22 +1071,31 @@ pub fn run_build_sfx(
                 let stub = std::fs::read(&stub_path).map_err(|e| {
                     format!("Не удалось прочитать заглушку {}: {e}", stub_path.display())
                 })?;
+                let arc_len = std::fs::metadata(&temp_arc)
+                    .map_err(|e| format!("{}: {e}", temp_arc.display()))?
+                    .len();
                 // Раунд 57: своя иконка exe (UpdateResourceW) — в копию заглушки
                 // ДО сборки (см. док-комментарий run_build_sfx). Негодный .ico —
                 // не ошибка сборки: ставим без иконки, честное предупреждение.
+                // Раунд 58 (44): аудит A-4 — tempfile с уникальным именем
+                // вместо предсказуемого AuraArcSfxStub_<pid>.exe
                 let mut note = String::new();
                 let stub = if ico.is_empty() {
                     stub
                 } else {
-                    let tmp_stub = std::env::temp_dir()
-                        .join(format!("AuraArcSfxStub_{}.exe", std::process::id()));
+                    let tmp_stub_file = tempfile::Builder::new()
+                        .prefix("AuraArcSfxStub.")
+                        .suffix(".exe")
+                        .tempfile()
+                        .map_err(|e| e.to_string())?;
+                    let tmp_stub = tmp_stub_file.path().to_path_buf();
                     let embedded = (|| -> Result<Vec<u8>, String> {
                         std::fs::write(&tmp_stub, &stub)
                             .map_err(|e| format!("{}: {e}", tmp_stub.display()))?;
                         auraarc_sfx::embed::embed_icon_in_exe(&tmp_stub, &ico)?;
                         std::fs::read(&tmp_stub).map_err(|e| format!("{}: {e}", tmp_stub.display()))
                     })();
-                    let _ = std::fs::remove_file(&tmp_stub);
+                    drop(tmp_stub_file); // файл-времянка удаляется сама
                     match embedded {
                         Ok(s) => s,
                         Err(e) => {
@@ -1057,8 +1106,20 @@ pub fn run_build_sfx(
                         }
                     }
                 };
-                let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None);
-                write_output_with_progress(&tx, &temporary, &out_path, &installer, cancel, pause)?;
+                // Раунд 58 (44): аудит K-9 — установщик пишется потоком:
+                // архив читается из временного файла блоками, в памяти —
+                // только стаб (пара МиБ максимум)
+                write_installer_stream_with_progress(
+                    &tx,
+                    &temporary,
+                    &out_path,
+                    &stub,
+                    &temp_arc,
+                    arc_len,
+                    &cfg,
+                    cancel,
+                    pause,
+                )?;
                 backups = commit_file_set(
                     slot,
                     vec![temporary.clone()],

@@ -478,6 +478,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "tempfile",
  "windows 0.58.0",
  "windows-core 0.58.0",
  "zeroize",
@@ -512,6 +513,7 @@ dependencies = [
  "aura-arc",
  "auraarc-core",
  "base64 0.22.1",
+ "tempfile",
  "windows 0.58.0",
 ]
 
@@ -521,6 +523,7 @@ version = "0.3.0"
 dependencies = [
  "auraarc-core",
  "auraarc-sfx",
+ "tempfile",
  "windows 0.58.0",
 ]
 

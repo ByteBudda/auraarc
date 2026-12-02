@@ -16,6 +16,7 @@ name = "auraarc-sfx-lite"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = { workspace = true }
 auraarc-core = { workspace = true }
 auraarc-sfx = { workspace = true }
 windows = { workspace = true, features = [
