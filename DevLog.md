@@ -1223,3 +1223,4 @@ KEM-архива (pack→extract→verify→append→tombstone, перенос �
 - **SFX-сжатие**: панель «Сжатие payload» на странице SFX (полный и Lite) — общий слайдер уровня 0–22 + пресеты Скорость/Баланс/Максимум; `start_build_sfx` уже шёл level_value.min(22)
 - examples (aura_bench, aura_bench2, mkarc, pass_probe, sfx_probe, sfx_full, flat_probe, addprobe, dedup_probe, restore_zip, icon_probe): CompressOptions + auth: None
 - Тесты: 274 passed / 0 failed; media-раундтрип OK (бит-в-бит); exe установлен
+- Раунд 58 (47) (`e38f88c`): ML-KEM чекбокс в «Создать», генерация ключей в настройках, панель сжатия SFX
