@@ -221,6 +221,11 @@ fn random_id() -> String {
     random_uid()
 }
 
+/// Публичный hex-хелпер (используется и для uid архива — aura.rs).
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    hex(bytes)
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {

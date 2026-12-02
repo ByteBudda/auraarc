@@ -38,8 +38,14 @@ pub struct Settings {
     pub kem_keys: Vec<String>,
     /// Раунд 58 (49): память «архив → ключ»: нормализованный путь архива
     /// → путь файла ключа; подставляется автоматически при операциях.
+    /// Раунд 58 (50): ключ «uid:<hex>» — привязка по uid архива (переживает
+    /// перенос/переименование файла), ключ-путь — для старых архивов.
     #[serde(default)]
     pub kem_archive_keys: std::collections::HashMap<String, String>,
+    /// Раунд 58 (50): человекочитаемые имена ключей (карточки):
+    /// путь файла ключа → имя («ООО «Аура»», «ИП Сидоров»).
+    #[serde(default)]
+    pub kem_key_labels: std::collections::HashMap<String, String>,
 }
 
 fn default_sfx_module() -> String {
@@ -61,6 +67,7 @@ impl Default for Settings {
             kem_keyfile: None,
             kem_keys: Vec::new(),
             kem_archive_keys: std::collections::HashMap::new(),
+            kem_key_labels: std::collections::HashMap::new(),
         }
     }
 }

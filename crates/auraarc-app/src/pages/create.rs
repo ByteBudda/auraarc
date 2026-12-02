@@ -537,6 +537,44 @@ fn panel_child_ml_kem_switch(
                     cx.notify();
                 })),
         )
+        .children({
+            // Раунд 58 (50): выбор ключа контейнера (если ключей несколько —
+            // для кого шифруем: свой, «ООО «Аура»», «ИП Сидоров»…)
+            if this.encrypt_ml_kem && !this.settings.kem_keys.is_empty() {
+                Some(
+                    v_flex()
+                        .gap(px(2.0))
+                        .mt(px(4.0))
+                        .children(this.settings.kem_keys.iter().enumerate().map(|(i, kf)| {
+                            let kf2 = kf.clone();
+                            let is_picked = this.create_kem_pick == i
+                                || (this.create_kem_pick >= this.settings.kem_keys.len() && i == 0);
+                            let name = if let Some(l) = this.settings.kem_key_labels.get(kf) {
+                                l.clone()
+                            } else {
+                                std::path::Path::new(kf)
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| kf.clone())
+                            };
+                            Button::new(SharedString::from(format!("kem-pick-{i}")))
+                                .label(if is_picked {
+                                    format!("● {name}")
+                                } else {
+                                    format!("○ {name}")
+                                })
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_create_kem(i, cx);
+                                    let _ = &kf2;
+                                }))
+                        })),
+                )
+            } else {
+                None
+            }
+        })
         .into_any_element()
 }
 

@@ -461,12 +461,14 @@ impl AuraApp {
     }
 }
 
-/// Раунд 58 (49): список ключей контейнера (активный — отмечен;
-/// кнопки: активировать / убрать из контейнера).
+/// Раунд 58 (50): менеджер ключей — карточки с человекочитаемым именем,
+/// отпечатком, числом привязанных архивов; поиск; действия: активировать,
+/// переименовать (инлайн), экспорт .pub, убрать из контейнера.
 fn container_keys_list(
-    this: &crate::state::AuraApp,
+    this: &mut crate::state::AuraApp,
     cx: &mut gpui::Context<crate::state::AuraApp>,
 ) -> gpui::AnyElement {
+    use gpui_component::input::Input;
     let keys = this.settings.kem_keys.clone();
     let active = this.settings.kem_keyfile.clone();
     if keys.is_empty() {
@@ -475,41 +477,140 @@ fn container_keys_list(
         )
         .into_any_element();
     }
-    let mut list = v_flex().gap(px(4.0));
-    for (index, key) in keys.iter().enumerate() {
+    let query = this.key_search_text.trim().to_lowercase();
+    let filtered: Vec<&String> = keys
+        .iter()
+        .filter(|k| {
+            query.is_empty()
+                || this.kem_key_label(k).to_lowercase().contains(&query)
+                || k.to_lowercase().contains(&query)
+        })
+        .collect();
+    let mut list = v_flex().gap(px(6.0));
+    if filtered.is_empty() {
+        list = list.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb_h(TEXT_FAINT))
+                .child("Ничего не найдено"),
+        );
+    }
+    for (index, key) in filtered.into_iter().enumerate() {
+        let key = key.clone();
         let key2 = key.clone();
         let key3 = key.clone();
+        let key4 = key.clone();
+        let key5 = key.clone();
         let is_active = active.as_deref() == Some(key.as_str());
+        let label = this.kem_key_label(&key);
+        let fp = this.kem_key_fingerprint(&key);
+        let archives = this.kem_key_archives_count(&key);
+        let renaming = this
+            .key_rename
+            .as_ref()
+            .map(|(path, _)| path.as_str() == key.as_str())
+            .unwrap_or(false);
+        // левая часть строки: имя (или инлайн-поле переименования) + мета
+        let name_part = if renaming {
+            let input = this
+                .key_rename
+                .as_ref()
+                .map(|(_, input)| input.clone())
+                .unwrap();
+            h_flex()
+                .gap(px(6.0))
+                .min_w_0()
+                .flex_1()
+                .child(div().min_w_0().flex_1().max_w(px(280.0)).child(Input::new(&input).small()))
+                .child(
+                    Button::new(SharedString::from(format!("kem-rename-ok-{index}")))
+                        .label("ОК")
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.commit_kem_key_rename(cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("kem-rename-no-{index}")))
+                        .label("Отмена")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_kem_key_rename(cx);
+                        })),
+                )
+        } else {
+            h_flex()
+                .gap(px(8.0))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(11.0))
+                        .text_color(if is_active { rgb_h(ACCENT) } else { rgb_h(TEXT) })
+                        .truncate()
+                        .child(if is_active {
+                            format!("● {label}")
+                        } else {
+                            format!("○ {label}")
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_family("Cascadia Code")
+                        .text_color(rgb_h(TEXT_FAINT))
+                        .truncate()
+                        .child(match fp {
+                            Some(fp) => format!("{}…{}", &fp[..6], &fp[28..]),
+                            None => "файл ключа недоступен".to_string(),
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb_h(TEXT_DIM))
+                        .child(if archives > 0 {
+                            format!("{archives} арх.")
+                        } else {
+                            String::new()
+                        }),
+                )
+        };
         list = list.child(
             h_flex()
                 .w_full()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(10.0))
-                        .font_family("Cascadia Code")
-                        .text_color(if is_active {
-                            rgb_h(ACCENT)
-                        } else {
-                            rgb_h(TEXT_FAINT)
-                        })
-                        .truncate()
-                        .child(if is_active {
-                            format!("● {key}")
-                        } else {
-                            format!("○ {key}")
-                        }),
-                )
+                .child(name_part)
                 .child(
                     Button::new(SharedString::from(format!("kem-activate-{index}")))
                         .label("Активировать")
                         .small()
-                        .disabled(is_active)
+                        .disabled(is_active || renaming)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.activate_kem_key(&key2, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("kem-rename-{index}")))
+                        .label("Имя…")
+                        .small()
+                        .ghost()
+                        .disabled(renaming)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_kem_key_rename(&key3, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("kem-export-{index}")))
+                        .label("Экспорт .pub")
+                        .small()
+                        .ghost()
+                        .disabled(renaming)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.export_kem_pub_flow(&key4, window, cx);
                         })),
                 )
                 .child(
@@ -517,8 +618,9 @@ fn container_keys_list(
                         .label("Убрать")
                         .small()
                         .ghost()
+                        .disabled(renaming)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_key_from_container(&key3, cx);
+                            this.remove_key_from_container(&key5, cx);
                         })),
                 ),
         );
@@ -530,11 +632,16 @@ fn container_keys_list(
             div()
                 .text_size(px(11.0))
                 .text_color(rgb_h(TEXT_DIM))
-                .child("Контейнер ключей"),
+                .child("Менеджер ключей ML-KEM"),
+        )
+        .child(
+            div()
+                .max_w(px(320.0))
+                .child(Input::new(&this.key_search).small()),
         )
         .child(list)
         .child(auraarc_ui::widgets::hint(
-            "Каждому архиву запоминается ключ, которым он открывался, — подстановка при нескольких ключах автоматическая.",
+            "Каждому архиву запоминается ключ, которым он открывался (по uid архива — переживает перенос файла). Имя… — карточка («ООО «Аура»»), экспорт .pub — для тех, кто будет создавать архивы под этот ключ.",
         ))
         .into_any_element()
 }

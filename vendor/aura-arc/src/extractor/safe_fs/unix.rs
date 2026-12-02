@@ -103,6 +103,28 @@ pub(super) fn create_temp_file(parent: &File) -> io::Result<(OsString, File)> {
     ))
 }
 
+/// Раунд 58 (50): аудит A-1 ч.2 — бэкап перезаписываемого файла.
+pub(super) fn backup_existing(parent: &File, name: &OsStr) -> io::Result<Option<OsString>> {
+    if !entry_exists(parent, name)? {
+        return Ok(None);
+    }
+    let stem = name.to_string_lossy().into_owned();
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let backup_name: OsString = if attempt == 1 {
+            format!("{stem}.bak").into()
+        } else {
+            format!("{stem}.bak ({attempt})").into()
+        };
+        match renameat(parent, name, parent, backup_name.as_os_str()).map_err(io::Error::from) {
+            Ok(()) => return Ok(Some(backup_name)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(super) fn rename(
     file: &File,
     parent: &File,

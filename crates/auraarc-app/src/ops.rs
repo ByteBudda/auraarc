@@ -932,6 +932,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
             let stage_base = stage_dir.join(file_name);
             *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![stage_dir.clone()]);
             let mut backups = Vec::new();
+            let mut volume_count = 0u32; // для записи uid после commit
             let res = run_tracked(cancel, slot, || {
                 std::fs::create_dir(&stage_dir)
                     .map_err(|error| format!("Не удалось создать временный каталог: {error}"))?;
@@ -949,7 +950,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                         .as_deref()
                         .map(|pw| auraarc_core::aura::AuraSecret::Password(pw.to_string())),
                 };
-                let volume_count = auraarc_core::aura::compress_aura_volumes_secret(
+                volume_count = auraarc_core::aura::compress_aura_volumes_secret(
                     &files,
                     &stage_base,
                     opts.level,
@@ -978,6 +979,18 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
             });
             if res.is_ok() && !is_cancelled_result(&res) {
                 remove_replacement_backups(&backups);
+                // Раунд 58 (50): uid архива (16 байт) — во ВСЕ тома набора:
+                // привязка «архив → ключ» переживает перенос/переименование
+                let mut uid = [0u8; 16];
+                let _ = getrandom::getrandom(&mut uid);
+                for index in 1..=volume_count {
+                    if let Err(e) = auraarc_core::aura::set_archive_uid(
+                        &volume_output_path(&out, index),
+                        uid,
+                    ) {
+                        crate::startup::log(&format!("uid тома {index}: {e}"));
+                    }
+                }
             }
             let _ = std::fs::remove_dir_all(&stage_dir);
             let _ = tx.send(OpEvent::Done(res));
@@ -1006,6 +1019,14 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
         });
         if res.is_ok() && !is_cancelled_result(&res) {
             remove_replacement_backups(&backups);
+            // Раунд 58 (50): uid архива — привязка «архив → ключ» по uid
+            if opts.format == auraarc_core::archives::Format::Aura {
+                let mut uid = [0u8; 16];
+                let _ = getrandom::getrandom(&mut uid);
+                if let Err(e) = auraarc_core::aura::set_archive_uid(&out, uid) {
+                    crate::startup::log(&format!("uid архива: {e}"));
+                }
+            }
         }
         let _ = std::fs::remove_file(&temporary);
         let _ = tx.send(OpEvent::Done(res));

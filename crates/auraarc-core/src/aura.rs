@@ -50,6 +50,11 @@ pub const FOOTER_SEC_TOMBSTONES: u8 = 1;
 /// не интерпретирует payload, но хранит и переносит его при append,
 /// поэтому будущая версия формата не сломает append старых архивов.
 pub const FOOTER_SEC_CRYPTO_ENVELOPE: u8 = 2;
+/// Секция футера «uid архива» (Раунд 58 (50)): 16 случайных байт —
+/// идентификатор архива (набора томов), не зависящий от пути/имени
+/// файла. Привязка «архив → ключ» по uid переживает перенос и
+/// переименование. Payload — ровно 16 байт.
+pub const FOOTER_SEC_ARCHIVE_UID: u8 = 3;
 /// Лимит числа секций футера и буфер на один payload.
 const MAX_AURA_SECTIONS: usize = 64;
 const MAX_AURA_SECTION_BYTES: usize = 8 * 1024 * 1024;
@@ -639,6 +644,59 @@ pub fn read_trailer_file(path: &Path) -> Option<(u64, u64, u64, [u8; 32], u32)> 
     let mut buf = vec![0u8; TRAILER_SIZE];
     f.read_exact(&mut buf).ok()?;
     read_trailer(&buf)
+}
+
+/// Раунд 58 (50): записать uid архива (16 байт) в футер .aura.
+/// Существующая секция uid заменяется (идемпотентно), остальные секции
+/// (tombstones, crypto-envelope) переносятся как есть. Футер и трейлер
+/// перезаписываются на месте — файл растёт на размер секции.
+pub fn set_archive_uid(path: &Path, uid: [u8; 16]) -> Result<(), String> {
+    let (index, footer_offset, _footer_len) = open_index(path)?;
+    let mut sections: Vec<FooterSection> = index
+        .sections
+        .iter()
+        .filter(|s| s.kind != FOOTER_SEC_ARCHIVE_UID)
+        .cloned()
+        .collect();
+    sections.push(FooterSection {
+        kind: FOOTER_SEC_ARCHIVE_UID,
+        payload: uid.to_vec(),
+    });
+    let footer = build_footer(&index.files, &index.chunks, &index.tombstones, &sections)?;
+    let hash: [u8; 32] = blake3::hash(&footer).into();
+    let trailer = build_trailer(
+        footer.len() as u64,
+        footer_offset,
+        index.total_orig,
+        &hash,
+        index.flags,
+    )?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Не удалось открыть .aura для записи uid: {e}"))?;
+    f.seek(SeekFrom::Start(footer_offset))
+        .map_err(|e| format!("seek футера .aura: {e}"))?;
+    f.write_all(&footer)
+        .map_err(|e| format!("запись футера .aura: {e}"))?;
+    f.write_all(&trailer)
+        .map_err(|e| format!("запись трейлера .aura: {e}"))?;
+    f.sync_all().ok();
+    Ok(())
+}
+
+/// Раунд 58 (50): прочитать uid архива (hex, 32 символа) из футера.
+/// None — секции нет (старый архив) или payload не 16 байт.
+pub fn read_archive_uid(path: &Path) -> Option<String> {
+    let (index, _, _) = open_index(path).ok()?;
+    let s = index
+        .sections
+        .iter()
+        .find(|s| s.kind == FOOTER_SEC_ARCHIVE_UID)?;
+    if s.payload.len() != 16 {
+        return None;
+    }
+    Some(crate::vault::hex_bytes(&s.payload))
 }
 
 /// Открыть индекс .aura. O(1): трейлер + футер, без сканирования данных.
@@ -8412,6 +8470,47 @@ mod delta_tests {
         );
         extract_aura(&arc, &d.join("out"), &index, None).unwrap();
         assert_eq!(std::fs::read(d.join("out").join("audio.wav")).unwrap(), pcm);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Раунд 58 (50): uid архива — запись/чтение, переживает append
+    /// (секция переносится) и не ломает извлечение.
+    #[test]
+    fn archive_uid_survives_append_and_extract() {
+        let d = std::env::temp_dir().join(format!("aura_uid_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("data.bin");
+        std::fs::write(&src, b"hello aura archive uid".to_vec()).unwrap();
+        let arc = d.join("a.aura");
+        compress_aura(&[src.clone()], &arc, 6).unwrap();
+        assert!(read_archive_uid(&arc).is_none(), "свежий архив без uid");
+
+        let uid: [u8; 16] = {
+            let mut b = [0u8; 16];
+            getrandom::getrandom(&mut b).unwrap();
+            b
+        };
+        set_archive_uid(&arc, uid).expect("запись uid");
+        assert_eq!(read_archive_uid(&arc).as_deref(), Some(crate::vault::hex_bytes(&uid).as_str()));
+
+        // append: секция переносится, uid сохраняется
+        let extra = d.join("extra.txt");
+        std::fs::write(&extra, b"more").unwrap();
+        append_aura(&arc, &[extra], 6, None).unwrap();
+        assert_eq!(read_archive_uid(&arc).as_deref(), Some(crate::vault::hex_bytes(&uid).as_str()));
+
+        // извлечение по-прежнему работает
+        let (index, _, _) = open_index(&arc).unwrap();
+        let dst = d.join("out");
+        std::fs::create_dir_all(&dst).unwrap();
+        extract_aura(&arc, &dst, &index, None).unwrap();
+        assert_eq!(std::fs::read(dst.join("data.bin")).unwrap(), b"hello aura archive uid");
+        assert_eq!(std::fs::read(dst.join("extra.txt")).unwrap(), b"more");
+
+        // перезапись тем же uid — идемпотентно, чтение не меняется
+        set_archive_uid(&arc, uid).unwrap();
+        assert_eq!(read_archive_uid(&arc).as_deref(), Some(crate::vault::hex_bytes(&uid).as_str()));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

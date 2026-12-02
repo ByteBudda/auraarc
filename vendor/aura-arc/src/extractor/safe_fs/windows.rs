@@ -206,6 +206,85 @@ pub(super) fn create_temp_file(parent: &File) -> io::Result<(OsString, File)> {
     ))
 }
 
+/// Раунд 58 (50): аудит A-1 ч.2 — перезаписываемый файл сохраняется как
+/// `<имя>.bak` (при коллизии — суффикс). Возвращает имя бэкапа, если он
+/// был создан. Открытие с DELETE — rename требует его на исходнике.
+pub(super) fn backup_existing(parent: &File, name: &OsStr) -> io::Result<Option<OsString>> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let stem = name.to_string_lossy().into_owned();
+        let backup_name: OsString = if attempt == 1 {
+            format!("{stem}.bak").into()
+        } else {
+            format!("{stem}.bak ({attempt})").into()
+        };
+        let wide_backup = encode_component(&backup_name)?;
+        let _ = wide_backup;
+        let existing = match open_relative(
+            parent,
+            name,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_ATTRIBUTE_NORMAL,
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match rename_no_replace(&existing, parent, &backup_name) {
+            Ok(()) => return Ok(Some(backup_name)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Переименование с ReplaceIfExists = false — коллизия даёт AlreadyExists.
+fn rename_no_replace(file: &File, parent: &File, destination_name: &OsStr) -> io::Result<()> {
+    let wide_name = encode_component(destination_name)?;
+    let name_bytes = wide_name
+        .len()
+        .checked_mul(size_of::<u16>())
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or_else(|| invalid_path("destination name is too long"))?;
+    let header_size = offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let total_size = header_size
+        .checked_add(name_bytes as usize)
+        .ok_or_else(|| invalid_path("destination name is too long"))?;
+    let allocation_size = total_size.max(size_of::<FILE_RENAME_INFORMATION>());
+    let word_count = allocation_size.div_ceil(size_of::<usize>());
+    let mut buffer = vec![0usize; word_count];
+    let rename_info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    unsafe {
+        (*rename_info).Anonymous.ReplaceIfExists = false;
+        (*rename_info).RootDirectory = parent.as_raw_handle() as HANDLE;
+        (*rename_info).FileNameLength = name_bytes;
+        copy_nonoverlapping(
+            wide_name.as_ptr(),
+            (*rename_info).FileName.as_mut_ptr(),
+            wide_name.len(),
+        );
+    }
+    let mut io_status = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle() as HANDLE,
+            &mut io_status,
+            rename_info.cast(),
+            u32::try_from(word_count * size_of::<usize>())
+                .map_err(|_| invalid_path("rename buffer is too long"))?,
+            FileRenameInformation,
+        )
+    };
+    if status < 0 {
+        return Err(status_to_io_error(status, "rename extraction backup"));
+    }
+    Ok(())
+}
+
 pub(super) fn rename(file: &File, parent: &File, destination_name: &OsStr) -> io::Result<()> {
     let wide_name = encode_component(destination_name)?;
     let name_bytes = wide_name

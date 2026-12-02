@@ -471,6 +471,7 @@ dependencies = [
  "auraarc-sfx",
  "auraarc-ui",
  "base64 0.22.1",
+ "getrandom 0.2.17",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",

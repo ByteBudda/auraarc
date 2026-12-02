@@ -251,6 +251,25 @@ impl SafeFile {
                 with_io_context(error, format!("validate extraction target {destination}"))
             },
         )?;
+        // Раунд 58 (50): аудит A-1 ч.2 — перезаписанный файл не теряется:
+        // перед заменой переносится в `<имя>.bak` рядом (с суффиксом при
+        // коллизии). Ошибка бэкапа НЕ срывает извлечение, только лог.
+        match platform::backup_existing(&self.parent, &self.destination_name) {
+            Ok(Some(backup)) => {
+                eprintln!(
+                    "[aura] перезаписан: {} → бэкап {}",
+                    destination,
+                    backup.to_string_lossy()
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!(
+                    "[aura] бэкап {} не создан: {error} — файл будет перезаписан",
+                    destination
+                );
+            }
+        }
         #[cfg(unix)]
         platform::rename(
             &self.file,
@@ -397,6 +416,33 @@ mod tests {
         assert_eq!(
             std::fs::read(output_dir.join(relative)).unwrap(),
             b"replacement"
+        );
+        // Раунд 58 (50): аудит A-1 ч.2 — прежнее содержимое не потеряно
+        let backup = output_dir.join("nested/a.bak");
+        assert!(backup.exists(), "бэкап перезаписанного файла создан");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"first contents");
+    }
+
+    /// Раунд 58 (50): повторная перезапись — коллизия имени бэкапа даёт
+    /// суффикс, оба бэкапа сохраняются.
+    #[test]
+    fn safe_file_commit_backup_collision_gets_suffix() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let output_dir = temp.path().join("extract");
+        let relative = Path::new("file");
+        let root = SafeDir::open(&output_dir).expect("open extraction root");
+        for (round, bytes) in [b"v1".as_slice(), b"v2", b"v3"].iter().enumerate() {
+            let mut output = root.create_file(relative).expect("create output");
+            output.write_all(bytes).unwrap();
+            output.commit().expect("commit output");
+            let _ = round;
+        }
+        assert_eq!(std::fs::read(output_dir.join("file")).unwrap(), b"v3");
+        // номера — по возрасту: .bak хранит самую старую версию
+        assert_eq!(std::fs::read(output_dir.join("file.bak")).unwrap(), b"v1");
+        assert_eq!(
+            std::fs::read(output_dir.join("file.bak (2)")).unwrap(),
+            b"v2"
         );
     }
 
