@@ -541,14 +541,20 @@ fn panel_child_ml_kem_switch(
             // Раунд 58 (50): выбор ключа контейнера (если ключей несколько —
             // для кого шифруем: свой, «ООО «Аура»», «ИП Сидоров»…)
             if this.encrypt_ml_kem && !this.settings.kem_keys.is_empty() {
+                // Раунд 58 (52), аудит K-3: подсветка отражает ФАКТИЧЕСКИ
+                // применяемый ключ — выбранный по пути или первый
+                let effective = this
+                    .create_kem_pick
+                    .clone()
+                    .filter(|p| this.settings.kem_keys.contains(p))
+                    .or_else(|| this.settings.kem_keys.first().cloned());
                 Some(
                     v_flex()
                         .gap(px(2.0))
                         .mt(px(4.0))
                         .children(this.settings.kem_keys.iter().enumerate().map(|(i, kf)| {
                             let kf2 = kf.clone();
-                            let is_picked = this.create_kem_pick == i
-                                || (this.create_kem_pick >= this.settings.kem_keys.len() && i == 0);
+                            let is_picked = effective.as_deref() == Some(kf.as_str());
                             let name = if let Some(l) = this.settings.kem_key_labels.get(kf) {
                                 l.clone()
                             } else {
@@ -565,9 +571,8 @@ fn panel_child_ml_kem_switch(
                                 })
                                 .small()
                                 .ghost()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_create_kem(i, cx);
-                                    let _ = &kf2;
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pick_create_kem(&kf2, window, cx);
                                 }))
                         })),
                 )

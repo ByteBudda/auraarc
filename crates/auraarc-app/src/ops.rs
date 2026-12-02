@@ -979,17 +979,17 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
             });
             if res.is_ok() && !is_cancelled_result(&res) {
                 remove_replacement_backups(&backups);
-                // Раунд 58 (50): uid архива (16 байт) — во ВСЕ тома набора:
-                // привязка «архив → ключ» переживает перенос/переименование
+                // Раунд 58 (50): uid архива (16 байт). Раунд 58 (52),
+                // аудит K-14: футер есть ТОЛЬКО в последнем томе (сплит —
+                // сырая нарезка), пишем один раз туда — открытие любого
+                // тома читает футер последнего, привязка переживает перенос
                 let mut uid = [0u8; 16];
                 let _ = getrandom::getrandom(&mut uid);
-                for index in 1..=volume_count {
-                    if let Err(e) = auraarc_core::aura::set_archive_uid(
-                        &volume_output_path(&out, index),
-                        uid,
-                    ) {
-                        crate::startup::log(&format!("uid тома {index}: {e}"));
-                    }
+                if let Err(e) = auraarc_core::aura::set_archive_uid(
+                    &volume_output_path(&out, volume_count),
+                    uid,
+                ) {
+                    crate::startup::log(&format!("uid тома {volume_count}: {e}"));
                 }
             }
             let _ = std::fs::remove_dir_all(&stage_dir);

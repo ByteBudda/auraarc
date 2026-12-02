@@ -651,7 +651,7 @@ pub fn read_trailer_file(path: &Path) -> Option<(u64, u64, u64, [u8; 32], u32)> 
 /// (tombstones, crypto-envelope) переносятся как есть. Футер и трейлер
 /// перезаписываются на месте — файл растёт на размер секции.
 pub fn set_archive_uid(path: &Path, uid: [u8; 16]) -> Result<(), String> {
-    let (index, footer_offset, _footer_len) = open_index(path)?;
+    let (index, footer_offset, old_footer_len) = open_index(path)?;
     let mut sections: Vec<FooterSection> = index
         .sections
         .iter()
@@ -672,16 +672,38 @@ pub fn set_archive_uid(path: &Path, uid: [u8; 16]) -> Result<(), String> {
         index.flags,
     )?;
     let mut f = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .open(path)
         .map_err(|e| format!("Не удалось открыть .aura для записи uid: {e}"))?;
+    // Раунд 58 (52), аудит K-5: обрыв записи (диск полон, питание) не
+    // должен оставлять архив нечитаемым — старые футер+трейлер держим
+    // в памяти и восстанавливаем при любой ошибке записи
+    let old_len = old_footer_len as usize + TRAILER_SIZE;
     f.seek(SeekFrom::Start(footer_offset))
         .map_err(|e| format!("seek футера .aura: {e}"))?;
-    f.write_all(&footer)
-        .map_err(|e| format!("запись футера .aura: {e}"))?;
-    f.write_all(&trailer)
-        .map_err(|e| format!("запись трейлера .aura: {e}"))?;
-    f.sync_all().ok();
+    let mut old_tail = Vec::with_capacity(old_len);
+    {
+        use std::io::Read as _;
+        f.read_to_end(&mut old_tail)
+            .map_err(|e| format!("чтение старого футера .aura: {e}"))?;
+    }
+    let write_new = |f: &mut File| -> Result<(), String> {
+        f.seek(SeekFrom::Start(footer_offset))
+            .map_err(|e| format!("seek футера .aura: {e}"))?;
+        f.write_all(&footer)
+            .map_err(|e| format!("запись футера .aura: {e}"))?;
+        f.write_all(&trailer)
+            .map_err(|e| format!("запись трейлера .aura: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync .aura: {e}"))
+    };
+    if let Err(e) = write_new(&mut f) {
+        // восстановление: старый хвост поверх испорченного
+        let _ = f.seek(SeekFrom::Start(footer_offset));
+        let _ = f.write_all(&old_tail);
+        let _ = f.sync_all();
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -697,6 +719,27 @@ pub fn read_archive_uid(path: &Path) -> Option<String> {
         return None;
     }
     Some(crate::vault::hex_bytes(&s.payload))
+}
+
+/// Раунд 58 (52), аудит K-1: проверить, что ML-KEM-ключ ДЕЙСТВИТЕЛЬНО
+/// открывает архив — декапсуляция конверта без расшифровки данных.
+/// Перед записью привязки «архив → ключ» привязку нельзя верить
+/// активному ключу: неверная привязка делает архив навсегда нераспаков
+/// -ым из приложения (ключ привязки «побеждает» правильный).
+pub fn kem_key_opens(path: &Path, sk: &crate::kem::MlKemSecretKey) -> bool {
+    let Ok((index, _, _)) = open_index(path) else {
+        return false;
+    };
+    let Some(p) = index.crypto else {
+        return false;
+    };
+    if p.mode != CryptoMode::MlKem768 {
+        return false;
+    }
+    let Some(env) = index.kem_envelope.as_ref() else {
+        return false;
+    };
+    crate::kem::decap_envelope(sk, &p.salt, env).is_ok()
 }
 
 /// Открыть индекс .aura. O(1): трейлер + футер, без сканирования данных.

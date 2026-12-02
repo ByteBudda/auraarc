@@ -356,8 +356,9 @@ pub struct AuraApp {
     /// Раунд 58 (47): шифрование ML-KEM вместо пароля (только .aura,
     /// ключ из настроек).
     pub encrypt_ml_kem: bool,
-    /// Раунд 58 (50): какой ключ контейнера выбран для KEM-архива (индекс).
-    pub create_kem_pick: usize,
+    /// Раунд 58 (52), аудит K-3: выбранный ключ — по ПУТИ файла (индекс
+    /// сбивался при активации/удалении ключей из контейнера).
+    pub create_kem_pick: Option<String>,
     /// Раунд 54: размер тома многотомного .aura в МиБ (0 = однотомный).
     pub volume_mib: u64,
     /// Раунд 55: слайдер томов 0..8 ГиБ (МиБ).
@@ -629,7 +630,7 @@ impl AuraApp {
             compress_method: CompressMethod::Hybr,
             dedup: false,
             encrypt_ml_kem: false,
-            create_kem_pick: 0,
+            create_kem_pick: None,
             sfx_edit_path: None,
             sfx_edit_cfg: None,
             volume_mib: 0,
@@ -1093,12 +1094,9 @@ impl AuraApp {
         cx: &mut Context<Self>,
     ) {
         let is_kem = auraarc_core::archives::aura_is_kem(&path);
-        let pw = if auraarc_core::archives::password_required(&path) {
-            self.last_password.clone()
-        } else {
-            None
-        };
-        if is_kem && pw.is_none() {
+        // Раунд 58 (52), аудит K-2: KEM проверяется до пароля —
+        // last_password не должен уводить KEM-операцию на пароль
+        if is_kem {
             // KEM-архив: нужен ключ, не пароль
             let Some(sk) = self.kem_gate(&path, window, cx) else {
                 return;
@@ -1125,6 +1123,11 @@ impl AuraApp {
             self.begin_op_edited_result_w("Добавление в архив…", handle, gw, result_dir, cx);
             return;
         }
+        let pw = if auraarc_core::archives::password_required(&path) {
+            self.last_password.clone()
+        } else {
+            None
+        };
         if auraarc_core::archives::password_required(&path) && pw.is_none() {
             // зашифрованный архив без известного пароля — запрос
             self.ask_password_add(path, sources, cx);
@@ -1896,19 +1899,23 @@ impl AuraApp {
             cx.notify();
             return;
         }
-        let pw = if auraarc_core::archives::password_required(&p.path) {
-            self.last_password.clone()
-        } else {
-            None
-        };
+        // Раунд 58 (52), аудит K-2: KEM проверяется ДО пароля — иначе
+        // last_password от ранее открытого парольного архива уводит
+        // операцию на пароль и она гарантированно падает
+        let is_kem = auraarc_core::archives::aura_is_kem(&p.path);
         // Раунд 58 (39): KEM-архив — ML-KEM-ключ вместо пароля.
         // Раунд 58 (49): ключ архива (привязка), не активный; запоминаем.
-        let kem_sk = if pw.is_none() && auraarc_core::archives::aura_is_kem(&p.path) {
+        let kem_sk = if is_kem {
             let sk = self.kem_secret_for(&p.path);
             if sk.is_some() {
                 self.remember_kem_key_for(&p.path);
             }
             sk
+        } else {
+            None
+        };
+        let pw = if !is_kem && auraarc_core::archives::password_required(&p.path) {
+            self.last_password.clone()
         } else {
             None
         };
@@ -2086,7 +2093,10 @@ impl AuraApp {
     /// неконфликтным записям: они распаковываются как обычно.
     pub fn ow_rename(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.ow.take() else { return };
-        let pw = if auraarc_core::archives::password_required(&p.path) {
+        // Раунд 58 (52), аудит K-2: KEM-архив открывается без пароля
+        let pw = if auraarc_core::archives::aura_is_kem(&p.path) {
+            None
+        } else if auraarc_core::archives::password_required(&p.path) {
             self.last_password.clone()
         } else {
             None
@@ -2143,7 +2153,9 @@ impl AuraApp {
         );
         // Раунд 58 (39): KEM-архив — извлечение-рядом с ML-KEM-ключом.
         // Раунд 58 (49): ключ архива (привязка), запоминаем (аудит K7).
-        let kem_sk = if pw.is_none() && auraarc_core::archives::aura_is_kem(&p.path) {
+        // Раунд 58 (52), аудит K-2: без условия pw.is_none() — KEM не
+        // должен зависеть от пароля сеанса
+        let kem_sk = if auraarc_core::archives::aura_is_kem(&p.path) {
             let sk = self.kem_secret_for(&p.path);
             if sk.is_some() {
                 self.remember_kem_key_for(&p.path);
@@ -2387,6 +2399,16 @@ impl AuraApp {
         let Some(keyfile) = self.kem_key_from.clone() else {
             return;
         };
+        // Раунд 58 (52), аудит K-1: привязываем ТОЛЬКО ключ, который
+        // реально открывает архив (декапсуляция конверта). Иначе активный
+        // «не тот» ключ навсегда отравляет привязку: архив перестаёт
+        // открываться даже после активации правильного ключа.
+        let Some(sk) = self.kem_key.clone() else {
+            return;
+        };
+        if !auraarc_core::aura::kem_key_opens(archive, &sk) {
+            return;
+        }
         let mut changed = false;
         match auraarc_core::aura::read_archive_uid(archive) {
             Some(uid) => {
@@ -2410,19 +2432,24 @@ impl AuraApp {
     }
 
     /// Раунд 58 (50): выбрать ключ контейнера на странице «Создать»
-    /// (глобальный активный ключ не меняется).
-    pub fn pick_create_kem(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(keyfile) = self.settings.kem_keys.get(index).cloned() else {
+    /// (глобальный активный ключ не меняется). Раунд 58 (52): по пути
+    /// файла, аудит K-17: ошибка загрузки — тост, а не тихий лог.
+    pub fn pick_create_kem(&mut self, keyfile: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if !self.settings.kem_keys.iter().any(|k| k == keyfile) {
             return;
-        };
-        match auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile)) {
+        }
+        match auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
             Ok((sk, _)) => {
-                self.create_kem_pick = index;
+                self.create_kem_pick = Some(keyfile.to_string());
                 self.kem_key = Some(sk);
-                self.kem_key_from = Some(keyfile);
+                self.kem_key_from = Some(keyfile.to_string());
             }
             Err(e) => {
-                let _ = crate::startup::log(&format!("ML-KEM: выбор ключа: {e}"));
+                self.toast_err(
+                    format!("Ключ недоступен: {e}"),
+                    window,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -2575,17 +2602,28 @@ impl AuraApp {
     }
 
     /// Раунд 58 (49): сделать ключ активным по пути из контейнера.
-    pub fn activate_kem_key(&mut self, keyfile: &str, cx: &mut Context<Self>) {
+    pub fn activate_kem_key(
+        &mut self,
+        keyfile: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         match auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
             Ok((sk, _pk)) => {
                 self.kem_key = Some(sk);
                 self.kem_key_from = Some(keyfile.to_string());
                 self.settings.kem_keyfile = Some(keyfile.to_string());
+                // Раунд 58 (52), аудит K-3: активация синхронизирует выбор
+                // на странице «Создать»; аудит K-10: инвалидируем кэш
+                self.create_kem_pick = Some(keyfile.to_string());
+                self.kem_fingerprints.remove(keyfile);
                 self.settings.save();
                 cx.notify();
             }
             Err(e) => {
+                // Раунд 58 (52), аудит K-17: ошибка видна в UI
                 let _ = crate::startup::log(&format!("ML-KEM: активация ключа: {e}"));
+                self.toast_err(format!("Ключ недоступен: {e}"), window, cx);
             }
         }
     }
@@ -2602,6 +2640,12 @@ impl AuraApp {
             self.kem_key_from = None;
             self.settings.kem_keyfile = None;
         }
+        // Раунд 58 (52), аудит K-3/K-10: выбор на «Создать» и кэш
+        // отпечатков не должны переживать удаление ключа
+        if self.create_kem_pick.as_deref() == Some(keyfile) {
+            self.create_kem_pick = None;
+        }
+        self.kem_fingerprints.remove(keyfile);
         self.settings.save();
         cx.notify();
     }
@@ -3152,14 +3196,17 @@ impl AuraApp {
         // «Шифрование ML-KEM» на странице «Создать»); без ключа — обычный
         // пароль из поля. Раунд 58 (50): ключ выбирается в контейнере
         // прямо на странице «Создать» (create_kem_pick).
-        let auth = if self.fmt == Format::Aura && self.encrypt_ml_kem {
+        // Раунд 58 (52), аудит K-3: выбор по ПУТИ файла ключа (индекс
+        // сбивался при активации/удалении ключей), аудит K-4: привязка
+        // «архив → ключ» пишется сразу при создании.
+        let kem_binding_keyfile = if self.fmt == Format::Aura && self.encrypt_ml_kem {
             let picked = self
-                .settings
-                .kem_keys
-                .get(self.create_kem_pick)
-                .cloned()
+                .create_kem_pick
+                .clone()
+                .filter(|kf| self.settings.kem_keys.contains(kf))
                 .or_else(|| self.settings.kem_keys.first().cloned());
             let sk = picked
+                .clone()
                 .and_then(|kf| {
                     auraarc_core::kem::load_pair_file(std::path::Path::new(&kf))
                         .ok()
@@ -3167,7 +3214,11 @@ impl AuraApp {
                 })
                 .or_else(|| self.kem_secret());
             match sk {
-                Some(sk) => Some(AuraAuth::MlKem(sk)),
+                Some(sk) => {
+                    self.kem_key = Some(sk.clone());
+                    self.kem_key_from = picked.clone();
+                    Some((AuraAuth::MlKem(sk), picked))
+                }
                 None => {
                     self.toast_err(
                         "Шифрование ML-KEM: сначала выберите файл ключа в Настройках",
@@ -3180,6 +3231,18 @@ impl AuraApp {
         } else {
             None
         };
+        let auth = kem_binding_keyfile.as_ref().map(|(auth, _)| auth.clone());
+        // Аудит K-4: привязка «архив → ключ» пишется сразу при создании
+        // (по пути; uid-привязка заменит её при первом успешном открытии)
+        if let Some((_, Some(keyfile))) = &kem_binding_keyfile {
+            let norm = normalize_archive_key(&out);
+            if self.settings.kem_archive_keys.get(&norm) != Some(keyfile) {
+                self.settings
+                    .kem_archive_keys
+                    .insert(norm, keyfile.clone());
+                self.settings.save();
+            }
+        }
         let opts = CompressOptions {
             format: self.fmt,
             level: self.level_value,
@@ -3865,6 +3928,10 @@ impl AuraApp {
                                 this.kem_key = Some(sk);
                                 this.kem_key_from = Some(file.to_string_lossy().to_string());
                                 this.settings.kem_keyfile =
+                                    Some(file.to_string_lossy().to_string());
+                                // Раунд 58 (52), аудит K-3: «Выбрать…» тоже
+                                // задаёт ключ для страницы «Создать»
+                                this.create_kem_pick =
                                     Some(file.to_string_lossy().to_string());
                                 // Раунд 58 (49): ключ попадает в контейнер
                                 this.add_key_to_container(&file.to_string_lossy());

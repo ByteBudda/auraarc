@@ -589,8 +589,8 @@ fn container_keys_list(
                         .label("Активировать")
                         .small()
                         .disabled(is_active || renaming)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.activate_kem_key(&key2, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_kem_key(&key2, window, cx);
                         })),
                 )
                 .child(

@@ -97,7 +97,19 @@ impl Settings {
         match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
                 Ok(s) => s,
-                Err(_) => Self::default(),
+                Err(_) => {
+                    // Раунд 58 (52), аудит K-11: битый settings.json НЕ
+                    // должен молча уничтожаться следующим save() — весь
+                    // контейнер ключей и привязки были бы потеряны навсегда
+                    let bad = path.with_extension("json.bad");
+                    let _ = std::fs::copy(&path, &bad);
+                    eprintln!(
+                        "[settings] не удалось разобрать {} — сохранён как {}",
+                        path.display(),
+                        bad.display()
+                    );
+                    Self::default()
+                }
             },
             Err(_) => Self::default(),
         }
