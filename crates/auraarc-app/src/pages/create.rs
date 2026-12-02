@@ -452,15 +452,28 @@ impl AuraApp {
                     .child(
                         Input::new(&self.pw_field)
                             .mask_toggle()
-                            .disabled(!supports_password),
+                            .disabled(!supports_password || self.encrypt_ml_kem),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb_h(MUTED))
-                            .child(auraarc_ui::fmt::password_hint(self.fmt)),
+                            .child(if self.encrypt_ml_kem {
+                                "Шифрование ML-KEM включено — пароль не используется".to_string()
+                            } else {
+                                auraarc_ui::fmt::password_hint(self.fmt).to_string()
+                            }),
                     ),
             )
+            // Раунд 58 (47): шифрование ML-KEM (пост-квантовый конверт) —
+            // ключ выбирается в Настройках; архив открывается без пароля
+            .child(if supports_password
+                && self.fmt == auraarc_core::archives::Format::Aura
+            {
+                panel_child_ml_kem_switch(self, cx)
+            } else {
+                div().id("ml-kem-spacer").into_any_element()
+            })
             .child(
                 div()
                     .mt(px(1.0))
@@ -483,6 +496,33 @@ fn field_label(label: &str) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb_h(TEXT_DIM))
         .child(label.to_string())
+}
+
+/// Раунд 58 (47): переключатель шифрования ML-KEM на странице «Создать».
+fn panel_child_ml_kem_switch(
+    this: &crate::state::AuraApp,
+    cx: &mut gpui::Context<crate::state::AuraApp>,
+) -> gpui::AnyElement {
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb_h(TEXT_DIM))
+                .child("Шифрование ML-KEM"),
+        )
+        .child(
+            Switch::new("create-ml-kem")
+                .checked(this.encrypt_ml_kem)
+                .on_change(cx.listener(|this, value: &bool, _, cx| {
+                    this.encrypt_ml_kem = *value;
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
 }
 
 pub(super) fn source_row(

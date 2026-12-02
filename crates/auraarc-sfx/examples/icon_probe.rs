@@ -119,6 +119,7 @@ fn main() {
     let payload = compress_to_bytes(
         &[PathBuf::from(&src)],
         &CompressOptions {
+        auth: None,
             format: Format::SevenZip,
             level: 9,
             password: None,

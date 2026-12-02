@@ -20,7 +20,7 @@ fn main() {
     let _ = std::fs::remove_file(&as7z);
     let out = tmp.parent().unwrap().join(format!("{}.new.zip", bad.file_name().unwrap().to_string_lossy()));
     let _ = std::fs::remove_file(&out);
-    compress(&top_level(&tmp), &out, &CompressOptions { format: Format::Zip, level: 6, password: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None })
+    compress(&top_level(&tmp), &out, &CompressOptions { format: Format::Zip, level: 6, password: None, auth: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None })
         .unwrap_or_else(|e| panic!("упаковка: {e}"));
     std::fs::rename(&out, &bad).unwrap_or_else(|e| panic!("замена: {e}"));
     let _ = std::fs::remove_dir_all(&tmp);

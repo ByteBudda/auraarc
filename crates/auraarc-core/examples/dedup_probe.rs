@@ -10,7 +10,8 @@ fn main() {
     std::fs::write(src.join("app.exe"), "новая версия").unwrap();
     let arc = dir.join("pkg.zip");
     let _ = std::fs::remove_file(&arc);
-    compress(&[src.clone()], &arc, &CompressOptions { format: Format::Zip, level: 6, password: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None })
+    compress(&[src.clone()], &arc, &CompressOptions {
+        auth: None, format: Format::Zip, level: 6, password: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None })
         .unwrap_or_else(|e| panic!("создание: {e}"));
 
     // в каталоге назначения уже есть pkg/app.exe

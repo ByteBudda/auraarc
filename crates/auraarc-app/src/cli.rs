@@ -208,6 +208,7 @@ fn build_compress_op(
                 .filter(|_| auraarc_ui::fmt::supports_password(fmt)),
             dedup: false,
             method: auraarc_core::aura::CompressMethod::Hybr,
+            auth: None,
             volume_size: arg_vol
                 .or_else(|| if fmt == Format::Aura { Some(vol) } else { None })
                 .filter(|v| *v > 0)
@@ -489,6 +490,7 @@ pub fn run_compress(args: &[String]) -> i32 {
         // раунд 55: пароль из диалога (контекстное меню); шифрование —
         // только для форматов, которые его поддерживают
         password: pw.filter(|_| auraarc_ui::fmt::supports_password(fmt)),
+        auth: None,
         dedup: false,
         method: auraarc_core::aura::CompressMethod::Hybr,
         // раунд 54: многотомность (.aura), --vol=<МиБ> или ползунок диалога

@@ -100,6 +100,10 @@ pub struct CompressOptions {
     pub level: u32,
     /// Пароль (7z — AES-256, zip — AES-256, .aura — XChaCha20); None — без шифрования.
     pub password: Option<String>,
+    /// Раунд 58 (47): авторизация .aura (ML-KEM-ключ из настроек GUI).
+    /// Some(AuraAuth::MlKem) перекрывает password; None/Password — прежнее
+    /// поведение.
+    pub auth: Option<AuraAuth>,
     /// Этап 6: дедупликация FastCDC (только .aura; остальные форматы игнорируют).
     pub dedup: bool,
     /// Метод сжатия (только .aura; остальные форматы игнорируют):
@@ -374,6 +378,7 @@ mod tests {
             format: Format::SevenZip,
             level: 5,
             password: None,
+            auth: None,
             dedup: false,
             method: CompressMethod::Auto,
             volume_size: None,
@@ -505,6 +510,7 @@ mod tests {
                     format: fmt,
                     level: 5,
                     password: None,
+                    auth: None,
                     dedup: false,
                     method: CompressMethod::Auto,
                     volume_size: None,
@@ -1198,23 +1204,37 @@ pub fn compress(files: &[PathBuf], out: &Path, opts: &CompressOptions) -> Result
         // stage-каталоге не сменил CWD под наши относительные пути.
         let _cwd_lock = cwd_process_lock();
         let _cwd = CwdGuard::save();
+        // Раунд 58 (47): ML-KEM-авторизация (аудит GUI: архив с ML-KEM
+        // нельзя было создать) — Some(MlKem) перекрывает пароль
+        let secret = match &opts.auth {
+            Some(AuraAuth::MlKem(sk)) => {
+                Some(crate::aura::AuraSecret::MlKem(sk.clone()))
+            }
+            Some(AuraAuth::Password(p)) => {
+                Some(crate::aura::AuraSecret::Password(p.clone()))
+            }
+            None => opts
+                .password
+                .as_deref()
+                .map(|pw| crate::aura::AuraSecret::Password(pw.to_string())),
+        };
         if let Some(vs) = opts.volume_size {
-            return crate::aura::compress_aura_volumes_m(
+            return crate::aura::compress_aura_volumes_secret(
                 files,
                 out,
                 opts.level,
-                opts.password.as_deref(),
+                secret.as_ref(),
                 opts.method,
                 opts.dedup,
                 vs,
             )
             .map(|_| ());
         }
-        return crate::aura::compress_aura_m(
+        return crate::aura::compress_aura_secret(
             files,
             out,
             opts.level,
-            opts.password.as_deref(),
+            secret.as_ref(),
             opts.method,
             opts.dedup,
         );

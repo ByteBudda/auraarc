@@ -1166,6 +1166,7 @@ mod progress_tests {
                 dedup: false,
                 method: core::aura::CompressMethod::Hybr,
                 volume_size: None,
+                auth: None,
             },
         );
         let mut max_done = 0u64;

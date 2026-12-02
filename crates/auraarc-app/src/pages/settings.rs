@@ -237,6 +237,14 @@ impl AuraApp {
                                             })),
                                     )
                                     .child(
+                                        Button::new("generate-kem-key")
+                                            .label("Создать ключ…")
+                                            .small()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.generate_kem_key_flow(window, cx)
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("clear-kem-key")
                                             .label("Сбросить")
                                             .small()

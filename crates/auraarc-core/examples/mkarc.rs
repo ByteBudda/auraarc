@@ -16,6 +16,7 @@ fn main() {
         &[src],
         &arc,
         &CompressOptions {
+        auth: None,
             format: Format::SevenZip,
             level: 5,
             password: Some(pass),

@@ -1,19 +1,21 @@
 //! Страница «SFX-установщик»: конфигурация и сборка установщика.
 
 use gpui::{
-    div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled,
+    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
     scroll::ScrollableElement,
+    slider::{Slider, SliderValue},
     switch::Switch,
     v_flex, Disableable, IconName, Sizable, StyledExt as _,
 };
 
 use crate::state::{sfx_is_real_dir, sfx_is_reparse, AuraApp};
+use auraarc_core::aura::CompressMethod;
 use auraarc_ui::fmt::fmt_size;
 use auraarc_ui::theme::{rgb_h, tint, ACCENT, BAD, LABEL_W, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::{file_badge, glass_panel, page_title, section_title, seg_button};
@@ -386,6 +388,73 @@ impl AuraApp {
             .gap(px(12.0))
             .child(protection_panel);
 
+        // Раунд 58 (47): настройка степени сжатия payload SFX (.aura 0–22);
+        // общий слайдер уровня из «Создать» (self.level)
+        let level_num = self.level.read(cx).value().start();
+        let level = (level_num.round() as u32).min(22);
+        let compression_panel = glass_panel()
+            .w_full()
+            .v_flex()
+            .p(px(12.0))
+            .gap(px(10.0))
+            .child(section_title("Сжатие payload"))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(Slider::new(&self.level).w(px(220.0)))
+                    .child(
+                        div()
+                            .font_family("Cascadia Code")
+                            .w(px(26.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_align(gpui::TextAlign::Right)
+                            .text_color(rgb_h(ACCENT))
+                            .child(format!("{level}")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .children(
+                        [
+                            ("sfx-prof-speed", "Скорость", 3u32),
+                            ("sfx-prof-bal", "Баланс", 9u32),
+                            ("sfx-prof-max", "Максимум", 22u32),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, value)| {
+                            seg_button(
+                                id,
+                                label,
+                                self.level_value == value,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.compress_method = CompressMethod::Hybr;
+                                    this.level_value = value;
+                                    this.level.update(cx, |slider, cx| {
+                                        slider.set_value(
+                                            SliderValue::Single(value as f32),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    if this.settings.default_level != value {
+                                        this.settings.default_level = value;
+                                        this.settings.save();
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    ),
+            )
+            .child(auraarc_ui::widgets::hint(
+                "Payload пакета — .aura (HYBR): 0 — без сжатия, 9 — баланс, 22 — максимум (медленно).",
+            ));
+
         if !self.plain_sfx {
             let appearance_panel = glass_panel()
                 .w_full()
@@ -556,6 +625,7 @@ impl AuraApp {
                             .child(v_flex().flex_1().min_w(px(360.0)).child(parameters_panel))
                             .child(right_column),
                     )
+                    .child(compression_panel)
                     .child(output_panel)
                     .child(h_flex().w_full().justify_end().child(build_button)),
             )

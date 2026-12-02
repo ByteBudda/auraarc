@@ -43,6 +43,7 @@ fn main() {
     let archive = compress_to_bytes(
         &sources,
         &CompressOptions {
+        auth: None,
             // раунд 56: payload — свой движок .aura + шифрование паролем
             format: Format::Aura,
             level: 9,

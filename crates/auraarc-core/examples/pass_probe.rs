@@ -18,6 +18,7 @@ fn main() {
             &[src.clone()],
             &arc,
             &CompressOptions {
+        auth: None,
                 format: fmt,
                 level: 5,
                 password: Some("пароль123".into()),

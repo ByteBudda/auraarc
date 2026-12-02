@@ -29,7 +29,8 @@ fn main() {
         let tag = format!("{}{}", fmt.ext(), level);
         let out = d.join(format!("out.{ext}", ext = fmt.ext()));
         let t0 = Instant::now();
-        compress(&[src.clone()], &out, &CompressOptions { format: fmt, level, password: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None }).expect("сжатие");
+        compress(&[src.clone()], &out, &CompressOptions {
+        auth: None, format: fmt, level, password: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None }).expect("сжатие");
         let tc = t0.elapsed();
         let size = std::fs::metadata(&out).unwrap().len();
         let dst = d.join(format!("out2.{tag}"));

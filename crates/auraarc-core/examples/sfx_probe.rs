@@ -39,6 +39,7 @@ fn main() {
     let archive = compress_to_bytes(
         &[PathBuf::from(&args[1])],
         &CompressOptions {
+        auth: None,
             format: Format::SevenZip,
             level: 9,
             password: None,

@@ -1,6 +1,8 @@
 //! Состояние приложения AuraArc и все действия пользователя.
 
-use auraarc_core::archives::{list_entries, ArchiveEntry, CompressMethod, CompressOptions, Format};
+use auraarc_core::archives::{
+    list_entries, ArchiveEntry, AuraAuth, CompressMethod, CompressOptions, Format,
+};
 use gpui::{App, AppContext as _, AsyncWindowContext, Context, Entity, Global, WeakEntity, Window};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::notification::Notification;
@@ -347,6 +349,9 @@ pub struct AuraApp {
     pub compress_method: CompressMethod,
     /// Этап 6: дедупликация FastCDC (только для .aura).
     pub dedup: bool,
+    /// Раунд 58 (47): шифрование ML-KEM вместо пароля (только .aura,
+    /// ключ из настроек).
+    pub encrypt_ml_kem: bool,
     /// Раунд 54: размер тома многотомного .aura в МиБ (0 = однотомный).
     pub volume_mib: u64,
     /// Раунд 55: слайдер томов 0..8 ГиБ (МиБ).
@@ -583,6 +588,7 @@ impl AuraApp {
             level_value,
             compress_method: CompressMethod::Hybr,
             dedup: false,
+            encrypt_ml_kem: false,
             volume_mib: 0,
             volume,
             sfx_title,
@@ -2742,10 +2748,29 @@ impl AuraApp {
             );
             None
         };
+        // Раунд 58 (47): ML-KEM-архив по ключу из настроек (чекбокс
+        // «Шифрование ML-KEM» на странице «Создать»); без ключа — обычный
+        // пароль из поля
+        let auth = if self.fmt == Format::Aura && self.encrypt_ml_kem {
+            match self.kem_secret() {
+                Some(sk) => Some(AuraAuth::MlKem(sk)),
+                None => {
+                    self.toast_err(
+                        "Шифрование ML-KEM: сначала выберите файл ключа в Настройках",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let opts = CompressOptions {
             format: self.fmt,
             level: self.level_value,
             password,
+            auth,
             dedup: self.dedup,
             method: self.compress_method,
             // раунд 54: многотомность (.aura) из страницы «Создать»
@@ -2994,6 +3019,7 @@ impl AuraApp {
             format: Format::Aura,
             level: self.level_value.min(22),
             password: self.sfx_pw_pw(cx),
+            auth: None,
             dedup: false,
             method: CompressMethod::Hybr,
             volume_size: None,
@@ -3328,6 +3354,61 @@ impl AuraApp {
         self.settings.kem_keyfile = None;
         self.settings.save();
         cx.notify();
+    }
+
+    /// Раунд 58 (47): сгенерировать пару ключей ML-KEM-768 и сохранить в
+    /// .key (диалог сохранения). Ключ сразу активен (kem_key заполнен).
+    pub fn generate_kem_key_flow(&mut self, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::save_dialog(
+            "Сохранить ключ ML-KEM",
+            "aura-kem.key",
+            "key",
+        );
+        cx.spawn_in(window, async move |_, mut cx| {
+            match dialog::await_dialog(rx, &mut cx).await {
+                Ok(Some(file)) => {
+                    // генерация вне update (медленная операция)
+                    let generated = auraarc_core::kem::generate_pair();
+                    with_app(&mut cx, |app_entity, window, app| {
+                        let notified = match generated {
+                            Ok((sk, pk)) => {
+                                let saved = auraarc_core::kem::save_pair_file(&file, &sk, &pk);
+                                let saved2 = saved.clone();
+                                app_entity.update(app, |this, cx| match saved {
+                                    Ok(()) => {
+                                        this.kem_key = Some(sk);
+                                        this.kem_key_from =
+                                            Some(file.to_string_lossy().to_string());
+                                        this.settings.kem_keyfile =
+                                            Some(file.to_string_lossy().to_string());
+                                        this.settings.save();
+                                        cx.notify();
+                                    }
+                                    Err(e) => {
+                                        let _ = crate::startup::log(&format!(
+                                            "ML-KEM: сохранение ключа: {e}"
+                                        ));
+                                    }
+                                });
+                                saved2.map(|()| {
+                                    format!("Ключ ML-KEM создан: {}", file.display())
+                                })
+                            }
+                            Err(e) => Err(format!("Не удалось сгенерировать ключ: {e}")),
+                        };
+                        match notified {
+                            Ok(msg) => window.push_notification(Notification::success(msg), app),
+                            Err(e) => {
+                                window.push_notification(Notification::error(e), app)
+                            }
+                        }
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(&mut cx, msg).await,
+            }
+        })
+        .detach();
     }
 
     pub fn pick_save_dir_flow(&self, window: &Window, cx: &Context<Self>) {

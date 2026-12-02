@@ -41,7 +41,7 @@ fn main() {
     for (fmt, level) in [(Format::Aura, 6u32), (Format::SevenZip, 6)] {
         let out = d.join(format!("out.{}", fmt.ext()));
         let t0 = Instant::now();
-        compress(&srcs, &out, &CompressOptions { format: fmt, level, password: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None }).expect("сжатие");
+        compress(&srcs, &out, &CompressOptions { format: fmt, level, password: None, auth: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None }).expect("сжатие");
         let tc = t0.elapsed();
         let size = std::fs::metadata(&out).unwrap().len();
         let dst = d.join(format!("out_{}", fmt.ext()));

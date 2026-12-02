@@ -1216,3 +1216,10 @@ KEM-архива (pack→extract→verify→append→tombstone, перенос �
 - cliwin: attach_progress_handler → scoped-сессия ProgressSession::with_cancel_check (страж сессии живёт до конца работы воркера); колбэки cancel_check ждут выход из паузы и возвращают true при cancel — читатели aura-arc прерываются честной io::Error вместо развёртывания паники через worker-потоки.
 - sfx/common: sfx_progress_hook → sfx_progress_scope (та же схема); catch_unwind в extract_with_progress оставлен как предохранитель, но в штатном потоке паники больше нет.
 - Тесты: workspace зелёный (codec 91, stand 11, core 105, sfx 1, app 23+38, vendor 38); media-раундтрип 0 расхождений; exe установлен.
+
+## Раунд 58 (47) — ML-KEM в GUI-создании, генерация ключей, сжатие SFX
+- **ML-KEM в создании**: поле `encrypt_ml_kem` в AuraApp + переключатель «Шифрование ML-KEM» на странице «Создать» (только .aura); `CompressOptions.auth` = AuraAuth::MlKem из ключа настроек; поле пароля блокируется при включённом ML-KEM; без ключа — честная ошибка-тост
+- **Генерация ключей ML-KEM**: `generate_kem_key_flow` — диалог сохранения (.key), generate_pair + save_pair_file, ключ сразу активен (kem_key + настройки); кнопка «Создать ключ…» в Настройках рядом с «Выбрать…»
+- **SFX-сжатие**: панель «Сжатие payload» на странице SFX (полный и Lite) — общий слайдер уровня 0–22 + пресеты Скорость/Баланс/Максимум; `start_build_sfx` уже шёл level_value.min(22)
+- examples (aura_bench, aura_bench2, mkarc, pass_probe, sfx_probe, sfx_full, flat_probe, addprobe, dedup_probe, restore_zip, icon_probe): CompressOptions + auth: None
+- Тесты: 274 passed / 0 failed; media-раундтрип OK (бит-в-бит); exe установлен

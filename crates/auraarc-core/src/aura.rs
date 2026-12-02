@@ -2605,6 +2605,31 @@ pub fn compress_aura_volumes_m(
     Ok(vols.len() as u32)
 }
 
+/// Раунд 58 (47): многотомник с явным секретом (ML-KEM или пароль).
+pub fn compress_aura_volumes_secret(
+    files: &[PathBuf],
+    out_base: &Path,
+    level: u32,
+    secret: Option<&AuraSecret>,
+    method: CompressMethod,
+    dedup: bool,
+    vol_size: u64,
+) -> Result<u32, String> {
+    if vol_size < 4 * 1024 {
+        return Err("объём тома слишком мал (минимум 4 КиБ)".into());
+    }
+    let tmp = tmp_aura_path(out_base);
+    let res = compress_aura_secret(files, &tmp, level, secret, method, dedup);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let vols = crate::volumes::split_aura(&tmp, out_base, vol_size);
+    let _ = std::fs::remove_file(&tmp);
+    let vols = vols?;
+    Ok(vols.len() as u32)
+}
+
 /// То же без опций (упрощённый вызов).
 pub fn compress_aura_volumes(
     files: &[PathBuf],
