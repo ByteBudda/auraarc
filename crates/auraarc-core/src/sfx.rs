@@ -511,6 +511,63 @@ mod tests {
         assert_eq!(trailer.arc_len as usize, archive.len());
     }
 
+    /// Раунд 58 (51): редактирование готового установщика — замена конфига
+    /// без перепаковки: payload не меняется, новый конфиг читается,
+    /// CRC в трейлере согласован, размер файла меняется корректно.
+    #[test]
+    fn write_installer_config_edits_without_repack() {
+        let stub = vec![0x5Au8; 3000];
+        let archive: Vec<u8> = (0..80_000u32).map(|i| (i % 97) as u8).collect();
+        let mut cfg = SfxConfig::default();
+        cfg.title = "Версия 1".into();
+        let installer = build_installer(&stub, &archive, &cfg, None);
+        let trailer = Trailer::parse(&installer).expect("трейлер исходного");
+        let dir = std::env::temp_dir().join(format!("aura_sfx_edit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, &installer).unwrap();
+
+        // редактирование: новый заголовок, другой модуль и тема
+        let mut new_cfg = SfxConfig::default();
+        new_cfg.title = "Версия 2 — ООО «Аура»".into();
+        new_cfg.module = "classic".into();
+        new_cfg.light = true;
+        new_cfg.install_path = "%LocalAppData%\\Новый".into();
+        write_installer_config(&path, &new_cfg).expect("правка конфига");
+
+        let edited = std::fs::read(&path).unwrap();
+        // payload (стаб+dll+архив) не тронут
+        assert_eq!(&edited[..archive.len() + stub.len()], &installer[..archive.len() + stub.len()]);
+        // трейлер валиден, конфиг читается
+        let t2 = Trailer::parse(&edited).expect("трейлер после правки");
+        assert_eq!(t2.cfg_offset, trailer.cfg_offset);
+        let back = read_installer_sfx_config(&path).unwrap();
+        assert_eq!(back.title, new_cfg.title);
+        assert_eq!(back.module, "classic");
+        assert_eq!(back.light, true);
+        assert_eq!(back.install_path, new_cfg.install_path);
+        // CRC согласован (как в стабе: dll+arc+cfg)
+        let mut state = crc32_begin();
+        let dll_len = t2.dll_len as usize;
+        if dll_len > 0 {
+            crc32_feed(&mut state, &edited[t2.dll_offset as usize..t2.dll_offset as usize + dll_len]);
+        }
+        let ao = t2.arc_offset as usize;
+        let al = t2.arc_len as usize;
+        crc32_feed(&mut state, &edited[ao..ao + al]);
+        let co = t2.cfg_offset as usize;
+        let cl = t2.cfg_len as usize;
+        crc32_feed(&mut state, &edited[co..co + cl]);
+        assert_eq!(crc32_finish(state), t2.crc32);
+        // повторная правка поверх отредактированного
+        let mut cfg3 = new_cfg.clone();
+        cfg3.title = "Версия 3".into();
+        write_installer_config(&path, &cfg3).unwrap();
+        assert_eq!(read_installer_sfx_config(&path).unwrap().title, "Версия 3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn roundtrip_many_file_specific_run_programs() {
         let mut config = SfxConfig::default();
@@ -970,6 +1027,82 @@ pub fn read_installer_config(installer_bytes: &[u8]) -> Option<String> {
         return None;
     }
     String::from_utf8(installer_bytes[cfg_off..cfg_end].to_vec()).ok()
+}
+
+/// Раунд 58 (51): редактирование готового установщика — заменить конфиг
+/// (тексты/ярлыки/RunProgram/модуль/тема…) БЕЗ перепаковки payload:
+/// область [cfg_offset .. файл-64] перезаписывается новым конфигом,
+/// трейлер перестраивается (новые cfg_len/crc32). Payload и dll не
+/// затрагиваются, смещения валидны. Атомарная запись tmp→rename.
+pub fn write_installer_config(path: &std::path::Path, cfg: &SfxConfig) -> Result<(), String> {
+    let mut bytes = std::fs::read(path).map_err(|e| format!("чтение установщика: {e}"))?;
+    if bytes.len() < TRAILER_SIZE {
+        return Err("Файл слишком мал для установщика AuraArc".into());
+    }
+    let trailer = Trailer::parse(&bytes).ok_or("Это не установщик AuraArc (трейлер не найден)")?;
+    let cfg_off = usize::try_from(trailer.cfg_offset).map_err(|_| "cfg_offset вне usize")?;
+    if cfg_off > bytes.len().saturating_sub(TRAILER_SIZE) {
+        return Err("Повреждённый трейлер установщика".into());
+    }
+    let cfg_text = cfg.serialize().into_bytes();
+    let flags = if trailer.dll_len > 0 { FLAG_EMBED_DLL } else { 0 };
+    // CRC по dll+архиву+конфигу — dll и архив не менялись, пересчитываем
+    // лениво: вместо перечитывания считаем crc только конфига поверх
+    // СОХРАНЁННОГО состояния нельзя — crc32 не инкрементально отменяема.
+    // Поэтому: crc_state = crc32(dll) ⊕ crc32(arc) ⊕ crc32(new_cfg) нельзя
+    // вывести — пересчитываем по областям файла (dll+arc читаются с диска
+    // поточно через уже прочитанный bytes — он в памяти).
+    let mut crc_state = crc32_begin();
+    let dll_len = usize::try_from(trailer.dll_len).map_err(|_| "dll_len вне usize")?;
+    let arc_off = usize::try_from(trailer.arc_offset).map_err(|_| "arc_offset вне usize")?;
+    let arc_len = usize::try_from(trailer.arc_len).map_err(|_| "arc_len вне usize")?;
+    if dll_len > 0 {
+        let dll_off = usize::try_from(trailer.dll_offset).map_err(|_| "dll_offset вне usize")?;
+        let dll_end = dll_off
+            .checked_add(dll_len)
+            .ok_or("Повреждённый трейлер установщика")?;
+        if dll_end > bytes.len() {
+            return Err("Повреждённый трейлер установщика".into());
+        }
+        crc32_feed(&mut crc_state, &bytes[dll_off..dll_end]);
+    }
+    let arc_end = arc_off
+        .checked_add(arc_len)
+        .ok_or("Повреждённый трейлер установщика")?;
+    if arc_end > bytes.len() {
+        return Err("Повреждённый трейлер установщика".into());
+    }
+    crc32_feed(&mut crc_state, &bytes[arc_off..arc_end]);
+    crc32_feed(&mut crc_state, &cfg_text);
+    let new_trailer = Trailer {
+        dll_offset: trailer.dll_offset,
+        dll_len: trailer.dll_len,
+        arc_offset: trailer.arc_offset,
+        arc_len: trailer.arc_len,
+        cfg_offset: trailer.cfg_offset,
+        cfg_len: cfg_text.len() as u64,
+        flags,
+        crc32: crc32_finish(crc_state),
+    };
+    bytes.truncate(cfg_off);
+    bytes.extend_from_slice(&cfg_text);
+    bytes.extend_from_slice(&new_trailer.to_bytes());
+    // атомарная запись: tmp рядом → rename (Windows rename поверх
+    // существующего падает — сначала remove)
+    let tmp = path.with_extension("aura-edit.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("запись tmp: {e}"))?;
+    if path.exists() {
+        std::fs::remove_file(path).map_err(|e| format!("удаление старого: {e}"))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("замена установщика: {e}"))?;
+    Ok(())
+}
+
+/// Раунд 58 (51): конфиг готового установщика в модель SfxConfig.
+pub fn read_installer_sfx_config(path: &std::path::Path) -> Result<SfxConfig, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("чтение установщика: {e}"))?;
+    let text = read_installer_config(&bytes).ok_or("Это не установщик AuraArc")?;
+    Ok(SfxConfig::parse(&text))
 }
 
 #[cfg(test)]

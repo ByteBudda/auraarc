@@ -1053,6 +1053,29 @@ pub(crate) fn remove_replacement_backups(replacements: &[crate::cliwin::FileRepl
 /// был бы уничтожен — поэтому в готовый установщик вставлять нельзя).
 /// Ошибка вставки НЕ срывает сборку: установщик остаётся со стандартной
 /// иконкой, а предупреждение уходит в журнал и в итоговый статус.
+/// Раунд 58 (51): обновить конфиг готового SFX-установщика без перепаковки
+/// payload (sfx::write_installer_config): payload и dll не трогаются.
+pub fn run_update_sfx(path: PathBuf, cfg: auraarc_core::sfx::SfxConfig) -> OpHandle {
+    spawn_job(move |tx, slot, _cancel, _pause| {
+        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![path.clone()]);
+        let _ = tx.send(OpEvent::Progress(ProgressMsg {
+            stage: "Обновление конфига".into(),
+            file: path.display().to_string(),
+            index: 0,
+            bytes_done: 0,
+            file_size: None,
+            file_bytes_done: 0,
+            done: false,
+            bytes_total: None,
+            entries_total: None,
+        }));
+        let res = auraarc_core::sfx::write_installer_config(&path, &cfg).map(|_| {
+            format!("Конфиг установщика обновлён: {}", path.display())
+        });
+        let _ = tx.send(OpEvent::Done(res));
+    })
+}
+
 pub fn run_build_sfx(
     files: Vec<PathBuf>,
     stub_path: PathBuf,

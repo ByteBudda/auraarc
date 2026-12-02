@@ -550,16 +550,36 @@ impl AuraApp {
             );
         }
 
+        // Раунд 58 (51): режим правки готового установщика
+        let editing = self.sfx_edit_path.is_some();
         let build_button = Button::new("do-build-sfx")
-            .label(if self.plain_sfx {
+            .label(if editing {
+                "Обновить установщик"
+            } else if self.plain_sfx {
                 "Собрать Lite SFX"
             } else {
                 "Собрать установщик"
             })
             .primary()
             .large()
-            .disabled(self.sources.is_empty() || sfx_out_value.trim().is_empty() || !stub_ok)
-            .on_click(cx.listener(|this, _, window, cx| this.start_build_sfx(window, cx)));
+            .disabled(if editing {
+                false
+            } else {
+                self.sources.is_empty() || sfx_out_value.trim().is_empty() || !stub_ok
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.sfx_edit_path.is_some() {
+                    this.start_update_sfx(cx);
+                } else {
+                    this.start_build_sfx(window, cx);
+                }
+            }));
+        let edit_buttons = h_flex().gap(px(8.0)).child(
+            Button::new("do-edit-sfx")
+                .label("Редактировать готовый SFX…")
+                .ghost()
+                .on_click(cx.listener(|this, _, window, cx| this.edit_sfx_flow(window, cx))),
+        );
 
         v_flex()
             .id("page-sfx")
@@ -627,7 +647,40 @@ impl AuraApp {
                     )
                     .child(compression_panel)
                     .child(output_panel)
-                    .child(h_flex().w_full().justify_end().child(build_button)),
+                    // Раунд 58 (51): правка готового установщика — баннер
+                    // режима + кнопки редактирования/отмены
+                    .children(if editing {
+                        Some(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(tint(ACCENT, 0.9))
+                                        .truncate()
+                                        .child(format!(
+                                            "Правка готового установщика: {} (payload не перепаковывается)",
+                                            self.sfx_edit_path
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_default()
+                                        )),
+                                )
+                                .child(
+                                    Button::new("do-cancel-sfx-edit")
+                                        .label("Отмена правки")
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_sfx_edit(cx);
+                                        })),
+                                ),
+                        )
+                    } else {
+                        None
+                    })
+                    .child(h_flex().w_full().justify_end().gap(px(8.0)).child(edit_buttons).child(build_button)),
             )
             .into_any_element()
     }

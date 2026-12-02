@@ -347,6 +347,10 @@ pub struct AuraApp {
     pub level_value: u32,
     /// Метод сжатия (только .aura): Авто = best-of zstd+LZMA2 на чанк.
     pub compress_method: CompressMethod,
+    /// Раунд 58 (51): правка готового SFX — путь установщика и его
+    /// исходный конфиг (база для обновления). None — обычная сборка.
+    pub sfx_edit_path: Option<std::path::PathBuf>,
+    pub sfx_edit_cfg: Option<auraarc_core::sfx::SfxConfig>,
     /// Этап 6: дедупликация FastCDC (только для .aura).
     pub dedup: bool,
     /// Раунд 58 (47): шифрование ML-KEM вместо пароля (только .aura,
@@ -626,6 +630,8 @@ impl AuraApp {
             dedup: false,
             encrypt_ml_kem: false,
             create_kem_pick: 0,
+            sfx_edit_path: None,
+            sfx_edit_cfg: None,
             volume_mib: 0,
             volume,
             sfx_title,
@@ -3254,6 +3260,120 @@ impl AuraApp {
     }
 
     /// Собрать SFX-установщик (страница «SFX»).
+    /// Раунд 58 (51): открыть готовый SFX-установщик на правку — конфиг
+    /// читается без перепаковки payload, параметры попадают на страницу.
+    pub fn edit_sfx_flow(&mut self, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::open_file_dialog_filtered(
+            "Открыть установщик AuraArc",
+            &[("Установщики (*.exe)", "*.exe"), ("Все файлы", "*.*")],
+        );
+        cx.spawn_in(window, async move |_, mut cx| {
+            match dialog::await_dialog(rx, &mut cx).await {
+                Ok(Some(path)) => {
+                    let loaded = auraarc_core::sfx::read_installer_sfx_config(&path);
+                    with_app(&mut cx, |app_entity, window, app| {
+                        app_entity.update(app, |this, cx| match loaded {
+                            Ok(cfg) => {
+                                this.sfx_edit_path = Some(path.clone());
+                                this.sfx_edit_cfg = Some(cfg.clone());
+                                this.sfx_title.update(cx, |s, cx| {
+                                    s.set_value(cfg.title.clone(), window, cx)
+                                });
+                                if !cfg.begin_prompt.is_empty() {
+                                    this.sfx_begin.update(cx, |s, cx| {
+                                        s.set_value(cfg.begin_prompt.clone(), window, cx)
+                                    });
+                                }
+                                this.sfx_path.update(cx, |s, cx| {
+                                    s.set_value(cfg.install_path.clone(), window, cx)
+                                });
+                                this.silent = cfg.silent;
+                                this.elevation = cfg.elevation;
+                                this.auto_start = cfg.auto_start;
+                                this.run_wait = cfg.run_wait;
+                                this.sfx_module = cfg.module.clone();
+                                this.toast_ok(
+                                    "Конфиг загружен — измените параметры и нажмите «Обновить установщик»",
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Err(e) => {
+                                this.toast_err(
+                                    format!("Не удалось прочитать установщик: {e}"),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(&mut cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
+    /// Раунд 58 (51): выйти из режима правки (вернуться к обычной сборке).
+    pub fn cancel_sfx_edit(&mut self, cx: &mut Context<Self>) {
+        self.sfx_edit_path = None;
+        self.sfx_edit_cfg = None;
+        cx.notify();
+    }
+
+    /// Раунд 58 (51): обновить конфиг готового установщика — базой служит
+    /// загруженный исходный конфиг, поверх применяются поля страницы.
+    pub fn start_update_sfx(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.sfx_edit_path.clone() else {
+            return;
+        };
+        let Some(mut cfg) = self.sfx_edit_cfg.clone() else {
+            return;
+        };
+        let title = self.sfx_title.read(cx).value().to_string();
+        cfg.title = title.clone();
+        cfg.extract_title = title;
+        cfg.begin_prompt = if self.silent {
+            String::new()
+        } else {
+            self.sfx_begin.read(cx).value().to_string()
+        };
+        cfg.install_path = self.sfx_path.read(cx).value().to_string();
+        cfg.silent = self.silent;
+        cfg.elevation = self.elevation;
+        cfg.auto_start = self.auto_start;
+        cfg.run_wait = self.run_wait;
+        cfg.module = self.sfx_module.clone();
+        cfg.light = self.sfx_light_for_module();
+        cfg.progress = !self.silent;
+        let handle = ops::run_update_sfx(path, cfg);
+        let subtitle = self
+            .sfx_edit_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let result_dir = self
+            .sfx_edit_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let gw = crate::cliwin::gui_open(
+            "AuraArc — Обновление SFX",
+            "Обновление конфига установщика",
+            &subtitle,
+            handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
+            self.settings.dark_theme,
+            cx,
+        );
+        self.begin_op_result_w("Правка SFX", handle, gw, result_dir, cx);
+        // правка завершена — выходим из режима (следующая сборка — обычная)
+        self.sfx_edit_path = None;
+        self.sfx_edit_cfg = None;
+    }
+
     pub fn start_build_sfx(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sources.is_empty() {
             self.toast_err("Добавьте содержимое установщика", window, cx);
