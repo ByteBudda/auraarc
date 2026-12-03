@@ -26,9 +26,17 @@ pub fn vault_exists() -> bool {
 }
 
 /// Сохранить хранилище под мастер-паролем (атомарно, tmp→fsync→rename).
+/// Раунд 58 (58): ACL как у .key-файлов — чтение только у текущего
+/// пользователя/SYSTEM/Администраторов.
 pub fn save(vault: &Vault, password: &str) -> Result<(), String> {
     let path = vault_path();
-    vault.save_to_file(&path, password)
+    let result = vault.save_to_file(&path, password);
+    // rename поверх создаёт файл с DACL по умолчанию — ограничиваем
+    // после каждой записи (замена наследуемого ACL на защищённый)
+    if result.is_ok() {
+        let _ = auraarc_core::kem::restrict_keyfile_acl(&path);
+    }
+    result
 }
 
 /// Загрузить хранилище (расшифровать) под мастер-паролем.

@@ -106,7 +106,7 @@ const KEYFILE_MAGIC: &[u8; 8] = b"AURAKEM1";
 /// на защищённый (наследование обрублено) с полным доступом только для
 /// текущего пользователя, SYSTEM и Администраторов.
 #[cfg(windows)]
-fn restrict_keyfile_acl(path: &std::path::Path) -> Result<(), String> {
+pub fn restrict_keyfile_acl(path: &std::path::Path) -> Result<(), String> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree, BOOL};
     use windows::Win32::Security::Authorization::{
@@ -194,7 +194,7 @@ fn restrict_keyfile_acl(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn restrict_keyfile_acl(_path: &std::path::Path) -> Result<(), String> {
+pub fn restrict_keyfile_acl(_path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
