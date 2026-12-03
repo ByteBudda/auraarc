@@ -36,6 +36,67 @@ fn unique_dest(dir: &Path, stem: &str, suffix: &str) -> PathBuf {
 
 /// `AuraArc.exe --extract архив` — извлечь рядом, в папку с именем архива.
 /// Один аргумент на вызов: Проводник вызывает команду для каждого архива.
+/// Раунд 58 (56), UX-6: ML-KEM-ключ из хранилища для контекстного меню.
+/// Хранилище «не требовать пароль» открывается пустым паролем; если
+/// заблокировано — просим мастер-пароль нативным диалогом.
+fn cli_saved_kem_key(path: &Path) -> Option<auraarc_core::kem::MlKemSecretKey> {
+    if !crate::keystore::vault_exists() {
+        return None;
+    }
+    let mut pw = String::new();
+    loop {
+        match crate::keystore::load(&pw) {
+            Ok(vault) => {
+                let uid = auraarc_core::aura::read_archive_uid(path);
+                let norm = path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .replace('\\', "/");
+                let binding = vault.binding_for(uid.as_deref(), &norm)?;
+                let entry = vault
+                    .data
+                    .entries
+                    .iter()
+                    .find(|e| e.fingerprint == binding.key_fingerprint)?;
+                let seed = entry.private_key.as_deref()?;
+                let mut arr = [0u8; 64];
+                if seed.len() < 64 { return None; }
+                arr.copy_from_slice(&seed[..64]);
+                return Some(auraarc_core::kem::MlKemSecretKey::from_seed(arr));
+            }
+            Err(_) => {
+                if !pw.is_empty() {
+                    // неверный мастер-пароль или ошибка — отдаём наверх
+                    return None;
+                }
+                pw = cliwin::prompt_password(
+                    "AuraArc — Хранилище ключей",
+                    "Менеджер ключей заблокирован. Введите мастер-пароль:",
+                )?;
+            }
+        }
+    }
+}
+
+/// Раунд 58 (56), UX-6: сохранённый пароль архива из хранилища
+/// (контекстное меню; хранилище уже разблокировано cli_saved_kem_key
+/// или открывается пустым паролем в режиме «не требовать»).
+fn cli_saved_password(path: &Path) -> Option<String> {
+    if !crate::keystore::vault_exists() {
+        return None;
+    }
+    let pw = String::new();
+    let Ok(vault) = crate::keystore::load(&pw) else {
+        return None;
+    };
+    let uid = auraarc_core::aura::read_archive_uid(path);
+    let norm = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    let cands = vault.passwords_for(uid.as_deref(), &norm);
+    cands
+        .first()
+        .and_then(|p| String::from_utf8(p.password.clone()).ok())
+}
+
 pub fn run_extract(args: &[String]) -> i32 {
     let mut code = 0;
     for arg in args {
@@ -62,16 +123,30 @@ pub fn run_extract(args: &[String]) -> i32 {
         // раунд 55: зашифрованный архив — запрос пароля ДО извлечения
         // (контекстное меню «Извлечь здесь» на зашифрованном архиве
         // раньше просто показывало «Неверный пароль»)
+        // Раунд 58 (56), UX-6: извлечение из контекстного меню — тоже
+        // с выбором из сохранённого (пароли + ML-KEM-ключ привязки)
+        let kem_sk_cli = cli_saved_kem_key(&path);
+        if archives::aura_is_kem(&path) && kem_sk_cli.is_none() {
+            mb_error(
+                "ML-KEM-архив: хранилище ключей заблокировано или ключ не привязан — откройте Менеджер ключей и разблокируйте.",
+            );
+            continue;
+        }
         let password = if archives::password_required(&path) {
-            match cliwin::prompt_password(
-                "AuraArc — Пароль архива",
-                &format!(
-                    "Архив защищён паролем:\n{}",
-                    path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()
-                ),
-            ) {
+            // Раунд 58 (56), UX-6: сохранённый пароль — автоматически
+            // (он был проверен при запоминании; неверный — обычный запрос)
+            match cli_saved_password(&path) {
                 Some(p) => Some(p),
-                None => continue, // отмена — к следующему архиву
+                None => match cliwin::prompt_password(
+                    "AuraArc — Пароль архива",
+                    &format!(
+                        "Архив защищён паролем:\n{}",
+                        path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()
+                    ),
+                ) {
+                    Some(p) => Some(p),
+                    None => continue, // отмена — к следующему архиву
+                },
             }
         } else {
             None
@@ -133,6 +208,7 @@ pub fn run_extract(args: &[String]) -> i32 {
             .unwrap_or((0, 0));
         let path2 = path.clone();
         let dest2 = dest.clone();
+        let kem_sk_cli2 = kem_sk_cli.clone();
         let subtitle = format!(
             "{} → {}",
             path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
@@ -151,9 +227,12 @@ pub fn run_extract(args: &[String]) -> i32 {
                 // обработчиком прогресса через Shared (run_with_progress)
                 journal: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             },
-            move || match password {
-                Some(p) => archives::extract_with_password(&path2, &dest2, Some(&p)),
-                None => archives::extract(&path2, &dest2),
+            move || match kem_sk_cli2 {
+                Some(sk) => archives::extract_with_secret(&path2, &dest2, &sk),
+                None => match password {
+                    Some(p) => archives::extract_with_password(&path2, &dest2, Some(&p)),
+                    None => archives::extract(&path2, &dest2),
+                },
             },
         );
         if code_run == 2 {
