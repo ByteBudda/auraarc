@@ -304,6 +304,29 @@ mod b64_bytes_opt {
     }
 }
 
+/// Раунд 58 (57), аудит K-8: карточка ЧУЖОГО публичного ключа (.pub).
+pub fn make_public_entry(
+    label: &str,
+    pk: &crate::kem::MlKemPublicKey,
+    now: u64,
+) -> KeyEntry {
+    let pk_bytes = pk.as_bytes().to_vec();
+    KeyEntry {
+        id: random_id(),
+        label: label.trim().to_string(),
+        fingerprint: fingerprint_of(&pk_bytes),
+        param_set: "ML-KEM-768".into(),
+        role: KeyRole::PublicOnly,
+        public_key: pk_bytes,
+        private_key: None,
+        created_at: now,
+        last_used_at: now,
+        is_default: false,
+        notes: String::new(),
+        source_path: String::new(),
+    }
+}
+
 /// Создать новую карточку ключа (пара).
 pub fn make_keypair_entry(
     label: &str,

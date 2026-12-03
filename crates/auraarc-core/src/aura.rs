@@ -2227,6 +2227,10 @@ pub enum AuraSecret {
     Password(String),
     /// Секретный ключ ML-KEM-768 (режим v2: конверт в футере).
     MlKem(crate::kem::MlKemSecretKey),
+    /// Раунд 58 (57), аудит K-8: ТОЛЬКО публичный ключ — архив для
+    /// чужого ключа (получатель откроет своим секретным); сам создатель
+    /// открыть не сможет (предупреждение в UI).
+    MlKemPk(crate::kem::MlKemPublicKey),
 }
 
 impl std::fmt::Debug for AuraSecret {
@@ -2234,6 +2238,7 @@ impl std::fmt::Debug for AuraSecret {
         match self {
             Self::Password(_) => write!(f, "AuraSecret::Password(***)"),
             Self::MlKem(_) => write!(f, "AuraSecret::MlKem(***)"),
+            Self::MlKemPk(_) => write!(f, "AuraSecret::MlKemPk(***)"),
         }
     }
 }
@@ -2242,12 +2247,14 @@ fn password_of(secret: &AuraSecret) -> Result<&str, String> {
     match secret {
         AuraSecret::Password(pw) => Ok(pw),
         AuraSecret::MlKem(_) => Err("Архив защищён паролем — ML-KEM-ключ не подходит".into()),
+        AuraSecret::MlKemPk(_) => Err("Архив защищён паролем — ML-KEM-ключ не подходит".into()),
     }
 }
 
 fn kem_of(secret: &AuraSecret) -> Result<&crate::kem::MlKemSecretKey, String> {
     match secret {
         AuraSecret::MlKem(sk) => Ok(sk),
+        AuraSecret::MlKemPk(_) => Err("Архив защищён ML-KEM — пароль не подходит".into()),
         AuraSecret::Password(_) => Err("Архив защищён ML-KEM — пароль не подходит".into()),
     }
 }
@@ -3427,6 +3434,8 @@ fn plan_from_secret(secret: Option<&AuraSecret>) -> Result<Option<CryptoPlan>, S
             let pk = crate::kem::public_of(sk)?;
             Ok(Some(plan_kem(&[pk])?))
         }
+        // Раунд 58 (57), аудит K-8: архив для чужого публичного ключа
+        Some(AuraSecret::MlKemPk(pk)) => Ok(Some(plan_kem(&[pk.clone()])?)),
     }
 }
 
@@ -4875,6 +4884,8 @@ pub fn gc_aura_secret(
             let pk = crate::kem::public_of(sk)?;
             Some(plan_kem(&[pk])?)
         }
+        // Раунд 58 (57), аудит K-8: перепаковка под чужой публичный ключ
+        Some(AuraSecret::MlKemPk(pk)) => Some(plan_kem(&[pk.clone()])?),
     };
     let crypto_params = plan.as_ref().map(|p| p.params.clone());
     let crypto_flags = if crypto_params.is_some() { FLAG_ENCRYPTED } else { 0 };
@@ -8513,6 +8524,46 @@ mod delta_tests {
         );
         extract_aura(&arc, &d.join("out"), &index, None).unwrap();
         assert_eq!(std::fs::read(d.join("out").join("audio.wav")).unwrap(), pcm);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Раунд 58 (57), аудит K-8: архив под ЧУЖОЙ публичный ключ —
+    /// получатель (со своим .key) открывает, создатель НЕ может.
+    #[test]
+    fn archive_for_foreign_public_key() {
+        let d = std::env::temp_dir().join("aura_foreign_pub_test");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("data.txt");
+        std::fs::write(&src, b"secret for recipient").unwrap();
+        // получатель — своя пара; создатель имеет только .pub получателя
+        let (sk_recipient, pk_recipient) = crate::kem::generate_pair().unwrap();
+        let arc = d.join("foreign.aura");
+        compress_aura_secret(
+            &[src.clone()],
+            &arc,
+            6,
+            Some(&AuraSecret::MlKemPk(pk_recipient)),
+            CompressMethod::Hybr,
+            false,
+        )
+        .unwrap();
+        // получатель открывает
+        let (index, _, _) = open_index(&arc).unwrap();
+        extract_aura_secret(
+            &arc,
+            &d.join("out"),
+            &index,
+            Some(&AuraSecret::MlKem(sk_recipient.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(d.join("out").join("data.txt")).unwrap(),
+            b"secret for recipient"
+        );
+        // создатель (пароль/чужой секрет) — ошибка
+        let (index2, _, _) = open_index(&arc).unwrap();
+        assert!(extract_aura(&arc, &d.join("out2"), &index2, None).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

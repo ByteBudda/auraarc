@@ -371,6 +371,9 @@ pub struct AuraApp {
     /// Раунд 58 (52), аудит K-3: выбранный ключ — по ПУТИ файла (индекс
     /// сбивался при активации/удалении ключей из контейнера).
     pub create_kem_pick: Option<String>,
+    /// Раунд 58 (57), аудит K-8: выбранный ЧУЖОЙ публичный ключ (отпечаток
+    /// записи хранилища без файла) — архив для получателя.
+    pub create_kem_pub_fp: Option<String>,
     /// Раунд 54: размер тома многотомного .aura в МиБ (0 = однотомный).
     pub volume_mib: u64,
     /// Раунд 55: слайдер томов 0..8 ГиБ (МиБ).
@@ -715,6 +718,7 @@ impl AuraApp {
             dedup: false,
             
             create_kem_pick: None,
+            create_kem_pub_fp: None,
             sfx_edit_path: None,
             sfx_edit_cfg: None,
             sfx_payload_files: Vec::new(),
@@ -2958,6 +2962,79 @@ impl AuraApp {
             .count()
     }
 
+    /// Раунд 58 (57), аудит K-8: импорт ЧУЖОГО публичного ключа (.pub):
+    /// карточка PublicOnly в хранилище; архив под него может создать
+    /// владелец .key-файла.
+    pub fn import_kem_pub_flow(&mut self, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::open_file_dialog_filtered(
+            "Импорт публичного ключа ML-KEM",
+            &[("pub", "*.pub")],
+        );
+        cx.spawn_in(window, async move |_, mut cx| {
+            match dialog::await_dialog(rx, &mut cx).await {
+                Ok(Some(file)) => {
+                    let loaded = std::fs::read(&file)
+                        .ok()
+                        .filter(|b| b.len() == 1184)
+                        .and_then(|b| {
+                            let mut arr = [0u8; 1184];
+                            arr.copy_from_slice(&b);
+                            Some(auraarc_core::kem::MlKemPublicKey::from_bytes(arr))
+                        });
+                    let valid = loaded.is_some();
+                    with_app(&mut cx, |app_entity, window, app| {
+                        app_entity.update(app, |this, cx| {
+                            match (valid, loaded) {
+                                (true, Some(pk)) => {
+                                    let label = std::path::Path::new(&file)
+                                        .file_stem()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "чужой .pub".into());
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0);
+                                    if let Some(vault) = this.keystore.clone() {
+                                        let mut vault = vault;
+                                        let entry =
+                                            auraarc_core::vault::make_public_entry(
+                                                &label, &pk, now,
+                                            );
+                                        vault.upsert_entry(entry, now);
+                                        this.keystore = Some(vault);
+                                        this.keystore_persist();
+                                        this.toast_ok(
+                                            format!("Публичный ключ импортирован: {label}"),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.toast_err(
+                                            "Хранилище заблокировано — разблокируйте Менеджер ключей",
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    cx.notify();
+                                }
+                                _ => {
+                                    this.toast_err(
+                                        "Это не публичный ключ ML-KEM-768 (.pub = 1184 байта)",
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(&mut cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
     /// Раунд 58 (50): начать переименование ключа (инлайн-поле ввода).
     pub fn start_kem_key_rename(
         &mut self,
@@ -3801,6 +3878,40 @@ impl AuraApp {
         // сбивался при активации/удалении ключей), аудит K-4: привязка
         // «архив → ключ» пишется сразу при создании.
         let kem_binding_keyfile = if self.fmt == Format::Aura && self.encrypt_ml_kem {
+            // Раунд 58 (57), аудит K-8: выбран ЧУЖОЙ .pub — шифруем под
+            // получателя (создатель открыть не сможет)
+            if let Some(fp) = self.create_kem_pub_fp.clone() {
+                let pk = self
+                    .keystore
+                    .as_ref()
+                    .and_then(|v| {
+                        v.data
+                            .entries
+                            .iter()
+                            .find(|e| e.fingerprint == fp)
+                            .map(|e| {
+                                let mut bytes = [0u8; 1184];
+                                if e.public_key.len() < 1184 {
+                                    None
+                                } else {
+                                    bytes.copy_from_slice(&e.public_key[..1184]);
+                                    Some(auraarc_core::kem::MlKemPublicKey::from_bytes(bytes))
+                                }
+                            })
+                            .unwrap_or(None)
+                    });
+                match pk {
+                    Some(pk) => Some((AuraAuth::MlKemPk(pk), None::<String>)),
+                    None => {
+                        self.toast_err(
+                            "Чужой ключ недоступен в хранилище",
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            } else {
             let picked = self
                 .create_kem_pick
                 .clone()
@@ -3822,13 +3933,14 @@ impl AuraApp {
                 }
                 None => {
                     self.toast_err(
-                        "Шифрование ML-KEM: сначала выберите файл ключа в Настройках",
+                        "Шифрование ML-KEM: сначала выберите ключ в Менеджере ключей",
                         window,
                         cx,
                     );
                     return;
                 }
             }
+            } // else (не чужой .pub)
         } else {
             None
         };

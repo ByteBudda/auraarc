@@ -752,6 +752,9 @@ pub fn extract(path: &Path, dir: &Path) -> Result<()> {
 pub enum AuraAuth {
     Password(String),
     MlKem(crate::kem::MlKemSecretKey),
+    /// Раунд 58 (57), аудит K-8: шифрование под ЧУЖОЙ публичный ключ
+    /// (создатель архив открыть не сможет — только получатель).
+    MlKemPk(crate::kem::MlKemPublicKey),
 }
 
 /// Разбор авторизации: (пароль для не-aura/легаси, секрет для .aura).
@@ -765,6 +768,10 @@ fn auth_parts(auth: Option<&AuraAuth>) -> (Option<String>, Option<crate::aura::A
         Some(AuraAuth::MlKem(sk)) => (
             None,
             Some(crate::aura::AuraSecret::MlKem(sk.clone())),
+        ),
+        Some(AuraAuth::MlKemPk(pk)) => (
+            None,
+            Some(crate::aura::AuraSecret::MlKemPk(pk.clone())),
         ),
     }
 }
@@ -1218,6 +1225,10 @@ pub fn compress(files: &[PathBuf], out: &Path, opts: &CompressOptions) -> Result
         let secret = match &opts.auth {
             Some(AuraAuth::MlKem(sk)) => {
                 Some(crate::aura::AuraSecret::MlKem(sk.clone()))
+            }
+            // Раунд 58 (57), аудит K-8: чужой публичный ключ
+            Some(AuraAuth::MlKemPk(pk)) => {
+                Some(crate::aura::AuraSecret::MlKemPk(pk.clone()))
             }
             Some(AuraAuth::Password(p)) => {
                 Some(crate::aura::AuraSecret::Password(p.clone()))

@@ -681,6 +681,15 @@ fn keys_page(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.pick_kem_keyfile_flow(window, cx)
                         })),
+                )
+                .child(
+                    gpui_component::button::Button::new("keys-import-pub")
+                        .label("Импорт .pub…")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_kem_pub_flow(window, cx)
+                        })),
                 ),
         )
         .child(
@@ -851,12 +860,94 @@ fn container_keys_list(
         })
         .collect();
     let mut list = v_flex().gap(px(6.0));
-    if filtered.is_empty() {
+    // Раунд 58 (57), аудит K-8: ЧУЖИЕ публичные ключи (.pub) — отдельные
+    // капсулы без файловых действий (открыть им нельзя ничего)
+    let pub_entries: Vec<(String, String, String)> = this
+        .keystore
+        .as_ref()
+        .map(|v| {
+            v.data
+                .entries
+                .iter()
+                .filter(|e| e.source_path.is_empty())
+                .map(|e| {
+                    (
+                        e.fingerprint.clone(),
+                        if e.label.is_empty() {
+                            "чужой .pub".to_string()
+                        } else {
+                            e.label.clone()
+                        },
+                        format!("{}…{}", &e.fingerprint[..6], &e.fingerprint[28..]),
+                    )
+                })
+                .filter(|(fp, label, _)| {
+                    query.is_empty()
+                        || label.to_lowercase().contains(&query)
+                        || fp.to_lowercase().contains(&query)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if filtered.is_empty() && pub_entries.is_empty() {
         list = list.child(
             div()
                 .text_size(px(10.0))
                 .text_color(rgb_h(TEXT_FAINT))
                 .child("Ничего не найдено"),
+        );
+    }
+    for (fp, label, fp_short) in pub_entries {
+        list = list.child(
+            v_flex()
+                .w_full()
+                .gap(px(6.0))
+                .p(px(9.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(tint(TEXT_FAINT, 0.25))
+                .bg(gpui::black().opacity(0.15))
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb_h(TEXT))
+                                .truncate()
+                                .child(format!("◌ {label} — чужой .pub")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_family("Cascadia Code")
+                                .text_color(rgb_h(TEXT_FAINT))
+                                .truncate()
+                                .child(fp_short),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .child(
+                            gpui_component::button::Button::new(SharedString::from(format!(
+                                "pub-remove-{fp}"
+                            )))
+                            .label("Убрать")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(vault) = this.keystore.clone() {
+                                    let mut vault = vault;
+                                    vault.remove_entry(&fp);
+                                    this.keystore = Some(vault);
+                                    this.keystore_persist();
+                                    cx.notify();
+                                }
+                            })),
+                        ),
+                ),
         );
     }
     for (index, key) in filtered.into_iter().enumerate() {

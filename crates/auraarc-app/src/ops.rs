@@ -942,6 +942,10 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                     Some(auraarc_core::archives::AuraAuth::MlKem(sk)) => {
                         Some(auraarc_core::aura::AuraSecret::MlKem(sk.clone()))
                     }
+                    // Раунд 58 (57), аудит K-8: чужой публичный ключ
+                    Some(auraarc_core::archives::AuraAuth::MlKemPk(pk)) => {
+                        Some(auraarc_core::aura::AuraSecret::MlKemPk(pk.clone()))
+                    }
                     Some(auraarc_core::archives::AuraAuth::Password(p)) => {
                         Some(auraarc_core::aura::AuraSecret::Password(p.clone()))
                     }

@@ -545,7 +545,18 @@ fn panel_child_ml_kem_switch(
         .children({
             // Раунд 58 (50): выбор ключа контейнера (если ключей несколько —
             // для кого шифруем: свой, «ООО «Аура»», «ИП Сидоров»…)
-            if this.encrypt_ml_kem && !this.settings.kem_keys.is_empty() {
+            // Раунд 58 (57), аудит K-8: список дополняют ЧУЖИЕ публичные
+            // ключи (.pub) из хранилища — архив для получателя
+            if this.encrypt_ml_kem
+                && (!this.settings.kem_keys.is_empty()
+                    || this
+                        .keystore
+                        .as_ref()
+                        .map(|v| {
+                            v.data.entries.iter().any(|e| e.source_path.is_empty())
+                        })
+                        .unwrap_or(false))
+            {
                 // Раунд 58 (52), аудит K-3: подсветка отражает ФАКТИЧЕСКИ
                 // применяемый ключ — выбранный по пути или первый
                 let effective = this
@@ -553,6 +564,25 @@ fn panel_child_ml_kem_switch(
                     .clone()
                     .filter(|p| this.settings.kem_keys.contains(p))
                     .or_else(|| this.settings.kem_keys.first().cloned());
+                let pub_entries: Vec<(String, String)> = this
+                    .keystore
+                    .as_ref()
+                    .map(|v| {
+                        v.data
+                            .entries
+                            .iter()
+                            .filter(|e| e.source_path.is_empty())
+                            .map(|e| {
+                                let name = if e.label.is_empty() {
+                                    "чужой .pub".to_string()
+                                } else {
+                                    e.label.clone()
+                                };
+                                (e.fingerprint.clone(), name)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Some(
                     v_flex()
                         .gap(px(2.0))
@@ -578,6 +608,23 @@ fn panel_child_ml_kem_switch(
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.pick_create_kem(&kf2, window, cx);
+                                }))
+                        }))
+                        .children(pub_entries.iter().map(|(fp, name)| {
+                            let fp2 = fp.clone();
+                            let is_picked = this.create_kem_pub_fp.as_deref() == Some(fp.as_str());
+                            Button::new(SharedString::from(format!("kem-pub-{fp}")))
+                                .label(if is_picked {
+                                    format!("● {name} (чужой — откроет только получатель)")
+                                } else {
+                                    format!("○ {name} (чужой .pub)")
+                                })
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.create_kem_pub_fp = Some(fp2.clone());
+                                    this.create_kem_pick = None;
+                                    cx.notify();
                                 }))
                         })),
                 )
