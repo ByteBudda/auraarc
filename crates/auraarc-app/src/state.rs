@@ -3091,7 +3091,18 @@ impl AuraApp {
                 .insert(keyfile.clone(), label.clone());
             self.settings.save();
             // Раунд 58 (56), UX-4: имя — и в зашифрованном хранилище
-            let fp = self.kem_key_fingerprint(&keyfile);
+            // (карточка по source_path; .key-файл мог быть удалён)
+            let fp = self
+                .keystore
+                .as_ref()
+                .and_then(|v| {
+                    v.data
+                        .entries
+                        .iter()
+                        .find(|e| e.source_path == keyfile)
+                        .map(|e| e.fingerprint.clone())
+                })
+                .or_else(|| self.kem_key_fingerprint(&keyfile));
             if let Some(vault) = self.keystore.clone() {
                 let _now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -3299,21 +3310,28 @@ impl AuraApp {
         self.kem_fingerprints.remove(keyfile);
         self.settings.save();
         // Раунд 58 (56), UX-4: удалить карточку и привязки из хранилища
+        // Раунд 58 (59): карточка ищется по source_path — материал уже
+        // внутри хранилища, .key-файл мог быть удалён с диска (раньше
+        // удаление молча не срабатывало, архивы продолжали открываться)
         if let Some(vault) = self.keystore.clone() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
             let mut vault = vault;
-            if let Ok((_, pk)) =
-                auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
-            {
-                let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
+            let fp_by_path = vault
+                .data
+                .entries
+                .iter()
+                .find(|e| e.source_path == keyfile)
+                .map(|e| e.fingerprint.clone());
+            let fp = match fp_by_path {
+                Some(fp) => Some(fp),
+                None => auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
+                    .ok()
+                    .map(|(_, pk)| auraarc_core::vault::fingerprint_of(pk.as_bytes())),
+            };
+            if let Some(fp) = fp {
                 vault.remove_entry(&fp);
                 self.keystore = Some(vault);
                 self.keystore_persist();
             }
-            let _ = now;
         }
         cx.notify();
     }
