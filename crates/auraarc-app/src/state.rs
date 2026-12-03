@@ -21,6 +21,20 @@ use crate::settings::Settings;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Раунд 58 (66): отложенное действие — хранилище было заблокировано,
+/// после разблокировки действие выполняется само.
+#[derive(Clone, Debug)]
+pub enum PendingUnlock {
+    /// Открыть архив (open_archive сам пройдёт гейт).
+    Open(PathBuf),
+    /// Извлечь KEM-архив в dir.
+    Extract {
+        path: PathBuf,
+        dir: PathBuf,
+        selected: Option<Vec<u32>>,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RecentArchiveInfo {
     pub size: Option<u64>,
@@ -119,7 +133,23 @@ fn overwrite_conflicts(
     selected: Option<&Vec<u32>>,
     pw: Option<&str>,
 ) -> (usize, Vec<u32>, usize) {
-    let entries = match auraarc_core::archives::list_entries_with_password(path, pw) {
+    overwrite_conflicts_secret(
+        path,
+        dir,
+        selected,
+        pw.map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string())).as_ref(),
+    )
+}
+
+/// Раунд 58 (66): подсчёт конфликтов с явным секретом — KEM-архив
+/// запечатан, список читается только с ключом.
+fn overwrite_conflicts_secret(
+    path: &std::path::Path,
+    dir: &std::path::Path,
+    selected: Option<&Vec<u32>>,
+    secret: Option<&auraarc_core::aura::AuraSecret>,
+) -> (usize, Vec<u32>, usize) {
+    let entries = match auraarc_core::archives::list_entries_with_secret(path, secret) {
         Ok(e) => e,
         Err(_) => return (0, Vec::new(), 0),
     };
@@ -425,6 +455,9 @@ pub struct AuraApp {
 
     /// Метаданные недавних архивов загружаются в фоновом потоке.
     pub recent_archive_info: HashMap<String, RecentArchiveInfo>,
+    /// Раунд 58 (66): действие, прерванное блокировкой хранилища —
+    /// после ввода мастер-пароля выполняется автоматически.
+    pub pending_unlock: Option<PendingUnlock>,
     recent_info_generation: u64,
 
     /// Оверлей ввода пароля (извлечение/проверка зашифрованного архива).
@@ -773,6 +806,7 @@ impl AuraApp {
             op_details_open: None,
             op_seq: 0,
             recent_archive_info: HashMap::new(),
+        pending_unlock: None,
             recent_info_generation: 0,
             pw: None,
             last_pw: None,
@@ -943,9 +977,13 @@ impl AuraApp {
         // требует ключ (kem_gate), парольный — оверлей пароля.
         let is_kem = auraarc_core::archives::aura_is_kem(&path);
         if is_kem {
+            // Раунд 58 (66): если хранилище заблокировано — запоминаем
+            // намерение «открыть» и после разблокировки откроем само
+            self.pending_unlock = Some(PendingUnlock::Open(path.clone()));
             let Some(sk) = self.kem_gate(&path, window, cx) else {
                 return;
             };
+            self.pending_unlock = None;
             match list_entries_with_secret(
                 &path,
                 Some(&auraarc_core::aura::AuraSecret::MlKem(sk)),
@@ -1960,6 +1998,42 @@ impl AuraApp {
     // Операции с архивом
     // ------------------------------------------------------------------
 
+    /// Раунд 58 (66): запуск извлечения KEM-архива с уже полученным
+    /// ключом (после kem_gate и, при подтверждении перезаписи, ow-диалога).
+    pub(crate) fn start_kem_extract(
+        &mut self,
+        path: PathBuf,
+        dir: PathBuf,
+        selected: Option<Vec<u32>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sk) = self.kem_gate(&path, window, cx) else {
+            return;
+        };
+        let label = "Извлечение…";
+        let flat = !self.settings.extract_full_paths;
+        let subtitle = format!("{} → {}", path.display(), dir.display());
+        let result_dir = dir.clone();
+        let handle = match selected {
+            None => ops::run_extract_secret(path, dir.clone(), sk),
+            Some(idx) => {
+                ops::run_extract_selected_secret_ex(path, dir, idx, sk, flat, false)
+            }
+        };
+        let gw = crate::cliwin::gui_open(
+            "AuraArc — Извлечение",
+            "Извлечение архива",
+            &subtitle,
+            handle.cleanup.clone(),
+            handle.cancel.clone(),
+            handle.pause.clone(),
+            self.settings.dark_theme,
+            cx,
+        );
+        self.begin_op_result_w(label, handle, gw, result_dir, cx);
+    }
+
     /// Извлечь всё (selected = None) или выбранные записи.
     pub fn extract_flow(&self, selected: Option<Vec<u32>>, window: &Window, cx: &Context<Self>) {
         let Some(path) = self.arc_path.clone() else {
@@ -1993,33 +2067,77 @@ impl AuraApp {
             };
             with_app(&mut cx, |app_entity, window, app| {
                 app_entity.update(app, |this, cx| {
-                    // Раунд 58 (39): KEM-архив — ML-KEM-ключ из настроек,
-                    // пароль не нужен (KEM не попадает в needs_pw)
+                    // Раунд 58 (39): KEM-архив — ML-KEM-ключ из настроек.
+                    // Раунд 58 (66): архив запечатан — конфликты считаются
+                    // В ФОНЕ С КЛЮЧОМ (как для парольных, аудит K6), затем
+                    // ow-диалог или сразу извлечение.
                     if auraarc_core::archives::aura_is_kem(&path) {
+                        // Раунд 58 (66): намерение «извлечь» — после
+                        // разблокировки хранилища продолжим само
+                        this.pending_unlock = Some(PendingUnlock::Extract {
+                            path: path.clone(),
+                            dir: dir.clone(),
+                            selected: selected.clone(),
+                        });
                         let Some(sk) = this.kem_gate(&path, window, cx) else {
                             return;
                         };
-                        let label = "Извлечение…";
-                        let flat = !this.settings.extract_full_paths;
-                        let subtitle = format!("{} → {}", path.display(), dir.display());
-                        let result_dir = dir.clone();
-                        let handle = match selected {
-                            None => ops::run_extract_secret(path, dir.clone(), sk),
-                            Some(idx) => ops::run_extract_selected_secret_ex(
-                                path, dir, idx, sk, flat, false,
-                            ),
-                        };
-                        let gw = crate::cliwin::gui_open(
-                            "AuraArc — Извлечение",
-                            "Извлечение архива",
-                            &subtitle,
-                            handle.cleanup.clone(),
-                            handle.cancel.clone(),
-                            handle.pause.clone(),
-                            this.settings.dark_theme,
-                            cx,
-                        );
-                        this.begin_op_result_w(label, handle, gw, result_dir, cx);
+                        this.pending_unlock = None;
+                        this.remember_kem_key_for(&path);
+                        if confirm && non_empty {
+                            let path2 = path.clone();
+                            let dir2 = dir.clone();
+                            let sel2 = selected.clone();
+                            let sk2 = sk.clone();
+                            cx.spawn(async move |this, cx| {
+                                let conflicts_out = overwrite_conflicts_secret(
+                                    &path2,
+                                    &dir2,
+                                    sel2.as_ref(),
+                                    Some(&auraarc_core::aura::AuraSecret::MlKem(sk2)),
+                                );
+                                if let Some(entity) = this.upgrade() {
+                                    let _ = cx.update(|app| {
+                                        let Some(window) = app.active_window() else {
+                                            return;
+                                        };
+                                        let _ = window.update(app, |_, window, app| {
+                                            entity.update(app, |this, cx| {
+                                                if this.busy_notify(cx) {
+                                                    return;
+                                                }
+                                                let (conflicts, conflict_files, total) = conflicts_out;
+                                                if conflicts > 0 {
+                                                    crate::startup::log(&format!(
+                                                        "extract_flow: конфликт файлов (KEM): {conflicts}/{total}"
+                                                    ));
+                                                    this.ow = Some(OverwritePrompt {
+                                                        path: path2.clone(),
+                                                        dir: dir2.clone(),
+                                                        selected: sel2.clone(),
+                                                        conflicts,
+                                                        total,
+                                                        conflict_files,
+                                                    });
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                this.start_kem_extract(
+                                                    path2.clone(),
+                                                    dir2.clone(),
+                                                    sel2.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        });
+                                    });
+                                }
+                            })
+                            .detach();
+                            return;
+                        }
+                        this.start_kem_extract(path, dir, selected, window, cx);
                         return;
                     }
                     // зашифрованный архив — сначала пароль
@@ -2592,7 +2710,7 @@ impl AuraApp {
     /// следующей перерисовке менеджера.
     pub fn keystore_unlock_submit(
         &mut self,
-        window: Option<&mut gpui::Window>,
+        mut window: Option<&mut gpui::Window>,
         cx: &mut gpui::Context<Self>,
     ) {
         let pass = self
@@ -2617,7 +2735,9 @@ impl AuraApp {
                         self.keystore_missing = false;
                         self.keystore_error.clear();
                         self.keystore_restore_to_settings(&vault);
-                        clear_input(self, cx, window);
+                        clear_input(self, cx, window.as_deref_mut());
+                        // Раунд 58 (66): продолжить прерванное блокировкой
+                        self.run_pending_after_unlock(window, cx);
                         cx.notify();
                         return;
                     }
@@ -2680,12 +2800,64 @@ impl AuraApp {
                 // восстановить имена/привязки из хранилища в рабочие
                 // настройки (файловые пути по source_path)
                 self.keystore_restore_to_settings(&vault);
-                clear_input(self, cx, window);
+                clear_input(self, cx, window.as_deref_mut());
+                // Раунд 58 (66): продолжить прерванное блокировкой
+                self.run_pending_after_unlock(window, cx);
                 cx.notify();
             }
             Err(e) => {
                 self.keystore_error = e;
                 cx.notify();
+            }
+        }
+    }
+
+    /// Раунд 58 (66): выполнить действие, прерванное блокировкой
+    /// хранилища (открыть/извлечь архив). Без окна (Enter-сабмит) —
+    /// берём активное окно в фоне.
+    fn run_pending_after_unlock(
+        &mut self,
+        window: Option<&mut gpui::Window>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(pending) = self.pending_unlock.take() else {
+            return;
+        };
+        match window {
+            Some(mut window) => self.execute_pending_unlock(pending, &mut window, cx),
+            None => {
+                cx.spawn(async move |_this, cx| {
+                    let _ = cx.update(|app| {
+                        if let Some(win) = app.active_window() {
+                            let _ = win.update(app, |_, window, app| {
+                                if let Some(appref) = app.try_global::<crate::state::AppRef>() {
+                                    if let Some(entity) = appref.0.upgrade() {
+                                        entity.update(app, |this, cx| {
+                                            this.execute_pending_unlock(pending, window, cx);
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn execute_pending_unlock(
+        &mut self,
+        pending: PendingUnlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match pending {
+            PendingUnlock::Open(path) => {
+                self.open_archive(path, window, cx);
+            }
+            PendingUnlock::Extract { path, dir, selected } => {
+                self.start_kem_extract(path, dir, selected, window, cx);
             }
         }
     }
