@@ -163,22 +163,31 @@ pub fn run_extract(args: &[String]) -> i32 {
         // (контекстное меню «Извлечь здесь» на зашифрованном архиве
         // раньше просто показывало «Неверный пароль»)
         // Раунд 58 (56), UX-6: извлечение из контекстного меню — тоже
-        // с выбором из сохранённого (пароли + ML-KEM-ключ привязки)
-        let kem_sk_cli = cli_saved_kem_key(&path);
+        // с выбором из сохранённого (пароли + ML-KEM-ключ привязки).
+        // Раунд 58 (68), жалоба: мастер-пароль хранилища спрашивался на
+        // ЛЮБОЙ распаковке — ключ привязки запрашиваем только для
+        // KEM-архивов, сохранённые пароли — только для парольных.
+        let is_kem_cli = archives::aura_is_kem(&path);
+        let kem_sk_cli = if is_kem_cli {
+            cli_saved_kem_key(&path)
+        } else {
+            None
+        };
         if archives::aura_is_kem(&path) && kem_sk_cli.is_none() {
             mb_error(
                 "ML-KEM-архив: хранилище ключей заблокировано или ключ не привязан — откройте Менеджер ключей и разблокируйте.",
             );
             continue;
         }
+        let need_pw = archives::password_required(&path) && !is_kem_cli;
         // Раунд 58 (58), UX-6: ВСЕ сохранённые пароли — перебираются при
         // неудаче (их могут быть десятки)
-        let saved_pws = if archives::password_required(&path) {
+        let saved_pws = if need_pw {
             cli_saved_passwords(&path)
         } else {
             Vec::new()
         };
-        let password = if archives::password_required(&path) {
+        let password = if need_pw {
             // Раунд 58 (56), UX-6: сохранённый пароль подставляется
             // автоматически; если ни один не подошёл — обычный запрос
             match cli_saved_password(&path) {
