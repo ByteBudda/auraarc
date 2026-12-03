@@ -666,6 +666,46 @@ mod tests {
     }
 
     #[test]
+    fn vault_passwords_match_and_dedup() {
+        // Раунд 58 (56): сохранённые пароли — подбор по uid/пути,
+        // дубликаты не плодятся, удаление по индексу
+        let mut vault = Vault::new();
+        vault.remember_password("uid-abc", "d:/old/x.aura", b"parol-1", now());
+        vault.remember_password("uid-abc", "d:/old/x.aura", b"parol-1", now());
+        assert_eq!(vault.data.passwords.len(), 1);
+        vault.remember_password("uid-abc", "d:/old/x.aura", b"parol-2", now());
+        assert_eq!(vault.data.passwords.len(), 1);
+        // по uid
+        assert_eq!(vault.passwords_for(Some("uid-abc"), "e:/новый.aura").len(), 1);
+        // по нормализованному пути
+        assert_eq!(vault.passwords_for(None, "D:/OLD/X.AURA").len(), 1);
+        // чужой архив — ничего
+        assert!(vault.passwords_for(Some("uid-другой"), "e:/y.aura").is_empty());
+        assert!(vault.passwords_for(None, "e:/y.aura").is_empty());
+        assert_eq!(vault.remove_password(0).map(|p| p.archive_id), Some("uid-abc".to_string()));
+        assert!(vault.remove_password(5).is_none());
+    }
+
+    #[test]
+    fn vault_data_with_passwords_roundtrip() {
+        // Раунд 58 (56): PasswordEntry переживает сохранение/загрузку
+        // (serde default — старые хранилища без паролей читаются)
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut vault = Vault::new();
+        vault.remember_password("uid-1", "d:/x.aura", b"secret", now());
+        vault.save_to_file(&path, "pw").unwrap();
+        let (back, _) = Vault::load_from_file(&path, "pw").unwrap();
+        assert_eq!(back.data.passwords.len(), 1);
+        assert_eq!(back.data.passwords[0].password, b"secret");
+        // старое хранилище без поля passwords — тоже читается
+        let mut vault2 = Vault::new();
+        vault2.save_to_file(&path, "pw2").unwrap();
+        let (back2, _) = Vault::load_from_file(&path, "pw2").unwrap();
+        assert!(back2.data.passwords.is_empty());
+    }
+
+    #[test]
     fn vault_roundtrip_wrong_password() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.bin");
