@@ -132,7 +132,12 @@ impl AuraApp {
                     .border_color(tint(ACCENT, 0.30))
                     .overflow_hidden()
                     .child(source_rows),
-            );
+            )
+            // Раунд 58 (55), UX-1: список payload показывается ВНУТРИ
+            // блока «Содержимое пакета» — там, где пользователь добавляет
+            // файлы, а не в отдельной панели внизу
+            .children(self.sfx_edit_path.is_some()
+                .then(|| payload_edit_content(self, cx)));
 
         let file_properties_panel = if let Some(path) = self.sfx_selected_file.clone() {
             let file_name = path
@@ -642,9 +647,6 @@ impl AuraApp {
                             .child(right_column),
                     )
                     .child(compression_panel)
-                    // Раунд 58 (53): правка содержимого payload в режиме правки
-                    .children(editing
-                        .then(|| payload_edit_panel(self, cx)))
                     .child(output_panel)
                     // Раунд 58 (51): правка готового установщика — баннер
                     // режима + кнопки редактирования/отмены
@@ -875,15 +877,16 @@ fn field(label: &str, control: impl IntoElement) -> impl IntoElement {
 
 /// Раунд 58 (53): панель правки содержимого готового установщика —
 /// список записей payload, замена/удаление по кнопке, добавление файлов.
-fn payload_edit_panel(
+fn payload_edit_content(
     this: &mut AuraApp,
     cx: &mut Context<AuraApp>,
 ) -> gpui::AnyElement {
-    glass_panel()
-        .v_flex()
-        .p(px(12.0))
-        .gap(px(8.0))
+    v_flex()
         .w_full()
+        .border_t_1()
+        .border_color(tint(ACCENT, 0.25))
+        .pt(px(9.0))
+        .gap(px(8.0))
         .child(
             h_flex()
                 .justify_between()

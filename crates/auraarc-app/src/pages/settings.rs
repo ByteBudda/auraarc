@@ -266,14 +266,6 @@ impl AuraApp {
                                             })),
                                     )
                                     .child(
-                                        Button::new("generate-kem-key")
-                                            .label("Создать ключ…")
-                                            .small()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.generate_kem_key_flow(window, cx)
-                                            })),
-                                    )
-                                    .child(
                                         Button::new("clear-kem-key")
                                             .label("Сбросить")
                                             .small()
@@ -521,6 +513,27 @@ impl AuraApp {
                 "Менеджер ключей",
                 "ML-KEM-ключи: свои и чужие; привязка «архив → ключ» по uid переживает перенос файла",
             ))
+            // Раунд 58 (55), UX-2: генерация ключа — ЗДЕСЬ, не в Настройках
+            .child(
+                h_flex()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("keys-generate")
+                            .label("Создать ключ…")
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.generate_kem_key_flow(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("keys-pick")
+                            .label("Добавить файл ключа…")
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_kem_keyfile_flow(window, cx)
+                            })),
+                    ),
+            )
             .child(
                 glass_panel()
                     .v_flex()
@@ -651,15 +664,33 @@ fn container_keys_list(
                         }),
                 )
         };
-        list = list.child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(8.0))
-                .child(name_part)
-                .child(
-                    Button::new(SharedString::from(format!("kem-activate-{index}")))
-                        .label("Активировать")
+        // Раунд 58 (55), UX-3: каждый ключ — отдельная капсула; активный
+        // выделяется рамкой и фоном акцента
+        let key_card = v_flex()
+            .w_full()
+            .gap(px(6.0))
+            .p(px(9.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(if is_active {
+                tint(ACCENT, 0.8)
+            } else {
+                tint(TEXT_FAINT, 0.25)
+            })
+            .bg(if is_active {
+                tint(ACCENT, 0.10)
+            } else {
+                gpui::black().opacity(0.15)
+            })
+            .child(name_part)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new(SharedString::from(format!("kem-activate-{index}")))
+                            .label("Активировать")
                         .small()
                         .disabled(is_active || renaming)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -720,8 +751,9 @@ fn container_keys_list(
                                     })
                             });
                         })),
-                ),
+            ),
         );
+        list = list.child(key_card);
     }
     div()
         .v_flex()
