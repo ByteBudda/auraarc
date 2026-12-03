@@ -1515,7 +1515,7 @@ impl AuraApp {
         // брался кэш kem_key, пустой после старта приложения),
         // парольный — last_password (проверенный при открытии).
         let preview_auth = if auraarc_core::archives::aura_is_kem(&path2) {
-            match self.kem_secret_for(&path2) {
+            match self.kem_gate_nowin(&path2, cx) {
                 Some(sk) => {
                     self.remember_kem_key_for(&path2);
                     Some(auraarc_core::archives::AuraAuth::MlKem(sk))
@@ -2020,7 +2020,7 @@ impl AuraApp {
         // Раунд 58 (39): KEM-архив — ML-KEM-ключ вместо пароля.
         // Раунд 58 (49): ключ архива (привязка), не активный; запоминаем.
         let kem_sk = if is_kem {
-            let sk = self.kem_secret_for(&p.path);
+            let sk = self.kem_gate_nowin(&p.path, cx);
             if sk.is_some() {
                 self.remember_kem_key_for(&p.path);
             }
@@ -2086,7 +2086,7 @@ impl AuraApp {
         // Раунд 58 (49): аудит K3 — раньше KEM-ветки не было и извлечение
         // шло без ключа (pw для KEM всегда None); ключ передаём в шаг 2
         let kem_sk = if auraarc_core::archives::aura_is_kem(&p.path) {
-            let sk = self.kem_secret_for(&p.path);
+            let sk = self.kem_gate_nowin(&p.path, cx);
             if sk.is_some() {
                 self.remember_kem_key_for(&p.path);
             }
@@ -2270,7 +2270,7 @@ impl AuraApp {
         // Раунд 58 (52), аудит K-2: без условия pw.is_none() — KEM не
         // должен зависеть от пароля сеанса
         let kem_sk = if auraarc_core::archives::aura_is_kem(&p.path) {
-            let sk = self.kem_secret_for(&p.path);
+            let sk = self.kem_gate_nowin(&p.path, cx);
             if sk.is_some() {
                 self.remember_kem_key_for(&p.path);
             }
@@ -3370,6 +3370,43 @@ impl AuraApp {
     /// Возвращает true, если операцию следует прервать (нет ключа).
     /// Раунд 58 (49): ключ — из привязки «архив → ключ» или активный;
     /// привязка сохраняется при успешном выборе ключа.
+    /// Раунд 58 (62): KEM-гейт там, где в обработчике нет `&mut Window`
+    /// (оверлей конфликтов ow_*, превью, drag-out): раньше kem_secret_for
+    /// возвращал None и операция шла БЕЗ ключа и падала крипто-ошибкой.
+    /// Теперь — перевод в Менеджер ключей + toast через активное окно.
+    pub(crate) fn kem_gate_nowin(
+        &mut self,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Option<auraarc_core::kem::MlKemSecretKey> {
+        match self.kem_secret_for(path) {
+            Some(sk) => Some(sk),
+            None => {
+                self.set_page(Page::Keys, cx);
+                let msg = if self.keystore_locked() {
+                    "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль"
+                } else {
+                    "Зашифрован ML-KEM-ключом: выберите нужный ключ в Менеджере ключей"
+                }
+                .to_string();
+                cx.spawn(async move |_, cx| {
+                    let _ = cx.update(|app| {
+                        if let Some(win) = app.active_window() {
+                            let _ = win.update(app, |_, window, cx| {
+                                window.push_notification(
+                                    Notification::error(msg),
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+                })
+                .detach();
+                None
+            }
+        }
+    }
+
     pub(crate) fn kem_gate(
         &mut self,
         path: &std::path::Path,

@@ -484,7 +484,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             let start = event.position;
             if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                 if let Some(entity) = appref.0.upgrade() {
-                    entity.update(cx, |this, _| {
+                    entity.update(cx, |this, cx| {
                         if let Some((archive, indices, paths)) = this.drag_data(pos) {
                             // Раунд 58 (49): аудит K5 — KEM-архив драгался
                             // без ключа (тихий провал); ключ берём из
@@ -498,7 +498,10 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                                 None
                             };
                             let kem_sk = if is_kem {
-                                let sk = this.kem_secret_for(&archive);
+                                // Раунд 58 (62): гейт и без окна — при
+                                // блокировке хранилища переводит в
+                                // Менеджер ключей вместо крипто-ошибки
+                                let sk = this.kem_gate_nowin(&archive, cx);
                                 // Раунд 58 (54), аудит K-18: drag-out тоже
                                 // запоминает привязку «архив → ключ»
                                 if sk.is_some() {
