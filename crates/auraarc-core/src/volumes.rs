@@ -456,4 +456,44 @@ mod tests {
         assert_eq!(orig, got, "распаковка через тома байт-точна");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// Раунд 58 (71): зашифрованный .aura, нарезанный на тома: индекс
+    /// читается только с паролем, распаковка через средний том байт-точна.
+    #[test]
+    fn encrypted_volumes_roundtrip() {
+        let d = tmp("encvol");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // несжимаемый payload, чтобы после сжатия осталось ≥ 2 томов
+        let mut x = 0x9E37_79B9u32;
+        let data: Vec<u8> = (0..400_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        std::fs::write(src.join("blob.bin"), &data).unwrap();
+        let arc = d.join("secret.aura");
+        let files = vec![src.join("blob.bin")];
+        crate::aura::compress_aura_pw(&files, &arc, 3, Some("пароль")).expect("pack pw");
+        let base = d.join("data.aura");
+        let vols = split_aura(&arc, &base, 96 * 1024).expect("split");
+        assert!(vols.len() >= 2, "нужно ≥ 2 тома: {vols:?}");
+        let mid = &vols[vols.len() / 2].0;
+        // без пароля запечатанный индекс не читается
+        assert!(
+            crate::aura::open_index(mid).is_err(),
+            "индекс не должен читаться без пароля"
+        );
+        let secret = crate::aura::AuraSecret::Password("пароль".into());
+        let (index, _, _) = crate::aura::open_index_secret(mid, Some(&secret))
+            .expect("open_index с паролем по тому");
+        let out = d.join("out");
+        crate::aura::extract_aura(mid, &out, &index, Some("пароль"))
+            .expect("extract через тома с паролем");
+        assert_eq!(std::fs::read(out.join("blob.bin")).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

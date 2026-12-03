@@ -86,6 +86,13 @@ fn rebuild_opts(path: &Path, password: Option<&str>) -> Result<CompressOptions, 
     ) {
         return Err("Правка архивов этого формата не поддерживается".into());
     }
+    // Раунд 58 (71), аудит: .aura нельзя пересобирать этой веткой —
+    // auth/секрет (пароль, ML-KEM) здесь не переносится, и архив молча
+    // стал бы незашифрованным. Штатно .aura правится через append/
+    // tombstone, поэтому сюда попадать не должен.
+    if format == auraarc_core::archives::Format::Aura {
+        return Err("Пересборка .aura идёт через append/tombstone, а не перепаковку".into());
+    }
     // пароль имеет смысл только для 7z/zip
     let password = match format {
         Format::SevenZip | Format::Zip => password.map(|p| p.to_string()),

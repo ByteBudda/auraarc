@@ -979,8 +979,18 @@ impl AuraApp {
             // Раунд 58 (66): если хранилище заблокировано — запоминаем
             // намерение «открыть» и после разблокировки откроем само
             self.pending_unlock = Some(PendingUnlock::Open(path.clone()));
-            let Some(sk) = self.kem_gate(&path, window, cx) else {
-                return;
+            let sk = match self.kem_gate(&path, window, cx) {
+                Some(sk) => sk,
+                None => {
+                    // Раунд 58 (71), аудит UX: хранилище заперто — намерение
+                    // сохраняем (откроем после разблокировки); ключ просто
+                    // не выбран — намерение НЕ оставляем, иначе архив
+                    // откроется сам при следующей разблокировке хранилища.
+                    if !self.keystore_locked() {
+                        self.pending_unlock = None;
+                    }
+                    return;
+                }
             };
             self.pending_unlock = None;
             match list_entries_with_secret(&path, Some(&auraarc_core::aura::AuraSecret::MlKem(sk)))
@@ -1611,11 +1621,33 @@ impl AuraApp {
                             Ok(()) => {
                                 let full = dir.join(&rel2);
                                 if full.exists() {
-                                    use std::os::windows::process::CommandExt;
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/C", "start", "", &full.to_string_lossy()])
-                                        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                                        .spawn();
+                                    // Раунд 58 (71), аудит: раньше путь уходил в `cmd /C start "" <путь>`
+                                    // без экранирования — имя файла внутри архива с `&`, `|`, `^` или `>`
+                                    // выполняло произвольную команду (инъекция через содержимое архива),
+                                    // а пробелы ломали запуск. ShellExecuteW строку не интерпретирует.
+                                    use std::os::windows::ffi::OsStrExt as _;
+                                    let wide: Vec<u16> =
+                                        full.as_os_str().encode_wide().chain([0]).collect();
+                                    use windows::core::PCWSTR;
+                                    use windows::Win32::UI::Shell::ShellExecuteW;
+                                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                                    let rc = unsafe {
+                                        ShellExecuteW(
+                                            windows::Win32::Foundation::HWND::default(),
+                                            PCWSTR::null(),
+                                            PCWSTR::from_raw(wide.as_ptr()),
+                                            PCWSTR::null(),
+                                            PCWSTR::null(),
+                                            SW_SHOWNORMAL,
+                                        )
+                                    };
+                                    if rc.0 as isize <= 32 {
+                                        let _ = crate::startup::log(&format!(
+                                            "открыть {}: ShellExecuteW код {}",
+                                            full.display(),
+                                            rc.0 as isize
+                                        ));
+                                    }
                                 }
                                 Ok(())
                             }
@@ -2027,8 +2059,16 @@ impl AuraApp {
                             dir: dir.clone(),
                             selected: selected.clone(),
                         });
-                        let Some(sk) = this.kem_gate(&path, window, cx) else {
-                            return;
+                        let sk = match this.kem_gate(&path, window, cx) {
+                            Some(sk) => sk,
+                            None => {
+                                // Раунд 58 (71): см. open_archive —
+                                // намерение не оставляем без блокировки.
+                                if !this.keystore_locked() {
+                                    this.pending_unlock = None;
+                                }
+                                return;
+                            }
                         };
                         this.pending_unlock = None;
                         this.remember_kem_key_for(&path);
@@ -2166,6 +2206,12 @@ impl AuraApp {
         } else {
             None
         };
+        // Раунд 58 (71), аудит UX: гейт увёл в Менеджер ключей — без ключа
+        // извлечение гарантированно падало крипто-ошибкой в прогрессе.
+        if is_kem && kem_sk.is_none() {
+            cx.notify();
+            return;
+        }
         let pw = if !is_kem && auraarc_core::archives::password_required(&p.path) {
             self.last_password.clone()
         } else {
@@ -2230,6 +2276,12 @@ impl AuraApp {
         } else {
             None
         };
+        // Раунд 58 (71): без ключа KEM-ветка не должна уходить на путь без
+        // секрета (гейт уже перевёл в Менеджер ключей).
+        if auraarc_core::archives::aura_is_kem(&p.path) && kem_sk.is_none() {
+            cx.notify();
+            return;
+        }
         let pw = if auraarc_core::archives::password_required(&p.path)
             && !auraarc_core::archives::aura_is_kem(&p.path)
         {
@@ -2272,6 +2324,12 @@ impl AuraApp {
         kem_sk: Option<auraarc_core::kem::MlKemSecretKey>,
         cx: &mut Context<Self>,
     ) {
+        // Раунд 58 (71): защитный гейт — если ML-KEM-ключ не получен,
+        // извлечение без него бессмысленно (пароль для .aura не подходит).
+        if auraarc_core::archives::aura_is_kem(&p.path) && kem_sk.is_none() {
+            cx.notify();
+            return;
+        }
         let conflict_set: HashSet<u32> = p.conflict_files.iter().copied().collect();
         let indices: Vec<u32> = match &p.selected {
             Some(sel) => sel
@@ -2401,6 +2459,11 @@ impl AuraApp {
         } else {
             None
         };
+        // Раунд 58 (71): KEM без ключа — не извлекаем (гейт уже в Keys).
+        if auraarc_core::archives::aura_is_kem(&p.path) && kem_sk.is_none() {
+            cx.notify();
+            return;
+        }
         let handle = ops::run_extract_rename_ex(p.path, p.dir.clone(), indices, pw, flat, kem_sk);
         let gw = crate::cliwin::gui_open(
             "AuraArc — Извлечение",
@@ -2809,7 +2872,11 @@ impl AuraApp {
         let Some(pw) = self.keystore_pw.clone() else {
             return;
         };
-        let _ = crate::keystore::save(&vault, &pw);
+        if let Err(e) = crate::keystore::save(&vault, &pw) {
+            // Раунд 58 (71), аудит: ошибка записи молча теряла ключи и
+            // привязки («сохранилось» в UI, а на диске старый файл).
+            let _ = crate::startup::log(&format!("сохранение хранилища ключей: {e}"));
+        }
     }
 
     /// Кнопка «Заблокировать»: ключи и пароли стираются из памяти.

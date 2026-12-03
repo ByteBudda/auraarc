@@ -7650,6 +7650,56 @@ mod append_tests {
         );
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// Раунд 58 (71): обрыв append ЗАШИФРОВАННОГО архива — обратный скан
+    /// находит резервный трейлер, но индекс читается только с паролем,
+    /// а распаковка даёт байт-точный исходник.
+    #[test]
+    fn append_crash_recovery_via_backscan_encrypted() {
+        let d = std::env::temp_dir().join(format!("aura_appce_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = d.join("a.txt");
+        let payload = b"SEC".repeat(60000);
+        std::fs::write(&a, &payload).unwrap();
+        let arc = d.join("crash.aura");
+        compress_aura_pw(&[a.clone()], &arc, 4, Some("пароль")).unwrap();
+
+        // шаг 1: резервная копия футера+трейлера (как в append_aura)
+        let (fo, fl, _tot, _h, _fl) = read_trailer_file(&arc).unwrap();
+        {
+            use std::io::{Seek, SeekFrom, Write as _};
+            let mut r = File::open(&arc).unwrap();
+            r.seek(SeekFrom::Start(fo)).unwrap();
+            let mut footer = vec![0u8; fl as usize];
+            r.read_exact(&mut footer).unwrap();
+            let mut trailer = [0u8; TRAILER_SIZE];
+            r.read_exact(&mut trailer).unwrap();
+            drop(r);
+            let mut f = File::options().append(true).open(&arc).unwrap();
+            f.write_all(&footer).unwrap();
+            f.write_all(&trailer).unwrap();
+            f.sync_all().unwrap();
+        }
+        // шаг 2 «оборван»: дописан мусор вместо новых чанков
+        {
+            use std::io::Write as _;
+            let mut f = File::options().append(true).open(&arc).unwrap();
+            f.write_all(&[0xCDu8; 256 * 1024]).unwrap();
+        }
+
+        // без пароля запечатанный индекс не читается даже через backscan
+        assert!(
+            open_index(&arc).is_err(),
+            "индекс не должен читаться без пароля"
+        );
+        let secret = AuraSecret::Password("пароль".into());
+        let (index, _, _) = open_index_secret(&arc, Some(&secret)).expect("backscan + пароль");
+        assert!(index.flags & FLAG_ENCRYPTED != 0);
+        extract_aura(&arc, &d.join("out"), &index, Some("пароль")).expect("extract");
+        assert_eq!(std::fs::read(d.join("out").join("a.txt")).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 // Этап 5: тесты FEC
@@ -8028,6 +8078,40 @@ mod dedup_tests {
         extract_aura(&arc, &d.join("out"), &index2, Some("пароль"))
             .expect("восстановление на дедуп-архиве");
         assert_eq!(std::fs::read(d.join("out").join("a.bin")).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Раунд 58 (71): uid дедуп-архива с шифрованием: запись uid требует
+    /// секрет, чтение uid — без пароля, а данные остаются запечатанными.
+    #[test]
+    fn dedup_encrypt_uid_roundtrip() {
+        let d = std::env::temp_dir().join(format!("aura_duid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let payload = rnd(600_000, 77);
+        let a = d.join("a.bin");
+        std::fs::write(&a, &payload).unwrap();
+        let arc = d.join("du.aura");
+        compress_aura_dedup_pw(&[a.clone()], &arc, 4, Some("пароль")).unwrap();
+        let uid = [0x5Au8; 16];
+        let secret = AuraSecret::Password("пароль".into());
+        set_archive_uid(&arc, uid, Some(&secret)).expect("uid с секретом");
+        // uid виден без пароля (по нему приложение находит привязку ключа)
+        assert_eq!(
+            crate::aura::read_archive_uid(&arc),
+            Some(crate::vault::hex_bytes(&uid))
+        );
+        // данные по-прежнему запечатаны
+        assert!(
+            open_index(&arc).is_err(),
+            "индекс не должен читаться без пароля"
+        );
+        let (index, _, _) = open_index_secret(&arc, Some(&secret)).unwrap();
+        assert!(index.flags & FLAG_ENCRYPTED != 0);
+        assert!(index.flags & FLAG_HAS_DEDUP != 0);
+        extract_aura(&arc, &d.join("out"), &index, Some("пароль")).expect("extract");
+        assert_eq!(std::fs::read(d.join("out").join("a.bin")).unwrap(), payload);
+        verify_aura(&arc, &index, Some("пароль")).expect("целостность");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
