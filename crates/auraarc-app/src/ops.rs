@@ -933,6 +933,9 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
             *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![stage_dir.clone()]);
             let mut backups = Vec::new();
             let mut volume_count = 0u32; // для записи uid после commit
+            // Раунд 58 (64): секрет нужен и после закрытия замыкания —
+            // для set_archive_uid запечатанного архива (MAC футера)
+            let mut uid_secret: Option<auraarc_core::aura::AuraSecret> = None;
             let mut res = run_tracked(cancel, slot, || {
                 std::fs::create_dir(&stage_dir)
                     .map_err(|error| format!("Не удалось создать временный каталог: {error}"))?;
@@ -954,6 +957,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                         .as_deref()
                         .map(|pw| auraarc_core::aura::AuraSecret::Password(pw.to_string())),
                 };
+                uid_secret = secret.clone();
                 volume_count = auraarc_core::aura::compress_aura_volumes_secret(
                     &files,
                     &stage_base,
@@ -992,6 +996,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                 if let Err(e) = auraarc_core::aura::set_archive_uid(
                     &volume_output_path(&out, volume_count),
                     uid,
+                    uid_secret.as_ref(),
                 ) {
                     // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
                     if let Ok(msg) = &res {
@@ -1031,9 +1036,24 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
             remove_replacement_backups(&backups);
             // Раунд 58 (50): uid архива — привязка «архив → ключ» по uid
             if opts.format == auraarc_core::archives::Format::Aura {
+                let uid_secret = match &opts.auth {
+                    Some(auraarc_core::archives::AuraAuth::MlKem(sk)) => {
+                        Some(auraarc_core::aura::AuraSecret::MlKem(sk.clone()))
+                    }
+                    Some(auraarc_core::archives::AuraAuth::MlKemPk(pk)) => {
+                        Some(auraarc_core::aura::AuraSecret::MlKemPk(pk.clone()))
+                    }
+                    Some(auraarc_core::archives::AuraAuth::Password(p)) => {
+                        Some(auraarc_core::aura::AuraSecret::Password(p.clone()))
+                    }
+                    None => opts
+                        .password
+                        .as_deref()
+                        .map(|pw| auraarc_core::aura::AuraSecret::Password(pw.to_string())),
+                };
                 let mut uid = [0u8; 16];
                 let _ = getrandom::getrandom(&mut uid);
-                if let Err(e) = auraarc_core::aura::set_archive_uid(&out, uid) {
+                if let Err(e) = auraarc_core::aura::set_archive_uid(&out, uid, uid_secret.as_ref()) {
                     // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
                     if let Ok(msg) = &res {
                         let mut note = msg.clone();

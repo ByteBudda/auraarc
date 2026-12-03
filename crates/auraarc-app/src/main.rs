@@ -243,9 +243,10 @@ fn main() {
             // до первого WM_PAINT — без гонки.
             if let Some(path) = cli_archive {
                 cx.defer(move |app| {
-                    // Пароль всегда спрашиваем при запуске с защищённым архивом
-                    // (KEM-архив открывается без пароля — футер в открытом
-                    // тексте; аудит K4: раньше у KEM зря показывался оверлей).
+                    // Пароль всегда спрашиваем при запуске с защищённым архивом.
+                    // Раунд 58 (64): KEM-архив тоже запечатан (MAC футера)
+                    // — ключ применит kem_gate при открытии; оверлей только
+                    // для парольных архивов.
                     if auraarc_core::archives::password_required(&path)
                         && !auraarc_core::archives::aura_is_kem(&path)
                     {
@@ -267,6 +268,20 @@ fn main() {
 
                     // I/O выполняется вне window.update; ошибка показывается
                     // через AnyWindowHandle, чтобы не обращаться к Root под lease.
+                    // Раунд 58 (64): KEM-архив запечатан — открытие через
+                    // open_archive (kem_gate попросит ключ/хранилище).
+                    if auraarc_core::archives::aura_is_kem(&path) {
+                        let _ = window.update(app, |_root, window, cx| {
+                            if let Some(appref) = cx.try_global::<state::AppRef>() {
+                                if let Some(entity) = appref.0.upgrade() {
+                                    entity.update(cx, |this, cx| {
+                                        this.open_archive(path.clone(), window, cx);
+                                    });
+                                }
+                            }
+                        });
+                        return;
+                    }
                     match auraarc_core::archives::list_entries(&path) {
                         Ok(entries) => {
                             let _ = window.update(app, |_root, window, cx| {

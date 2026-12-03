@@ -360,6 +360,11 @@ pub struct AuraIndex {
     /// Payload секции crypto-envelope (kind 2) — используется при
     /// декапсуляции DEK; в sections остаётся копия для переноса при append.
     pub kem_envelope: Option<Vec<u8>>,
+    /// Раунд 58 (64): производный ключ чанков (заполняется open_index
+    /// для зашифрованного архива, когда секрет передан) — чтобы MAC
+    /// футера и извлечение не выводили ключ дважды (Argon2 — дорого).
+    /// Только рантайм: в файл не пишется.
+    pub crypto_key: Option<AuraKey>,
 }
 
 impl AuraIndex {
@@ -646,12 +651,25 @@ pub fn read_trailer_file(path: &Path) -> Option<(u64, u64, u64, [u8; 32], u32)> 
     read_trailer(&buf)
 }
 
+/// Раунд 58 (64): режим защиты по 64-байтному заголовку шифрования
+/// (футер запечатан, трейлер режима не несёт). None — не зашифрован.
+pub fn read_crypto_mode(path: &Path) -> Option<CryptoMode> {
+    let mut r = crate::volumes::AuraReader::open(path).ok()?;
+    let mut hdr = [0u8; 64];
+    r.read_at(0, &mut hdr).ok()?;
+    CryptoParams::parse(&hdr).map(|p| p.mode)
+}
+
 /// Раунд 58 (50): записать uid архива (16 байт) в футер .aura.
 /// Существующая секция uid заменяется (идемпотентно), остальные секции
 /// (tombstones, crypto-envelope) переносятся как есть. Футер и трейлер
 /// перезаписываются на месте — файл растёт на размер секции.
-pub fn set_archive_uid(path: &Path, uid: [u8; 16]) -> Result<(), String> {
-    let (index, footer_offset, old_footer_len) = open_index(path)?;
+pub fn set_archive_uid(
+    path: &Path,
+    uid: [u8; 16],
+    secret: Option<&AuraSecret>,
+) -> Result<(), String> {
+    let (index, footer_offset, old_footer_len) = open_index_secret(path, secret)?;
     let mut sections: Vec<FooterSection> = index
         .sections
         .iter()
@@ -663,7 +681,7 @@ pub fn set_archive_uid(path: &Path, uid: [u8; 16]) -> Result<(), String> {
         payload: uid.to_vec(),
     });
     let footer = build_footer(&index.files, &index.chunks, &index.tombstones, &sections)?;
-    let hash: [u8; 32] = blake3::hash(&footer).into();
+    let hash: [u8; 32] = footer_mac(&footer, index.crypto_key.as_ref()).into();
     let trailer = build_trailer(
         footer.len() as u64,
         footer_offset,
@@ -709,8 +727,20 @@ pub fn set_archive_uid(path: &Path, uid: [u8; 16]) -> Result<(), String> {
 
 /// Раунд 58 (50): прочитать uid архива (hex, 32 символа) из футера.
 /// None — секции нет (старый архив) или payload не 16 байт.
+/// Раунд 58 (64): читается БЕЗ проверки MAC — uid нужен ДО того, как
+/// найден ключ (kem_secret_for ищет привязку по uid). Это только
+/// подсказка для поиска привязки: подделка uid не даёт доступа —
+/// реальную проверку ключа делает kem_key_opens (запечатанное чтение).
 pub fn read_archive_uid(path: &Path) -> Option<String> {
-    let (index, _, _) = open_index(path).ok()?;
+    let arc_path = crate::volumes::resolve_archive_file(path).ok()?;
+    let (footer_offset, footer_len, total_orig, _, flags) = read_trailer_file(&arc_path)?;
+    if flags & FLAG_ENCRYPTED != 0 && footer_len == 0 {
+        return None;
+    }
+    let mut r = crate::volumes::AuraReader::open(&arc_path).ok()?;
+    let mut footer = vec![0u8; usize::try_from(footer_len).ok()?];
+    r.read_at(footer_offset, &mut footer).ok()?;
+    let index = parse_footer(&footer, total_orig, flags).ok()?;
     let s = index
         .sections
         .iter()
@@ -727,7 +757,10 @@ pub fn read_archive_uid(path: &Path) -> Option<String> {
 /// активному ключу: неверная привязка делает архив навсегда нераспаков
 /// -ым из приложения (ключ привязки «побеждает» правильный).
 pub fn kem_key_opens(path: &Path, sk: &crate::kem::MlKemSecretKey) -> bool {
-    let Ok((index, _, _)) = open_index(path) else {
+    // Раунд 58 (64): запечатанное чтение — ключ и проверяет MAC футера
+    let Ok((index, _, _)) =
+        open_index_secret(path, Some(&AuraSecret::MlKem(sk.clone())))
+    else {
         return false;
     };
     let Some(p) = index.crypto else {
@@ -742,24 +775,51 @@ pub fn kem_key_opens(path: &Path, sk: &crate::kem::MlKemSecretKey) -> bool {
     crate::kem::decap_envelope(sk, &p.salt, env).is_ok()
 }
 
+/// Раунд 58 (64): MAC футера. Без шифрования — безключевой BLAKE3
+/// (целостность от случайной порчи). Зашифрованный архив — keyed BLAKE3
+/// под ключом чанков: подмена футера (ссылок записей) без секрета
+/// невозможна, пересчитать MAC нельзя (уязвимость из PoC
+/// audit_integrity закрыта). Футер зашифрованного архива читается
+/// ТОЛЬКО с секретом — архив запечатан.
+fn footer_mac(footer: &[u8], key: Option<&AuraKey>) -> [u8; 32] {
+    match key {
+        Some(k) => {
+            let key32: &[u8; 32] = k;
+            let mut h = blake3::Hasher::new_keyed(key32);
+            h.update(footer);
+            h.finalize().into()
+        }
+        None => blake3::hash(footer).into(),
+    }
+}
+
 /// Открыть индекс .aura. O(1): трейлер + футер, без сканирования данных.
 /// Возвращает также (footer_offset, footer_len) ПРИНЯТОГО трейлера
 /// (из хвоста файла или из backscan): append копирует этот footer/trailer
 /// перед новыми данными и сохраняет crash-tail для уникальности nonce.
 pub fn open_index(path: &Path) -> Result<(AuraIndex, u64, u64), String> {
+    open_index_secret(path, None)
+}
+
+/// Раунд 58 (64): открыть индекс с секретом. Для зашифрованного архива
+/// секрет ОБЯЗАТЕЛЕН (футер запечатан keyed-MAC: без секрета не читается).
+pub fn open_index_secret(
+    path: &Path,
+    secret: Option<&AuraSecret>,
+) -> Result<(AuraIndex, u64, u64), String> {
     // многотомник: трейлер/футер — в конце ПОСЛЕДНЕГО тома
     let arc_path = crate::volumes::resolve_archive_file(path)?;
     let Some(trailer) = read_trailer_file(&arc_path) else {
         // трейлера в хвосте нет (обрыв append) — сразу обратный скан
-        return open_index_backscan(&arc_path);
+        return open_index_backscan(&arc_path, secret);
     };
-    match open_index_trailer(path, trailer) {
+    match open_index_trailer(path, trailer, secret) {
         Ok(index) => Ok((index, trailer.0, trailer.1)),
         Err(first_err) => {
             // этап 4: обрыв append оставляет после конца архива мусор
             // (частично дописанные чанки) — резервный трейлер находим
             // обратным сканом по хвосту файла
-            match open_index_backscan(&arc_path) {
+            match open_index_backscan(&arc_path, secret) {
                 Ok((index, fo, fl)) => Ok((index, fo, fl)),
                 Err(_) => Err(first_err),
             }
@@ -778,6 +838,7 @@ fn open_index_trailer(
         [u8; 32],
         u32,
     ),
+    secret: Option<&AuraSecret>,
 ) -> Result<AuraIndex, String> {
     // checked_add: переполнение u64 не обходит проверку; footер обязан
     // целиком лежать в файле и иметь ненулевую длину (для многотомника
@@ -799,24 +860,57 @@ fn open_index_trailer(
         .map_err(|_| "Не удалось выделить футер .aura")?;
     footer.resize(footer_len, 0);
     r.read_at(footer_offset, &mut footer)?;
-    // целостность футера: BLAKE3 из трейлера — иначе порча футера даёт
-    // мусорные счётчики вместо честной ошибки
-    if blake3::hash(&footer).as_bytes() != &footer_hash {
-        return Err("Повреждённый индекс .aura (контрольная сумма)".into());
-    }
-    let mut index = parse_footer(&footer, total_orig, trailer_flags)?;
-    index.flags = trailer_flags;
-    // encrypted .aura: 64-байтный заголовок KDF перед чанками
-    index.data_offset = if trailer_flags & FLAG_ENCRYPTED != 0 {
+    // Раунд 58 (64): зашифрованный архив — keyed-MAC футера под ключом
+    // чанков: подмена футера без секрета невозможна (PoC
+    // audit_integrity закрыт). Незашифрованный — безключевой BLAKE3
+    // ДО разбора (порченый футер даёт честную ошибку контрольной
+    // суммы, а не ошибки парсера).
+    let crypto = if trailer_flags & FLAG_ENCRYPTED != 0 {
         let mut hdr = [0u8; 64];
         r.read_at(0, &mut hdr)?;
-        let crypto =
-            CryptoParams::parse(&hdr).ok_or("Повреждённый индекс .aura (заголовок шифрования)")?;
-        index.crypto = Some(crypto);
-        CRYPTO_HDR_SIZE
+        Some(CryptoParams::parse(&hdr)
+            .ok_or("Повреждённый индекс .aura (заголовок шифрования)")?)
     } else {
-        0
+        if secret.is_some() {
+            return Err("Архив не зашифрован — пароль/ключ не применяются".into());
+        }
+        None
     };
+    let (mac_key, index) = match &crypto {
+        Some(params) => {
+            // ключ чанков нужен ДО проверки MAC: конверт ML-KEM — секция
+            // футера, разбор футера panic-safe (предпроверка длин)
+            let mut index = parse_footer(&footer, total_orig, trailer_flags)?;
+            index.flags = trailer_flags;
+            index.crypto = Some(params.clone());
+            index.data_offset = CRYPTO_HDR_SIZE;
+            let ctx = chunk_crypto_ctx(&index, secret)
+                .map_err(|e| format!("Архив запечатан: {e}"))?;
+            let Some((key, _base)) = ctx else {
+                return Err("Повреждённый индекс .aura (шифрование)".into());
+            };
+            index.crypto_key = Some(key.clone());
+            (Some(key), index)
+        }
+        None => {
+            if footer_mac(&footer, None) != footer_hash {
+                return Err(
+                    "Повреждённый или подменённый индекс .aura (контрольная сумма)".into(),
+                );
+            }
+            let mut index = parse_footer(&footer, total_orig, trailer_flags)?;
+            index.flags = trailer_flags;
+            (None, index)
+        }
+    };
+    let mut index = index;
+    if crypto.is_some()
+        && footer_mac(&footer, mac_key.as_ref()) != footer_hash
+    {
+        return Err(
+            "Повреждённый или подменённый индекс .aura (контрольная сумма)".into(),
+        );
+    }
     Ok(index)
 }
 
@@ -824,7 +918,10 @@ fn open_index_trailer(
 /// восстановление после обрыва append). Ищем магию трейлера по всему
 /// хвосту (обрыв мог случиться на произвольной длине чанка); валидность
 /// кандидата подтверждается hash-ем футера.
-fn open_index_backscan(path: &Path) -> Result<(AuraIndex, u64, u64), String> {
+fn open_index_backscan(
+    path: &Path,
+    secret: Option<&AuraSecret>,
+) -> Result<(AuraIndex, u64, u64), String> {
     const TAIL_MAX: u64 = 128 * 1024 * 1024;
     const SCAN_BYTES: usize = 1024 * 1024;
     let file_len = std::fs::metadata(path)
@@ -887,7 +984,7 @@ fn open_index_backscan(path: &Path) -> Result<(AuraIndex, u64, u64), String> {
             }
             attempts += 1;
             footer_budget -= fl;
-            if let Ok(idx) = open_index_trailer(path, (fo, fl, tot, hash, flags)) {
+            if let Ok(idx) = open_index_trailer(path, (fo, fl, tot, hash, flags), secret) {
                 // (fo, fl) — принятый трейлер; append сохранит tail и
                 // запишет этот индекс новой резервной копией.
                 return Ok((idx, fo, fl));
@@ -1270,6 +1367,7 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         data_offset: 0,
         total_orig,
         crypto: None,
+        crypto_key: None,
     })
 }
 
@@ -3492,7 +3590,7 @@ fn compress_aura_dedup_impl(
     let packed = pack_dedup(
         &entries,
         codec_cfg,
-        crypto_ctx,
+        crypto_ctx.clone(),
         0,
         0,
         true,
@@ -3557,12 +3655,12 @@ fn compress_aura_dedup_impl(
         &mut save_progress,
     )
     .map_err(|e| e.to_string())?;
-    let footer_hash = blake3::hash(&footer);
+    let footer_hash = footer_mac(&footer, crypto_ctx.as_ref().map(|(k, _)| k));
     let trailer = build_trailer(
         footer.len() as u64,
         footer_offset,
         total_orig,
-        footer_hash.as_bytes(),
+        &footer_hash,
         flags,
     )?;
     profiled_write_with_progress(
@@ -4183,7 +4281,7 @@ fn compress_aura_pw_m(
     let guard = TmpGuard(tmp.clone());
 
     let packed = pack_entries(
-        &entries, codec_cfg, crypto_ctx, 0, 0, true, &tmp, header_len, None,
+        &entries, codec_cfg, crypto_ctx.clone(), 0, 0, true, &tmp, header_len, None,
     )?;
 
     // раунд 53: флаг FEC — только при наличии FEC-чанков
@@ -4239,12 +4337,12 @@ fn compress_aura_pw_m(
         &mut save_progress,
     )
     .map_err(|e| e.to_string())?;
-    let footer_hash = blake3::hash(&footer);
+    let footer_hash = footer_mac(&footer, crypto_ctx.as_ref().map(|(k, _)| k));
     let trailer = build_trailer(
         footer.len() as u64,
         footer_offset,
         total_orig,
-        footer_hash.as_bytes(),
+        &footer_hash,
         flags,
     )?;
     profiled_write_with_progress(
@@ -4298,6 +4396,7 @@ fn prepare_append(
     path: &Path,
     index: &AuraIndex,
     (fo, fl): (u64, u64),
+    key: Option<&AuraKey>,
 ) -> Result<(u64, [u8; TRAILER_SIZE], u64), String> {
     let file_len = std::fs::metadata(path)
         .map(|m| m.len())
@@ -4342,7 +4441,7 @@ fn prepare_append(
         fl,
         fo,
         index.total_orig,
-        blake3::hash(&footer).as_bytes(),
+        &footer_mac(&footer, key),
         index.flags,
     )?;
     if f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())? != file_len {
@@ -4414,6 +4513,7 @@ fn finish_footer_only_append(
     tombstones: Vec<String>,
     carried: &[FooterSection],
     at: u64,
+    key: Option<&AuraKey>,
 ) -> Result<(), String> {
     // смещения старых чанков: явные (v2+) или накопительные
     let old_offsets: Vec<u64> = if !index.chunk_offsets.is_empty() {
@@ -4432,12 +4532,12 @@ fn finish_footer_only_append(
     }
     let total_orig = total_original_size(&merged_files)?;
     let footer = build_footer(&merged_files, &merged_chunks, &tombstones, carried)?;
-    let footer_hash = blake3::hash(&footer);
+    let footer_hash = footer_mac(&footer, key);
     let trailer = build_trailer(
         footer.len() as u64,
         at,
         total_orig,
-        footer_hash.as_bytes(),
+        &footer_hash,
         index.flags,
     )?;
     let mut a = File::options()
@@ -4473,21 +4573,15 @@ fn append_aura_dedup(
     if new_entries.is_empty() && remove.is_empty() {
         return Ok(());
     }
-    // Раунд 58 (32): удаление-only (без новых файлов) не требует ключа —
-    // футер в зашифрованном архиве хранится открытым текстом.
-    let crypto: Option<(AuraKey, [u8; 24])> = if new_entries.is_empty() {
-        // удаление-only: ключ не нужен — только валидация секрета
-        validate_secret_mode(&index, secret)?;
-        None
-    } else {
-        resolve_index_key(&index, secret)?
-    };
+    // Раунд 58 (64): удаление-only тоже требует секрет — новый футер
+    // подписывается keyed-MAC (архив запечатан).
+    let crypto: Option<(AuraKey, [u8; 24])> = resolve_index_key(&index, secret)?;
     let codec_cfg = codec_cfg_for(level, method);
     let fec = index.flags & FLAG_HAS_FEC != 0;
 
     // 0-1) сохранить crash-tail, добавить резервную копию и fsync
     let (nonce_start_index, old_trailer, sink_start) =
-        prepare_append(path, &index, (fo, fl))?;
+        prepare_append(path, &index, (fo, fl), crypto.as_ref().map(|(k, _)| k))?;
 
     if new_entries.is_empty() {
         // удаление-only: перезапись футера на месте (чанки не трогаем);
@@ -4508,6 +4602,7 @@ fn append_aura_dedup(
             merge_tombstones(&index.tombstones, remove, &[]),
             &index.sections,
             sink_start,
+            crypto.as_ref().map(|(k, _)| k),
         );
     }
 
@@ -4592,13 +4687,13 @@ fn append_aura_dedup(
         &names.iter().copied().collect::<Vec<_>>(),
     );
     let footer = build_footer(&merged_files, &merged_chunks, &tombstones, &index.sections)?;
-    let footer_hash = blake3::hash(&footer);
+    let footer_hash = footer_mac(&footer, index.crypto_key.as_ref());
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
         footer.len() as u64,
         footer_offset,
         total_orig,
-        footer_hash.as_bytes(),
+        &footer_hash,
         new_flags,
     )?;
     {
@@ -4673,7 +4768,9 @@ pub fn append_aura_secret_m_with_removals(
     let remove = normalize_tombstone_names(remove)?;
     // (fo, fl) — ПРИНЯТЫЙ трейлер (последний в файле или найденный
     // backscan'ом): по нему append обрежет хвост оборванного добавления
-    let (index, fo, fl) = open_index(path)?;
+    // Раунд 58 (64): зашифрованный архив запечатан — секрет обязателен
+    // и для удаления-only (новый футер подписывается MAC-ключом)
+    let (index, fo, fl) = open_index_secret(path, secret)?;
     // этап 6: дедуп-архив — чанки дедуплицируются против чанк-стора
     if index.flags & FLAG_HAS_DEDUP != 0 {
         return append_aura_dedup(path, files, level, secret, method, index, (fo, fl), &remove);
@@ -4683,12 +4780,17 @@ pub fn append_aura_secret_m_with_removals(
         if remove.is_empty() {
             return Ok(());
         }
-        // удаление-only: ключ не нужен — только валидация секрета
+        // удаление-only: секрет обязателен (MAC нового футера), ключ
+        // уже выведен open_index_secret и лежит в index.crypto_key
         validate_secret_mode(&index, secret)?;
         // перезапись футера на месте (чанки не трогаем);
         // prepare_append уже зафиксировал старый футер как резервную копию
-        let (_, _, sink_start) =
-            prepare_append(path, &index, (fo, fl))?;
+        let (_, _, sink_start) = prepare_append(
+            path,
+            &index,
+            (fo, fl),
+            index.crypto_key.as_ref(),
+        )?;
         let remove_set: std::collections::HashSet<&String> = remove.iter().collect();
         let merged_files: Vec<AuraFileRef> = index
             .files
@@ -4704,6 +4806,7 @@ pub fn append_aura_secret_m_with_removals(
             merge_tombstones(&index.tombstones, &remove, &[]),
             &index.sections,
             sink_start,
+            index.crypto_key.as_ref(),
         );
     }
     let codec_cfg = codec_cfg_for(level, method);
@@ -4711,8 +4814,12 @@ pub fn append_aura_secret_m_with_removals(
     let crypto: Option<(AuraKey, [u8; 24])> = resolve_index_key(&index, secret)?;
 
     // 0-1) сохранить crash-tail, добавить резервную копию и fsync
-    let (nonce_start_index, old_trailer, sink_start) =
-        prepare_append(path, &index, (fo, fl))?;
+    let (nonce_start_index, old_trailer, sink_start) = prepare_append(
+        path,
+        &index,
+        (fo, fl),
+        crypto.as_ref().map(|(k, _)| k),
+    )?;
 
     // 2) новые чанки — в конец файла, после резервных копий
     // FEC-блоки есть только если они есть у исходного архива (этап 5):
@@ -4783,13 +4890,13 @@ pub fn append_aura_secret_m_with_removals(
         &names.iter().copied().collect::<Vec<_>>(),
     );
     let footer = build_footer(&merged_files, &merged_chunks, &tombstones, &index.sections)?;
-    let footer_hash = blake3::hash(&footer);
+    let footer_hash = footer_mac(&footer, index.crypto_key.as_ref());
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
         footer.len() as u64,
         footer_offset,
         total_orig,
-        footer_hash.as_bytes(),
+        &footer_hash,
         new_flags,
     )?;
     {
@@ -4834,7 +4941,8 @@ pub fn gc_aura_secret(
     secret: Option<&AuraSecret>,
     method: CompressMethod,
 ) -> Result<(u64, u64), String> {
-    let (index, _fo, _fl) = open_index(path)?;
+    // Раунд 58 (64): зашифрованный архив запечатан — секрет обязателен
+    let (index, _fo, _fl) = open_index_secret(path, secret)?;
     if index.tombstones.is_empty() {
         return Err("В архиве нет tombstones — GC нечего чистить".into());
     }
@@ -4927,7 +5035,7 @@ pub fn gc_aura_secret(
         let p = pack_dedup(
             &entries,
             cfg,
-            crypto_ctx,
+            crypto_ctx.clone(),
             0,
             0,
             fec,
@@ -4944,7 +5052,7 @@ pub fn gc_aura_secret(
             end_pos: p.end_pos,
         }
     } else {
-        let p = pack_entries(&entries, cfg, crypto_ctx, 0, 0, fec, &tmp, header_len, None)?;
+        let p = pack_entries(&entries, cfg, crypto_ctx.clone(), 0, 0, fec, &tmp, header_len, None)?;
         GcPacked {
             files: p.files,
             chunks: p.chunks,
@@ -4971,13 +5079,13 @@ pub fn gc_aura_secret(
             0
         };
     let footer = build_footer(&new_files, &packed.chunks, &[], carried_env.as_slice())?;
-    let footer_hash = blake3::hash(&footer);
+    let footer_hash = footer_mac(&footer, crypto_ctx.as_ref().map(|(k, _)| k));
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
         footer.len() as u64,
         footer_offset,
         total_orig,
-        footer_hash.as_bytes(),
+        &footer_hash,
         flags,
     )?;
     {
@@ -5087,6 +5195,23 @@ fn resolve_index_key(
             return Err("Архив не зашифрован — пароль/ключ не применяются".into());
         }
         return Ok(None);
+    }
+    // Раунд 58 (64): ключ мог быть уже выведен open_index_secret
+    // (Argon2 дорог). Но секрет операции ОБЯЗАН совпадать с секретом
+    // архива — иначе «извлечение с чужим/пустым паролем» прошло бы по
+    // кэшированному ключу. Строгая проверка: выводим заново и сверяем.
+    if let Some(k) = &index.crypto_key {
+        let Some(s) = secret else {
+            return Err("Требуется пароль или ML-KEM-ключ".into());
+        };
+        let fresh = chunk_crypto_ctx(index, Some(s))?;
+        let Some((fk, base)) = fresh else {
+            return Err("Повреждённый индекс .aura (шифрование)".into());
+        };
+        if fk.as_slice() != k.as_slice() {
+            return Err("Неверный пароль или ключ не открывает архив".into());
+        }
+        return Ok(Some((k.clone(), base)));
     }
     chunk_crypto_ctx(index, secret)
 }
@@ -5374,7 +5499,7 @@ pub fn extract_aura_secret(
     let chunk_total = used_chunks.len();
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
     let offsets = std::sync::Arc::new(prepare_chunks(index, file_len)?);
-    let crypto = std::sync::Arc::new(chunk_crypto_ctx(index, secret)?);
+    let crypto = std::sync::Arc::new(resolve_index_key(index, secret)?);
     std::thread::scope(|s| -> Result<(), String> {
         // Раунд 58: финализация файлов (flush + mtime + commit/rename) — в
         // отдельном потоке. На корпусах из тысяч мелких файлов это перекрывает
@@ -5564,7 +5689,7 @@ fn extract_aura_dedup(
     }
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
     let offsets = prepare_chunks(index, file_len)?;
-    let crypto = chunk_crypto_ctx(index, secret)?;
+    let crypto = resolve_index_key(index, secret)?;
     let mut fh = super::volumes::AuraReader::open(path)?;
     const CACHE_CAP: usize = 160 * 1024 * 1024;
     let mut cache = FifoChunkCache::new(CACHE_CAP);
@@ -5730,7 +5855,7 @@ pub fn extract_selected_aura_secret(
     // output, so memory scaled with the entire selected archive.
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
     let offsets = prepare_chunks(index, file_len)?;
-    let crypto = chunk_crypto_ctx(index, secret)?;
+    let crypto = resolve_index_key(index, secret)?;
     let mut fh = super::volumes::AuraReader::open(path)?;
     const CACHE_CAP: usize = 160 * 1024 * 1024;
     let mut cache = FifoChunkCache::new(CACHE_CAP);
@@ -5829,7 +5954,7 @@ pub fn verify_aura_secret(
     let used_chunks = std::sync::Arc::new(used_chunks);
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
     let offsets = std::sync::Arc::new(prepare_chunks(index, file_len)?);
-    let crypto = std::sync::Arc::new(chunk_crypto_ctx(index, secret)?);
+    let crypto = std::sync::Arc::new(resolve_index_key(index, secret)?);
     std::thread::scope(|s| -> Result<(), String> {
         // локальный счётчик (см. extract_aura: глобальный static — гонка)
         let next_chunk = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6747,7 +6872,7 @@ mod crypto_tests {
         let (_, _, _, _, flags) = read_trailer(&std::fs::read(&arc).unwrap()).unwrap();
         assert!(flags & FLAG_ENCRYPTED != 0);
 
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("пароль123".into()))).unwrap();
         assert!(index.crypto.is_some(), "заголовок шифрования прочитан");
 
         // без пароля — честная ошибка
@@ -6777,7 +6902,7 @@ mod crypto_tests {
         std::fs::write(&a, b"selected secret ".repeat(20000)).unwrap();
         let arc = d.join("s.aura");
         compress_aura_pw(&[a.clone()], &arc, 4, Some("верный")).unwrap();
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("верный".into()))).unwrap();
         let r = extract_selected_aura(&arc, &d.join("out"), &index, &[0], Some("неверный"));
         assert!(
             r.is_err(),
@@ -6796,7 +6921,7 @@ mod crypto_tests {
         std::fs::write(&src, vec![0u8; 64 * 1024]).unwrap();
         let arc = d.join("enc0.aura");
         compress_aura_pw(&[src.clone()], &arc, 0, Some("pw")).unwrap();
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("pw".into()))).unwrap();
         extract_aura(&arc, &d.join("out"), &index, Some("pw")).unwrap();
         assert_eq!(
             std::fs::read(d.join("out").join("media.bin")).unwrap(),
@@ -7098,7 +7223,7 @@ mod append_tests {
         compress_aura_kem(&[a.clone()], &arc, 4, CompressMethod::Hybr, false, &[pk, pk2.clone()]).unwrap();
 
         // пароль к KEM-архиву не подходит; нешифрованный? он зашифрован
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::MlKem(sk.clone()))).unwrap();
         assert!(index.crypto.is_some());
         assert!(index.kem_envelope.is_some());
         assert!(extract_aura(&arc, &d.join("out_bad"), &index, Some("pw")).is_err());
@@ -7125,23 +7250,23 @@ mod append_tests {
             &[],
         )
         .unwrap();
-        let (index2, _, _) = open_index(&arc).unwrap();
+        let (index2, _, _) = open_index_secret(&arc, Some(&AuraSecret::MlKem(sk.clone()))).unwrap();
         assert!(index2.kem_envelope.is_some(), "конверт пережил append");
         extract_aura_secret(&arc, &d.join("out2"), &index2, Some(&AuraSecret::MlKem(sk.clone()))).unwrap();
         assert_eq!(std::fs::read(d.join("out2").join("b.txt")).unwrap(), b"BBB".repeat(1000));
         assert_eq!(std::fs::read(d.join("out2").join("a.txt")).unwrap(), b"AAA".repeat(50_000));
 
-        // удаление без перепаковки тоже работает без ключа
-        append_aura_m_with_removals(
+        // Раунд 58 (64): архив запечатан — удаление требует ключа (MAC)
+        append_aura_secret_m_with_removals(
             &arc,
             &[],
             4,
-            None,
+            Some(&AuraSecret::MlKem(sk.clone())),
             CompressMethod::Hybr,
             &["b.txt".to_string()],
         )
         .unwrap();
-        let (index3, _, _) = open_index(&arc).unwrap();
+        let (index3, _, _) = open_index_secret(&arc, Some(&AuraSecret::MlKem(sk.clone()))).unwrap();
         assert!(!index3.files.iter().any(|f| f.name == "b.txt"));
         verify_aura_secret(&arc, &index3, Some(&AuraSecret::MlKem(sk))).unwrap();
         let _ = std::fs::remove_dir_all(&d);
@@ -7162,7 +7287,7 @@ mod append_tests {
         assert!(append_aura(&arc, &[b.clone()], 5, None).is_err());
         append_aura(&arc, &[b.clone()], 5, Some("пароль")).unwrap();
 
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         extract_aura(&arc, &d.join("out"), &index, Some("пароль")).unwrap();
         assert_eq!(
             std::fs::read(d.join("out").join("b.txt")).unwrap(),
@@ -7187,10 +7312,10 @@ mod append_tests {
         let arc = d.join("nonce-retry.aura");
         compress_aura_pw(&[original], &arc, 5, Some("pw")).unwrap();
 
-        let (index, footer_offset, footer_len) = open_index(&arc).unwrap();
+        let (index, footer_offset, footer_len) = open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         let old_len = std::fs::metadata(&arc).unwrap().len();
         let (failed_nonce_start, _, sink_start) =
-            prepare_append(&arc, &index, (footer_offset, footer_len)).unwrap();
+            prepare_append(&arc, &index, (footer_offset, footer_len), None).unwrap();
         assert_eq!(
             failed_nonce_start,
             old_len + index.chunks.len() as u64,
@@ -7332,10 +7457,10 @@ mod append_tests {
         std::fs::write(&retry, b"retry append payload".repeat(1024)).unwrap();
         let committed = d.join("committed.aura");
         compress_aura_pw(&[original.clone()], &committed, 5, Some("pw")).unwrap();
-        let (before, _, _) = open_index(&committed).unwrap();
+        let (before, _, _) = open_index_secret(&committed, Some(&AuraSecret::Password("pw".into()))).unwrap();
         append_aura(&committed, &[failed_append], 5, Some("pw")).unwrap();
 
-        let (first_append, footer_offset, footer_len) = open_index(&committed).unwrap();
+        let (first_append, footer_offset, footer_len) = open_index_secret(&committed, Some(&AuraSecret::Password("pw".into()))).unwrap();
         assert_eq!(first_append.files.len(), before.files.len() + 1);
         let failed_nonce = first_append
             .chunks
@@ -7359,7 +7484,7 @@ mod append_tests {
             file.sync_all().unwrap();
             drop(file);
 
-            let (recovered, _, _) = open_index(&arc)
+            let (recovered, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("pw".into())))
                 .unwrap_or_else(|error| panic!("{label}: failed to recover: {error}"));
             assert_eq!(recovered.files.len(), before.files.len(), "{label}");
             assert!(recovered.files.iter().any(|entry| entry.name == "original.txt"));
@@ -7370,7 +7495,7 @@ mod append_tests {
 
             append_aura(&arc, &[retry.clone()], 5, Some("pw"))
                 .unwrap_or_else(|error| panic!("{label}: retry failed: {error}"));
-            let (retried, _, _) = open_index(&arc)
+            let (retried, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("pw".into())))
                 .unwrap_or_else(|error| panic!("{label}: index after retry failed: {error}"));
             assert!(
                 retried.files.iter().any(|entry| entry.name == "retry.txt"),
@@ -7769,11 +7894,11 @@ mod dedup_tests {
         std::fs::write(&b, &second).unwrap();
         let arc = d.join("dd.aura");
         compress_aura_dedup_pw(&[a.clone()], &arc, 4, Some("пароль")).unwrap();
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         assert!(index.flags & FLAG_ENCRYPTED != 0);
 
         append_aura(&arc, &[b.clone()], 4, Some("пароль")).unwrap();
-        let (index2, _, _) = open_index(&arc).unwrap();
+        let (index2, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         assert!(
             index2.flags & FLAG_ENCRYPTED != 0,
             "append не должен терять FLAG_ENCRYPTED"
@@ -7796,7 +7921,7 @@ mod dedup_tests {
         std::fs::write(&a, &payload).unwrap();
         let arc = d.join("dd.aura");
         compress_aura_dedup_pw(&[a.clone()], &arc, 4, Some("пароль")).unwrap();
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         assert!(index.flags & FLAG_ENCRYPTED != 0);
         assert!(index.flags & FLAG_HAS_DEDUP != 0);
         // порча субблока чанка → FEC-восстановление на дедуп-архиве
@@ -7813,7 +7938,7 @@ mod dedup_tests {
             *b ^= 0x5A;
         }
         std::fs::write(&arc, bytes).unwrap();
-        let (index2, _, _) = open_index(&arc).unwrap();
+        let (index2, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         extract_aura(&arc, &d.join("out"), &index2, Some("пароль"))
             .expect("восстановление на дедуп-архиве");
         assert_eq!(std::fs::read(d.join("out").join("a.bin")).unwrap(), payload);
@@ -7940,7 +8065,7 @@ mod precomp_png_tests {
         let arc = d.join("s.aura");
         // solid-путь с шифрованием
         compress_aura_pw(&[src.clone()], &arc, 6, Some("pw")).unwrap();
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("pw".into()))).unwrap();
         assert!(index.files.iter().any(|f| f.precomp_png));
         extract_aura(&arc, &d.join("out"), &index, Some("pw")).unwrap();
         assert_eq!(std::fs::read(d.join("out").join("img.png")).unwrap(), png);
@@ -8549,7 +8674,7 @@ mod delta_tests {
         )
         .unwrap();
         // получатель открывает
-        let (index, _, _) = open_index(&arc).unwrap();
+        let (index, _, _) = open_index_secret(&arc, Some(&AuraSecret::MlKem(sk_recipient.clone()))).unwrap();
         extract_aura_secret(
             &arc,
             &d.join("out"),
@@ -8561,9 +8686,11 @@ mod delta_tests {
             std::fs::read(d.join("out").join("data.txt")).unwrap(),
             b"secret for recipient"
         );
-        // создатель (пароль/чужой секрет) — ошибка
-        let (index2, _, _) = open_index(&arc).unwrap();
-        assert!(extract_aura(&arc, &d.join("out2"), &index2, None).is_err());
+        // создатель (пароль/чужой секрет) — ошибка: чужой ключ не
+        // декапсулирует конверт, открытие запечатанного индекса невозможно
+        let (sk_wrong, _) = crate::kem::generate_pair().unwrap();
+        assert!(open_index_secret(&arc, Some(&AuraSecret::MlKem(sk_wrong))).is_err());
+        assert!(open_index_secret(&arc, None).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -8585,7 +8712,7 @@ mod delta_tests {
             getrandom::getrandom(&mut b).unwrap();
             b
         };
-        set_archive_uid(&arc, uid).expect("запись uid");
+        set_archive_uid(&arc, uid, None).expect("запись uid");
         assert_eq!(read_archive_uid(&arc).as_deref(), Some(crate::vault::hex_bytes(&uid).as_str()));
 
         // append: секция переносится, uid сохраняется
@@ -8603,7 +8730,7 @@ mod delta_tests {
         assert_eq!(std::fs::read(dst.join("extra.txt")).unwrap(), b"more");
 
         // перезапись тем же uid — идемпотентно, чтение не меняется
-        set_archive_uid(&arc, uid).unwrap();
+        set_archive_uid(&arc, uid, None).unwrap();
         assert_eq!(read_archive_uid(&arc).as_deref(), Some(crate::vault::hex_bytes(&uid).as_str()));
         let _ = std::fs::remove_dir_all(&d);
     }

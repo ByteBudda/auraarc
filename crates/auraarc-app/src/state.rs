@@ -1,7 +1,8 @@
 //! Состояние приложения AuraArc и все действия пользователя.
 
 use auraarc_core::archives::{
-    list_entries, ArchiveEntry, AuraAuth, CompressMethod, CompressOptions, Format,
+    list_entries, list_entries_with_secret, ArchiveEntry, AuraAuth, CompressMethod,
+    CompressOptions, Format,
 };
 use gpui::{App, AppContext as _, AsyncWindowContext, Context, Entity, Global, WeakEntity, Window};
 use gpui_component::input::{InputEvent, InputState};
@@ -360,6 +361,9 @@ pub struct AuraApp {
     /// Раунд 58 (53): правка содержимого payload — список записей и
     /// отложенные изменения (замены/добавления/удаления).
     pub sfx_payload_files: Vec<(String, u64)>,
+    /// Раунд 58 (64): payload установщика запечатан (зашифрован) —
+    /// список появится после ввода пароля в поле SFX (Enter перечитает)
+    pub sfx_payload_locked: bool,
     pub sfx_replace: Vec<(String, std::path::PathBuf)>,
     pub sfx_add: Vec<std::path::PathBuf>,
     pub sfx_remove: Vec<String>,
@@ -649,6 +653,14 @@ impl AuraApp {
         });
         let sfx_pw =
             cx.new(|cx| InputState::new(window, cx).placeholder("Пароль payload (опционально)"));
+        // Раунд 58 (64): Enter в поле пароля SFX перечитывает список
+        // payload запечатанного установщика
+        cx.subscribe(&sfx_pw, |this, _, ev: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.sfx_payload_reload(cx);
+            }
+        })
+        .detach();
         let sfx_keys = cx.new(|cx| {
             InputState::new(window, cx).placeholder("ключ1, ключ2 — спрашиваются при установке")
         });
@@ -722,6 +734,7 @@ impl AuraApp {
             sfx_edit_path: None,
             sfx_edit_cfg: None,
             sfx_payload_files: Vec::new(),
+            sfx_payload_locked: false,
             sfx_replace: Vec::new(),
             sfx_add: Vec::new(),
             sfx_remove: Vec::new(),
@@ -925,11 +938,32 @@ impl AuraApp {
     pub fn open_archive(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Не переносим пароль предыдущего архива на новый контекст.
         self.set_last_password(None);
-        // Раунд 58 (39): KEM-архив открывается без ключа (футер в открытом
-        // тексте); ключ нужен только для извлечения/добавления.
+        // Раунд 58 (64): зашифрованный архив запечатан (MAC футера под
+        // ключом) — открытый текст доступа к списку больше нет: KEM
+        // требует ключ (kem_gate), парольный — оверлей пароля.
         let is_kem = auraarc_core::archives::aura_is_kem(&path);
+        if is_kem {
+            let Some(sk) = self.kem_gate(&path, window, cx) else {
+                return;
+            };
+            match list_entries_with_secret(
+                &path,
+                Some(&auraarc_core::aura::AuraSecret::MlKem(sk)),
+            ) {
+                Ok(entries) => {
+                    self.remember_kem_key_for(&path);
+                    self.apply_browse(entries, path, window, cx);
+                }
+                Err(e) => {
+                    self.settings.remove_recent(&path);
+                    self.refresh_recent_archive_info(cx);
+                    self.toast_err(format!("Не удалось открыть архив: {e}"), window, cx)
+                }
+            }
+            return;
+        }
         // зашифрованный архив — сначала пароль (оверлей «Открыть»)
-        if auraarc_core::archives::password_required(&path) && !is_kem {
+        if auraarc_core::archives::password_required(&path) {
             self.ask_password(PwMode::Browse, path, PathBuf::new(), None, cx);
             return;
         }
@@ -1087,6 +1121,43 @@ impl AuraApp {
     ) {
         let password_required =
             auraarc_core::archives::password_required(&path);
+        // Раунд 58 (64): KEM-архив запечатан — удаление требует ключа
+        if auraarc_core::archives::aura_is_kem(&path) {
+            let Some(sk) = self.kem_gate_nowin(&path, cx) else {
+                return;
+            };
+            if self.busy_notify(cx) {
+                return;
+            }
+            let handle = rewrite::run_delete_secret(
+                path.clone(),
+                indices,
+                Some(auraarc_core::aura::AuraSecret::MlKem(sk)),
+            );
+            let subtitle = path.to_string_lossy().to_string();
+            let gw = crate::cliwin::gui_open(
+                "AuraArc — Удаление",
+                "Изменение архива",
+                &subtitle,
+                handle.cleanup.clone(),
+                handle.cancel.clone(),
+                handle.pause.clone(),
+                self.settings.dark_theme,
+                cx,
+            );
+            let result_dir = path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .to_path_buf();
+            self.begin_op_edited_result_w(
+                "Удаление из архива…",
+                handle,
+                gw,
+                result_dir,
+                cx,
+            );
+            return;
+        }
         let pw = if password_required {
             self.last_password.clone()
         } else {
@@ -1910,10 +1981,11 @@ impl AuraApp {
                 .unwrap_or(false);
             // конфликты считаем В ФОНЕ: list_entries_with_password — полный
             // парс индекса, на большом/сетевом архиве заморозил бы UI-поток.
-            // Раунд 58 (49): аудит K6 — для KEM-архива индекс тоже читается
-            // без ключа: конфликты считаем, «Подтверждать перезапись» работал
-            let needs_pw = auraarc_core::archives::password_required(&path)
-                && !auraarc_core::archives::aura_is_kem(&path);
+            // Раунд 58 (64): зашифрованный архив запечатан — список без
+            // секрета не читается, поэтому для защищённых архивов конфликты
+            // не считаются заранее; KEM-гейт сработает ниже и ow-диалог
+            // возьмёт ключ из kem_gate_nowin.
+            let needs_pw = auraarc_core::archives::password_required(&path);
             let conflicts_out = if needs_pw {
                 (0usize, Vec::new(), 0usize)
             } else {
@@ -2346,8 +2418,30 @@ impl AuraApp {
             self.toast_err("GC доступен только для архивов .aura", window, cx);
             return;
         }
-        // tombstones видны без ключа (футер открыт)
-        let has_tombstones = auraarc_core::aura::open_index(&path)
+        // Раунд 58 (64): запечатанный архив — проверка tombstones требует
+        // секрета, поэтому гейт идёт ПЕРЕД проверкой.
+        let gc_secret: Option<auraarc_core::aura::AuraSecret> =
+            if auraarc_core::archives::aura_is_kem(&path) {
+                self.kem_gate(&path, window, cx).map(|sk| {
+                    auraarc_core::aura::AuraSecret::MlKem(sk)
+                })
+            } else if auraarc_core::archives::password_required(&path) {
+                self.last_password
+                    .clone()
+                    .map(auraarc_core::aura::AuraSecret::Password)
+            } else {
+                None
+            };
+        if auraarc_core::archives::password_required(&path) && gc_secret.is_none() {
+            // ключ/пароль недоступны — гейт уже перевёл в Менеджер ключей,
+            // парольный запросим оверлеем
+            if !auraarc_core::archives::aura_is_kem(&path) {
+                let dir = std::env::temp_dir();
+                self.ask_password(PwMode::Gc, path, dir, None, cx);
+            }
+            return;
+        }
+        let has_tombstones = auraarc_core::aura::open_index_secret(&path, gc_secret.as_ref())
             .map(|(idx, _, _)| !idx.tombstones.is_empty())
             .unwrap_or(false);
         if !has_tombstones {
@@ -4125,10 +4219,13 @@ impl AuraApp {
             match dialog::await_dialog(rx, &mut cx).await {
                 Ok(Some(path)) => {
                     let loaded = auraarc_core::sfx::read_installer_sfx_config(&path);
-                    // Раунд 58 (53): список записей payload — в фоне
+                    // Раунд 58 (53): список записей payload — в фоне.
+                    // Раунд 58 (64): payload зашифрованного установщика
+                    // запечатан — список появится после ввода пароля
+                    // (Enter в поле пароля перечитывает список)
                     let path2 = path.clone();
                     let files = std::thread::spawn(move || {
-                        auraarc_core::sfx::installer_payload_entries(&path2)
+                        auraarc_core::sfx::installer_payload_entries(&path2, None)
                     });
                     let files = files.join().unwrap_or_else(|_| Err("поток".into()));
                     with_app(&mut cx, |app_entity, window, app| {
@@ -4153,7 +4250,17 @@ impl AuraApp {
                                 this.run_wait = cfg.run_wait;
                                 this.sfx_module = cfg.module.clone();
                                 // Раунд 58 (53): список payload + сброс отложенных правок
-                                this.sfx_payload_files = files.unwrap_or_default();
+                                match &files {
+                                    Err(e) if e.contains("запечатан") || e.contains("пароль") => {
+                                        this.sfx_payload_locked = true;
+                                        this.sfx_payload_files = Vec::new();
+                                    }
+                                    _ => {
+                                        this.sfx_payload_locked = false;
+                                        this.sfx_payload_files =
+                                            files.clone().unwrap_or_default();
+                                    }
+                                }
                                 this.sfx_replace.clear();
                                 this.sfx_add.clear();
                                 this.sfx_remove.clear();
@@ -4737,6 +4844,30 @@ impl AuraApp {
     /// Картинка конвертируется в 32bpp BMP + base64; README/лицензия — текст файлов.
     /// Ошибки показываются тостом; при ошибке соответствующее поле остаётся пустым.
     /// Раунд 56: пароль payload — текст поля пароля (пусто → None).
+    /// Раунд 58 (64): перечитать список payload установщика с паролем
+    /// (Enter в поле пароля SFX; список зашифрованного payload запечатан).
+    pub fn sfx_payload_reload(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.sfx_edit_path.clone() else {
+            return;
+        };
+        if !self.sfx_payload_locked {
+            return;
+        }
+        let pw = self.sfx_pw_pw(cx);
+        let task = std::thread::spawn(move || {
+            auraarc_core::sfx::installer_payload_entries(&path, pw.as_deref())
+        });
+        let res = task.join().unwrap_or_else(|_| Err("поток".into()));
+        match res {
+            Ok(files) => {
+                self.sfx_payload_files = files;
+                self.sfx_payload_locked = false;
+            }
+            Err(_) => {}
+        }
+        cx.notify();
+    }
+
     fn sfx_pw_pw(&self, cx: &Context<Self>) -> Option<String> {
         let pw = self.sfx_pw.read(cx).value().to_string();
         let pw = pw.trim().to_string();

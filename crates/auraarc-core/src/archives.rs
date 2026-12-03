@@ -596,8 +596,20 @@ pub fn list_entries_with_password(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Vec<ArchiveEntry>> {
+    list_entries_with_secret(
+        path,
+        password.map(|p| crate::aura::AuraSecret::Password(p.to_string())).as_ref(),
+    )
+}
+
+/// Раунд 58 (64): список записей с явным секретом. Зашифрованный .aura
+/// запечатан (MAC футера) — без секрета список не читается.
+pub fn list_entries_with_secret(
+    path: &Path,
+    secret: Option<&crate::aura::AuraSecret>,
+) -> Result<Vec<ArchiveEntry>> {
     if is_aura(path) {
-        let (index, _, _) = crate::aura::open_index(path)?;
+        let (index, _, _) = crate::aura::open_index_secret(path, secret)?;
         // раунд 52 (кли): колонка «Сжатие» в Обзоре была всегда 0% — packed
         // не заполнялся. Solid-чанки общие между файлами: атрибуция сжатого
         // объёма пропорционально доле исходных байтов файла в чанке.
@@ -646,8 +658,12 @@ pub fn list_entries_with_password(
         synthesize_dirs(&mut entries);
         return Ok(entries);
     }
+    let pw = secret.and_then(|s| match s {
+        crate::aura::AuraSecret::Password(p) => Some(p.as_str()),
+        _ => None,
+    });
     let res =
-        aura_arc::entries_with_password(path, detector().as_ref(), password).map_err(err_str)?;
+        aura_arc::entries_with_password(path, detector().as_ref(), pw).map_err(err_str)?;
     let mut entries: Vec<ArchiveEntry> = res
         .entries
         .iter()
@@ -778,16 +794,10 @@ fn auth_parts(auth: Option<&AuraAuth>) -> (Option<String>, Option<crate::aura::A
 
 /// Зашифрован ли .aura через ML-KEM-конверт (GUI: ключ из настроек, не пароль).
 pub fn aura_is_kem(path: &Path) -> bool {
-    if !is_aura(path) {
-        return false;
-    }
-    crate::aura::open_index(path)
-        .ok()
-        .and_then(|(index, _, _)| {
-            index
-                .crypto
-                .map(|p| matches!(p.mode, crate::aura::CryptoMode::MlKem768))
-        })
+    // Раунд 58 (64): футер запечатан — режим защиты читаем из
+    // 64-байтного заголовка шифрования, без открытия индекса
+    crate::aura::read_crypto_mode(path)
+        .map(|m| matches!(m, crate::aura::CryptoMode::MlKem768))
         .unwrap_or(false)
 }
 
@@ -808,7 +818,7 @@ pub fn extract_with_secret(path: &Path, dir: &Path, sk: &crate::kem::MlKemSecret
 fn extract_with_auth(path: &Path, dir: &Path, auth: Option<&AuraAuth>) -> Result<()> {
     if is_aura(path) {
         let (_, secret) = auth_parts(auth);
-        let (index, _, _) = crate::aura::open_index(path)?;
+        let (index, _, _) = crate::aura::open_index_secret(path, secret.as_ref())?;
         return crate::aura::extract_aura_secret(path, dir, &index, secret.as_ref());
     }
     let password = auth_parts(auth).0;
@@ -871,7 +881,7 @@ fn extract_selected_with_auth(
     let (pw, secret) = auth_parts(auth);
     let pw_ref = pw.as_deref();
     if is_aura(path) {
-        let (index, _, _) = crate::aura::open_index(path)?;
+        let (index, _, _) = crate::aura::open_index_secret(path, secret.as_ref())?;
         return crate::aura::extract_selected_aura_secret(path, dir, &index, indices, secret.as_ref());
     }
     let all = list_entries_with_password(path, pw_ref)?;
@@ -925,7 +935,10 @@ pub fn extract_selected_dedup_with_password(
     if is_aura(path) {
         // .aura: извлекаем только выбранные записи (нужные чанки),
         // а не весь архив ради нескольких файлов
-        let (index, _, _) = crate::aura::open_index(path)?;
+        let (index, _, _) = crate::aura::open_index_secret(
+            path,
+            password.map(|p| crate::aura::AuraSecret::Password(p.to_string())).as_ref(),
+        )?;
         crate::aura::extract_selected_aura(path, temp.path(), &index, indices, password)?;
     } else {
         extract_with_password(path, temp.path(), password)?;
@@ -1058,7 +1071,7 @@ fn extract_selected_flat_auth(
     if is_aura(path) {
         // .aura: извлекаем ВСЕ выбранные записи ОДНИМ вызовом — иначе
         // каждый solid-чанк читается и проверяется по числу записей в нём
-        let (index, _, _) = crate::aura::open_index(path)?;
+        let (index, _, _) = crate::aura::open_index_secret(path, secret.as_ref())?;
         crate::aura::extract_selected_aura_secret(path, temp.path(), &index, indices, secret.as_ref())?;
     } else {
         extract_with_auth(path, temp.path(), auth)?;

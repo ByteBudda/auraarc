@@ -1181,6 +1181,7 @@ pub fn read_installer_sfx_config(path: &std::path::Path) -> Result<SfxConfig, St
 /// (имя, размер) — для панели правки содержимого в GUI.
 pub fn installer_payload_entries(
     path: &std::path::Path,
+    password: Option<&str>,
 ) -> Result<Vec<(String, u64)>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).map_err(|e| format!("чтение установщика: {e}"))?;
@@ -1208,8 +1209,11 @@ pub fn installer_payload_entries(
             copy_range(&mut f, trailer.arc_offset, trailer.arc_len, &mut out)
                 .map_err(|e| e.to_string())?;
         }
-        let (index, _, _) =
-            crate::aura::open_index(&tmp).map_err(|e| format!("payload: {e}"))?;
+        let (index, _, _) = crate::aura::open_index_secret(
+            &tmp,
+            password.map(|p| crate::aura::AuraSecret::Password(p.to_string())).as_ref(),
+        )
+        .map_err(|e| format!("payload: {e}"))?;
         Ok(index
             .files
             .iter()

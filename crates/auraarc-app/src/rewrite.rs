@@ -54,6 +54,24 @@ fn entries_of(
     auraarc_core::archives::list_entries_with_password(path, password).map_err(|e| e.to_string())
 }
 
+/// Раунд 58 (64): список записей с явным секретом (запечатанный .aura).
+fn entries_of_secret(
+    path: &Path,
+    secret: Option<&auraarc_core::aura::AuraSecret>,
+) -> Result<Vec<auraarc_core::archives::ArchiveEntry>, String> {
+    auraarc_core::archives::list_entries_with_secret(path, secret).map_err(|e| e.to_string())
+}
+
+/// Пароль из секрета (не-aura форматы умеют только пароль).
+fn secret_password(
+    secret: Option<&auraarc_core::aura::AuraSecret>,
+) -> Option<&str> {
+    match secret {
+        Some(auraarc_core::aura::AuraSecret::Password(p)) => Some(p.as_str()),
+        _ => None,
+    }
+}
+
 /// Формат и опции пересборки: сохраняем формат исходника и пароль.
 fn rebuild_opts(path: &Path, password: Option<&str>) -> Result<CompressOptions, String> {
     let format = auraarc_core::archives::detect_format(path)
@@ -165,13 +183,28 @@ fn rebuild(
 
 /// Удалить записи из архива (indices — позиции записей).
 pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) -> OpHandle {
+    run_delete_secret(
+        path,
+        indices,
+        password
+            .map(|p| auraarc_core::aura::AuraSecret::Password(p)),
+    )
+}
+
+/// Раунд 58 (64): удаление с явным секретом — зашифрованный .aura
+/// запечатан: tombstone-перезапись футера требует ключа (MAC).
+pub fn run_delete_secret(
+    path: PathBuf,
+    indices: Vec<u32>,
+    secret: Option<auraarc_core::aura::AuraSecret>,
+) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         // Раунд 58 (38): .aura — удаление БЕЗ перепаковки: tombstone-секция
         // футера переписывается мгновенно, чанки остаются (дедуп живёт).
         // Не-aura форматы по-прежнему через извлечение + пересборку.
         if auraarc_core::archives::is_aura(&path) {
             let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
-                let entries = entries_of(&path, None)?;
+                let entries = entries_of_secret(&path, secret.as_ref())?;
                 let mut targets: Vec<String> = Vec::new();
                 for i in &indices {
                     let Some(e) = entries.get(*i as usize) else { continue };
@@ -196,11 +229,11 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
                 }
                 let n = targets.len();
                 let _guard = install_progress(tx.clone(), "Удаление (без перепаковки)", Some(1), Some(n as u64), cancel, pause);
-                auraarc_core::aura::append_aura_m_with_removals(
+                auraarc_core::aura::append_aura_secret_m_with_removals(
                     &path,
                     &[],
                     6,
-                    None,
+                    secret.as_ref(),
                     auraarc_core::archives::CompressMethod::Hybr,
                     &targets,
                 )
@@ -222,7 +255,8 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
 
         let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
             std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-            let entries = entries_of(&path, password.as_deref())?;
+            let pw = secret_password(secret.as_ref()).map(str::to_string);
+            let entries = entries_of(&path, pw.as_deref())?;
             let targets: Vec<String> = indices
                 .iter()
                 .filter_map(|i| entries.get(*i as usize))
@@ -231,7 +265,7 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
             if targets.is_empty() {
                 return Err("Записи не найдены".to_string());
             }
-            let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
+            let totals = auraarc_core::archives::list_totals(&path, pw.as_deref());
             {
                 let _guard = install_progress(
                     tx.clone(),
@@ -241,7 +275,7 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
                     cancel,
                     pause,
                 );
-                auraarc_core::archives::extract_with_password(&path, &tmp, password.as_deref())
+                auraarc_core::archives::extract_with_password(&path, &tmp, pw.as_deref())
                     .map_err(|e| e.to_string())?;
             }
             for rel in &targets {
@@ -262,7 +296,7 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
                 &tx,
                 &path,
                 &tmp,
-                password.as_deref(),
+                pw.as_deref(),
                 "Удалено",
                 temp_output
                     .as_deref()
