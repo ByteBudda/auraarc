@@ -332,7 +332,6 @@ impl SplitStreams {
     }
 }
 
-
 // ---------------------------------------------------------------------
 // Битовый писатель/читатель (LSB-first)
 // ---------------------------------------------------------------------
@@ -674,14 +673,7 @@ fn find_match(
                     if c4s.iter().any(|&e| entry_pos(e) as usize == candidate) {
                         continue;
                     }
-                    consider_candidate(
-                        data,
-                        i,
-                        candidate,
-                        match_cap,
-                        min_len,
-                        &mut best,
-                    );
+                    consider_candidate(data, i, candidate, match_cap, min_len, &mut best);
                 }
             }
         } else {
@@ -859,8 +851,7 @@ const OPT_RANGE_SLOT_RING: usize = MIN_MATCH + OPT_LEN_WINDOW + 1;
 const OPT_RANGE_EXPIRY_RING: usize = OPT_RANGE_SLOT_RING + 1;
 const OPT_RANGE_HEAP_REBUILD_LIMIT: usize = 1024;
 
-type OptRangeHeap =
-    std::collections::BinaryHeap<std::cmp::Reverse<(i64, usize, usize, u64)>>;
+type OptRangeHeap = std::collections::BinaryHeap<std::cmp::Reverse<(i64, usize, usize, u64)>>;
 
 #[derive(Clone, Copy)]
 struct PendingOptRange {
@@ -1020,9 +1011,7 @@ fn apply_opt_range_updates(
         } else {
             position.saturating_sub(choice[position] as usize)
         };
-        if range_cost < cost[position]
-            || (range_cost == cost[position] && source < old_source)
-        {
+        if range_cost < cost[position] || (range_cost == cost[position] && source < old_source) {
             cost[position] = range_cost;
             choice[position] = position.saturating_sub(source) as u32;
         }
@@ -1110,12 +1099,7 @@ fn hist_of(data: &[u8]) -> [u32; 256] {
     h
 }
 
-fn split_optimal(
-    data: &[u8],
-    start: usize,
-    cfg: HybrLevel,
-    ws: &mut LzWorkspace,
-) -> SplitStreams {
+fn split_optimal(data: &[u8], start: usize, cfg: HybrLevel, ws: &mut LzWorkspace) -> SplitStreams {
     let bits = cfg.bits;
     let n = data.len();
     let n_buckets = n.div_ceil(BUCKET_SIZE);
@@ -1153,7 +1137,9 @@ fn split_optimal(
     let low_q8 = offset_low_bits_factor(&greedy);
     // Проход 2: DP с ценами из прохода 1.
     ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-    let dp = dp_parse(data, start, cfg, ws, &lit_o1_p, tok_avg, ex_avg, &slot_p, low_q8);
+    let dp = dp_parse(
+        data, start, cfg, ws, &lit_o1_p, tok_avg, ex_avg, &slot_p, low_q8,
+    );
     // Точная закодированная стоимость обоих кандидатов (rANS) — DP не может
     // проиграть жадному: модель цен неточна на «чужих» распределениях, поэтому
     // решает реальное кодирование.
@@ -1190,7 +1176,9 @@ fn split_optimal(
         let slot_p2 = price_table(&sl_h2);
         let low_q82 = offset_low_bits_factor(&dp);
         ws.reset_for(n_buckets, bits, cfg.max_tables, n, cfg.ldm_chains);
-        let dp2 = dp_parse(data, start, cfg, ws, &lit_o1_p2, tok_avg2, ex_avg2, &slot_p2, low_q82);
+        let dp2 = dp_parse(
+            data, start, cfg, ws, &lit_o1_p2, tok_avg2, ex_avg2, &slot_p2, low_q82,
+        );
         let d2_cost = coded_total(&dp2);
         if std::env::var_os("AURA_OPT_DEBUG").is_some() {
             eprintln!("opt iter2: dp={} dp2={}", d_cost, d2_cost);
@@ -1420,7 +1408,8 @@ fn dp_parse(
                     for &r in &cur_rep {
                         if r != 0 && r <= gi && r <= max_off && r <= i + 1 {
                             let lo = gi - r;
-                            if u32::from_le_bytes(data[lo..lo + 4].try_into().unwrap()) != expect4r {
+                            if u32::from_le_bytes(data[lo..lo + 4].try_into().unwrap()) != expect4r
+                            {
                                 continue;
                             }
                             let l = match_len(data, lo, gi, rep_cap).min(m - i);
@@ -1445,8 +1434,7 @@ fn dp_parse(
                         } else {
                             0
                         };
-                        c
-                            + tok_avg as i64
+                        c + tok_avg as i64
                             + slot_p[slot.min(255)] as i64
                             + raw
                             + opt_len_extra(len, ex_avg)
@@ -1458,15 +1446,22 @@ fn dp_parse(
                     // rANS O0 стоит ~4–6 бит. 384 ед. = 6/64-бита.
                     const REP_MARKER_PRICE: i64 = 384;
                     let rep_total: i64 = if rep_ok {
-                        c + tok_avg as i64 + REP_MARKER_PRICE
-                            + opt_len_extra(rep_cand.1, ex_avg)
+                        c + tok_avg as i64 + REP_MARKER_PRICE + opt_len_extra(rep_cand.1, ex_avg)
                     } else {
                         i64::MAX / 8
                     };
                     let (use_off, use_len, base) = if rep_total < reg_total {
-                        (rep_cand.0, rep_cand.1, c + tok_avg as i64 + REP_MARKER_PRICE)
+                        (
+                            rep_cand.0,
+                            rep_cand.1,
+                            c + tok_avg as i64 + REP_MARKER_PRICE,
+                        )
                     } else {
-                        (off as usize, len0.min(m - i), reg_total - opt_len_extra(len0.min(m - i), ex_avg))
+                        (
+                            off as usize,
+                            len0.min(m - i),
+                            reg_total - opt_len_extra(len0.min(m - i), ex_avg),
+                        )
                     };
                     cand_off[i] = use_off as u32;
                     cand_len[i] = use_len as u16;
@@ -1721,7 +1716,10 @@ fn split_greedy_core(
                 }
             }
             let (r_off, r_len) = rep_best;
-            if r_len >= MIN_MATCH && r_len + 2 >= use_len.max(MIN_MATCH) && (use_len == 0 || r_off <= max_off) {
+            if r_len >= MIN_MATCH
+                && r_len + 2 >= use_len.max(MIN_MATCH)
+                && (use_len == 0 || r_off <= max_off)
+            {
                 use_off = r_off;
                 use_len = r_len;
                 rep_used = true;
@@ -1969,7 +1967,13 @@ pub fn join_with_history(
     history: &[u8],
     orig_len: usize,
 ) -> Result<Vec<u8>, String> {
-    join_inner_history(s, history, Some(orig_len), FORMAT_REP_MIN, orig_len.min(MAX_BLOCK))
+    join_inner_history(
+        s,
+        history,
+        Some(orig_len),
+        FORMAT_REP_MIN,
+        orig_len.min(MAX_BLOCK),
+    )
 }
 
 fn join_inner(
@@ -2052,25 +2056,25 @@ fn join_inner_history(
             offset = ro;
             rep.move_to_front(idx);
         } else {
-        if slot > MAX_OFFSET_SLOT {
-            return Err(format!(
-                "HYBR: offset slot {slot} превышает допустимый предел"
-            ));
-        }
-        let v = if slot == 0 {
-            0
-        } else {
-            (1u64 << (slot - 1)) | ob.read_bits(slot - 1)? as u64
-        };
-        let offset_value = v.checked_add(1).ok_or("HYBR: offset переполнен")?;
-        offset =
-            usize::try_from(offset_value).map_err(|_| "HYBR: offset вне адресного пространства")?;
-        if offset > MAX_WINDOW || offset > out.len() {
-            return Err("HYBR: offset за пределами данных".into());
-        }
-        if rep_version >= FORMAT_REP_MIN {
-            rep.push(offset);
-        }
+            if slot > MAX_OFFSET_SLOT {
+                return Err(format!(
+                    "HYBR: offset slot {slot} превышает допустимый предел"
+                ));
+            }
+            let v = if slot == 0 {
+                0
+            } else {
+                (1u64 << (slot - 1)) | ob.read_bits(slot - 1)? as u64
+            };
+            let offset_value = v.checked_add(1).ok_or("HYBR: offset переполнен")?;
+            offset = usize::try_from(offset_value)
+                .map_err(|_| "HYBR: offset вне адресного пространства")?;
+            if offset > MAX_WINDOW || offset > out.len() {
+                return Err("HYBR: offset за пределами данных".into());
+            }
+            if rep_version >= FORMAT_REP_MIN {
+                rep.push(offset);
+            }
         } // конец ветки не-rep
         let after_match = out
             .len()
@@ -2187,7 +2191,18 @@ mod tests {
             insert_pos_hashed(&mut four_way, pos, hashes, &data);
         }
         assert_eq!(
-            find_match(&four_way, &data, 32, hashes, 4, usize::MAX, 8, true, true, true),
+            find_match(
+                &four_way,
+                &data,
+                32,
+                hashes,
+                4,
+                usize::MAX,
+                8,
+                true,
+                true,
+                true
+            ),
             (32, 4),
             "the useful older candidate should survive three hash collisions"
         );
@@ -2197,7 +2212,18 @@ mod tests {
             insert_pos_hashed(&mut direct_mapped, pos, hashes, &data);
         }
         assert_eq!(
-            find_match(&direct_mapped, &data, 32, hashes, 4, usize::MAX, 8, true, true, true),
+            find_match(
+                &direct_mapped,
+                &data,
+                32,
+                hashes,
+                4,
+                usize::MAX,
+                8,
+                true,
+                true,
+                true
+            ),
             (0, 0),
             "single-slot table is expected to have evicted the match"
         );
@@ -2219,10 +2245,9 @@ mod tests {
 
             if pos + 8 <= data.len() {
                 let word8 = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
-                let expected_h8 =
-                    (word8.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 18)) as u32;
-                let expected_ldm = (word8.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-                    >> (64 - LDM_BITS)) as usize;
+                let expected_h8 = (word8.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 18)) as u32;
+                let expected_ldm =
+                    (word8.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) >> (64 - LDM_BITS)) as usize;
                 assert_eq!(hashes.word, word8);
                 assert_eq!(hashes.h8, expected_h8);
                 assert_eq!(hash8_ldm_value(hashes.word), expected_ldm);
@@ -2423,10 +2448,7 @@ mod tests {
         // Раунд 58 (3): после тег-фильтра/спарс-режима L5 тоже добирает дальние
         // повторы сквозь шум — требуем от L9 неухудшения относительно L5 и
         // строгого превосходства над однотабличным L2.
-        assert!(
-            max_slot9 >= max_slot5,
-            "L9 не хуже L5 (L5={max_slot5})"
-        );
+        assert!(max_slot9 >= max_slot5, "L9 не хуже L5 (L5={max_slot5})");
         assert!(
             max_slot9 > max_slot2,
             "L9 лучше однотабличного L2 (L2={max_slot2})"
@@ -2512,11 +2534,7 @@ mod opt_price_tests {
                 rans::encode(d, false).len().min(d.len())
             }
         };
-        l1
-            + o0(&s.tokens)
-            + o0(&s.offset_slots)
-            + o0(&s.extra_lens)
-            + o0(&s.offset_bits)
+        l1 + o0(&s.tokens) + o0(&s.offset_slots) + o0(&s.extra_lens) + o0(&s.offset_bits)
     }
 
     #[test]
@@ -2642,7 +2660,10 @@ mod opt_price_tests {
             cfg.ldm_chains,
         );
         let (greedy, sparse_prefix) = split_greedy_core(&data, 0, cfg, &mut ws);
-        assert!(!sparse_prefix, "this case must exercise the 10% gate, not sparse-prefix");
+        assert!(
+            !sparse_prefix,
+            "this case must exercise the 10% gate, not sparse-prefix"
+        );
         assert!(greedy_gain_below_dp_threshold(
             data.len(),
             super::coded_total(&greedy),

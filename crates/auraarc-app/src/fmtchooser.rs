@@ -5,15 +5,16 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, App, Context, Div, Entity, FontWeight,
-    IntoElement, ParentElement, Render, SharedString, Stateful, Styled, Window,
-    WindowControlArea,
+    div, prelude::*, px, App, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render,
+    SharedString, Stateful, Styled, Window, WindowControlArea,
 };
 use gpui_component::init as init_ui;
 use gpui_component::{
+    h_flex,
     input::{Input, InputState},
     slider::{Slider, SliderEvent, SliderState},
-    h_flex, v_flex, switch::Switch,
+    switch::Switch,
+    v_flex,
 };
 
 use auraarc_core::archives::Format;
@@ -139,15 +140,20 @@ impl FormatChooser {
             .w_full()
             .flex_wrap()
             .gap(px(8.0))
-            .children(FORMAT_LIST.iter().enumerate().map(|(index, (label, _, format))| {
-                let format = *format;
-                let selected = self.format == format;
-                let on_click = cx.listener(move |this, _, _, cx| {
-                    this.select_format(format, cx);
-                });
-                let id = SharedString::from(format!("format-chip-{index}"));
-                chip(id, *label, selected, on_click)
-            }))
+            .children(
+                FORMAT_LIST
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (label, _, format))| {
+                        let format = *format;
+                        let selected = self.format == format;
+                        let on_click = cx.listener(move |this, _, _, cx| {
+                            this.select_format(format, cx);
+                        });
+                        let id = SharedString::from(format!("format-chip-{index}"));
+                        chip(id, *label, selected, on_click)
+                    }),
+            )
     }
 
     fn volume_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -157,34 +163,39 @@ impl FormatChooser {
             .items_center()
             .gap(px(6.0))
             .opacity(if enabled { 1.0 } else { 0.48 })
-            .children(VOLUME_PRESETS.iter().enumerate().map(|(index, (mib, label))| {
-                let selected = self.volume_mib == *mib;
-                let mib = *mib;
-                let id = SharedString::from(format!("volume-chip-{index}"));
-                let base = div()
-                    .id(id)
-                    .h(px(30.0))
-                    .px(px(9.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.0))
-                    .border_1()
-                    .text_size(px(11.0));
-                if enabled {
-                    let on_click = cx.listener(move |this, _, _, cx| {
-                        this.volume_mib = mib;
-                        cx.notify();
-                    });
-                    volume_chip(base, label, selected, on_click).into_any_element()
-                } else {
-                    base.border_color(gpui::rgb(BORDER))
-                        .bg(gpui::rgb(CHIP_BG))
-                        .text_color(gpui::rgb(TEXT))
-                        .child(*label)
-                        .into_any_element()
-                }
-            }))
+            .children(
+                VOLUME_PRESETS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (mib, label))| {
+                        let selected = self.volume_mib == *mib;
+                        let mib = *mib;
+                        let id = SharedString::from(format!("volume-chip-{index}"));
+                        let base = div()
+                            .id(id)
+                            .h(px(30.0))
+                            .px(px(9.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.0))
+                            .border_1()
+                            .text_size(px(11.0));
+                        if enabled {
+                            let on_click = cx.listener(move |this, _, _, cx| {
+                                this.volume_mib = mib;
+                                cx.notify();
+                            });
+                            volume_chip(base, label, selected, on_click).into_any_element()
+                        } else {
+                            base.border_color(gpui::rgb(BORDER))
+                                .bg(gpui::rgb(CHIP_BG))
+                                .text_color(gpui::rgb(TEXT))
+                                .child(*label)
+                                .into_any_element()
+                        }
+                    }),
+            )
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {

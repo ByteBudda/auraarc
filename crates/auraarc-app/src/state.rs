@@ -137,7 +137,8 @@ fn overwrite_conflicts(
         path,
         dir,
         selected,
-        pw.map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string())).as_ref(),
+        pw.map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()))
+            .as_ref(),
     )
 }
 
@@ -664,8 +665,7 @@ impl AuraApp {
             cx.new(|cx| InputState::new(window, cx).default_value("%LocalAppData%\\AuraArc*"));
         let sfx_file_args =
             cx.new(|cx| InputState::new(window, cx).placeholder("--start --silent"));
-        let sfx_shortcut_name =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Имя ярлыка"));
+        let sfx_shortcut_name = cx.new(|cx| InputState::new(window, cx).placeholder("Имя ярлыка"));
         let sfx_fin = cx.new(|cx| InputState::new(window, cx).placeholder("Установка завершена!"));
         let sfx_out = cx.new(|cx| {
             let def = default_save_dir(&settings);
@@ -717,8 +717,7 @@ impl AuraApp {
         .detach();
         // Галочка «Не требовать пароль при входе» — при следующем
         // запуске хранилище открывается само (пустой пароль в файле)
-        let try_no_ask_unlock =
-            settings.keystore_no_ask && crate::keystore::vault_exists();
+        let try_no_ask_unlock = settings.keystore_no_ask && crate::keystore::vault_exists();
 
         let mut app_state = Self {
             page: Page::Home,
@@ -761,7 +760,7 @@ impl AuraApp {
             level_value,
             compress_method: CompressMethod::Hybr,
             dedup: false,
-            
+
             create_kem_pick: None,
             create_kem_pub_fp: None,
             sfx_edit_path: None,
@@ -806,7 +805,7 @@ impl AuraApp {
             op_details_open: None,
             op_seq: 0,
             recent_archive_info: HashMap::new(),
-        pending_unlock: None,
+            pending_unlock: None,
             recent_info_generation: 0,
             pw: None,
             last_pw: None,
@@ -984,10 +983,8 @@ impl AuraApp {
                 return;
             };
             self.pending_unlock = None;
-            match list_entries_with_secret(
-                &path,
-                Some(&auraarc_core::aura::AuraSecret::MlKem(sk)),
-            ) {
+            match list_entries_with_secret(&path, Some(&auraarc_core::aura::AuraSecret::MlKem(sk)))
+            {
                 Ok(entries) => {
                     self.remember_kem_key_for(&path);
                     self.apply_browse(entries, path, window, cx);
@@ -1023,12 +1020,7 @@ impl AuraApp {
     /// просто открывала архив: KEM-ключ не проверялся и не применялся,
     /// извлечение падало («ключ не применён»), а парольный архив по
     /// устаревшему кэшу needs_unlock иногда извлекался без пароля.
-    pub fn unlock_recent(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn unlock_recent(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if auraarc_core::archives::aura_is_kem(&path) {
             // kem_gate сам сообщит: хранилище заблокировано (→ Менеджер
             // ключей) или ключ не привязан/не активен
@@ -1129,21 +1121,13 @@ impl AuraApp {
     /// прежняя цепочка (spawn_in → active_window → alert-dialog → on_ok
     /// через AppRef) не доходила до run_delete из popup-меню. Теперь
     /// удаление запускается синхронно из обработчика клика.
-    pub fn delete_selected_flow(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn delete_selected_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.arc_path.clone() else {
             return;
         };
         let indices: Vec<u32> = self.selected.iter().copied().collect();
         if indices.is_empty() {
-            self.toast_err(
-                "Ничего не выделено — кликните по файлам архива",
-                window,
-                cx,
-            );
+            self.toast_err("Ничего не выделено — кликните по файлам архива", window, cx);
             return;
         }
         self.start_delete_confirmed(path, indices, cx);
@@ -1157,8 +1141,7 @@ impl AuraApp {
         indices: Vec<u32>,
         cx: &mut Context<Self>,
     ) {
-        let password_required =
-            auraarc_core::archives::password_required(&path);
+        let password_required = auraarc_core::archives::password_required(&path);
         // Раунд 58 (64): KEM-архив запечатан — удаление требует ключа
         if auraarc_core::archives::aura_is_kem(&path) {
             let Some(sk) = self.kem_gate_nowin(&path, cx) else {
@@ -1187,13 +1170,7 @@ impl AuraApp {
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
                 .to_path_buf();
-            self.begin_op_edited_result_w(
-                "Удаление из архива…",
-                handle,
-                gw,
-                result_dir,
-                cx,
-            );
+            self.begin_op_edited_result_w("Удаление из архива…", handle, gw, result_dir, cx);
             return;
         }
         let pw = if password_required {
@@ -1206,8 +1183,7 @@ impl AuraApp {
                 if self.busy_notify(cx) {
                     return;
                 }
-                let handle =
-                    rewrite::run_delete(path.clone(), indices, Some(p));
+                let handle = rewrite::run_delete(path.clone(), indices, Some(p));
                 let subtitle = path.to_string_lossy().to_string();
                 let gw = crate::cliwin::gui_open(
                     "AuraArc — Удаление",
@@ -1223,30 +1199,16 @@ impl AuraApp {
                     .parent()
                     .unwrap_or(std::path::Path::new("."))
                     .to_path_buf();
-                self.begin_op_edited_result_w(
-                    "Удаление из архива…",
-                    handle,
-                    gw,
-                    result_dir,
-                    cx,
-                );
+                self.begin_op_edited_result_w("Удаление из архива…", handle, gw, result_dir, cx);
             }
             // Раунд 58 (48): KEM-архив — удаление tombstone'ом ключа не
             // требует (футер открыт), не спрашиваем пароль
-            _ if password_required
-                && !auraarc_core::archives::aura_is_kem(&path) =>
-            {
+            _ if password_required && !auraarc_core::archives::aura_is_kem(&path) => {
                 // пароль неизвестен — запрос через оверлей
                 if self.busy_notify(cx) {
                     return;
                 }
-                self.ask_password(
-                    PwMode::Delete,
-                    path,
-                    PathBuf::new(),
-                    Some(indices),
-                    cx,
-                );
+                self.ask_password(PwMode::Delete, path, PathBuf::new(), Some(indices), cx);
             }
             _ => {
                 if self.busy_notify(cx) {
@@ -1268,13 +1230,7 @@ impl AuraApp {
                     .parent()
                     .unwrap_or(std::path::Path::new("."))
                     .to_path_buf();
-                self.begin_op_edited_result_w(
-                    "Удаление из архива…",
-                    handle,
-                    gw,
-                    result_dir,
-                    cx,
-                );
+                self.begin_op_edited_result_w("Удаление из архива…", handle, gw, result_dir, cx);
             }
         }
     }
@@ -1644,18 +1600,14 @@ impl AuraApp {
                 .spawn(async move {
                     let dir = preview_dir();
                     match std::fs::create_dir_all(&dir) {
-                        Err(e) => Err(format!(
-                            "Не удалось создать временный каталог превью: {e}"
-                        )),
+                        Err(e) => Err(format!("Не удалось создать временный каталог превью: {e}")),
                         Ok(()) => match auraarc_core::archives::extract_selected_with_auth_ref(
                             &path2,
                             &dir,
                             &indices2,
                             preview_auth.as_ref(),
                         ) {
-                            Err(e) => Err(format!(
-                                "Не удалось извлечь файл для просмотра: {e}"
-                            )),
+                            Err(e) => Err(format!("Не удалось извлечь файл для просмотра: {e}")),
                             Ok(()) => {
                                 let full = dir.join(&rel2);
                                 if full.exists() {
@@ -1809,14 +1761,13 @@ impl AuraApp {
         cx.notify();
     }
 
-    pub fn select_sfx_file(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn select_sfx_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.save_current_sfx_file_properties(cx);
-        let properties = self.sfx_file_properties.get(&path).cloned().unwrap_or_default();
+        let properties = self
+            .sfx_file_properties
+            .get(&path)
+            .cloned()
+            .unwrap_or_default();
         let shortcut_name = if properties.shortcut_name.trim().is_empty() {
             path.file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -1827,9 +1778,8 @@ impl AuraApp {
         self.sfx_file_args.update(cx, |state, cx| {
             state.set_value(properties.arguments, window, cx)
         });
-        self.sfx_shortcut_name.update(cx, |state, cx| {
-            state.set_value(shortcut_name, window, cx)
-        });
+        self.sfx_shortcut_name
+            .update(cx, |state, cx| state.set_value(shortcut_name, window, cx));
         self.sfx_file_run_after_install = properties.run_after_install;
         self.sfx_file_desktop_shortcut = properties.desktop_shortcut;
         self.sfx_file_startmenu_shortcut = properties.startmenu_shortcut;
@@ -2017,9 +1967,7 @@ impl AuraApp {
         let result_dir = dir.clone();
         let handle = match selected {
             None => ops::run_extract_secret(path, dir.clone(), sk),
-            Some(idx) => {
-                ops::run_extract_selected_secret_ex(path, dir, idx, sk, flat, false)
-            }
+            Some(idx) => ops::run_extract_selected_secret_ex(path, dir, idx, sk, flat, false),
         };
         let gw = crate::cliwin::gui_open(
             "AuraArc — Извлечение",
@@ -2225,14 +2173,12 @@ impl AuraApp {
         };
         let label = "Извлечение…";
         let flat = !self.settings.extract_full_paths;
-        let subtitle = format!(
-            "{} → {}",
-            p.path.display(),
-            p.dir.display()
-        );
+        let subtitle = format!("{} → {}", p.path.display(), p.dir.display());
         let handle = match (&p.selected, pw) {
             (_, _) if kem_sk.is_some() => match &p.selected {
-                None => ops::run_extract_secret(p.path.clone(), p.dir.clone(), kem_sk.clone().unwrap()),
+                None => {
+                    ops::run_extract_secret(p.path.clone(), p.dir.clone(), kem_sk.clone().unwrap())
+                }
                 Some(idx) => ops::run_extract_selected_secret_ex(
                     p.path.clone(),
                     p.dir.clone(),
@@ -2345,20 +2291,11 @@ impl AuraApp {
         }
         let label = "Извлечение…";
         let flat = !self.settings.extract_full_paths;
-        let subtitle = format!(
-            "{} → {}",
-            p.path.display(),
-            p.dir.display()
-        );
+        let subtitle = format!("{} → {}", p.path.display(), p.dir.display());
         let handle = match kem_sk {
-            Some(sk) => ops::run_extract_selected_secret_ex(
-                p.path,
-                p.dir.clone(),
-                indices,
-                sk,
-                flat,
-                false,
-            ),
+            Some(sk) => {
+                ops::run_extract_selected_secret_ex(p.path, p.dir.clone(), indices, sk, flat, false)
+            }
             None => match pw {
                 None => {
                     ops::run_extract_selected_ex(p.path, p.dir.clone(), indices, None, flat, false)
@@ -2450,11 +2387,7 @@ impl AuraApp {
         }
         let label = "Извлечение…";
         let flat = !self.settings.extract_full_paths;
-        let subtitle = format!(
-            "{} → {}",
-            p.path.display(),
-            p.dir.display()
-        );
+        let subtitle = format!("{} → {}", p.path.display(), p.dir.display());
         // Раунд 58 (39): KEM-архив — извлечение-рядом с ML-KEM-ключом.
         // Раунд 58 (49): ключ архива (привязка), запоминаем (аудит K7).
         // Раунд 58 (52), аудит K-2: без условия pw.is_none() — KEM не
@@ -2540,9 +2473,8 @@ impl AuraApp {
         // секрета, поэтому гейт идёт ПЕРЕД проверкой.
         let gc_secret: Option<auraarc_core::aura::AuraSecret> =
             if auraarc_core::archives::aura_is_kem(&path) {
-                self.kem_gate(&path, window, cx).map(|sk| {
-                    auraarc_core::aura::AuraSecret::MlKem(sk)
-                })
+                self.kem_gate(&path, window, cx)
+                    .map(|sk| auraarc_core::aura::AuraSecret::MlKem(sk))
             } else if auraarc_core::archives::password_required(&path) {
                 self.last_password
                     .clone()
@@ -2563,7 +2495,11 @@ impl AuraApp {
             .map(|(idx, _, _)| !idx.tombstones.is_empty())
             .unwrap_or(false);
         if !has_tombstones {
-            self.toast_err("В архиве нет удалённых записей — сжимать нечего", window, cx);
+            self.toast_err(
+                "В архиве нет удалённых записей — сжимать нечего",
+                window,
+                cx,
+            );
             return;
         }
         if auraarc_core::archives::aura_is_kem(&path) {
@@ -2571,7 +2507,10 @@ impl AuraApp {
                 return;
             };
             let subtitle = path.to_string_lossy().to_string();
-            let result_dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+            let result_dir = path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .to_path_buf();
             let handle = ops::run_gc_secret(path, sk);
             let gw = crate::cliwin::gui_open(
                 "AuraArc — Сжатие",
@@ -2583,21 +2522,17 @@ impl AuraApp {
                 self.settings.dark_theme,
                 cx,
             );
-            self.begin_op_edited_result_w(
-                "Сжатие архива (GC)…",
-                handle,
-                gw,
-                result_dir,
-                cx,
-            );
+            self.begin_op_edited_result_w("Сжатие архива (GC)…", handle, gw, result_dir, cx);
             return;
         }
         if auraarc_core::archives::password_required(&path) {
             match self.last_password.clone() {
                 Some(pw) => {
                     let subtitle = path.to_string_lossy().to_string();
-                    let result_dir =
-                        path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+                    let result_dir = path
+                        .parent()
+                        .unwrap_or(std::path::Path::new("."))
+                        .to_path_buf();
                     let handle = ops::run_gc_pw(path, pw);
                     let gw = crate::cliwin::gui_open(
                         "AuraArc — Сжатие",
@@ -2625,7 +2560,10 @@ impl AuraApp {
             return;
         }
         let subtitle = path.to_string_lossy().to_string();
-        let result_dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+        let result_dir = path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
         let handle = ops::run_gc(path);
         let gw = crate::cliwin::gui_open(
             "AuraArc — Сжатие",
@@ -2713,17 +2651,14 @@ impl AuraApp {
         mut window: Option<&mut gpui::Window>,
         cx: &mut gpui::Context<Self>,
     ) {
-        let pass = self
-            .keystore_unlock_input
-            .read(cx)
-            .value()
-            .to_string();
-        let clear_input = |this: &mut Self, cx: &mut gpui::Context<Self>, window: Option<&mut gpui::Window>| {
-            if let Some(window) = window {
-                this.keystore_unlock_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-            }
-        };
+        let pass = self.keystore_unlock_input.read(cx).value().to_string();
+        let clear_input =
+            |this: &mut Self, cx: &mut gpui::Context<Self>, window: Option<&mut gpui::Window>| {
+                if let Some(window) = window {
+                    this.keystore_unlock_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                }
+            };
         if pass.is_empty() && !self.keystore_missing {
             // пустой пароль — только для режима «не требовать» (файл
             // уже сохранён с пустым паролем); иначе это ошибка ввода
@@ -2856,7 +2791,11 @@ impl AuraApp {
             PendingUnlock::Open(path) => {
                 self.open_archive(path, window, cx);
             }
-            PendingUnlock::Extract { path, dir, selected } => {
+            PendingUnlock::Extract {
+                path,
+                dir,
+                selected,
+            } => {
                 self.start_kem_extract(path, dir, selected, window, cx);
             }
         }
@@ -2874,11 +2813,7 @@ impl AuraApp {
     }
 
     /// Кнопка «Заблокировать»: ключи и пароли стираются из памяти.
-    pub fn keystore_lock(
-        &mut self,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) {
+    pub fn keystore_lock(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         self.keystore = None;
         self.keystore_pw = None;
         // кэш ключей в памяти больше не действует
@@ -2899,21 +2834,14 @@ impl AuraApp {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         for keyfile in self.settings.kem_keys.clone() {
-            let Ok((sk, pk)) =
-                auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile))
+            let Ok((sk, pk)) = auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile))
             else {
                 continue;
             };
             let label = self.kem_key_label(&keyfile);
-            let is_default =
-                self.settings.kem_keyfile.as_deref() == Some(keyfile.as_str());
-            let mut entry = auraarc_core::vault::make_keypair_entry(
-                &label,
-                &sk,
-                &pk,
-                now,
-                is_default,
-            );
+            let is_default = self.settings.kem_keyfile.as_deref() == Some(keyfile.as_str());
+            let mut entry =
+                auraarc_core::vault::make_keypair_entry(&label, &sk, &pk, now, is_default);
             entry.source_path = keyfile.clone();
             vault.upsert_entry(entry, now);
         }
@@ -2944,8 +2872,7 @@ impl AuraApp {
                 changed = true;
             }
             if !e.label.trim().is_empty()
-                && self.settings.kem_key_labels.get(&e.source_path)
-                    != Some(&e.label)
+                && self.settings.kem_key_labels.get(&e.source_path) != Some(&e.label)
             {
                 self.settings
                     .kem_key_labels
@@ -2969,9 +2896,7 @@ impl AuraApp {
                 Some(e) if !e.source_path.is_empty() => e.source_path.clone(),
                 _ => continue,
             };
-            let id = if b.archive_uid.is_empty()
-                || b.archive_uid.starts_with("path:")
-            {
+            let id = if b.archive_uid.is_empty() || b.archive_uid.starts_with("path:") {
                 b.archive_uid.clone()
             } else {
                 format!("uid:{}", b.archive_uid)
@@ -3031,10 +2956,7 @@ impl AuraApp {
         let uid = auraarc_core::aura::read_archive_uid(archive);
         let norm = normalize_archive_key(archive);
         for (i, p) in vault.data.passwords.iter().enumerate() {
-            let matches = uid
-                .as_deref()
-                .map(|u| p.archive_id == u)
-                .unwrap_or(false)
+            let matches = uid.as_deref().map(|u| p.archive_id == u).unwrap_or(false)
                 || p.archive_id == norm
                 || p.last_known_path.to_lowercase() == norm;
             if matches {
@@ -3080,8 +3002,7 @@ impl AuraApp {
         }
         if let Some(keyfile) = value.strip_prefix("k:") {
             // подставить ключ в кэш — последующие операции найдут его
-            if let Ok((sk, _pk)) =
-                auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
+            if let Ok((sk, _pk)) = auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
             {
                 self.kem_key = Some(sk);
                 self.kem_key_from = Some(keyfile.to_string());
@@ -3117,8 +3038,7 @@ impl AuraApp {
         }
         let norm = normalize_archive_key(archive);
         if let Some(keyfile) = self.settings.kem_archive_keys.get(&norm).cloned() {
-            if let Ok((sk, _pk)) =
-                auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile))
+            if let Ok((sk, _pk)) = auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile))
             {
                 self.kem_key = Some(sk.clone());
                 self.kem_key_from = Some(keyfile);
@@ -3178,7 +3098,9 @@ impl AuraApp {
             if let Ok(pk) = auraarc_core::kem::public_of(&sk) {
                 let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
                 match auraarc_core::aura::read_archive_uid(archive) {
-                    Some(uid) => vault.bind_archive(Some(&uid), &normalize_archive_key(archive), &fp, now),
+                    Some(uid) => {
+                        vault.bind_archive(Some(&uid), &normalize_archive_key(archive), &fp, now)
+                    }
                     None => vault.bind_archive(None, &normalize_archive_key(archive), &fp, now),
                 }
                 self.keystore = Some(vault);
@@ -3190,7 +3112,12 @@ impl AuraApp {
     /// Раунд 58 (50): выбрать ключ контейнера на странице «Создать»
     /// (глобальный активный ключ не меняется). Раунд 58 (52): по пути
     /// файла, аудит K-17: ошибка загрузки — тост, а не тихий лог.
-    pub fn pick_create_kem(&mut self, keyfile: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    pub fn pick_create_kem(
+        &mut self,
+        keyfile: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.settings.kem_keys.iter().any(|k| k == keyfile) {
             return;
         }
@@ -3205,11 +3132,7 @@ impl AuraApp {
                 self.kem_key_from = Some(keyfile.to_string());
             }
             Err(e) => {
-                self.toast_err(
-                    format!("Ключ недоступен: {e}"),
-                    window,
-                    cx,
-                );
+                self.toast_err(format!("Ключ недоступен: {e}"), window, cx);
             }
         }
         cx.notify();
@@ -3272,47 +3195,43 @@ impl AuraApp {
                         });
                     let valid = loaded.is_some();
                     with_app(&mut cx, |app_entity, window, app| {
-                        app_entity.update(app, |this, cx| {
-                            match (valid, loaded) {
-                                (true, Some(pk)) => {
-                                    let label = std::path::Path::new(&file)
-                                        .file_stem()
-                                        .map(|s| s.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| "чужой .pub".into());
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_secs())
-                                        .unwrap_or(0);
-                                    if let Some(vault) = this.keystore.clone() {
-                                        let mut vault = vault;
-                                        let entry =
-                                            auraarc_core::vault::make_public_entry(
-                                                &label, &pk, now,
-                                            );
-                                        vault.upsert_entry(entry, now);
-                                        this.keystore = Some(vault);
-                                        this.keystore_persist();
-                                        this.toast_ok(
-                                            format!("Публичный ключ импортирован: {label}"),
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        this.toast_err(
-                                            "Хранилище заблокировано — разблокируйте Менеджер ключей",
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                    cx.notify();
-                                }
-                                _ => {
+                        app_entity.update(app, |this, cx| match (valid, loaded) {
+                            (true, Some(pk)) => {
+                                let label = std::path::Path::new(&file)
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "чужой .pub".into());
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                if let Some(vault) = this.keystore.clone() {
+                                    let mut vault = vault;
+                                    let entry =
+                                        auraarc_core::vault::make_public_entry(&label, &pk, now);
+                                    vault.upsert_entry(entry, now);
+                                    this.keystore = Some(vault);
+                                    this.keystore_persist();
+                                    this.toast_ok(
+                                        format!("Публичный ключ импортирован: {label}"),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
                                     this.toast_err(
-                                        "Это не публичный ключ ML-KEM-768 (.pub = 1184 байта)",
+                                        "Хранилище заблокировано — разблокируйте Менеджер ключей",
                                         window,
                                         cx,
                                     );
                                 }
+                                cx.notify();
+                            }
+                            _ => {
+                                this.toast_err(
+                                    "Это не публичный ключ ML-KEM-768 (.pub = 1184 байта)",
+                                    window,
+                                    cx,
+                                );
                             }
                         });
                     });
@@ -3332,20 +3251,24 @@ impl AuraApp {
         cx: &mut gpui::Context<Self>,
     ) {
         let label = self.kem_key_label(keyfile);
-        let input = cx
-            .new(|cx| gpui_component::input::InputState::new(window, cx).default_value(label));
+        let input =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).default_value(label));
         // Enter в поле — подтвердить переименование
-        cx.subscribe(&input, |this, _, ev: &gpui_component::input::InputEvent, cx| {
-            if let gpui_component::input::InputEvent::PressEnter { .. } = ev {
-                this.commit_kem_key_rename(cx);
-            }
-        })
+        cx.subscribe(
+            &input,
+            |this, _, ev: &gpui_component::input::InputEvent, cx| {
+                if let gpui_component::input::InputEvent::PressEnter { .. } = ev {
+                    this.commit_kem_key_rename(cx);
+                }
+            },
+        )
         .detach();
         // Раунд 58 (54), аудит K-18: при активном поиске строка с формой
         // переименования исчезала из отфильтрованного списка — форма
         // «зависала». Сбрасываем поиск на время правки.
         self.key_search_text.clear();
-        self.key_search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.key_search
+            .update(cx, |s, cx| s.set_value("", window, cx));
         input.update(cx, |s, cx| s.focus(window, cx));
         self.key_rename = Some((keyfile.to_string(), input));
         cx.notify();
@@ -3382,12 +3305,7 @@ impl AuraApp {
                     .unwrap_or(0);
                 let mut vault = vault;
                 if let Some(fp) = fp {
-                    if let Some(e) = vault
-                        .data
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.fingerprint == fp)
-                    {
+                    if let Some(e) = vault.data.entries.iter_mut().find(|e| e.fingerprint == fp) {
                         e.label = label;
                     }
                     self.keystore = Some(vault);
@@ -3406,12 +3324,7 @@ impl AuraApp {
 
     /// Раунд 58 (50): экспорт публичного ключа (.pub) — для тех, кто
     /// хочет создавать архивы, которые откроет этот ключ.
-    pub fn export_kem_pub_flow(
-        &mut self,
-        keyfile: &str,
-        window: &Window,
-        cx: &Context<Self>,
-    ) {
+    pub fn export_kem_pub_flow(&mut self, keyfile: &str, window: &Window, cx: &Context<Self>) {
         let label = self.kem_key_label(keyfile);
         let safe: String = label
             .chars()
@@ -3428,18 +3341,14 @@ impl AuraApp {
         cx.spawn_in(window, async move |_, mut cx| {
             match dialog::await_dialog(rx, &mut cx).await {
                 Ok(Some(dest)) => {
-                    let loaded =
-                        auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile2))
-                            .map(|(_, pk)| pk);
+                    let loaded = auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile2))
+                        .map(|(_, pk)| pk);
                     with_app(&mut cx, |app_entity, window, app| {
                         app_entity.update(app, |this, cx| match loaded {
                             Ok(pk) => match pk.as_bytes() {
                                 bytes => match std::fs::write(&dest, bytes) {
                                     Ok(()) => this.toast_ok(
-                                        format!(
-                                            "Публичный ключ сохранён: {}",
-                                            dest.display()
-                                        ),
+                                        format!("Публичный ключ сохранён: {}", dest.display()),
                                         window,
                                         cx,
                                     ),
@@ -3450,11 +3359,7 @@ impl AuraApp {
                                     ),
                                 },
                             },
-                            Err(e) => this.toast_err(
-                                format!("Ключ недоступен: {e}"),
-                                window,
-                                cx,
-                            ),
+                            Err(e) => this.toast_err(format!("Ключ недоступен: {e}"), window, cx),
                         });
                     });
                 }
@@ -3476,17 +3381,10 @@ impl AuraApp {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if let Ok((sk, pk)) =
-                auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
-            {
+            if let Ok((sk, pk)) = auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
                 let label = self.kem_key_label(keyfile);
-                let mut entry = auraarc_core::vault::make_keypair_entry(
-                    &label,
-                    &sk,
-                    &pk,
-                    now,
-                    false,
-                );
+                let mut entry =
+                    auraarc_core::vault::make_keypair_entry(&label, &sk, &pk, now, false);
                 entry.source_path = keyfile.to_string();
                 let mut vault = vault;
                 vault.upsert_entry(entry, now);
@@ -3552,14 +3450,12 @@ impl AuraApp {
         // ключа не должен открываться
         if let Ok((_, pk)) = auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
             let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
-            self.settings
-                .kem_archive_keys
-                .retain(|_, v| {
-                    match auraarc_core::kem::load_pair_file(std::path::Path::new(v)) {
-                        Ok((_, pk2)) => auraarc_core::vault::fingerprint_of(pk2.as_bytes()) != fp,
-                        Err(_) => true,
-                    }
-                });
+            self.settings.kem_archive_keys.retain(|_, v| {
+                match auraarc_core::kem::load_pair_file(std::path::Path::new(v)) {
+                    Ok((_, pk2)) => auraarc_core::vault::fingerprint_of(pk2.as_bytes()) != fp,
+                    Err(_) => true,
+                }
+            });
         }
         // Раунд 58 (53), жалоба «ключ удалил — архив открывается»: кэш ключа
         // в памяти мог быть загружен по ПРИВЯЗКЕ из удаляемого файла, а не
@@ -3659,10 +3555,7 @@ impl AuraApp {
                     let _ = cx.update(|app| {
                         if let Some(win) = app.active_window() {
                             let _ = win.update(app, |_, window, cx| {
-                                window.push_notification(
-                                    Notification::error(msg),
-                                    cx,
-                                );
+                                window.push_notification(Notification::error(msg), cx);
                             });
                         }
                     });
@@ -3864,11 +3757,7 @@ impl AuraApp {
             PwMode::Extract => (
                 "AuraArc — Извлечение",
                 "Извлечение архива",
-                format!(
-                    "{} → {}",
-                    prompt.path.display(),
-                    prompt.dir.display()
-                ),
+                format!("{} → {}", prompt.path.display(), prompt.dir.display()),
             ),
             PwMode::Test => (
                 "AuraArc — Проверка",
@@ -4225,65 +4114,58 @@ impl AuraApp {
             // Раунд 58 (57), аудит K-8: выбран ЧУЖОЙ .pub — шифруем под
             // получателя (создатель открыть не сможет)
             if let Some(fp) = self.create_kem_pub_fp.clone() {
-                let pk = self
-                    .keystore
-                    .as_ref()
-                    .and_then(|v| {
-                        v.data
-                            .entries
-                            .iter()
-                            .find(|e| e.fingerprint == fp)
-                            .map(|e| {
-                                let mut bytes = [0u8; 1184];
-                                if e.public_key.len() < 1184 {
-                                    None
-                                } else {
-                                    bytes.copy_from_slice(&e.public_key[..1184]);
-                                    Some(auraarc_core::kem::MlKemPublicKey::from_bytes(bytes))
-                                }
-                            })
-                            .unwrap_or(None)
-                    });
+                let pk = self.keystore.as_ref().and_then(|v| {
+                    v.data
+                        .entries
+                        .iter()
+                        .find(|e| e.fingerprint == fp)
+                        .map(|e| {
+                            let mut bytes = [0u8; 1184];
+                            if e.public_key.len() < 1184 {
+                                None
+                            } else {
+                                bytes.copy_from_slice(&e.public_key[..1184]);
+                                Some(auraarc_core::kem::MlKemPublicKey::from_bytes(bytes))
+                            }
+                        })
+                        .unwrap_or(None)
+                });
                 match pk {
                     Some(pk) => Some((AuraAuth::MlKemPk(pk), None::<String>)),
                     None => {
+                        self.toast_err("Чужой ключ недоступен в хранилище", window, cx);
+                        return;
+                    }
+                }
+            } else {
+                let picked = self
+                    .create_kem_pick
+                    .clone()
+                    .filter(|kf| self.settings.kem_keys.contains(kf))
+                    .or_else(|| self.settings.kem_keys.first().cloned());
+                let sk = picked
+                    .clone()
+                    .and_then(|kf| {
+                        auraarc_core::kem::load_pair_file(std::path::Path::new(&kf))
+                            .ok()
+                            .map(|(sk, _)| sk)
+                    })
+                    .or_else(|| self.kem_secret());
+                match sk {
+                    Some(sk) => {
+                        self.kem_key = Some(sk.clone());
+                        self.kem_key_from = picked.clone();
+                        Some((AuraAuth::MlKem(sk), picked))
+                    }
+                    None => {
                         self.toast_err(
-                            "Чужой ключ недоступен в хранилище",
+                            "Шифрование ML-KEM: сначала выберите ключ в Менеджере ключей",
                             window,
                             cx,
                         );
                         return;
                     }
                 }
-            } else {
-            let picked = self
-                .create_kem_pick
-                .clone()
-                .filter(|kf| self.settings.kem_keys.contains(kf))
-                .or_else(|| self.settings.kem_keys.first().cloned());
-            let sk = picked
-                .clone()
-                .and_then(|kf| {
-                    auraarc_core::kem::load_pair_file(std::path::Path::new(&kf))
-                        .ok()
-                        .map(|(sk, _)| sk)
-                })
-                .or_else(|| self.kem_secret());
-            match sk {
-                Some(sk) => {
-                    self.kem_key = Some(sk.clone());
-                    self.kem_key_from = picked.clone();
-                    Some((AuraAuth::MlKem(sk), picked))
-                }
-                None => {
-                    self.toast_err(
-                        "Шифрование ML-KEM: сначала выберите ключ в Менеджере ключей",
-                        window,
-                        cx,
-                    );
-                    return;
-                }
-            }
             } // else (не чужой .pub)
         } else {
             None
@@ -4294,9 +4176,7 @@ impl AuraApp {
         if let Some((_, Some(keyfile))) = &kem_binding_keyfile {
             let norm = normalize_archive_key(&out);
             if self.settings.kem_archive_keys.get(&norm) != Some(keyfile) {
-                self.settings
-                    .kem_archive_keys
-                    .insert(norm, keyfile.clone());
+                self.settings.kem_archive_keys.insert(norm, keyfile.clone());
                 self.settings.save();
             }
         }
@@ -4352,7 +4232,13 @@ impl AuraApp {
                                     .parent()
                                     .unwrap_or(std::path::Path::new("."))
                                     .to_path_buf();
-                                this.begin_op_result_background_w("Сжатие…", handle, gw, result_dir, cx);
+                                this.begin_op_result_background_w(
+                                    "Сжатие…",
+                                    handle,
+                                    gw,
+                                    result_dir,
+                                    cx,
+                                );
                             });
                         }
                         true
@@ -4568,9 +4454,8 @@ impl AuraApp {
         cfg.light = self.sfx_light_for_module();
         cfg.progress = !self.silent;
         // Раунд 58 (53): если есть правки содержимого — payload тоже
-        let pending_payload = !self.sfx_replace.is_empty()
-            || !self.sfx_add.is_empty()
-            || !self.sfx_remove.is_empty();
+        let pending_payload =
+            !self.sfx_replace.is_empty() || !self.sfx_add.is_empty() || !self.sfx_remove.is_empty();
         let handle = if pending_payload {
             let edit = auraarc_core::sfx::PayloadEdit {
                 remove: self.sfx_remove.clone(),
@@ -5102,10 +4987,7 @@ impl AuraApp {
     pub fn pick_kem_keyfile_flow(&mut self, window: &Window, cx: &Context<Self>) {
         let rx = dialog::open_file_dialog_filtered(
             "Файл ключа ML-KEM (.key)",
-            &[
-                ("Файлы ключа ML-KEM", "*.key"),
-                ("Все файлы", "*.*"),
-            ],
+            &[("Файлы ключа ML-KEM", "*.key"), ("Все файлы", "*.*")],
         );
         cx.spawn_in(window, async move |_, mut cx| {
             match dialog::await_dialog(rx, &mut cx).await {
@@ -5127,8 +5009,7 @@ impl AuraApp {
                                     Some(file.to_string_lossy().to_string());
                                 // Раунд 58 (52), аудит K-3: «Выбрать…» тоже
                                 // задаёт ключ для страницы «Создать»
-                                this.create_kem_pick =
-                                    Some(file.to_string_lossy().to_string());
+                                this.create_kem_pick = Some(file.to_string_lossy().to_string());
                                 // Раунд 58 (49): ключ попадает в контейнер
                                 this.add_key_to_container(&file.to_string_lossy());
                                 this.settings.save();
@@ -5197,17 +5078,13 @@ impl AuraApp {
                                         ));
                                     }
                                 });
-                                saved2.map(|()| {
-                                    format!("Ключ ML-KEM создан: {}", file.display())
-                                })
+                                saved2.map(|()| format!("Ключ ML-KEM создан: {}", file.display()))
                             }
                             Err(e) => Err(format!("Не удалось сгенерировать ключ: {e}")),
                         };
                         match notified {
                             Ok(msg) => window.push_notification(Notification::success(msg), app),
-                            Err(e) => {
-                                window.push_notification(Notification::error(e), app)
-                            }
+                            Err(e) => window.push_notification(Notification::error(e), app),
                         }
                     });
                 }

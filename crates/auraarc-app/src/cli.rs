@@ -4,7 +4,7 @@
 //! (startup::fatal), успех извлечения открывает папку в Проводнике.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc};
+use std::sync::Arc;
 
 use auraarc_core::archives::{self, CompressOptions, Format};
 
@@ -196,7 +196,9 @@ pub fn run_extract(args: &[String]) -> i32 {
                     "AuraArc — Пароль архива",
                     &format!(
                         "Архив защищён паролем:\n{}",
-                        path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()
+                        path.file_name()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default()
                     ),
                 ) {
                     Some(p) => Some(p),
@@ -246,15 +248,16 @@ pub fn run_extract(args: &[String]) -> i32 {
         // «Умная» распаковка без папки смешивала файлы архива с чужими
         // файлами каталога — убрана.
         let dest = unique_dest(parent, &stem, "");
-        let (bytes_total, entries_total) = archives::list_totals(&path, None)
-            .unwrap_or((0, 0));
+        let (bytes_total, entries_total) = archives::list_totals(&path, None).unwrap_or((0, 0));
         let path2 = path.clone();
         let dest2 = dest.clone();
         let kem_sk_cli2 = kem_sk_cli.clone();
         let saved_pws2 = saved_pws.clone();
         let subtitle = format!(
             "{} → {}",
-            path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+            path.file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
             dest.display()
         );
         let code_run = cliwin::run_with_progress(
@@ -384,8 +387,10 @@ fn build_compress_op(
         // архива с настоящим именем; при успехе переносим результат на место
         let part_dir = out.with_extension(format!("{}_part", fmt.ext()));
         let _ = std::fs::create_dir_all(&part_dir);
-        let out_part =
-            part_dir.join(out.file_name().unwrap_or_else(|| std::ffi::OsStr::new("архив.7z")));
+        let out_part = part_dir.join(
+            out.file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("архив.7z")),
+        );
         let out2 = out_part.clone();
         let out_final = out.clone();
         let part_dir2 = part_dir.clone();
@@ -423,29 +428,29 @@ fn build_compress_op(
                 let result = (|| -> Result<(), String> {
                     archives::compress(&items2, &out2, &opts2)?;
                     if multi {
-                    let stem = out_final
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let parent = out_final.parent().unwrap_or(std::path::Path::new("."));
-                    let mut moved = 0usize;
-                    for e in std::fs::read_dir(&part_dir).map_err(|e| e.to_string())? {
-                        let e = e.map_err(|e| e.to_string())?;
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with(&stem) && name.ends_with(".aura") {
-                            std::fs::rename(e.path(), parent.join(&name))
-                                .map_err(|er| format!("не удалось перенести {name}: {er}"))?;
-                            moved += 1;
+                        let stem = out_final
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let parent = out_final.parent().unwrap_or(std::path::Path::new("."));
+                        let mut moved = 0usize;
+                        for e in std::fs::read_dir(&part_dir).map_err(|e| e.to_string())? {
+                            let e = e.map_err(|e| e.to_string())?;
+                            let name = e.file_name().to_string_lossy().to_string();
+                            if name.starts_with(&stem) && name.ends_with(".aura") {
+                                std::fs::rename(e.path(), parent.join(&name))
+                                    .map_err(|er| format!("не удалось перенести {name}: {er}"))?;
+                                moved += 1;
+                            }
                         }
+                        if moved == 0 {
+                            return Err("тома не найдены во временном каталоге".into());
+                        }
+                        Ok(())
+                    } else {
+                        std::fs::rename(&out2, &out_final)
+                            .map_err(|e| format!("не удалось переименовать результат: {e}"))
                     }
-                    if moved == 0 {
-                        return Err("тома не найдены во временном каталоге".into());
-                    }
-                    Ok(())
-                } else {
-                    std::fs::rename(&out2, &out_final)
-                        .map_err(|e| format!("не удалось переименовать результат: {e}"))
-                }
                 })();
                 // раунд 58 (42): каталог .part удаляется после переноса
                 // результата (в диалоговом пути очистка вне make_op нет)
@@ -698,7 +703,10 @@ pub fn run_compress(args: &[String]) -> i32 {
     // архива с настоящим именем; при успехе переносим результат на место
     let part_dir = out.with_extension(format!("{}_part", fmt.ext()));
     let _ = std::fs::create_dir_all(&part_dir);
-    let out_part = part_dir.join(out.file_name().unwrap_or_else(|| std::ffi::OsStr::new("архив.7z")));
+    let out_part = part_dir.join(
+        out.file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("архив.7z")),
+    );
     let out2 = out_part.clone();
     let out_final = out.clone();
     let part_dir2 = part_dir.clone();
@@ -709,13 +717,20 @@ pub fn run_compress(args: &[String]) -> i32 {
     let subtitle = if items.len() <= 3 {
         items
             .iter()
-            .map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+            .map(|p| {
+                p.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
             .collect::<Vec<_>>()
             .join(", ")
     } else {
         format!(
             "{} и ещё {}",
-            items[0].file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+            items[0]
+                .file_name()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
             items.len() - 1
         )
     } + &format!(" → {}", out.display());

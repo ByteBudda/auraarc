@@ -239,11 +239,7 @@ fn recent_row(
     .hover(|style| style.bg(glass(0.04)))
 }
 
-fn recent_action(
-    path: &str,
-    window: &mut gpui::Window,
-    cx: &mut gpui::App,
-) {
+fn recent_action(path: &str, window: &mut gpui::Window, cx: &mut gpui::App) {
     let Some(appref) = cx.try_global::<crate::state::AppRef>() else {
         return;
     };

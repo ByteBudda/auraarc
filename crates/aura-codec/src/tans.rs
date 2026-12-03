@@ -275,9 +275,9 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
             mask[s >> 3] |= 1 << (s & 7);
         }
     }
-    let mut out = Vec::with_capacity(1 + 32 + 2 * distinct + 8 + 16 + {
-        outs.iter().map(|s| s.len()).sum::<usize>()
-    });
+    let mut out = Vec::with_capacity(
+        1 + 32 + 2 * distinct + 8 + 16 + { outs.iter().map(|s| s.len()).sum::<usize>() },
+    );
     out.push(TANS_MLOG as u8);
     out.extend_from_slice(&mask);
     for s in 0..256 {
@@ -360,12 +360,12 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
     // (~13 циклов латентности на шаг). AVX2 оставлен опционально — на CPU
     // с быстрым gather (AVX-512 VPGATHERDD) может выиграть.
     #[cfg(target_arch = "x86_64")]
-    if std::env::var_os("AURA_TANS_SIMD").is_some()
-        && std::arch::is_x86_feature_detected!("avx2")
-    {
+    if std::env::var_os("AURA_TANS_SIMD").is_some() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: avx2 обнаружен; gather только по слотам ∈ [0, M)
         // (состояния валидированы: x ∈ [M, 2M)).
-        unsafe { decode_body_avx2(&table.packed, &sub_slices, &states, &mut out)?; }
+        unsafe {
+            decode_body_avx2(&table.packed, &sub_slices, &states, &mut out)?;
+        }
         return Ok(out);
     }
     decode_body_scalar(&table, &sub_slices, &states, &mut out)?;
@@ -381,7 +381,11 @@ fn decode_body_scalar(
     let m = TANS_M as u32;
     for k in 0..4 {
         let mut reader = BitReader::new(subs[k]);
-        let count = if out.len() > k { (out.len() - 1 - k) / 4 + 1 } else { 0 };
+        let count = if out.len() > k {
+            (out.len() - 1 - k) / 4 + 1
+        } else {
+            0
+        };
         let mut idx_out = k;
         let mut x = states[k];
         for _ in 0..count {
@@ -398,7 +402,6 @@ fn decode_body_scalar(
     }
     Ok(())
 }
-
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -456,7 +459,8 @@ unsafe fn decode_body_avx2(
         let mut nb8 = [0u32; 8];
         nb8[..4].copy_from_slice(&nb_arr);
         nb8[4..8].fill(1 << 30);
-        nbits_v = _mm256_blend_epi32::<0x0F>(nbits_v, _mm256_loadu_si256(nb8.as_ptr() as *const __m256i));
+        nbits_v =
+            _mm256_blend_epi32::<0x0F>(nbits_v, _mm256_loadu_si256(nb8.as_ptr() as *const __m256i));
     }
     let m_vec = _mm256_set1_epi32(m);
     let ones = _mm256_set1_epi32(1);
@@ -617,7 +621,13 @@ mod tests {
             let mut data = Vec::with_capacity(n);
             for _ in 0..n {
                 let r = (lcg(&mut seed) % 4) as u8;
-                data.push(if r == 0 { 0 } else if r == 1 { 5 } else { 200 + r });
+                data.push(if r == 0 {
+                    0
+                } else if r == 1 {
+                    5
+                } else {
+                    200 + r
+                });
             }
             if let Some(enc) = encode(&data) {
                 let dec = decode(&enc, data.len()).expect("декод");
@@ -697,7 +707,13 @@ mod simd_tests {
             sparse.push(if r < 95 { 0 } else { (r % 6 + 1) as u8 });
         }
         cases.push(sparse);
-        for n in [MIN_LEN + 1, MIN_LEN + 3, MIN_LEN + 4, MIN_LEN + 7, 2 * MIN_LEN + 1] {
+        for n in [
+            MIN_LEN + 1,
+            MIN_LEN + 3,
+            MIN_LEN + 4,
+            MIN_LEN + 7,
+            2 * MIN_LEN + 1,
+        ] {
             let mut data = Vec::with_capacity(n);
             for _ in 0..n {
                 data.push((lcg() % 4) as u8);

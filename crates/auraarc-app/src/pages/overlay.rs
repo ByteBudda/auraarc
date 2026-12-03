@@ -1,12 +1,10 @@
 //! Оверлеи: операция в фоне и подсказка при перетаскивании файлов.
 
 use gpui::{
-    div, px, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled,
+    div, px, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled,
 };
-use gpui_component::{
-    h_flex, v_flex, scroll::ScrollableElement as _, StyledExt as _,
-};
+use gpui_component::{h_flex, scroll::ScrollableElement as _, v_flex, StyledExt as _};
 
 use auraarc_ui::theme::{rgb_h, tint, BG_DEEP, CYAN, TEXT, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::glass_panel;
@@ -118,9 +116,7 @@ impl AuraApp {
                             .gap(px(4.0))
                             .child(
                                 Button::new("pw-candidates-toggle")
-                                    .label(format!(
-                                        "Использовать сохранённое ({n})"
-                                    ))
+                                    .label(format!("Использовать сохранённое ({n})"))
                                     .small()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -140,15 +136,13 @@ impl AuraApp {
                                 for (label, value) in self.pw_candidates.clone() {
                                     let v = value.clone();
                                     list = list.child(
-                                        Button::new(SharedString::from(format!(
-                                            "pw-cand-{label}"
-                                        )))
-                                        .label(label)
-                                        .small()
-                                        .ghost()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.pw_apply_candidate(&v, window, cx);
-                                        }))
+                                        Button::new(SharedString::from(format!("pw-cand-{label}")))
+                                            .label(label)
+                                            .small()
+                                            .ghost()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.pw_apply_candidate(&v, window, cx);
+                                            })),
                                     );
                                 }
                                 list

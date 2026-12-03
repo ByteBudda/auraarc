@@ -607,7 +607,11 @@ mod tests {
 
     fn append_constant_table(payload: &mut Vec<u8>, symbol: u8) {
         for index in 0..256 {
-            let frequency = if index == symbol as usize { M as u16 } else { 0 };
+            let frequency = if index == symbol as usize {
+                M as u16
+            } else {
+                0
+            };
             payload.extend_from_slice(&frequency.to_le_bytes());
         }
     }
@@ -630,8 +634,6 @@ mod tests {
         }
         payload
     }
-
-
 
     #[test]
     fn six_bit_order1_uses_contiguous_quarters_and_boundary_contexts() {

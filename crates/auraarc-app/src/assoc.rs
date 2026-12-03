@@ -96,8 +96,8 @@ pub fn repair_icons() -> usize {
 
 /// Расширения, доступные для ассоциации (иконки arch-*.ico).
 pub const ASSOC_EXTS: &[&str] = &[
-    "aura", "7z", "zip", "tar", "rar", "cab", "cpio", "lha", "lzh", "ar", "gz",
-    "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "zstd", "jar",
+    "aura", "7z", "zip", "tar", "rar", "cab", "cpio", "lha", "lzh", "ar", "gz", "tgz", "bz2",
+    "tbz2", "xz", "txz", "zst", "tzst", "zstd", "jar",
 ];
 
 fn pw(s: &str) -> Vec<u16> {
@@ -141,15 +141,15 @@ fn key_exists(sub: &str) -> bool {
 fn set_value(sub: &str, name: Option<&str>, value: &str) -> Result<(), String> {
     let sub_w = pw(sub);
     let mut hk = HKEY::default();
-    let res = unsafe {
-        RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR::from_raw(sub_w.as_ptr()), &mut hk)
-    };
+    let res =
+        unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR::from_raw(sub_w.as_ptr()), &mut hk) };
     if res != ERROR_SUCCESS {
         return Err(format!("RegCreateKeyW: {:#x}", res.0));
     }
     let name_w = name.map(pw);
     let val_w = pw(value);
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(val_w.as_ptr().cast(), val_w.len() * 2) };
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(val_w.as_ptr().cast(), val_w.len() * 2) };
     let name_ptr = match &name_w {
         Some(v) => PCWSTR::from_raw(v.as_ptr()),
         None => PCWSTR::null(),
@@ -191,9 +191,8 @@ fn get_value(sub: &str, name: Option<&str>) -> Option<String> {
     // значение перезаписывалось при каждом запуске → моргание значков)
     let mut kind = REG_VALUE_TYPE(0);
     let mut size: u32 = 0;
-    let res = unsafe {
-        RegQueryValueExW(hk, name_ptr, None, Some(&mut kind), None, Some(&mut size))
-    };
+    let res =
+        unsafe { RegQueryValueExW(hk, name_ptr, None, Some(&mut kind), None, Some(&mut size)) };
     if res != ERROR_SUCCESS {
         unsafe {
             let _ = RegCloseKey(hk);
@@ -261,7 +260,9 @@ pub fn repair_associations() -> usize {
     let mut n = 0;
     for ext in ASSOC_EXTS {
         if is_associated(ext) && !is_fully_associated(ext) {
-            crate::startup::log(&format!("repair_associations: ассоциация «{ext}» неполная — переустанавливаю"));
+            crate::startup::log(&format!(
+                "repair_associations: ассоциация «{ext}» неполная — переустанавливаю"
+            ));
             if set_association(ext).is_ok() {
                 n += 1;
             }
@@ -299,7 +300,11 @@ pub fn set_association(ext: &str) -> Result<(), String> {
     )? {
         changed = true;
     }
-    if set_value_if_needed(&format!("Software\\Classes\\{pid}\\DefaultIcon"), None, &icon_str)? {
+    if set_value_if_needed(
+        &format!("Software\\Classes\\{pid}\\DefaultIcon"),
+        None,
+        &icon_str,
+    )? {
         changed = true;
     }
     if set_value_if_needed(
@@ -366,7 +371,9 @@ pub fn remove_association(ext: &str) -> Result<(), String> {
 }
 
 /// SHChangeNotify(SHCNE_ASSOCCHANGED), чтобы Проводник обновил ассоциации.
-pub fn notify_shell_changed_public(){ notify_shell_changed(); }
+pub fn notify_shell_changed_public() {
+    notify_shell_changed();
+}
 fn notify_shell_changed() {
     crate::startup::log("notify_shell_changed: SHCNE_ASSOCCHANGED отправлен");
     const SHCNE_ASSOCCHANGED: u32 = 0x0800_0000;
@@ -381,7 +388,12 @@ fn notify_shell_changed() {
         );
     }
     unsafe {
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, core::ptr::null(), core::ptr::null());
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED,
+            SHCNF_IDLIST | SHCNF_FLUSH,
+            core::ptr::null(),
+            core::ptr::null(),
+        );
     }
 }
 
@@ -400,8 +412,8 @@ pub const MENU_EXTRACT_KEY: &str = "AuraArc.Extract";
 /// Одиночные gz/bz2/xz/zst включены, потому что у «x.tar.gz» расширение — «gz»;
 /// CLI перепроверит архив детектором движка и откажет одиночному .gz.
 pub const MENU_EXTRACT_EXTS: &[&str] = &[
-    "aura", "7z", "zip", "jar", "war", "ear", "tar", "gz", "tgz", "bz2", "tbz2", "xz",
-    "txz", "zst", "tzst", "zstd", "rar", "cab", "cpio", "lha", "lzh",
+    "aura", "7z", "zip", "jar", "war", "ear", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
+    "zst", "tzst", "zstd", "rar", "cab", "cpio", "lha", "lzh",
 ];
 
 fn exe_command_line() -> Result<String, String> {
@@ -484,7 +496,11 @@ pub fn set_compress_verb() -> Result<(), String> {
         // Файлы-архивы сами сжимать бессмысленно — скрываем команду через
         // AppliesTo (AQS; NOT (a OR b) скрывает пункт на перечисленных форматах).
         if class == "*"
-            && set_value_if_needed(&compress_sub(class), Some("AppliesTo"), &compress_applies_to())?
+            && set_value_if_needed(
+                &compress_sub(class),
+                Some("AppliesTo"),
+                &compress_applies_to(),
+            )?
         {
             changed = true;
         }
@@ -521,7 +537,10 @@ pub fn set_extract_verbs() -> Result<(), String> {
         // есть UserChoice ProgID — дублируем команду и под ProgID.
         if is_associated(ext) {
             if write_verb(
-                &format!("Software\\Classes\\{}\\shell\\{MENU_EXTRACT_KEY}", prog_id(ext)),
+                &format!(
+                    "Software\\Classes\\{}\\shell\\{MENU_EXTRACT_KEY}",
+                    prog_id(ext)
+                ),
                 "Распаковать здесь (AuraArc)",
                 &format!("\"{exe}\" --extract \"%1\""),
             )? {

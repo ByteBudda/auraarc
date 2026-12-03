@@ -15,16 +15,16 @@
 ))]
 compile_error!("secure extraction requires a supported Unix or Windows handle-relative backend");
 
+use std::collections::HashMap;
 #[cfg(windows)]
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 mod unix;
@@ -39,8 +39,7 @@ use windows as platform;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 /// Раунд 58 (54), аудит K-15: бэкапы перезаписи (x.bak) включены по
 /// умолчанию; приложение может отключить настройкой.
-static OVERWRITE_BACKUPS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
+static OVERWRITE_BACKUPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Раунд 58 (54): включить/выключить бэкапы перезаписанных файлов.
 pub fn set_overwrite_backups(enabled: bool) {
@@ -94,24 +93,20 @@ impl SafeDir {
     /// rejected without following it or creating its target.
     pub fn open(path: &Path) -> io::Result<Self> {
         let absolute = std::path::absolute(path).map_err(|error| {
-            with_io_context(
-                error,
-                format!("resolve extraction root {}", path.display()),
-            )
+            with_io_context(error, format!("resolve extraction root {}", path.display()))
         })?;
 
         let root = if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
             // The caller selects the destination root path. Resolve its
             // nearest existing parent once, then create every missing parent
             // and the final root component through held directory handles.
-            let (anchor_path, mut components) = existing_directory_ancestor(parent).map_err(
-                |error| {
+            let (anchor_path, mut components) =
+                existing_directory_ancestor(parent).map_err(|error| {
                     with_io_context(
                         error,
                         format!("find parent for extraction root {}", absolute.display()),
                     )
-                },
-            )?;
+                })?;
             components.push(name.to_os_string());
             let anchor = platform::open_root(&anchor_path).map_err(|error| {
                 with_io_context(
@@ -166,10 +161,7 @@ impl SafeDir {
             )
         })?;
         platform::entry_exists(&parent, name).map_err(|error| {
-            with_io_context(
-                error,
-                format!("check archive entry {}", relative.display()),
-            )
+            with_io_context(error, format!("check archive entry {}", relative.display()))
         })
     }
 
@@ -188,14 +180,13 @@ impl SafeDir {
             if let Some(parent) = cache.get(parents) {
                 parent.clone()
             } else {
-                let parent = Arc::new(
-                    platform::open_parent(&self.root, parents).map_err(|error| {
+                let parent =
+                    Arc::new(platform::open_parent(&self.root, parents).map_err(|error| {
                         with_io_context(
                             error,
                             format!("open parent for archive entry {}", relative.display()),
                         )
-                    })?,
-                );
+                    })?);
                 cache.insert(parents.to_vec(), parent.clone());
                 parent
             }
@@ -256,9 +247,7 @@ impl SafeFile {
             with_io_context(error, format!("flush temporary output for {destination}"))
         })?;
         platform::ensure_regular_or_absent(&self.parent, &self.destination_name).map_err(
-            |error| {
-                with_io_context(error, format!("validate extraction target {destination}"))
-            },
+            |error| with_io_context(error, format!("validate extraction target {destination}")),
         )?;
         // Раунд 58 (50): аудит A-1 ч.2 — перезаписанный файл не теряется:
         // перед заменой переносится в `<имя>.bak` рядом (с суффиксом при

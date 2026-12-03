@@ -8,10 +8,10 @@
 //! [PE-заглушка][архив .aura][конфиг][трейлер 64Б].
 //! Без установочных шагов (лицензии, ярлыки, RunProgram).
 
+use auraarc_core::sfx::Trailer;
 use auraarc_sfx::common::*;
 use auraarc_sfx::config;
 use auraarc_sfx::installer_ui;
-use auraarc_core::sfx::Trailer;
 use std::path::PathBuf;
 
 fn main() {
@@ -41,7 +41,11 @@ fn run() -> i32 {
     const TAIL_MAX: u64 = 64 * 1024;
     let tail_len = exe_len.min(TAIL_MAX) as usize;
     let mut tail = vec![0u8; tail_len];
-    if std::io::Seek::seek(&mut exe_f, std::io::SeekFrom::Start(exe_len - tail_len as u64)).is_err()
+    if std::io::Seek::seek(
+        &mut exe_f,
+        std::io::SeekFrom::Start(exe_len - tail_len as u64),
+    )
+    .is_err()
         || std::io::Read::read_exact(&mut exe_f, &mut tail).is_err()
     {
         return fail("AuraArc", "Не удалось прочитать файл установщика");
@@ -55,13 +59,25 @@ fn run() -> i32 {
 
     // CRC32 по архиву+конфигу (защита от повреждённого файла)
     let mut crc_state = auraarc_core::sfx::crc32_begin();
-    if let Err(e) = stream_range_crc(&mut exe_f, trailer.arc_offset, trailer.arc_len, &mut crc_state, None) {
+    if let Err(e) = stream_range_crc(
+        &mut exe_f,
+        trailer.arc_offset,
+        trailer.arc_len,
+        &mut crc_state,
+        None,
+    ) {
         return fail("AuraArc", &e);
     }
     // Раунд 58 (44): аудит L-5 — CRC только по архиву (состояние до
     // конфига) запоминаем: им проверяется временная копия при записи
     let arc_only_crc = auraarc_core::sfx::crc32_finish(crc_state);
-    if let Err(e) = stream_range_crc(&mut exe_f, trailer.cfg_offset, trailer.cfg_len, &mut crc_state, None) {
+    if let Err(e) = stream_range_crc(
+        &mut exe_f,
+        trailer.cfg_offset,
+        trailer.cfg_len,
+        &mut crc_state,
+        None,
+    ) {
         return fail("AuraArc", &e);
     }
     let cfg_bytes = match read_range(&mut exe_f, trailer.cfg_offset, trailer.cfg_len) {
@@ -74,7 +90,11 @@ fn run() -> i32 {
             "Файл установщика повреждён (не совпала контрольная сумма).\nПересоберите установщик или скачайте его заново.",
         );
     }
-    let arc_head = match read_range(&mut exe_f, trailer.arc_offset, trailer.arc_len.min(16 * 1024)) {
+    let arc_head = match read_range(
+        &mut exe_f,
+        trailer.arc_offset,
+        trailer.arc_len.min(16 * 1024),
+    ) {
         Ok(b) => b,
         Err(e) => return fail("AuraArc", &e),
     };
@@ -187,7 +207,12 @@ fn run() -> i32 {
         .tempfile_in(std::env::temp_dir())
     {
         Ok(f) => f.into_temp_path(),
-        Err(e) => return fail(&extraction_title, &format!("Не удалось создать временный файл: {e}")),
+        Err(e) => {
+            return fail(
+                &extraction_title,
+                &format!("Не удалось создать временный файл: {e}"),
+            )
+        }
     };
     let temp_arc = temp_arc_path.to_path_buf();
     // Раунд 58 (44): аудит L-5 — CRC копии сверяется с контрольной суммой
@@ -201,7 +226,10 @@ fn run() -> i32 {
         Some(&temp_arc),
     ) {
         let _ = std::fs::remove_file(&temp_arc);
-        return fail(&extraction_title, &format!("Не удалось создать временный файл: {e}"));
+        return fail(
+            &extraction_title,
+            &format!("Не удалось создать временный файл: {e}"),
+        );
     }
     if auraarc_core::sfx::crc32_finish(arc_copy_crc) != arc_only_crc {
         let _ = std::fs::remove_file(&temp_arc);
@@ -286,7 +314,10 @@ fn run() -> i32 {
             Ok(d) => d,
             Err(e) => {
                 let _ = std::fs::remove_file(&temp_arc);
-                return fail(&extraction_title, &format!("Не удалось создать временный каталог: {e}"));
+                return fail(
+                    &extraction_title,
+                    &format!("Не удалось создать временный каталог: {e}"),
+                );
             }
         };
         let staging = staging_dir.path().to_path_buf();

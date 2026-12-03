@@ -3,8 +3,8 @@
 //! Логика разбора единая с сериализацией и живёт в `core::sfx`
 //! (`SfxConfig::parse`) — заглушка только преобразует типы.
 
-use base64::Engine;
 use auraarc_core::sfx::{self, CFG_BEGIN, CFG_END};
+use base64::Engine;
 
 #[derive(Clone, Debug, Default)]
 pub struct SfxSetup {

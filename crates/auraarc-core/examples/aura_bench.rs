@@ -9,7 +9,12 @@ fn gen_data() -> (Vec<u8>, Vec<u8>) {
     let mut i = 0u32;
     while text.len() < 40_000_000 {
         s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let line = format!("log {i:08} user {} op {} result {}\n", s % 100, s % 7, (s >> 5) % 1000);
+        let line = format!(
+            "log {i:08} user {} op {} result {}\n",
+            s % 100,
+            s % 7,
+            (s >> 5) % 1000
+        );
         text.extend_from_slice(line.as_bytes());
         i += 1;
     }
@@ -33,7 +38,11 @@ fn main() {
     std::fs::write(src.join("логи.txt"), &text).unwrap();
     std::fs::write(sub.join("бинарный.bin"), &bin).unwrap();
     let total = text.len() + bin.len();
-    println!("генерация {}: {} МБ", t0.elapsed().as_secs_f32().round() as u32, total / 1024 / 1024);
+    println!(
+        "генерация {}: {} МБ",
+        t0.elapsed().as_secs_f32().round() as u32,
+        total / 1024 / 1024
+    );
     use std::io::Write;
     std::io::stdout().flush().ok();
 
@@ -41,7 +50,20 @@ fn main() {
     for (fmt, level) in [(Format::Aura, 6u32), (Format::SevenZip, 6)] {
         let out = d.join(format!("out.{}", fmt.ext()));
         let t0 = Instant::now();
-        compress(&srcs, &out, &CompressOptions { format: fmt, level, password: None, auth: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None }).expect("сжатие");
+        compress(
+            &srcs,
+            &out,
+            &CompressOptions {
+                format: fmt,
+                level,
+                password: None,
+                auth: None,
+                dedup: false,
+                method: auraarc_core::aura::CompressMethod::Auto,
+                volume_size: None,
+            },
+        )
+        .expect("сжатие");
         let tc = t0.elapsed();
         let size = std::fs::metadata(&out).unwrap().len();
         let dst = d.join(format!("out_{}", fmt.ext()));

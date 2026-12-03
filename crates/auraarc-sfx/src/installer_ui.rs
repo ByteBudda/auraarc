@@ -1,22 +1,22 @@
 //! Диалоги, прогресс-окно, ярлыки и запуск программ установщика.
 
-use windows::core::{GUID, Interface, PCWSTR, PWSTR};
+use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-use windows::Win32::UI::Controls::{PBM_SETRANGE32, PBM_SETPOS, PROGRESS_CLASSW};
+use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW};
 use windows::Win32::UI::Shell::{
-    IFileOpenDialog, IShellLinkW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SHELLEXECUTEINFOW,
-    SEE_MASK_NOCLOSEPROCESS, SIGDN_FILESYSPATH,
+    IFileOpenDialog, IShellLinkW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SEE_MASK_NOCLOSEPROCESS,
+    SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
-    LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow,
-    IDC_ARROW, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-    MB_YESNO, MB_YESNOCANCEL, SW_SHOW, WINDOW_EX_STYLE, WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
+    LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, IDC_ARROW,
+    IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    MB_YESNOCANCEL, SW_SHOW, WINDOW_EX_STYLE, WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
     WS_VISIBLE,
 };
 
@@ -76,7 +76,12 @@ pub fn ask(title: &str, text: &str) -> bool {
         let t = wide(title);
         let m = wide(text);
         let flags = MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST;
-        MessageBoxW(None, PCWSTR::from_raw(m.as_ptr()), PCWSTR::from_raw(t.as_ptr()), flags) == IDYES
+        MessageBoxW(
+            None,
+            PCWSTR::from_raw(m.as_ptr()),
+            PCWSTR::from_raw(t.as_ptr()),
+            flags,
+        ) == IDYES
     }
 }
 
@@ -88,7 +93,12 @@ pub fn ask3(title: &str, text: &str) -> Option<bool> {
         let t = wide(title);
         let m = wide(text);
         let flags = MB_YESNOCANCEL | MB_SETFOREGROUND | MB_TOPMOST;
-        match MessageBoxW(None, PCWSTR::from_raw(m.as_ptr()), PCWSTR::from_raw(t.as_ptr()), flags) {
+        match MessageBoxW(
+            None,
+            PCWSTR::from_raw(m.as_ptr()),
+            PCWSTR::from_raw(t.as_ptr()),
+            flags,
+        ) {
             IDYES => Some(true),
             IDNO => Some(false),
             _ => None,
@@ -128,22 +138,20 @@ pub fn info_box(title: &str, text: &str) {
 /// при повторной неудаче — SHBrowseForFolderW без COM-коклассов.
 pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
     unsafe {
-        let dialog: IFileOpenDialog = match CoCreateInstance(&CLSID_FILE_OPEN_DIALOG, None, CLSCTX_ALL)
-        {
-            Ok(d) => d,
-            Err(e) => {
-                if e.code().0 == 0x8004_0154u32 as i32
-                    && register_dialog_class_in_hkcu()
-                {
-                    match CoCreateInstance(&CLSID_FILE_OPEN_DIALOG, None, CLSCTX_ALL) {
-                        Ok(d) => d,
-                        Err(_) => return classic_pick_folder(title),
+        let dialog: IFileOpenDialog =
+            match CoCreateInstance(&CLSID_FILE_OPEN_DIALOG, None, CLSCTX_ALL) {
+                Ok(d) => d,
+                Err(e) => {
+                    if e.code().0 == 0x8004_0154u32 as i32 && register_dialog_class_in_hkcu() {
+                        match CoCreateInstance(&CLSID_FILE_OPEN_DIALOG, None, CLSCTX_ALL) {
+                            Ok(d) => d,
+                            Err(_) => return classic_pick_folder(title),
+                        }
+                    } else {
+                        return classic_pick_folder(title);
                     }
-                } else {
-                    return classic_pick_folder(title);
                 }
-            }
-        };
+            };
         let mut opts = dialog.GetOptions().ok()?;
         opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
         dialog.SetOptions(opts).ok()?;
@@ -169,7 +177,10 @@ pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
 /// Резерв: выбрать папку через SHBrowseForFolderW (shell32, без IFileDialog).
 unsafe fn classic_pick_folder(title: &str) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS};
+    use windows::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
 
     let title_w = wide(title);
     let mut display = [0u16; 260];
@@ -214,7 +225,13 @@ fn register_dialog_class_in_hkcu() -> bool {
 
         let clsid_key = wide(&format!("Software\\Classes\\CLSID\\{CLSID_STR}"));
         let mut hk = HKEY::default();
-        if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR::from_raw(clsid_key.as_ptr()), &mut hk).is_err() {
+        if RegCreateKeyW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(clsid_key.as_ptr()),
+            &mut hk,
+        )
+        .is_err()
+        {
             return false;
         }
         let friendly = wide("File Open Dialog");
@@ -233,8 +250,12 @@ fn register_dialog_class_in_hkcu() -> bool {
             "Software\\Classes\\CLSID\\{CLSID_STR}\\InprocServer32"
         ));
         let mut hk2 = HKEY::default();
-        if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR::from_raw(inproc_key.as_ptr()), &mut hk2)
-            .is_err()
+        if RegCreateKeyW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(inproc_key.as_ptr()),
+            &mut hk2,
+        )
+        .is_err()
         {
             let _ = RegCloseKey(hk);
             return false;
@@ -271,7 +292,13 @@ fn register_dialog_class_in_hkcu() -> bool {
 /// Создать ярлык (.lnk) через IShellLinkW + IPersistFile.
 /// Раунд 57: `icon` — «путь[,индекс]» (SetIconLocation); пусто — иконка
 /// берётся от target как раньше.
-pub fn create_shortcut(dir: &str, name: &str, target: &str, args: &str, icon: &str) -> Result<(), String> {
+pub fn create_shortcut(
+    dir: &str,
+    name: &str,
+    target: &str,
+    args: &str,
+    icon: &str,
+) -> Result<(), String> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&CLSID_SHELL_LINK, None, CLSCTX_ALL)
             .map_err(|e| format!("IShellLinkW: {e}"))?;
@@ -290,26 +317,24 @@ pub fn create_shortcut(dir: &str, name: &str, target: &str, args: &str, icon: &s
                 }
                 _ => (icon.to_string(), 0),
             };
-            let _ = link.SetIconLocation(
-                PCWSTR::from_raw(wide(&ipath).as_ptr()),
-                idx,
-            );
+            let _ = link.SetIconLocation(PCWSTR::from_raw(wide(&ipath).as_ptr()), idx);
         }
         // рабочая папка = каталог программы: приложения, ищущие ресурсы/
         // DLL рядом с exe, падают без этого
         if let Some(tdir) = std::path::Path::new(target).parent() {
-            let _ = link.SetWorkingDirectory(PCWSTR::from_raw(
-                wide(&tdir.to_string_lossy()).as_ptr(),
-            ));
+            let _ =
+                link.SetWorkingDirectory(PCWSTR::from_raw(wide(&tdir.to_string_lossy()).as_ptr()));
         }
         // Save не создаёт каталог: подпапка меню «Пуск» упала бы
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir))?;
-        let file: windows::Win32::System::Com::IPersistFile = link
-            .cast()
-            .map_err(|e| format!("IPersistFile: {e}"))?;
+        let file: windows::Win32::System::Com::IPersistFile =
+            link.cast().map_err(|e| format!("IPersistFile: {e}"))?;
         let path = std::path::PathBuf::from(dir).join(format!("{name}.lnk"));
-        file.Save(PCWSTR::from_raw(wide(&path.to_string_lossy()).as_ptr()), true)
-            .map_err(|e| format!("Сохранение ярлыка: {e}"))?;
+        file.Save(
+            PCWSTR::from_raw(wide(&path.to_string_lossy()).as_ptr()),
+            true,
+        )
+        .map_err(|e| format!("Сохранение ярлыка: {e}"))?;
         Ok(())
     }
 }
@@ -345,7 +370,12 @@ fn split_cmdline(program: &str) -> (String, String) {
 
 /// Запуск программы (опционально с ожиданием завершения). verb — Some("runas")
 /// для запроса прав администратора.
-pub fn run_program_verb(dir: &str, program: &str, wait: bool, verb: Option<&str>) -> Result<(), String> {
+pub fn run_program_verb(
+    dir: &str,
+    program: &str,
+    wait: bool,
+    verb: Option<&str>,
+) -> Result<(), String> {
     use windows::Win32::UI::Shell::ShellExecuteExW;
     unsafe {
         let (prog, args) = split_cmdline(program);
@@ -360,7 +390,11 @@ pub fn run_program_verb(dir: &str, program: &str, wait: bool, verb: Option<&str>
         let verb_w = verb.map(wide);
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: if wait { SEE_MASK_NOCLOSEPROCESS } else { windows::Win32::UI::Shell::SEE_MASK_DEFAULT },
+            fMask: if wait {
+                SEE_MASK_NOCLOSEPROCESS
+            } else {
+                windows::Win32::UI::Shell::SEE_MASK_DEFAULT
+            },
             lpVerb: match &verb_w {
                 Some(v) => PCWSTR::from_raw(v.as_ptr()),
                 None => PCWSTR::null(),
@@ -405,7 +439,9 @@ pub fn set_window_icon_bytes(bytes: &[u8]) {
 /// HICON из байтов конфига: PNG — как есть (CreateIconFromResourceEx
 /// понимает PNG с Vista), .ico — первая картинка каталога (данные RT_ICON).
 unsafe fn window_hicon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-    use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, HICON, LR_DEFAULTCOLOR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, HICON, LR_DEFAULTCOLOR,
+    };
     if let Some(h) = *WIN_ICON_HICON.lock().unwrap() {
         return Some(HICON(h as *mut core::ffi::c_void));
     }
@@ -420,15 +456,7 @@ unsafe fn window_hicon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICO
         auraarc_core::sfx::ico_first_image(&bytes)?
     };
     // dwVer 0x00030000 — формат ресурсов; размер 0 — натуральный размер картинки
-    let hicon = CreateIconFromResourceEx(
-        &data,
-        true,
-        0x0003_0000,
-        0,
-        0,
-        LR_DEFAULTCOLOR,
-    )
-    .ok()?;
+    let hicon = CreateIconFromResourceEx(&data, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR).ok()?;
     *WIN_ICON_HICON.lock().unwrap() = Some(hicon.0 as isize);
     Some(hicon)
 }
@@ -438,8 +466,18 @@ unsafe fn window_hicon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICO
 unsafe fn apply_window_icon(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, WM_SETICON};
     if let Some(h) = window_hicon() {
-        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(h.0 as isize));
-        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(h.0 as isize));
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_SMALL as usize),
+            LPARAM(h.0 as isize),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(h.0 as isize),
+        );
     }
 }
 
@@ -447,7 +485,12 @@ unsafe fn apply_window_icon(hwnd: HWND) {
 // Прогресс-окно
 // ---------------------------------------------------------------------------
 
-unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn prog_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_PAINT => {
             // фон окна по теме (класс больше не несёт кисть — она одна
@@ -530,9 +573,7 @@ unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 PROG_BG_BRUSH.with(|b| {
                     let mut slot = b.borrow_mut();
                     match &*slot {
-                        Some((l, br)) if *l == light => {
-                            LRESULT(br.0 as isize)
-                        }
+                        Some((l, br)) if *l == light => LRESULT(br.0 as isize),
                         _ => {
                             let br = CreateSolidBrush(col(bg));
                             *slot = Some((light, br));
@@ -589,7 +630,8 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             WINDOW_EX_STYLE(0),
             PCWSTR::from_raw(class_name.as_ptr()),
             PCWSTR::from_raw(wide(title).as_ptr()),
-            WS_OVERLAPPEDWINDOW & !windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZEBOX
+            WS_OVERLAPPEDWINDOW
+                & !windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZEBOX
                 & !windows::Win32::UI::WindowsAndMessaging::WS_MINIMIZEBOX
                 & !windows::Win32::UI::WindowsAndMessaging::WS_THICKFRAME,
             200,
@@ -716,10 +758,20 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
         } else {
             (0xF8C838, 0x301B10) // циан 0x38C8F8, тёмный трек 0x101B30
         };
-        SendMessageW(prog, 0x0409 as u32 /* PBM_SETBARCOLOR */, WPARAM(0), LPARAM(bar));
+        SendMessageW(
+            prog,
+            0x0409 as u32, /* PBM_SETBARCOLOR */
+            WPARAM(0),
+            LPARAM(bar),
+        );
         // Раунд 58 (44): аудит S-4 — был послан 0x0408 (PBM_GETPOS),
         // цвет трека никогда не применялся; PBM_SETBKCOLOR = 0x0401
-        SendMessageW(prog, 0x0401 as u32 /* PBM_SETBKCOLOR */, WPARAM(0), LPARAM(track));
+        SendMessageW(
+            prog,
+            0x0401 as u32, /* PBM_SETBKCOLOR */
+            WPARAM(0),
+            LPARAM(track),
+        );
         // запоминаем HWND полосы: WM_APP_PROGRESS из worker-потока
         // обновляет её через proc-обработчик
         *PROG_BAR.lock().unwrap() = Some(prog.0 as isize);
@@ -779,7 +831,11 @@ pub fn reset_progress_cancelled() {
 #[allow(dead_code)]
 pub fn set_progress(prog: HWND, done: u64, total: u64) {
     unsafe {
-        let pos = if total > 0 { (done * 1000 / total) as usize } else { 0 };
+        let pos = if total > 0 {
+            (done * 1000 / total) as usize
+        } else {
+            0
+        };
         SendMessageW(prog, PBM_SETPOS as u32, WPARAM(pos), LPARAM(0));
     }
 }
@@ -950,7 +1006,11 @@ unsafe fn font(dpi: u32, px: i32, bold: bool) -> windows::Win32::Graphics::Gdi::
         0,
         0,
         0,
-        if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+        if bold {
+            FW_BOLD.0 as i32
+        } else {
+            FW_NORMAL.0 as i32
+        },
         0,
         0,
         0,
@@ -996,7 +1056,13 @@ unsafe fn draw_logo(hdc: windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32, d: 
     let old_pen: HGDIOBJ = SelectObject(hdc, GetStockObject(NULL_PEN));
     let _ = Ellipse(hdc, x, y, x + d, y + d);
     SelectObject(hdc, HGDIOBJ(violet.0));
-    let _ = Ellipse(hdc, x + r / 2, y - r / 3, x + r / 2 + d * 3 / 4, y - r / 3 + d * 3 / 4);
+    let _ = Ellipse(
+        hdc,
+        x + r / 2,
+        y - r / 3,
+        x + r / 2 + d * 3 / 4,
+        y - r / 3 + d * 3 / 4,
+    );
     SelectObject(hdc, old);
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(HGDIOBJ(cyan.0));
@@ -1013,7 +1079,12 @@ unsafe fn draw_text_at(
     SetTextColor(hdc, col(color));
     SetBkMode(hdc, TRANSPARENT);
     let mut rr = *r;
-    DrawTextW(hdc, &mut wide(text), &mut rr, DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(
+        hdc,
+        &mut wide(text),
+        &mut rr,
+        DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
 }
 
 /// Ширина строки в текущем шрифте (пиксели).
@@ -1035,7 +1106,12 @@ unsafe fn draw_text_at_centered(
     use windows::Win32::Graphics::Gdi::*;
     SetTextColor(*hdc, col(color));
     SetBkMode(*hdc, TRANSPARENT);
-    DrawTextW(*hdc, &mut wide(text), r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    DrawTextW(
+        *hdc,
+        &mut wide(text),
+        r,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
 }
 
 /// Фоновая картинка (BMP 32bpp) на весь клиент + полупрозрачная вуаль
@@ -1047,12 +1123,10 @@ unsafe fn draw_image_bg(
     pal: &'static Palette,
 ) {
     use windows::Win32::Graphics::Gdi::*;
-    let use_image = bmp.len() >= 54
-        && &bmp[0..2] == b"BM"
-        && {
-            let bpp = u16::from_le_bytes([bmp[28], bmp[29]]);
-            bpp == 32
-        };
+    let use_image = bmp.len() >= 54 && &bmp[0..2] == b"BM" && {
+        let bpp = u16::from_le_bytes([bmp[28], bmp[29]]);
+        bpp == 32
+    };
     if use_image {
         let off = u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]) as usize;
         let width = i32::from_le_bytes([bmp[18], bmp[19], bmp[20], bmp[21]]);
@@ -1073,7 +1147,11 @@ unsafe fn draw_image_bg(
             info.bmiHeader = BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width,
-                biHeight: if height_raw < 0 { -(h as i32) } else { h as i32 },
+                biHeight: if height_raw < 0 {
+                    -(h as i32)
+                } else {
+                    h as i32
+                },
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -1100,7 +1178,10 @@ unsafe fn draw_image_bg(
             let drawn_h = (src_h as f64 * k).max(1.0) as i32;
             let dx = (w - drawn_w) / 2;
             let dy = (hgt - drawn_h) / 2;
-            let _ = windows::Win32::Graphics::Gdi::SetStretchBltMode(bdc, windows::Win32::Graphics::Gdi::HALFTONE);
+            let _ = windows::Win32::Graphics::Gdi::SetStretchBltMode(
+                bdc,
+                windows::Win32::Graphics::Gdi::HALFTONE,
+            );
             let _ = windows::Win32::Graphics::Gdi::SetBrushOrgEx(bdc, 0, 0, None);
             StretchDIBits(
                 bdc,
@@ -1172,9 +1253,7 @@ unsafe fn elide_path(hdc: windows::Win32::Graphics::Gdi::HDC, path: &str, max_w:
     // даже первый сегмент + хвост не влезают — резаем последний сегмент
     let head = parts[0];
     let mut tail = parts[parts.len() - 1].to_string();
-    while !tail.is_empty()
-        && text_width(hdc, &format!("{}{}{}...", head, sep, tail)) > max_w
-    {
+    while !tail.is_empty() && text_width(hdc, &format!("{}{}{}...", head, sep, tail)) > max_w {
         tail.pop();
     }
     format!("{}{}{}...", head, sep, tail)
@@ -1212,7 +1291,12 @@ unsafe fn measure_body_height(
     total
 }
 
-unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn card_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     // любые сообщения до установки состояния — строго по умолчанию
     if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1228,7 +1312,10 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
-                let mut pt = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
                 // DPI берём из состояния (не константа 96: при 150–200%
                 // зона перетаскивания была вдвое меньше заголовка)
@@ -1251,7 +1338,9 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 { return LRESULT(0); }
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    return LRESULT(0);
+                }
 
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardState;
                 let mut rc = windows::Win32::Foundation::RECT::default();
@@ -1340,7 +1429,12 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     );
                     let mut drect = mrect;
                     drect.bottom = mrect.bottom;
-                    DrawTextW(hdc, &mut wide(para), &mut drect, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                    DrawTextW(
+                        hdc,
+                        &mut wide(para),
+                        &mut drect,
+                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+                    );
                     y = mrect.bottom + scale(state.dpi, 6);
                 }
                 SelectObject(hdc, old_font);
@@ -1350,7 +1444,7 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 // нижний блок: каталог установки + кнопки
                 // кнопки прижаты к низу; поле и его подпись — над кнопками
                 let buttons_top = rc.bottom - pad - bh; // bh уже посчитано выше
-                // подпись каталога — над полем (отдельной строкой)
+                                                        // подпись каталога — над полем (отдельной строкой)
                 if let Some(path) = &state.path {
                     let fh = scale(dpi, 34);
                     let label_h = scale(dpi, 16);
@@ -1375,10 +1469,22 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let field = windows::Win32::Foundation::RECT {
                         left: pad,
                         top: field_top,
-                        right: rc.right - pad - (if browse_w > 0 { browse_w + scale(state.dpi, 10) } else { 0 }),
+                        right: rc.right
+                            - pad
+                            - (if browse_w > 0 {
+                                browse_w + scale(state.dpi, 10)
+                            } else {
+                                0
+                            }),
                         bottom: field_bottom,
                     };
-                    draw_round_rect(hdc, &field, scale(state.dpi, 8), state.pal.field, Some(state.pal.border));
+                    draw_round_rect(
+                        hdc,
+                        &field,
+                        scale(state.dpi, 8),
+                        state.pal.field,
+                        Some(state.pal.border),
+                    );
                     let value_r = windows::Win32::Foundation::RECT {
                         left: field.left + scale(state.dpi, 10),
                         top: field.top,
@@ -1433,9 +1539,12 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     // EDIT-текст (README/лицензия) растягиваем между body и подписью
                     if state.edit_hwnd != 0 {
                         let e_top = y + scale(state.dpi, 8);
-                        let e_bottom = (label_top - scale(state.dpi, 8)).max(e_top + scale(state.dpi, 40));
+                        let e_bottom =
+                            (label_top - scale(state.dpi, 8)).max(e_top + scale(state.dpi, 40));
                         let _ = SetWindowPos(
-                            windows::Win32::Foundation::HWND(state.edit_hwnd as *mut core::ffi::c_void),
+                            windows::Win32::Foundation::HWND(
+                                state.edit_hwnd as *mut core::ffi::c_void,
+                            ),
                             None,
                             pad,
                             e_top,
@@ -1447,7 +1556,8 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 } else if state.edit_hwnd != 0 {
                     // без каталога: EDIT от body до кнопок
                     let e_top = y + scale(state.dpi, 8);
-                    let e_bottom = (buttons_top - scale(state.dpi, 14)).max(e_top + scale(state.dpi, 40));
+                    let e_bottom =
+                        (buttons_top - scale(state.dpi, 14)).max(e_top + scale(state.dpi, 40));
                     let _ = SetWindowPos(
                         windows::Win32::Foundation::HWND(state.edit_hwnd as *mut core::ffi::c_void),
                         None,
@@ -1465,15 +1575,29 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let pressed = state.pressed == i as isize;
                     let (fill, text_col, border) = if b.primary {
                         (
-                            if pressed { state.pal.accent_pressed } else if hover { state.pal.accent_hover } else { state.pal.accent },
+                            if pressed {
+                                state.pal.accent_pressed
+                            } else if hover {
+                                state.pal.accent_hover
+                            } else {
+                                state.pal.accent
+                            },
                             state.pal.accent_text,
                             None,
                         )
                     } else {
                         (
-                            if hover { state.pal.hover_panel } else { state.pal.panel },
+                            if hover {
+                                state.pal.hover_panel
+                            } else {
+                                state.pal.panel
+                            },
                             state.pal.dim,
-                            Some(if hover { state.pal.hover_border } else { state.pal.border }),
+                            Some(if hover {
+                                state.pal.hover_border
+                            } else {
+                                state.pal.border
+                            }),
                         )
                     };
                     draw_round_rect(hdc, &b.rect, scale(state.dpi, 9), fill, border);
@@ -1495,7 +1619,9 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 { return LRESULT(0); }
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    return LRESULT(0);
+                }
 
                 let state = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardState);
                 let pt = POINT {
@@ -1514,7 +1640,11 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 if idx == -1 {
                     if let Some(bb) = &state.browse_btn {
-                        if pt.x >= bb.rect.left && pt.x < bb.rect.right && pt.y >= bb.rect.top && pt.y < bb.rect.bottom {
+                        if pt.x >= bb.rect.left
+                            && pt.x < bb.rect.right
+                            && pt.y >= bb.rect.top
+                            && pt.y < bb.rect.bottom
+                        {
                             idx = -2;
                         }
                     }
@@ -1538,8 +1668,11 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let _ = TrackMouseEvent(&mut tme);
                 LRESULT(0)
             }
-            0x02A3 => { // WM_MOUSELEAVE
-                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 { return LRESULT(0); }
+            0x02A3 => {
+                // WM_MOUSELEAVE
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    return LRESULT(0);
+                }
 
                 let state = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardState);
                 if state.hover != -1 {
@@ -1549,7 +1682,9 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 { return LRESULT(0); }
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    return LRESULT(0);
+                }
 
                 let state = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardState);
                 let pt = POINT {
@@ -1560,13 +1695,21 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 // пришёл ли до этого WM_MOUSEMOVE (hover)
                 let mut idx = -1isize;
                 for (i, b) in state.buttons.iter().enumerate() {
-                    if pt.x >= b.rect.left && pt.x < b.rect.right && pt.y >= b.rect.top && pt.y < b.rect.bottom {
+                    if pt.x >= b.rect.left
+                        && pt.x < b.rect.right
+                        && pt.y >= b.rect.top
+                        && pt.y < b.rect.bottom
+                    {
                         idx = i as isize;
                     }
                 }
                 if idx == -1 {
                     if let Some(bb) = &state.browse_btn {
-                        if pt.x >= bb.rect.left && pt.x < bb.rect.right && pt.y >= bb.rect.top && pt.y < bb.rect.bottom {
+                        if pt.x >= bb.rect.left
+                            && pt.x < bb.rect.right
+                            && pt.y >= bb.rect.top
+                            && pt.y < bb.rect.bottom
+                        {
                             idx = -2; // «Обзор…»
                         }
                     }
@@ -1578,7 +1721,9 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 { return LRESULT(0); }
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    return LRESULT(0);
+                }
 
                 let state = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardState);
                 let _ = ReleaseCapture();
@@ -1593,10 +1738,14 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     state.hover = -2;
                     let mut hit = false;
                     if let Some(bb) = &state.browse_btn {
-                        hit = pt.x >= bb.rect.left && pt.x < bb.rect.right && pt.y >= bb.rect.top && pt.y < bb.rect.bottom;
+                        hit = pt.x >= bb.rect.left
+                            && pt.x < bb.rect.right
+                            && pt.y >= bb.rect.top
+                            && pt.y < bb.rect.bottom;
                     }
                     if hit {
-                        if let Some(dir) = pick_folder("Выберите каталог установки") {
+                        if let Some(dir) = pick_folder("Выберите каталог установки")
+                        {
                             state.path = Some(dir.to_string_lossy().to_string());
                             state.browse_btn = None; // перерисуется в WM_PAINT
                         }
@@ -1606,7 +1755,11 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 let mut idx = -1isize;
                 for (i, b) in state.buttons.iter().enumerate() {
-                    if pt.x >= b.rect.left && pt.x < b.rect.right && pt.y >= b.rect.top && pt.y < b.rect.bottom {
+                    if pt.x >= b.rect.left
+                        && pt.x < b.rect.right
+                        && pt.y >= b.rect.top
+                        && pt.y < b.rect.bottom
+                    {
                         idx = i as isize;
                     }
                 }
@@ -1636,7 +1789,9 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 })
             }
             WM_KEYDOWN => {
-                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 { return LRESULT(0); }
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    return LRESULT(0);
+                }
 
                 let state = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const CardState);
                 let vk = wparam.0 as u32;
@@ -1647,7 +1802,10 @@ unsafe extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 } else if vk == VK_ESCAPE.0 as u32 {
                     // Esc — последняя кнопка (Отмена/Закрыть)
                     CARD_RESULT.with(|r| {
-                        r.set(Some((state.buttons.len().saturating_sub(1), state.path.clone())))
+                        r.set(Some((
+                            state.buttons.len().saturating_sub(1),
+                            state.path.clone(),
+                        )))
                     });
                     let _ = PostMessageW(hwnd, WM_APP_CARD, WPARAM(0), LPARAM(0));
                 }
@@ -1675,10 +1833,9 @@ fn card_dialog(
     browse: bool,
     image: &[u8],
 ) -> Option<(usize, Option<String>)> {
-
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
     use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
     unsafe {
         let hinstance: windows::Win32::Foundation::HINSTANCE =
             GetModuleHandleW(PCWSTR::null()).unwrap().into();
@@ -1828,26 +1985,20 @@ fn card_dialog(
             let h2 = frame2.bottom - frame2.top;
             let x2 = (GetSystemMetrics(SM_CXSCREEN) - w2) / 2;
             let y2 = ((GetSystemMetrics(SM_CYSCREEN) - h2) / 2) * 3 / 5;
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                x2,
-                y2,
-                w2,
-                h2,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let _ = SetWindowPos(hwnd, None, x2, y2, w2, h2, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
 
         // многострочный read-only текст (README/лицензия)
         if let Some(text) = edit {
-            let edit_style = WINDOW_STYLE(WS_CHILD.0
-                | WS_VISIBLE.0
-                | WS_VSCROLL.0
-                | ES_MULTILINE as u32
-                | ES_READONLY as u32
-                | ES_AUTOVSCROLL as u32);
+            let edit_style = WINDOW_STYLE(
+                WS_CHILD.0
+                    | WS_VISIBLE.0
+                    | WS_VSCROLL.0
+                    | ES_MULTILINE as u32
+                    | ES_READONLY as u32
+                    | ES_AUTOVSCROLL as u32,
+            );
             if let Ok(he) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 PCWSTR::from_raw(wide("EDIT\0").as_ptr()),
@@ -1865,7 +2016,12 @@ fn card_dialog(
                 // шрифт карточки (удаляем после DestroyWindow — иначе
                 // утечка HFONT на каждый показ карточки)
                 let f = font(dpi, 13, false);
-                let _ = SendMessageW(he, 0x0030 /* WM_SETFONT */, WPARAM(f.0 as usize), LPARAM(0));
+                let _ = SendMessageW(
+                    he,
+                    0x0030, /* WM_SETFONT */
+                    WPARAM(f.0 as usize),
+                    LPARAM(0),
+                );
                 CARD_EDIT_FONT.with(|c| c.set(Some(f)));
                 let st = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardState);
                 st.edit_hwnd = he.0 as isize;
@@ -2031,7 +2187,7 @@ pub fn license_card(title: &str, text: &str, light: bool, image: &[u8]) -> bool 
     }
 }
 
-/// Карточка README после установки (read-only текст + «Готово»). 
+/// Карточка README после установки (read-only текст + «Готово»).
 pub fn readme_card(title: &str, text: &str, light: bool, image: &[u8]) {
     let body = vec!["Что нового и важное:".to_string()];
     let _ = card_dialog(
@@ -2135,17 +2291,17 @@ unsafe extern "system" fn input_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 LRESULT(slot.unwrap().0 as isize)
             })
         }
-        DM_GETDEFID => LRESULT(
-            ((DC_HASDEFID as isize) << 16) | (IC_ID_OK as isize),
-        ),
+        DM_GETDEFID => LRESULT(((DC_HASDEFID as isize) << 16) | (IC_ID_OK as isize)),
         WM_COMMAND => {
             let id = (wp.0 & 0xFFFF) as i32;
             if id == IC_ID_OK || id == IC_ID_CANCEL {
                 if id == IC_ID_OK {
-                    let edit = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IC_ID_EDIT)
-                        .unwrap_or_default();
+                    let edit =
+                        windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IC_ID_EDIT)
+                            .unwrap_or_default();
                     if !edit.is_invalid() {
-                        let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(edit);
+                        let len =
+                            windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(edit);
                         let mut buf = vec![0u16; len as usize + 1];
                         windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(edit, &mut buf);
                         *IC_TEXT.lock().unwrap() =
@@ -2171,11 +2327,13 @@ unsafe extern "system" fn input_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 /// Окно ввода ключа/пароля. Ok(true) — текст, None — отмена/Esc.
 pub fn input_card(title: &str, prompt: &str, password: bool, light: bool) -> Option<String> {
     use windows::Win32::Foundation::HINSTANCE;
-    use windows::Win32::UI::HiDpi::GetDpiForSystem;
-    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    };
     use windows::Win32::Graphics::Gdi::GetStockObject;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE};
+    use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe {
         IC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
         IC_OK.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2265,7 +2423,11 @@ pub fn input_card(title: &str, prompt: &str, password: bool, light: bool) -> Opt
                     WS_CHILD.0
                         | WS_VISIBLE.0
                         | WS_TABSTOP.0
-                        | (if default { BS_DEFPUSHBUTTON as u32 } else { BS_PUSHBUTTON as u32 }),
+                        | (if default {
+                            BS_DEFPUSHBUTTON as u32
+                        } else {
+                            BS_PUSHBUTTON as u32
+                        }),
                 ),
                 (x * k) as i32,
                 (122.0 * k) as i32,
@@ -2279,12 +2441,7 @@ pub fn input_card(title: &str, prompt: &str, password: bool, light: bool) -> Opt
         };
         mk("Отмена", 20.0, IC_ID_CANCEL, false);
         mk("Продолжить", 290.0, IC_ID_OK, true);
-        let _ = SendMessageW(
-            edit,
-            WM_SETFONT,
-            WPARAM(stock.0 as usize),
-            LPARAM(0),
-        );
+        let _ = SendMessageW(edit, WM_SETFONT, WPARAM(stock.0 as usize), LPARAM(0));
         let _ = SetFocus(edit);
         let pref: u32 = 2; // DWMWCP_ROUND
         let _ = DwmSetWindowAttribute(

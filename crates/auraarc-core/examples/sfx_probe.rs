@@ -40,7 +40,7 @@ fn main() {
     let archive = compress_to_bytes(
         &[PathBuf::from(&args[1])],
         &CompressOptions {
-        auth: None,
+            auth: None,
             format: Format::Aura,
             level: 9,
             password: None,
@@ -52,11 +52,15 @@ fn main() {
     .expect("сжатие .aura");
 
     let cfg = SfxConfig {
-    password_hint: String::new(),
-    license_keys: Vec::new(),
-    light: false,
+        password_hint: String::new(),
+        license_keys: Vec::new(),
+        light: false,
         title: "AuraArc SFX Пробник".into(),
-        begin_prompt: if ui_mode { "Установить приложение?".into() } else { String::new() },
+        begin_prompt: if ui_mode {
+            "Установить приложение?".into()
+        } else {
+            String::new()
+        },
         extract_title: "Установка…".into(),
         install_path: format!("{}*", target),
         run_programs: vec![],
@@ -68,7 +72,11 @@ fn main() {
             args: String::new(),
             icon: String::new(),
         }],
-        finish_message: if ui_mode { "Установка завершена!".into() } else { String::new() },
+        finish_message: if ui_mode {
+            "Установка завершена!".into()
+        } else {
+            String::new()
+        },
         auto_start: true,
         silent: !ui_mode, // тихая установка — без окон
         overwrite: 1,

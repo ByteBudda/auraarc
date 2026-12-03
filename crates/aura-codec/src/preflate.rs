@@ -1569,9 +1569,9 @@ fn zip_entries(file: &[u8]) -> Result<Vec<ZipEntry>, String> {
         return Err("zip: многотомный ZIP не поддерживается".into());
     }
 
-    let locator_offset = eocd.checked_sub(20).filter(|&offset| {
-        u32le(&file[offset..offset + 4], 0) == ZIP64_LOCATOR_SIG
-    });
+    let locator_offset = eocd
+        .checked_sub(20)
+        .filter(|&offset| u32le(&file[offset..offset + 4], 0) == ZIP64_LOCATOR_SIG);
     let (total_entries, cd_size_u64, cd_offset_u64, cd_limit) =
         if let Some(locator) = locator_offset {
             let locator_disk = u32le(file, locator + 4);
@@ -1611,10 +1611,8 @@ fn zip_entries(file: &[u8]) -> Result<Vec<ZipEntry>, String> {
                 || disk64 != 0
                 || cd_disk64 != 0
                 || entries_on_disk64 != total_entries64
-                || (entries_on_disk16 != u16::MAX
-                    && entries_on_disk16 as u64 != entries_on_disk64)
-                || (total_entries16 != u16::MAX
-                    && total_entries16 as u64 != total_entries64)
+                || (entries_on_disk16 != u16::MAX && entries_on_disk16 as u64 != entries_on_disk64)
+                || (total_entries16 != u16::MAX && total_entries16 as u64 != total_entries64)
                 || (cd_size32 != u32::MAX && cd_size32 as u64 != cd_size64)
                 || (cd_offset32 != u32::MAX && cd_offset32 as u64 != cd_offset64)
             {
@@ -2047,7 +2045,11 @@ mod tests {
 
                 let mut peek = BitReader::new(&data);
                 peek.skip(start as u32).unwrap();
-                assert_eq!(peek.peek_bits(width).unwrap(), expected, "start={start}, width={width}");
+                assert_eq!(
+                    peek.peek_bits(width).unwrap(),
+                    expected,
+                    "start={start}, width={width}"
+                );
                 assert_eq!(peek.consumed(), start);
 
                 let mut next = BitReader::new(&data);

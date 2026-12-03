@@ -329,10 +329,7 @@ mod tests {
         // Раунд 58 (22): с собственным оценщиком (без zstd-проб) preflate
         // на JAR стал прибыльным — наш Split-LZ экономит больше, чем стоит
         // журнал реконструкции. Оба файла проходят preflate-гейт.
-        assert_eq!(
-            rep.pf_files, 2,
-            "preflate profitability regressed: {rep:?}"
-        );
+        assert_eq!(rep.pf_files, 2, "preflate profitability regressed: {rep:?}");
         let v = verify_file(&out, Arc::new(nop)).expect("verify");
         assert!(v.failed.is_empty(), "провалы: {:?}", v.failed);
         assert_eq!(v.files_ok, 2);
@@ -398,7 +395,10 @@ mod tests {
             let err = pack_dir_fec(&src, &out, 1, Arc::new(nop), true, Some(mfec))
                 .expect_err("invalid FEC parameter was accepted");
             assert!(err.contains("m должен быть в 1..=128"), "{err}");
-            assert!(!out.exists(), "output was created before validating m={mfec}");
+            assert!(
+                !out.exists(),
+                "output was created before validating m={mfec}"
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -648,7 +648,10 @@ mod tests {
         for (name, hybr) in [("classes-hybr.hysd", true), ("classes-zstd.hysd", false)] {
             let archive = root.join(name);
             let report = pack_dir(&src, &archive, 5, Arc::new(|_| {}), hybr).expect("pack");
-            assert_eq!(report.blocks, 2, "CODE и TEXT должны быть в разных solid-блоках");
+            assert_eq!(
+                report.blocks, 2,
+                "CODE и TEXT должны быть в разных solid-блоках"
+            );
             let verified = verify_file(&archive, Arc::new(|_| {})).expect("verify");
             assert!(verified.failed.is_empty(), "провалы: {:?}", verified.failed);
             assert_eq!(verified.files_ok, 2);

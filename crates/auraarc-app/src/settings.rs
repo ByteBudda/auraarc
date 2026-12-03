@@ -96,12 +96,16 @@ impl Default for Settings {
 pub fn kem_keys_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| settings_path().parent().unwrap_or(Path::new(".")).to_path_buf());
+        .unwrap_or_else(|_| {
+            settings_path()
+                .parent()
+                .unwrap_or(Path::new("."))
+                .to_path_buf()
+        });
     let dir = base.join("AuraArc").join("keys");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
-
 
 fn settings_path() -> PathBuf {
     let base = std::env::var("APPDATA")

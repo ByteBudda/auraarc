@@ -7,7 +7,11 @@ fn main() {
         if &blob[i..i + 4] == *b"HYBR" {
             let v = blob[i + 4];
             let cnt = u16::from_le_bytes([blob[i + 6], blob[i + 7]]);
-            let hist = if v >= 5 { u32::from_le_bytes(blob[i + 8..i + 12].try_into().unwrap()) } else { 0 };
+            let hist = if v >= 5 {
+                u32::from_le_bytes(blob[i + 8..i + 12].try_into().unwrap())
+            } else {
+                0
+            };
             println!("off={i} ver={v} cnt={cnt} history_len={hist}");
             found += 1;
         }

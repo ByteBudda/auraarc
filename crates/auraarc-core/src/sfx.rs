@@ -270,7 +270,10 @@ impl SfxConfig {
                     }
                 }
                 _ if key.starts_with("RunProgram") && key != "RunProgramWait" => {
-                    if let Some(n) = key.strip_prefix("RunProgram").and_then(|suffix| suffix.parse::<usize>().ok()) {
+                    if let Some(n) = key
+                        .strip_prefix("RunProgram")
+                        .and_then(|suffix| suffix.parse::<usize>().ok())
+                    {
                         if n >= 2 && !value.is_empty() {
                             indexed_rps.push((n, value));
                         }
@@ -486,9 +489,7 @@ mod tests {
         // Раунд 58 (44), аудит K-9: потоковая сборка (архив из Read) должна
         // давать БАЙТ-В-БАЙТ тот же установщик, что и сборка в памяти
         let stub = vec![0x4Au8; 7000];
-        let archive: Vec<u8> = (0..250_000u32)
-            .map(|i| (i % 251) as u8)
-            .collect();
+        let archive: Vec<u8> = (0..250_000u32).map(|i| (i % 251) as u8).collect();
         let cfg = SfxConfig {
             title: "Тест".into(),
             ..SfxConfig::default()
@@ -538,7 +539,10 @@ mod tests {
 
         let edited = std::fs::read(&path).unwrap();
         // payload (стаб+dll+архив) не тронут
-        assert_eq!(&edited[..archive.len() + stub.len()], &installer[..archive.len() + stub.len()]);
+        assert_eq!(
+            &edited[..archive.len() + stub.len()],
+            &installer[..archive.len() + stub.len()]
+        );
         // трейлер валиден, конфиг читается
         let t2 = Trailer::parse(&edited).expect("трейлер после правки");
         assert_eq!(t2.cfg_offset, trailer.cfg_offset);
@@ -551,7 +555,10 @@ mod tests {
         let mut state = crc32_begin();
         let dll_len = t2.dll_len as usize;
         if dll_len > 0 {
-            crc32_feed(&mut state, &edited[t2.dll_offset as usize..t2.dll_offset as usize + dll_len]);
+            crc32_feed(
+                &mut state,
+                &edited[t2.dll_offset as usize..t2.dll_offset as usize + dll_len],
+            );
         }
         let ao = t2.arc_offset as usize;
         let al = t2.arc_len as usize;
@@ -626,15 +633,27 @@ mod tests {
         let (index, _, _) = crate::aura::open_index(&payload_out).unwrap();
         let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
         // замена = та же запись с новым содержимым (имя сохраняется)
-        assert!(names.contains(&"data.txt"), "замена под тем же именем: {names:?}");
-        assert!(names.iter().any(|n| n.contains("new.bin")), "добавление: {names:?}");
+        assert!(
+            names.contains(&"data.txt"),
+            "замена под тем же именем: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("new.bin")),
+            "добавление: {names:?}"
+        );
         let outdir = dir.join("out");
         std::fs::create_dir_all(&outdir).unwrap();
         crate::aura::extract_aura(&payload_out, &outdir, &index, None).unwrap();
-        assert_eq!(std::fs::read(outdir.join("data.txt")).unwrap(), b"v2 new content");
+        assert_eq!(
+            std::fs::read(outdir.join("data.txt")).unwrap(),
+            b"v2 new content"
+        );
         assert_eq!(std::fs::read(outdir.join("new.bin")).unwrap(), b"NEW");
         // конфиг сохранился
-        assert_eq!(read_installer_sfx_config(&path).unwrap().title, SfxConfig::default().title);
+        assert_eq!(
+            read_installer_sfx_config(&path).unwrap().title,
+            SfxConfig::default().title
+        );
         let _ = append_aura_m; // silence unused if any
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&srcdir);
@@ -959,8 +978,7 @@ pub fn build_group_icon(entries: &[IcoEntry], first_id: u16) -> Vec<u8> {
 /// Первая картинка из .ico (данные RT_ICON как есть: BMP с заголовком
 /// или PNG) — для HICON в окнах установщика через CreateIconFromResourceEx.
 pub fn ico_first_image(ico: &[u8]) -> Option<Vec<u8>> {
-    parse_ico(ico)
-        .and_then(|v| v.into_iter().next().map(|e| e.data))
+    parse_ico(ico).and_then(|v| v.into_iter().next().map(|e| e.data))
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,9 +1076,7 @@ pub fn build_installer_to_writer<W: std::io::Write>(
             .read(&mut buf[..want])
             .map_err(|e| format!("архив: {e}"))?;
         if n == 0 {
-            return Err(format!(
-                "архив короче заголовка: {copied} из {archive_len}"
-            ));
+            return Err(format!("архив короче заголовка: {copied} из {archive_len}"));
         }
         out.write_all(&buf[..n])
             .map_err(|e| format!("запись архива: {e}"))?;
@@ -1068,7 +1084,8 @@ pub fn build_installer_to_writer<W: std::io::Write>(
         copied += n as u64;
     }
     let cfg_offset = (stub.len() + dll.len()) as u64 + archive_len;
-    out.write_all(&cfg_text).map_err(|e| format!("конфиг: {e}"))?;
+    out.write_all(&cfg_text)
+        .map_err(|e| format!("конфиг: {e}"))?;
     crc32_feed(&mut crc_state, &cfg_text);
 
     let flags = if dll.is_empty() { 0 } else { FLAG_EMBED_DLL };
@@ -1117,7 +1134,11 @@ pub fn write_installer_config(path: &std::path::Path, cfg: &SfxConfig) -> Result
         return Err("Повреждённый трейлер установщика".into());
     }
     let cfg_text = cfg.serialize().into_bytes();
-    let flags = if trailer.dll_len > 0 { FLAG_EMBED_DLL } else { 0 };
+    let flags = if trailer.dll_len > 0 {
+        FLAG_EMBED_DLL
+    } else {
+        0
+    };
     // CRC по dll+архиву+конфигу — dll и архив не менялись, пересчитываем
     // лениво: вместо перечитывания считаем crc только конфига поверх
     // СОХРАНЁННОГО состояния нельзя — crc32 не инкрементально отменяема.
@@ -1211,7 +1232,9 @@ pub fn installer_payload_entries(
         }
         let (index, _, _) = crate::aura::open_index_secret(
             &tmp,
-            password.map(|p| crate::aura::AuraSecret::Password(p.to_string())).as_ref(),
+            password
+                .map(|p| crate::aura::AuraSecret::Password(p.to_string()))
+                .as_ref(),
         )
         .map_err(|e| format!("payload: {e}"))?;
         Ok(index
@@ -1333,9 +1356,7 @@ pub fn edit_installer_payload(
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                std::fs::copy(src, &dest).map_err(|e| {
-                    format!("замена {}: {}", rel, e)
-                })?;
+                std::fs::copy(src, &dest).map_err(|e| format!("замена {}: {}", rel, e))?;
             }
             // добавляем ПОТОМКИ staging (не сам каталог — иначе записи
             // получили бы префикс «staging/»): имена = относительные пути

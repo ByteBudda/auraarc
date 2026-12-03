@@ -7,11 +7,17 @@ fn main() {
     for file in &args[1..] {
         let p = Path::new(file);
         let data = std::fs::read(p).unwrap_or_default();
-        if data.is_empty() || data.len() > 32 * 1024 * 1024 { continue; }
-        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        if data.is_empty() || data.len() > 32 * 1024 * 1024 {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         let hash = *blake3::hash(&data).as_bytes();
         let t = Instant::now();
-        let ours = aura_codec::block::compress_block_hybr_if_smaller_with_hash(&data, 9, &hash).unwrap_or(None);
+        let ours = aura_codec::block::compress_block_hybr_if_smaller_with_hash(&data, 9, &hash)
+            .unwrap_or(None);
         let dt = t.elapsed();
         let z22 = zstd::bulk::compress(&data, 22).unwrap().len();
         match ours {

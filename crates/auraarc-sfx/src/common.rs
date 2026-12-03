@@ -53,10 +53,7 @@ pub fn stream_range_crc(
     use std::io::{Read, Seek, SeekFrom, Write};
     f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
     let mut w = match dst {
-        Some(p) => Some(
-            std::fs::File::create(p)
-                .map_err(|e| format!("{}: {e}", p.display()))?,
-        ),
+        Some(p) => Some(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => None,
     };
     let mut buf = vec![0u8; 64 * 1024];
@@ -76,9 +73,12 @@ pub fn stream_range_crc(
 /// Хук прогресса воркера: обновляет окно; отмена — через scoped-сессию с
 /// cancel_check (раунд 58 (46): аудит A-3/V-2 — без паники: читатели
 /// aura-arc прерываются честной io::Error). Возвращает страж сессии.
-pub fn sfx_progress_scope(bytes_total: u64, entries_total: u64) -> aura_arc::progress::ProgressScope {
-    let handler: aura_arc::progress::ProgressHandler = std::sync::Arc::new(
-        move |info: &aura_arc::progress::ProgressInfo| {
+pub fn sfx_progress_scope(
+    bytes_total: u64,
+    entries_total: u64,
+) -> aura_arc::progress::ProgressScope {
+    let handler: aura_arc::progress::ProgressHandler =
+        std::sync::Arc::new(move |info: &aura_arc::progress::ProgressInfo| {
             // раунд 54: процент по байтам (гладкий), подпись — файл + байты
             let permille = if bytes_total > 0 {
                 (info.bytes_done.min(bytes_total) * 1000 / bytes_total) as u32
@@ -116,13 +116,13 @@ pub fn sfx_progress_scope(bytes_total: u64, entries_total: u64) -> aura_arc::pro
             };
             installer_ui::post_progress(
                 windows::Win32::Foundation::HWND(
-                    PROGRESS_HWND.load(std::sync::atomic::Ordering::SeqCst) as *mut core::ffi::c_void,
+                    PROGRESS_HWND.load(std::sync::atomic::Ordering::SeqCst)
+                        as *mut core::ffi::c_void,
                 ),
                 permille,
                 &text,
             );
-        },
-    );
+        });
     let cancel_check: aura_arc::progress::CancelCheck =
         std::sync::Arc::new(|| installer_ui::progress_cancelled());
     aura_arc::progress::ProgressSession::with_cancel_check(handler, Some(cancel_check)).enter()
@@ -140,14 +140,9 @@ pub fn extract_sfx_payload(
     // секрет. Без этого установщик с паролем payload ВСЕГДА падал на
     // «Требуется пароль», хотя пароль уже ввели (или передали /P=).
     let secret = password.map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
-    let (index, _, _) = auraarc_core::aura::open_index_secret(arc, secret.as_ref())
-        .map_err(|e| e.to_string())?;
-    auraarc_core::aura::extract_aura(
-        arc,
-        target,
-        &index,
-        password,
-    )
+    let (index, _, _) =
+        auraarc_core::aura::open_index_secret(arc, secret.as_ref()).map_err(|e| e.to_string())?;
+    auraarc_core::aura::extract_aura(arc, target, &index, password)
 }
 
 /// Краткий размер (КиБ/МиБ) для подписи прогресса.
@@ -207,17 +202,17 @@ pub fn extract_with_progress_ui(
             // Раунд 58 (48): totals напрямую из индекса .aura (без list_totals,
             // тянущего aura-arc)
             // Раунд 58 (69): тоталы прогресса тоже требуют секрет для
-    // зашифрованного payload (иначе окно показывает неопределённость).
-    let progress_secret = pass_owned
-        .as_deref()
-        .map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
-    let totals = auraarc_core::aura::open_index_secret(&arc2, progress_secret.as_ref())
-        .ok()
-        .and_then(|(idx, _, _)| {
-                let files = idx.files.iter().filter(|f| !f.is_dir);
-                let bytes: u64 = files.clone().map(|f| f.size).sum();
-                Some((bytes, files.count() as u64))
-            });
+            // зашифрованного payload (иначе окно показывает неопределённость).
+            let progress_secret = pass_owned
+                .as_deref()
+                .map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
+            let totals = auraarc_core::aura::open_index_secret(&arc2, progress_secret.as_ref())
+                .ok()
+                .and_then(|(idx, _, _)| {
+                    let files = idx.files.iter().filter(|f| !f.is_dir);
+                    let bytes: u64 = files.clone().map(|f| f.size).sum();
+                    Some((bytes, files.count() as u64))
+                });
             let (bytes_total, entries_total) = totals.unwrap_or((0, 0));
             // страж сессии держит scoped-обработчик до конца распаковки
             let _progress_scope = sfx_progress_scope(bytes_total, entries_total);
@@ -361,9 +356,8 @@ pub fn stage_move(
                     ));
                     undo.next_bak += 1;
                     let _ = std::fs::remove_file(&bak);
-                    std::fs::rename(&d, &bak).map_err(|err| {
-                        format!("бэкап {}: {err}", d.display())
-                    })?;
+                    std::fs::rename(&d, &bak)
+                        .map_err(|err| format!("бэкап {}: {err}", d.display()))?;
                     undo.backups.push((bak, d.clone()));
                 }
                 std::fs::copy(e.path(), &d)
@@ -415,11 +409,19 @@ pub fn stage_move(
 /// Снапшот существующего содержимого каталога (относительные пути).
 pub fn snapshot_dest(dir: &std::path::Path) -> std::collections::HashSet<PathBuf> {
     let mut out = std::collections::HashSet::new();
-    fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut std::collections::HashSet<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(cur) else { return };
+    fn walk(
+        base: &std::path::Path,
+        cur: &std::path::Path,
+        out: &mut std::collections::HashSet<PathBuf>,
+    ) {
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
         for e in rd.flatten() {
             let p = e.path();
-            let Ok(rel) = p.strip_prefix(base) else { continue };
+            let Ok(rel) = p.strip_prefix(base) else {
+                continue;
+            };
             out.insert(rel.to_path_buf());
             let link = p
                 .symlink_metadata()
@@ -441,10 +443,14 @@ pub fn delete_untracked(
     dir: &std::path::Path,
     keep: &std::collections::HashSet<PathBuf>,
 ) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
-        let Ok(rel) = p.strip_prefix(base) else { continue };
+        let Ok(rel) = p.strip_prefix(base) else {
+            continue;
+        };
         let rel_ok = keep.contains(rel);
         let link = p
             .symlink_metadata()
@@ -474,40 +480,35 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "aura_sfx_stage_{}_{}",
-            tag,
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("aura_sfx_stage_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
     #[test]
-    #[test]
-fn sealed_payload_requires_and_uses_password() {
-    let base = tmp("sealed");
-    let src = base.join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("a.txt"), b"secret payload").unwrap();
-    let arc = base.join("payload.aura");
-    auraarc_core::aura::compress_aura_pw(&[src], &arc, 4, Some("pw1")).unwrap();
-    let out = base.join("out");
-    std::fs::create_dir_all(&out).unwrap();
-    // Раунд 58 (69): без пароля футер запечатан — честная ошибка
-    assert!(extract_sfx_payload(&arc, &out, None).is_err());
-    // с паролем — индекс открывается, данные извлекаются
-    extract_sfx_payload(&arc, &out, Some("pw1")).unwrap();
-    assert_eq!(
-        std::fs::read(out.join("src").join("a.txt")).unwrap(),
-        b"secret payload"
-    );
-    let _ = std::fs::remove_dir_all(&base);
-}
+    fn sealed_payload_requires_and_uses_password() {
+        let base = tmp("sealed");
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"secret payload").unwrap();
+        let arc = base.join("payload.aura");
+        auraarc_core::aura::compress_aura_pw(&[src], &arc, 4, Some("pw1")).unwrap();
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        // Раунд 58 (69): без пароля футер запечатан — честная ошибка
+        assert!(extract_sfx_payload(&arc, &out, None).is_err());
+        // с паролем — индекс открывается, данные извлекаются
+        extract_sfx_payload(&arc, &out, Some("pw1")).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("src").join("a.txt")).unwrap(),
+            b"secret payload"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
-#[test]
-fn stage_move_rollback_restores_overwritten() {
+    #[test]
+    fn stage_move_rollback_restores_overwritten() {
         // Раунд 58 (44): аудит L-3 — ошибка переноса откатывает и созданное,
         // и перезаписанное
         let base = tmp("rb");

@@ -27,8 +27,7 @@
 //! упаковке — откат в режим mode=0 (обычные чанки).
 
 use crate::block::{
-    compress_block_with_hint, compress_block_hybr_with_hint,
-    decompress_block_limited, BlockHint,
+    compress_block_hybr_with_hint, compress_block_with_hint, decompress_block_limited, BlockHint,
 };
 use crate::cdc::cut;
 use crate::cdc::Chunker;
@@ -111,7 +110,15 @@ fn pf_worthwhile(orig: &[u8], stored: &[u8]) -> bool {
         crate::lz_split::sample_coded_len(&s) as f64 / s.len() as f64
     };
     let est_stored = sample_ratio(stored) * stored.len() as f64;
-    if std::env::var_os("PF_DEBUG").is_some() { eprintln!("[PF] orig={} stored={} est_s={:.0} est_o={:.0}", orig.len(), stored.len(), est_stored, sample_ratio(orig) * orig.len() as f64); }
+    if std::env::var_os("PF_DEBUG").is_some() {
+        eprintln!(
+            "[PF] orig={} stored={} est_s={:.0} est_o={:.0}",
+            orig.len(),
+            stored.len(),
+            est_stored,
+            sample_ratio(orig) * orig.len() as f64
+        );
+    }
     let est_orig = sample_ratio(orig) * orig.len() as f64;
     est_stored < est_orig * 0.98
 }
@@ -444,9 +451,32 @@ fn is_game_package_extension(extension: &str) -> bool {
 fn is_text_extension(extension: &str) -> bool {
     matches!(
         extension,
-        "log" | "txt" | "json" | "xml" | "yaml" | "yml" | "csv" | "ini" | "lua"
-            | "py" | "rs" | "utoc" | "toml" | "md" | "js" | "ts" | "c" | "h" | "cpp"
-            | "hpp" | "css" | "html" | "sql" | "sh" | "conf" | "cfg"
+        "log"
+            | "txt"
+            | "json"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "csv"
+            | "ini"
+            | "lua"
+            | "py"
+            | "rs"
+            | "utoc"
+            | "toml"
+            | "md"
+            | "js"
+            | "ts"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "css"
+            | "html"
+            | "sql"
+            | "sh"
+            | "conf"
+            | "cfg"
     )
 }
 
@@ -499,10 +529,7 @@ pub fn pack_dir_fec(
         Some(mfec) if mfec == 0 || mfec > 128 => {
             return Err("fec: m должен быть в 1..=128".into());
         }
-        Some(mfec) => Some((
-            mfec,
-            (crate::fec::MAX_SHARDS - mfec).min(FEC_K_TARGET),
-        )),
+        Some(mfec) => Some((mfec, (crate::fec::MAX_SHARDS - mfec).min(FEC_K_TARGET))),
         None => None,
     };
     let t0 = std::time::Instant::now();
@@ -534,9 +561,8 @@ pub fn pack_dir_fec(
     // числом .png/.docx/.jar/.apk пул сжатия простаивал в ожидании читателя.
     // Кандидаты обрабатываются по порядку; результаты идут в канал
     // (ёмкость 4 — bounded lookahead), читатель дожидается своего индекса.
-    let pf_size = |sf: &ScannedFile| -> u64 {
-        std::fs::metadata(&sf.path).map(|m| m.len()).unwrap_or(0)
-    };
+    let pf_size =
+        |sf: &ScannedFile| -> u64 { std::fs::metadata(&sf.path).map(|m| m.len()).unwrap_or(0) };
     let pf_cands: Vec<usize> = files
         .iter()
         .enumerate()
@@ -607,8 +633,7 @@ pub fn pack_dir_fec(
                                 zip_split_checked(&bytes)
                             };
                             if let Some(sp) = sp {
-                                let mut b =
-                                    Vec::with_capacity(sp.rec.len() + sp.raw.len() + 10);
+                                let mut b = Vec::with_capacity(sp.rec.len() + sp.raw.len() + 10);
                                 put_varint(&mut b, sp.rec.len() as u64);
                                 b.extend_from_slice(&sp.rec);
                                 b.extend_from_slice(&sp.raw);
@@ -671,9 +696,7 @@ pub fn pack_dir_fec(
             let cand_flag: Vec<bool> = files_c
                 .iter()
                 .map(|sf| {
-                    let sz = std::fs::metadata(&sf.path)
-                        .map(|m| m.len())
-                        .unwrap_or(0);
+                    let sz = std::fs::metadata(&sf.path).map(|m| m.len()).unwrap_or(0);
                     pf_candidate(&sf.extension) && sz >= PF_MIN && sz <= PF_MAX
                 })
                 .collect();

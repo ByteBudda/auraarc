@@ -31,7 +31,7 @@ fn make_test_ico() -> Vec<u8> {
     bmp.extend_from_slice(&0i32.to_le_bytes());
     bmp.extend_from_slice(&0u32.to_le_bytes()); // палитра
     bmp.extend_from_slice(&0u32.to_le_bytes()); // важные цвета
-    // XOR: циановый (38 C8 F8) квадрат с фиолетовым (8B 7C FF) углом, BGRA
+                                                // XOR: циановый (38 C8 F8) квадрат с фиолетовым (8B 7C FF) углом, BGRA
     let mut xor = Vec::with_capacity((W * H * 4) as usize);
     for y in 0..H {
         for x in 0..W {
@@ -52,7 +52,7 @@ fn make_test_ico() -> Vec<u8> {
     ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
     ico.extend_from_slice(&1u16.to_le_bytes()); // type = icon
     ico.extend_from_slice(&1u16.to_le_bytes()); // count
-    // запись каталога: 32x32 (0x20), colors 0, planes 1, bpp 32
+                                                // запись каталога: 32x32 (0x20), colors 0, planes 1, bpp 32
     ico.extend_from_slice(&[32, 32, 0, 0]);
     ico.extend_from_slice(&1u16.to_le_bytes());
     ico.extend_from_slice(&32u16.to_le_bytes());
@@ -119,7 +119,7 @@ fn main() {
     let payload = compress_to_bytes(
         &[PathBuf::from(&src)],
         &CompressOptions {
-        auth: None,
+            auth: None,
             format: Format::SevenZip,
             level: 9,
             password: None,
@@ -151,7 +151,11 @@ fn main() {
     std::fs::write(&out, &installer).expect("записать установщик");
     // контроль: трейлер установщика цел (оверлей не затронут)
     let tail = &installer[installer.len() - 64..];
-    assert_eq!(&tail[0..8], b"AArcSFX1", "трейлер затёрт — вставка сломала оверлей");
+    assert_eq!(
+        &tail[0..8],
+        b"AArcSFX1",
+        "трейлер затёрт — вставка сломала оверлей"
+    );
     assert!(auraarc_sfx::embed::has_group_icon(&out));
     println!("[4] установщик собран: {}", out.display());
     println!("    размер: {} байт", installer.len());
@@ -161,12 +165,17 @@ fn main() {
         .arg(format!("/D={}", target))
         .status()
         .expect("запуск установщика");
-    println!("    код выхода установщика: {}", status.code().unwrap_or(-1));
+    println!(
+        "    код выхода установщика: {}",
+        status.code().unwrap_or(-1)
+    );
     println!("    содержимое каталога:");
     for e in std::fs::read_dir(&target).unwrap() {
         println!("      {}", e.unwrap().path().display());
     }
-    println!("итог: проверь exe/ярлык в Проводнике — иконка 32x32 циановый квадрат с фиолетовым углом");
+    println!(
+        "итог: проверь exe/ярлык в Проводнике — иконка 32x32 циановый квадрат с фиолетовым углом"
+    );
 }
 
 /// Имя файла-источника в каталоге установки (для ярлыка).

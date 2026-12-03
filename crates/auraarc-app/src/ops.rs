@@ -92,15 +92,7 @@ pub(crate) fn install_progress(
     cancel: &CancelToken,
     pause: &PauseToken,
 ) -> ProgressGuard {
-    install_progress_journal(
-        tx,
-        _stage,
-        bytes_total,
-        entries_total,
-        cancel,
-        pause,
-        None,
-    )
+    install_progress_journal(tx, _stage, bytes_total, entries_total, cancel, pause, None)
 }
 
 /// Раунд 58 (43): аудит A-1 — как install_progress, но с журналом записей
@@ -138,9 +130,7 @@ pub(crate) fn install_progress_journal(
         // Раунд 58 (43): журналируем имя записи для очистки отмены
         if let Some(j) = &journal {
             if !info.file.is_empty() {
-                j.lock()
-                    .unwrap()
-                    .insert(info.file.replace('/', "\\"));
+                j.lock().unwrap().insert(info.file.replace('/', "\\"));
             }
         }
         let mut send = false;
@@ -164,10 +154,8 @@ pub(crate) fn install_progress_journal(
             }));
         }
     });
-    let session = aura_arc::progress::ProgressSession::with_cancel_check(
-        handler,
-        Some(cancel_check),
-    );
+    let session =
+        aura_arc::progress::ProgressSession::with_cancel_check(handler, Some(cancel_check));
     ProgressGuard {
         _scope: session.enter(),
     }
@@ -436,7 +424,9 @@ fn write_installer_stream_with_progress(
     use std::io::{Read, Write};
     let name = display_path.to_string_lossy().to_string();
     let cfg_text = cfg.serialize().into_bytes();
-    let total = stub.len() as u64 + archive_len + cfg_text.len() as u64
+    let total = stub.len() as u64
+        + archive_len
+        + cfg_text.len() as u64
         + auraarc_core::sfx::TRAILER_SIZE as u64;
     let mut output = std::fs::File::create(path)
         .map_err(|error| format!("Не удалось создать {}: {error}", path.display()))?;
@@ -547,7 +537,11 @@ fn run_extract_job(
 
 /// Извлечение всего архива в каталог.
 /// Раунд 58 (39): извлечение .aura с ML-KEM-ключом (полный архив).
-pub fn run_extract_secret(path: PathBuf, dir: PathBuf, sk: auraarc_core::kem::MlKemSecretKey) -> OpHandle {
+pub fn run_extract_secret(
+    path: PathBuf,
+    dir: PathBuf,
+    sk: auraarc_core::kem::MlKemSecretKey,
+) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         let totals = auraarc_core::archives::list_totals(&path, None);
         let _guard = install_progress(
@@ -858,9 +852,7 @@ fn run_gc_job(
 
 /// GC без секрета (незашифрованный архив).
 pub fn run_gc(path: PathBuf) -> OpHandle {
-    spawn_job(move |tx, slot, cancel, pause| {
-        run_gc_job(&tx, &slot, &cancel, &pause, path, None)
-    })
+    spawn_job(move |tx, slot, cancel, pause| run_gc_job(&tx, &slot, &cancel, &pause, path, None))
 }
 
 /// GC с паролем.
@@ -933,8 +925,8 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
             *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![stage_dir.clone()]);
             let mut backups = Vec::new();
             let mut volume_count = 0u32; // для записи uid после commit
-            // Раунд 58 (64): секрет нужен и после закрытия замыкания —
-            // для set_archive_uid запечатанного архива (MAC футера)
+                                         // Раунд 58 (64): секрет нужен и после закрытия замыкания —
+                                         // для set_archive_uid запечатанного архива (MAC футера)
             let mut uid_secret: Option<auraarc_core::aura::AuraSecret> = None;
             let mut res = run_tracked(cancel, slot, || {
                 std::fs::create_dir(&stage_dir)
@@ -1053,7 +1045,8 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                 };
                 let mut uid = [0u8; 16];
                 let _ = getrandom::getrandom(&mut uid);
-                if let Err(e) = auraarc_core::aura::set_archive_uid(&out, uid, uid_secret.as_ref()) {
+                if let Err(e) = auraarc_core::aura::set_archive_uid(&out, uid, uid_secret.as_ref())
+                {
                     // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
                     if let Ok(msg) = &res {
                         let mut note = msg.clone();
@@ -1112,8 +1105,14 @@ pub fn run_edit_sfx_payload(
                 bytes_total: None,
                 entries_total: None,
             }));
-            auraarc_core::sfx::edit_installer_payload(&path, &cfg, level, password.as_deref(), &edit)
-                .map(|_| format!("Установщик обновлён: {}", path.display()))
+            auraarc_core::sfx::edit_installer_payload(
+                &path,
+                &cfg,
+                level,
+                password.as_deref(),
+                &edit,
+            )
+            .map(|_| format!("Установщик обновлён: {}", path.display()))
         });
         let _ = tx.send(OpEvent::Done(res));
     })
@@ -1135,9 +1134,8 @@ pub fn run_update_sfx(path: PathBuf, cfg: auraarc_core::sfx::SfxConfig) -> OpHan
             bytes_total: None,
             entries_total: None,
         }));
-        let res = auraarc_core::sfx::write_installer_config(&path, &cfg).map(|_| {
-            format!("Конфиг установщика обновлён: {}", path.display())
-        });
+        let res = auraarc_core::sfx::write_installer_config(&path, &cfg)
+            .map(|_| format!("Конфиг установщика обновлён: {}", path.display()));
         let _ = tx.send(OpEvent::Done(res));
     })
 }
@@ -1168,7 +1166,9 @@ pub fn run_build_sfx(
                     .prefix("AuraArcSfxBuild.")
                     .tempdir()
                     .map_err(|e| e.to_string())?;
-                let temp_arc = temp_arc_dir.path().join(format!("payload.{}", opts.format.ext()));
+                let temp_arc = temp_arc_dir
+                    .path()
+                    .join(format!("payload.{}", opts.format.ext()));
                 {
                     let _guard = install_progress(
                         tx.clone(),
@@ -1233,15 +1233,7 @@ pub fn run_build_sfx(
                 // архив читается из временного файла блоками, в памяти —
                 // только стаб (пара МиБ максимум)
                 write_installer_stream_with_progress(
-                    &tx,
-                    &temporary,
-                    &out_path,
-                    &stub,
-                    &temp_arc,
-                    arc_len,
-                    &cfg,
-                    cancel,
-                    pause,
+                    &tx, &temporary, &out_path, &stub, &temp_arc, arc_len, &cfg, cancel, pause,
                 )?;
                 backups = commit_file_set(
                     slot,
@@ -1373,6 +1365,9 @@ mod progress_tests {
         let partial_exists = partial.exists();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(cancellation, "Операция отменена");
-        assert!(!partial_exists, "worker cleanup should remove partial output");
+        assert!(
+            !partial_exists,
+            "worker cleanup should remove partial output"
+        );
     }
 }

@@ -21,11 +21,13 @@ use windows::Win32::Security::Cryptography::{
     BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE,
     BCRYPT_MD5_ALGORITHM,
 };
-use windows::Win32::Security::{GetTokenInformation, PSID, SID_AND_ATTRIBUTES, TokenUser, TOKEN_QUERY};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSID, SID_AND_ATTRIBUTES, TOKEN_QUERY,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
     RegQueryInfoKeyW, RegRenameKey, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
-    REG_NONE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_ROUTINE_FLAGS, RRF_RT_REG_NONE,
+    REG_NONE, REG_OPTION_NON_VOLATILE, REG_ROUTINE_FLAGS, REG_SAM_FLAGS, REG_SZ, RRF_RT_REG_NONE,
     RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -202,12 +204,7 @@ fn base64_8(b: [u8; 8]) -> String {
 fn format_user_choice(ext: &str, sid: &str, prog_id: &str, ft: FILETIME) -> String {
     format!(
         "{}{}{}{:08x}{:08x}{}",
-        ext,
-        sid,
-        prog_id,
-        ft.dwHighDateTime as u32,
-        ft.dwLowDateTime as u32,
-        USER_EXPERIENCE
+        ext, sid, prog_id, ft.dwHighDateTime as u32, ft.dwLowDateTime as u32, USER_EXPERIENCE
     )
     .to_lowercase()
 }
@@ -223,8 +220,13 @@ fn fileexts_key(ext: &str) -> String {
 unsafe fn user_choice_prog_id(ext: &str) -> Option<String> {
     let sub = pw(&fileexts_key(ext));
     let mut hk = HKEY::default();
-    if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR::from_raw(sub.as_ptr()), 0, KEY_READ, &mut hk)
-        != ERROR_SUCCESS
+    if RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        PCWSTR::from_raw(sub.as_ptr()),
+        0,
+        KEY_READ,
+        &mut hk,
+    ) != ERROR_SUCCESS
     {
         return None;
     }
@@ -293,8 +295,7 @@ unsafe fn key_time_zeroed(hk: HKEY) -> Result<FILETIME, String> {
     st.wSecond = 0;
     st.wMilliseconds = 0;
     let mut ft2 = FILETIME::default();
-    SystemTimeToFileTime(&st, &mut ft2)
-        .map_err(|e| format!("SystemTimeToFileTime: {e}"))?;
+    SystemTimeToFileTime(&st, &mut ft2).map_err(|e| format!("SystemTimeToFileTime: {e}"))?;
     Ok(ft2)
 }
 
@@ -311,8 +312,7 @@ pub unsafe fn set_user_choice(ext: &str, prog_id: &str) -> Result<bool, String> 
             // повторная попытка
             let sid = current_user_sid()?;
             if verify_user_choice(ext, prog_id, &sid)
-                || write_user_choice(ext, prog_id).is_ok()
-                    && verify_user_choice(ext, prog_id, &sid)
+                || write_user_choice(ext, prog_id).is_ok() && verify_user_choice(ext, prog_id, &sid)
             {
                 // Решающая проверка: спрашиваем У САМОЙ Windows, что она
                 // считает текущим выбором. Самопроверка хеша не отличает
@@ -361,12 +361,15 @@ fn query_current_default(ext: &str) -> Option<String> {
             return None;
         };
         let q = pw(&format!(".{ext}"));
-        let Ok(pwstr) = reg.QueryCurrentDefault(PCWSTR::from_raw(q.as_ptr()), AT_FILEEXTENSION, AL_EFFECTIVE)
+        let Ok(pwstr) =
+            reg.QueryCurrentDefault(PCWSTR::from_raw(q.as_ptr()), AT_FILEEXTENSION, AL_EFFECTIVE)
         else {
             return None;
         };
         let s = pwstr.to_string().unwrap_or_default();
-        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.as_ptr() as *const core::ffi::c_void));
+        windows::Win32::System::Com::CoTaskMemFree(
+            Some(pwstr.as_ptr() as *const core::ffi::c_void),
+        );
         (!s.is_empty()).then_some(s)
     }
 }
@@ -426,9 +429,14 @@ unsafe fn write_user_choice(ext: &str, prog_id: &str) -> Result<(), String> {
         }
 
         let pv = pw(prog_id);
-        let pv_bytes =
-            std::slice::from_raw_parts(pv.as_ptr() as *const u8, pv.len() * 2);
-        let mut r = RegSetValueExW(uck, PCWSTR::from_raw(pw("ProgId").as_ptr()), 0, REG_SZ, Some(pv_bytes));
+        let pv_bytes = std::slice::from_raw_parts(pv.as_ptr() as *const u8, pv.len() * 2);
+        let mut r = RegSetValueExW(
+            uck,
+            PCWSTR::from_raw(pw("ProgId").as_ptr()),
+            0,
+            REG_SZ,
+            Some(pv_bytes),
+        );
         if r != ERROR_SUCCESS {
             let _ = RegCloseKey(uck);
             return Err(format!("не удалось записать ProgId .{ext}: {r:?}"));
@@ -442,7 +450,13 @@ unsafe fn write_user_choice(ext: &str, prog_id: &str) -> Result<(), String> {
 
         let hv = pw(&hash);
         let hv_bytes = std::slice::from_raw_parts(hv.as_ptr() as *const u8, hv.len() * 2);
-        r = RegSetValueExW(uck, PCWSTR::from_raw(pw("Hash").as_ptr()), 0, REG_SZ, Some(hv_bytes));
+        r = RegSetValueExW(
+            uck,
+            PCWSTR::from_raw(pw("Hash").as_ptr()),
+            0,
+            REG_SZ,
+            Some(hv_bytes),
+        );
         let _ = RegCloseKey(uck);
         if r != ERROR_SUCCESS {
             return Err(format!("не удалось записать Hash .{ext}: {r:?}"));
@@ -458,8 +472,13 @@ unsafe fn write_user_choice(ext: &str, prog_id: &str) -> Result<(), String> {
 unsafe fn verify_user_choice(ext: &str, prog_id: &str, sid: &str) -> bool {
     let base_w = pw(&fileexts_key(ext));
     let mut hk = HKEY::default();
-    if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR::from_raw(base_w.as_ptr()), 0, KEY_READ, &mut hk)
-        != ERROR_SUCCESS
+    if RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        PCWSTR::from_raw(base_w.as_ptr()),
+        0,
+        KEY_READ,
+        &mut hk,
+    ) != ERROR_SUCCESS
     {
         return false;
     }
@@ -496,10 +515,7 @@ unsafe fn verify_user_choice(ext: &str, prog_id: &str, sid: &str) -> bool {
 /// OpenWithProgids в FileExts\.{ext} — так же, как это делает Windows при
 /// ручном «Всегда открывать» (имя значения = ProgID, тип REG_NONE).
 unsafe fn write_open_with_progids(ext: &str, prog_id: &str) -> Result<(), String> {
-    let sub = pw(&format!(
-        r"{}\OpenWithProgids",
-        fileexts_key(ext)
-    ));
+    let sub = pw(&format!(r"{}\OpenWithProgids", fileexts_key(ext)));
     let mut hk = HKEY::default();
     if RegCreateKeyExW(
         HKEY_CURRENT_USER,
@@ -548,8 +564,13 @@ unsafe fn write_open_with_progids(ext: &str, prog_id: &str) -> Result<(), String
 unsafe fn uc_marker(ext: &str) -> bool {
     let sub = pw(&format!(r"Software\AuraArc\UC\.{}", ext));
     let mut hk = HKEY::default();
-    if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR::from_raw(sub.as_ptr()), 0, KEY_READ, &mut hk)
-        != ERROR_SUCCESS
+    if RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        PCWSTR::from_raw(sub.as_ptr()),
+        0,
+        KEY_READ,
+        &mut hk,
+    ) != ERROR_SUCCESS
     {
         return false;
     }
@@ -597,7 +618,13 @@ unsafe fn set_uc_marker(ext: &str) {
         return;
     }
     let pv = pw("attempted");
-    let data = pw(&format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)));
+    let data = pw(&format!(
+        "{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ));
     let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
     let _ = RegSetValueExW(hk, PCWSTR::from_raw(pv.as_ptr()), 0, REG_SZ, Some(bytes));
     let _ = RegCloseKey(hk);
@@ -616,7 +643,7 @@ pub fn repair_user_choice() -> usize {
                 continue;
             }
             match user_choice_prog_id(ext) {
-                Some(cur) if cur == want => continue, // уже наш
+                Some(cur) if cur == want => continue,            // уже наш
                 Some(other) if other == "CABFolder" => continue, // системный выбор не трогаем
                 _ => {}
             }
@@ -680,7 +707,9 @@ pub fn cleanup_stale_old() -> usize {
                 let key_name = String::from_utf16_lossy(&name[..len as usize]);
                 if key_name.starts_with("UserChoiceOld-") {
                     let target = pw(&key_name);
-                    if RegDeleteTreeW(hk, PCWSTR::from_raw(target.as_ptr())) == windows::Win32::Foundation::WIN32_ERROR(0) {
+                    if RegDeleteTreeW(hk, PCWSTR::from_raw(target.as_ptr()))
+                        == windows::Win32::Foundation::WIN32_ERROR(0)
+                    {
                         removed += 1;
                         startup::log(&format!("userchoice: удалён осевший {key_name} (.{})", ext));
                         // не инкрементируем idx: индексы сместились

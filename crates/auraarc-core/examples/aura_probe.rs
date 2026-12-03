@@ -15,9 +15,14 @@ fn main() {
     println!("file_len={flen} trailer={tr:?}");
     let (idx, _, _) = aura::open_index(&arc).expect("index");
     println!("files={:?} chunks={}", idx.files.len(), idx.chunks.len());
-    for f in &idx.files { println!("  file: {} size={} refs={:?}", f.name, f.size, f.refs); }
-    for (i, c) in idx.chunks.iter().enumerate() { println!("  chunk{i}: comp={} orig={}", c.comp_len, c.orig_len); }
-    let dst = d.join("out"); std::fs::create_dir_all(&dst).unwrap();
+    for f in &idx.files {
+        println!("  file: {} size={} refs={:?}", f.name, f.size, f.refs);
+    }
+    for (i, c) in idx.chunks.iter().enumerate() {
+        println!("  chunk{i}: comp={} orig={}", c.comp_len, c.orig_len);
+    }
+    let dst = d.join("out");
+    std::fs::create_dir_all(&dst).unwrap();
     aura::extract_aura(&arc, &dst, &idx, None).expect("extract");
     let ok = std::fs::read(dst.join("src/big1.bin")).unwrap() == big;
     println!("bit-exact big1.bin: {ok}");

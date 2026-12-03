@@ -136,8 +136,11 @@ impl AuraApp {
             // Раунд 58 (55), UX-1: список payload показывается ВНУТРИ
             // блока «Содержимое пакета» — там, где пользователь добавляет
             // файлы, а не в отдельной панели внизу
-            .children(self.sfx_edit_path.is_some()
-                .then(|| payload_edit_content(self, cx)));
+            .children(
+                self.sfx_edit_path
+                    .is_some()
+                    .then(|| payload_edit_content(self, cx)),
+            );
 
         let file_properties_panel = if let Some(path) = self.sfx_selected_file.clone() {
             let file_name = path
@@ -213,10 +216,7 @@ impl AuraApp {
                     "Раскройте папку и нажмите «Настроить» у файла, чтобы задать ярлыки, запуск и аргументы.",
                 ))
         };
-        let mut sources_section = v_flex()
-            .w_full()
-            .gap(px(10.0))
-            .child(sources_panel);
+        let mut sources_section = v_flex().w_full().gap(px(10.0)).child(sources_panel);
         if !self.plain_sfx {
             sources_section = sources_section.child(file_properties_panel);
         }
@@ -726,7 +726,11 @@ impl AuraApp {
             .px(px(8.0 + depth as f32 * 14.0))
             .py(px(4.0))
             .rounded(px(6.0))
-            .bg(if selected { tint(ACCENT, 0.12) } else { tint(ACCENT, 0.015) })
+            .bg(if selected {
+                tint(ACCENT, 0.12)
+            } else {
+                tint(ACCENT, 0.015)
+            })
             .hover(|style| style.bg(tint(ACCENT, 0.075)));
 
         if is_dir {
@@ -734,7 +738,11 @@ impl AuraApp {
             row = row.child(
                 Button::new(SharedString::from(format!("sfx-expand-{}", path.display())))
                     .small()
-                    .icon(if expanded { IconName::FolderOpen } else { IconName::FolderClosed })
+                    .icon(if expanded {
+                        IconName::FolderOpen
+                    } else {
+                        IconName::FolderClosed
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.toggle_sfx_directory(toggle_path.clone(), window, cx)
                     })),
@@ -762,12 +770,19 @@ impl AuraApp {
         if !is_dir && !sfx_is_reparse(&path) && !self.plain_sfx {
             let selected_path = path.clone();
             row = row.child(
-                Button::new(SharedString::from(format!("sfx-properties-{}", path.display())))
-                    .label(if selected { "Свойства" } else { "Настроить" })
-                    .small()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_sfx_file(selected_path.clone(), window, cx)
-                    })),
+                Button::new(SharedString::from(format!(
+                    "sfx-properties-{}",
+                    path.display()
+                )))
+                .label(if selected {
+                    "Свойства"
+                } else {
+                    "Настроить"
+                })
+                .small()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_sfx_file(selected_path.clone(), window, cx)
+                })),
             );
         }
 
@@ -798,20 +813,9 @@ impl AuraApp {
         let mut rows = Vec::new();
         for child in children {
             let is_dir = sfx_is_real_dir(&child);
-            rows.push(self.render_sfx_source_row(
-                child.clone(),
-                root.clone(),
-                depth,
-                None,
-                cx,
-            ));
+            rows.push(self.render_sfx_source_row(child.clone(), root.clone(), depth, None, cx));
             if is_dir && self.sfx_expanded_dirs.contains(&child) {
-                rows.extend(self.render_sfx_directory_children(
-                    child,
-                    root.clone(),
-                    depth + 1,
-                    cx,
-                ));
+                rows.extend(self.render_sfx_directory_children(child, root.clone(), depth + 1, cx));
             }
         }
         rows
@@ -877,10 +881,7 @@ fn field(label: &str, control: impl IntoElement) -> impl IntoElement {
 
 /// Раунд 58 (53): панель правки содержимого готового установщика —
 /// список записей payload, замена/удаление по кнопке, добавление файлов.
-fn payload_edit_content(
-    this: &mut AuraApp,
-    cx: &mut Context<AuraApp>,
-) -> gpui::AnyElement {
+fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::AnyElement {
     v_flex()
         .w_full()
         .border_t_1()

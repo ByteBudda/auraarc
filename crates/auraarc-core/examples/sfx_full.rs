@@ -43,7 +43,7 @@ fn main() {
     let archive = compress_to_bytes(
         &sources,
         &CompressOptions {
-        auth: None,
+            auth: None,
             // раунд 56: payload — свой движок .aura + шифрование паролем
             format: Format::Aura,
             level: 9,
@@ -56,7 +56,7 @@ fn main() {
     .expect("сжатие");
 
     let cfg = SfxConfig {
-    light: false,
+        light: false,
         title: "AuraArc Тест-Установщик".into(),
         begin_prompt: "Установить тестовое приложение?".into(),
         extract_title: "Распаковка…".into(),
@@ -109,7 +109,11 @@ fn main() {
     let check = |p: &str, cond: bool| {
         println!(
             "{} {p}",
-            if cond { "[OK]".to_string() } else { "[FAIL]".to_string() }
+            if cond {
+                "[OK]".to_string()
+            } else {
+                "[FAIL]".to_string()
+            }
         );
     };
 
@@ -117,7 +121,10 @@ fn main() {
     let try_run = |args: &[&str]| -> i32 {
         let mut cmd = std::process::Command::new(&out);
         cmd.args(args);
-        cmd.status().expect("запуск установщика").code().unwrap_or(-1)
+        cmd.status()
+            .expect("запуск установщика")
+            .code()
+            .unwrap_or(-1)
     };
     let c1 = try_run(&["/S", &format!("/D={}", target.display())]);
     check("без /KEY и /P → отказ (1602)", c1 == 1602);

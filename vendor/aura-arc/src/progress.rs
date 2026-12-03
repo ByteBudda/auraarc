@@ -71,10 +71,7 @@ impl ProgressSession {
     /// Create a scoped session with a cancellation check that is also visible
     /// to reporters moved into worker threads. The callback should return
     /// promptly unless a pause is active.
-    pub fn with_cancel_check(
-        handler: ProgressHandler,
-        cancel_check: Option<CancelCheck>,
-    ) -> Self {
+    pub fn with_cancel_check(handler: ProgressHandler, cancel_check: Option<CancelCheck>) -> Self {
         Self(Arc::new(ProgressState {
             handler,
             cancel_check,
@@ -116,14 +113,7 @@ impl ProgressReporter {
         file_bytes_done: u64,
     ) {
         if let Some(state) = &self.0 {
-            report_scoped(
-                state,
-                file,
-                stage,
-                file_size,
-                file_bytes_done,
-                false,
-            );
+            report_scoped(state, file, stage, file_size, file_bytes_done, false);
         } else {
             report_progress_partial(file, stage, file_size, file_bytes_done);
         }

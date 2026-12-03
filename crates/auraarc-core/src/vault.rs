@@ -18,7 +18,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
 };
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Магия и версия формата хранилища.
 pub const VAULT_MAGIC: [u8; 8] = *b"AURAVLT\x01";
@@ -26,6 +26,16 @@ pub const VAULT_MAGIC: [u8; 8] = *b"AURAVLT\x01";
 pub const VAULT_VERSION: u16 = 1;
 /// Режим KDF: 0 — мастер-пароль (Argon2id); 1 — системный keychain (резерв).
 pub const KDF_MODE_PASSWORD: u8 = 0;
+/// Раунд 58 (70), аудит: верхние границы параметров KDF хранилища.
+/// Заголовок читается ДО аутентификации, поэтому его поля контролирует
+/// атакующий: без лимитов Argon2 резервирует гигабайты и вешает
+/// разблокировку (DoS крафт-файлом keystore.vault). Свои хранилища —
+/// 64 МиБ / 3 / 2; запас оставлен, но не безграничный.
+const VAULT_MAX_KDF_M_COST: u32 = 1024 * 1024; // КиБ = 1 ГиБ
+const VAULT_MAX_KDF_T_COST: u32 = 32;
+const VAULT_MAX_KDF_P_COST: u32 = 8;
+/// m_cost(KiB) * t_cost — суммарный «проход» Argon2: не более 4 ГиБ.
+const VAULT_MAX_KDF_WORK_KIB: u64 = 4 * 1024 * 1024;
 /// Размер отпечатка ключа (первые байты BLAKE3 от публичного ключа).
 pub const FINGERPRINT_LEN: usize = 16;
 /// Размер UID архива (случайный, для узнавания архива после переноса).
@@ -43,7 +53,7 @@ pub enum KeyRole {
 }
 
 /// Карточка ключа ML-KEM-768.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct KeyEntry {
     /// Внутренний стабильный идентификатор (16 байт, hex).
     pub id: String,
@@ -77,6 +87,30 @@ pub struct KeyEntry {
     pub source_path: String,
 }
 
+// Раунд 58 (70), аудит: приватный ключ не должен попадать в {:?}
+// (журнал, паника, отладочная печать). Ручной Debug — с редактированием.
+impl std::fmt::Debug for KeyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyEntry")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("fingerprint", &self.fingerprint)
+            .field("param_set", &self.param_set)
+            .field("role", &self.role)
+            .field(
+                "public_key",
+                &format_args!("<{} байт>", self.public_key.len()),
+            )
+            .field("private_key", &self.private_key.as_ref().map(|_| "<скрыт>"))
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .field("is_default", &self.is_default)
+            .field("notes", &self.notes)
+            .field("source_path", &self.source_path)
+            .finish()
+    }
+}
+
 /// Привязка архива к ключу: по отпечатку ключа (не по имени).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ArchiveBinding {
@@ -92,7 +126,7 @@ pub struct ArchiveBinding {
 
 /// Раунд 58 (56), UX-5: сохранённый пароль архива (в шифрованном
 /// хранилище; для выпадающего списка при извлечении).
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct PasswordEntry {
     /// uid архива или «path:<путь>» — тот же идентификатор, что у
     /// привязок ключей.
@@ -105,8 +139,27 @@ pub struct PasswordEntry {
     pub updated_at: u64,
 }
 
+impl std::fmt::Debug for PasswordEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordEntry")
+            .field("archive_id", &self.archive_id)
+            .field("last_known_path", &self.last_known_path)
+            .field("password", &"<скрыт>")
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl Drop for PasswordEntry {
+    fn drop(&mut self) {
+        // Раунд 58 (70), аудит: пароль не оставляем в освобождаемой
+        // памяти после выгрузки/блокировки хранилища.
+        self.password.zeroize();
+    }
+}
+
 /// Данные хранилища (то, что шифруется).
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct VaultData {
     pub entries: Vec<KeyEntry>,
     pub bindings: Vec<ArchiveBinding>,
@@ -116,10 +169,26 @@ pub struct VaultData {
     pub passwords: Vec<PasswordEntry>,
 }
 
+impl std::fmt::Debug for VaultData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultData")
+            .field("entries", &self.entries.len())
+            .field("bindings", &self.bindings.len())
+            .field("passwords", &self.passwords.len())
+            .finish()
+    }
+}
+
 /// Хранилище в памяти (только в разблокированном состоянии).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Vault {
     pub data: VaultData,
+}
+
+impl std::fmt::Debug for Vault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vault").field("data", &self.data).finish()
+    }
 }
 
 /// Параметры KDF (для отображения и проверки совместимости).
@@ -188,15 +257,28 @@ impl VaultHeader {
         let m = u32::from_le_bytes(bytes[11..15].try_into().unwrap());
         let t = u32::from_le_bytes(bytes[15..19].try_into().unwrap());
         let p = u32::from_le_bytes(bytes[19..23].try_into().unwrap());
-        if m == 0 || t == 0 || p == 0 {
-            return Err("Повреждённое хранилище ключей (параметры KDF)".into());
+        // Раунд 58 (70), аудит: m<8 Argon2 всё равно отвергнет, а вот
+        // огромные m/t/p приводили к многогигабайтному выделению до
+        // проверки AEAD. Лимиты — до любого вывода ключа.
+        if !(8..=VAULT_MAX_KDF_M_COST).contains(&m)
+            || t == 0
+            || t > VAULT_MAX_KDF_T_COST
+            || p == 0
+            || p > VAULT_MAX_KDF_P_COST
+            || (m as u64) * (t as u64) > VAULT_MAX_KDF_WORK_KIB
+        {
+            return Err("Повреждённое хранилище ключей (параметры KDF вне лимитов)".into());
         }
         let salt: [u8; 16] = bytes[23..39].try_into().unwrap();
         let nonce: [u8; 12] = bytes[39..51].try_into().unwrap();
         Ok(Self {
             version,
             kdf_mode,
-            kdf: KdfParams { m_cost: m, t_cost: t, p_cost: p },
+            kdf: KdfParams {
+                m_cost: m,
+                t_cost: t,
+                p_cost: p,
+            },
             salt,
             nonce,
         })
@@ -279,7 +361,10 @@ mod b64_bytes_opt {
     use serde::{Deserialize, Deserializer, Serializer};
     use zeroize::Zeroizing;
 
-    pub fn serialize<S: Serializer>(v: &Option<Zeroizing<Vec<u8>>>, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        v: &Option<Zeroizing<Vec<u8>>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         match v {
             Some(b) => {
                 s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(b.as_slice()))
@@ -305,11 +390,7 @@ mod b64_bytes_opt {
 }
 
 /// Раунд 58 (57), аудит K-8: карточка ЧУЖОГО публичного ключа (.pub).
-pub fn make_public_entry(
-    label: &str,
-    pk: &crate::kem::MlKemPublicKey,
-    now: u64,
-) -> KeyEntry {
+pub fn make_public_entry(label: &str, pk: &crate::kem::MlKemPublicKey, now: u64) -> KeyEntry {
     let pk_bytes = pk.as_bytes().to_vec();
     KeyEntry {
         id: random_id(),
@@ -356,7 +437,9 @@ pub fn make_keypair_entry(
 impl Vault {
     /// Пустое хранилище.
     pub fn new() -> Self {
-        Self { data: VaultData::default() }
+        Self {
+            data: VaultData::default(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -365,30 +448,24 @@ impl Vault {
 
     /// Карточка по отпечатку.
     pub fn by_fingerprint(&self, fingerprint: &str) -> Option<&KeyEntry> {
-        self.data.entries.iter().find(|e| e.fingerprint == fingerprint)
+        self.data
+            .entries
+            .iter()
+            .find(|e| e.fingerprint == fingerprint)
     }
 
     /// Отпечаток → приватный ключ (Keypair/PrivateOnly).
-    pub fn secret_by_fingerprint(
-        &self,
-        fingerprint: &str,
-    ) -> Option<crate::kem::MlKemSecretKey> {
+    pub fn secret_by_fingerprint(&self, fingerprint: &str) -> Option<crate::kem::MlKemSecretKey> {
         let entry = self.by_fingerprint(fingerprint)?;
         let sk = entry.private_key.as_ref()?;
-        let seed: [u8; crate::kem::MLKEM768_SEED_LEN] =
-            sk.as_slice().try_into().ok()?;
+        let seed: [u8; crate::kem::MLKEM768_SEED_LEN] = sk.as_slice().try_into().ok()?;
         Some(crate::kem::MlKemSecretKey::from_seed(seed))
     }
 
     /// Привязка архива: по UID, затем по пути.
     pub fn binding_for(&self, archive_uid: Option<&str>, path: &str) -> Option<&ArchiveBinding> {
         if let Some(uid) = archive_uid {
-            if let Some(b) = self
-                .data
-                .bindings
-                .iter()
-                .find(|b| b.archive_uid == uid)
-            {
+            if let Some(b) = self.data.bindings.iter().find(|b| b.archive_uid == uid) {
                 return Some(b);
             }
         }
@@ -507,19 +584,13 @@ impl Vault {
     // --- Раунд 58 (56): сохранённые пароли ---
 
     /// Пароли, подходящие архиву: по uid, затем по нормализованному пути.
-    pub fn passwords_for(
-        &self,
-        archive_uid: Option<&str>,
-        path: &str,
-    ) -> Vec<&PasswordEntry> {
+    pub fn passwords_for(&self, archive_uid: Option<&str>, path: &str) -> Vec<&PasswordEntry> {
         let norm = path.to_lowercase();
         self.data
             .passwords
             .iter()
             .filter(|p| {
-                archive_uid
-                    .map(|uid| p.archive_id == uid)
-                    .unwrap_or(false)
+                archive_uid.map(|uid| p.archive_id == uid).unwrap_or(false)
                     || p.last_known_path.to_lowercase() == norm
             })
             .collect()
@@ -536,12 +607,13 @@ impl Vault {
         now: u64,
     ) -> bool {
         let norm = path.to_lowercase();
-        if let Some(p) = self.data.passwords.iter_mut().find(|p| {
-            p.archive_id == archive_id
-                || p.last_known_path.to_lowercase() == norm
-        }) {
-            let changed = p.password != password
-                || p.archive_id != archive_id;
+        if let Some(p) = self
+            .data
+            .passwords
+            .iter_mut()
+            .find(|p| p.archive_id == archive_id || p.last_known_path.to_lowercase() == norm)
+        {
+            let changed = p.password != password || p.archive_id != archive_id;
             p.archive_id = archive_id.to_string();
             p.last_known_path = path.to_string();
             if p.password != password {
@@ -590,7 +662,9 @@ impl Vault {
     }
 
     /// То же с заданным заголовком (для смены пароля с сохранением соли).
-    pub fn save_with_header(
+    // Раунд 58 (70), аудит: НЕ pub — заголовок несёт nonce, и внешний
+    // вызов мог бы повторить nonce под тем же ключом (утечка/подмена).
+    fn save_with_header(
         &self,
         path: &std::path::Path,
         password: &str,
@@ -602,7 +676,10 @@ impl Vault {
         let ct = cipher
             .encrypt(
                 Nonce::from_slice(&header.nonce),
-                Payload { msg: &payload, aad: &header.aad() },
+                Payload {
+                    msg: &payload,
+                    aad: &header.aad(),
+                },
             )
             .map_err(|_| "Не удалось зашифровать хранилище".to_string())?;
         let tmp_path = tmp_sibling(path);
@@ -610,6 +687,10 @@ impl Vault {
             use std::io::Write as _;
             let mut f = std::fs::File::create(&tmp_path)
                 .map_err(|e| format!("{}: {e}", tmp_path.display()))?;
+            // Раунд 58 (70), аудит: DACL ограничивается у ВРЕМЕННОГО
+            // файла ДО записи секрета (rename сохраняет ACL) — окна,
+            // когда свежий файл наследует широкий ACL, больше нет.
+            let _ = crate::kem::restrict_keyfile_acl(&tmp_path);
             f.write_all(&header.to_bytes()).map_err(|e| e.to_string())?;
             f.write_all(&ct).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
@@ -628,8 +709,7 @@ impl Vault {
         path: &std::path::Path,
         password: &str,
     ) -> Result<(Self, VaultHeader), String> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if bytes.len() < VaultHeader::LEN {
             return Err("Повреждённое хранилище ключей (короткий файл)".into());
         }
@@ -640,11 +720,12 @@ impl Vault {
         let pt = cipher
             .decrypt(
                 Nonce::from_slice(&header.nonce),
-                Payload { msg: ct, aad: &header.aad() },
+                Payload {
+                    msg: ct,
+                    aad: &header.aad(),
+                },
             )
-            .map_err(|_| {
-                "Неверный мастер-пароль или хранилище повреждено".to_string()
-            })?;
+            .map_err(|_| "Неверный мастер-пароль или хранилище повреждено".to_string())?;
         let data: VaultData =
             serde_json::from_slice(&pt).map_err(|e| format!("Повреждённое хранилище: {e}"))?;
         Ok((Self { data }, header))
@@ -703,13 +784,21 @@ mod tests {
         vault.remember_password("uid-abc", "d:/old/x.aura", b"parol-2", now());
         assert_eq!(vault.data.passwords.len(), 1);
         // по uid
-        assert_eq!(vault.passwords_for(Some("uid-abc"), "e:/новый.aura").len(), 1);
+        assert_eq!(
+            vault.passwords_for(Some("uid-abc"), "e:/новый.aura").len(),
+            1
+        );
         // по нормализованному пути
         assert_eq!(vault.passwords_for(None, "D:/OLD/X.AURA").len(), 1);
         // чужой архив — ничего
-        assert!(vault.passwords_for(Some("uid-другой"), "e:/y.aura").is_empty());
+        assert!(vault
+            .passwords_for(Some("uid-другой"), "e:/y.aura")
+            .is_empty());
         assert!(vault.passwords_for(None, "e:/y.aura").is_empty());
-        assert_eq!(vault.remove_password(0).map(|p| p.archive_id), Some("uid-abc".to_string()));
+        assert_eq!(
+            vault.remove_password(0).map(|p| p.archive_id.clone()),
+            Some("uid-abc".to_string())
+        );
         assert!(vault.remove_password(5).is_none());
     }
 
@@ -738,7 +827,10 @@ mod tests {
         let path = dir.path().join("vault.bin");
         let mut vault = Vault::new();
         let (sk, pk) = crate::kem::generate_pair().unwrap();
-        vault.upsert_entry(make_keypair_entry("ООО «Аура»", &sk, &pk, now(), true), now());
+        vault.upsert_entry(
+            make_keypair_entry("ООО «Аура»", &sk, &pk, now(), true),
+            now(),
+        );
         vault.save_to_file(&path, "мастер-пароль").unwrap();
 
         // неверный пароль — честная ошибка, не паника
@@ -799,6 +891,31 @@ mod tests {
         bytes[..8].copy_from_slice(b"NOTVAULT");
         std::fs::write(&tampered, &bytes).unwrap();
         assert!(Vault::load_from_file(&tampered, "pw").is_err());
+    }
+
+    #[test]
+    fn vault_header_kdf_limits() {
+        // Раунд 58 (70), аудит: поля KDF читаются до аутентификации —
+        // огромные m/t/p не должны доходить до Argon2 (иначе DoS).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        Vault::new().save_to_file(&path, "pw").unwrap();
+        let orig = std::fs::read(&path).unwrap();
+        let parse = |b: &[u8]| VaultHeader::parse(&b[..VaultHeader::LEN]);
+        let mut a = orig.clone();
+        a[11..15].copy_from_slice(&u32::MAX.to_le_bytes()); // m_cost
+        assert!(parse(&a).is_err());
+        let mut b = orig.clone();
+        b[15..19].copy_from_slice(&u32::MAX.to_le_bytes()); // t_cost
+        assert!(parse(&b).is_err());
+        let mut c = orig.clone();
+        c[19..23].copy_from_slice(&u32::MAX.to_le_bytes()); // p_cost
+        assert!(parse(&c).is_err());
+        let mut d = orig.clone();
+        d[11..15].copy_from_slice(&1_048_576u32.to_le_bytes()); // 1 ГиБ
+        d[15..19].copy_from_slice(&5u32.to_le_bytes());
+        assert!(parse(&d).is_err()); // m*t сверх бюджета
+        assert!(parse(&orig).is_ok());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use chrono::DateTime;
 use delharc::{LhaDecodeReader, LhaHeader};
 
-use crate::extractor::{safe_relative, Entries, Entry, SafeDir, ToteExtractor};
+use crate::extractor::{Entries, Entry, SafeDir, ToteExtractor, safe_relative};
 use crate::{Error, Result};
 
 /// LHA/LZH format extractor implementation.

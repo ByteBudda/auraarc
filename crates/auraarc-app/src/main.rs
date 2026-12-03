@@ -3,13 +3,13 @@
 #![windows_subsystem = "windows"]
 
 mod assoc;
-mod keystore;
 mod cli;
 mod cliwin;
 mod dialog;
 mod dragimg;
 mod dragout;
 mod fmtchooser;
+mod keystore;
 mod ops;
 mod pages;
 mod progress_window;

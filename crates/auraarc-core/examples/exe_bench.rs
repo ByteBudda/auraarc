@@ -6,7 +6,11 @@ fn main() {
     let exe = std::env::args().nth(1).expect("путь к exe");
     let src = std::path::PathBuf::from(exe);
     let size = std::fs::metadata(&src).unwrap().len();
-    println!("источник: {} ({:.1} МиБ)", src.display(), size as f64 / 1048576.0);
+    println!(
+        "источник: {} ({:.1} МиБ)",
+        src.display(),
+        size as f64 / 1048576.0
+    );
     let d = std::env::temp_dir().join("aura_exe_bench");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -23,7 +27,14 @@ fn main() {
         let bcj = index.chunks.iter().filter(|c| (c.codec >> 4) == 1).count();
         println!(
             "{:14} ур.{}: {:.1} с ({:.1} МБ/с) → {:.2} МиБ ({:.1}%), BCJ-чанков: {}/{}",
-            tag, level, t, size as f32 / 1048576.0 / t, n as f64 / 1048576.0, n * 100 / size, bcj, index.chunks.len()
+            tag,
+            level,
+            t,
+            size as f32 / 1048576.0 / t,
+            n as f64 / 1048576.0,
+            n * 100 / size,
+            bcj,
+            index.chunks.len()
         );
     }
     let _ = std::fs::remove_dir_all(&d);

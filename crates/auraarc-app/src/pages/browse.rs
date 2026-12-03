@@ -490,13 +490,12 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                             // без ключа (тихий провал); ключ берём из
                             // привязки/активного и передаём в drag-out
                             let is_kem = auraarc_core::archives::aura_is_kem(&archive);
-                            let password = if auraarc_core::archives::password_required(&archive)
-                                && !is_kem
-                            {
-                                this.last_password.clone()
-                            } else {
-                                None
-                            };
+                            let password =
+                                if auraarc_core::archives::password_required(&archive) && !is_kem {
+                                    this.last_password.clone()
+                                } else {
+                                    None
+                                };
                             let kem_sk = if is_kem {
                                 // Раунд 58 (62): гейт и без окна — при
                                 // блокировке хранилища переводит в
@@ -627,8 +626,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                     if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                         if let Some(entity) = appref.0.upgrade() {
                             entity.update(cx, |this, cx| {
-                                let indices: Vec<u32> =
-                                    this.selected.iter().copied().collect();
+                                let indices: Vec<u32> = this.selected.iter().copied().collect();
                                 if !indices.is_empty() {
                                     this.preview_entries(indices, cx);
                                 }
@@ -642,12 +640,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             PopupMenuItem::new("Извлечь выделенные…").on_click(move |_, window, cx| {
                 if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                     if let Some(entity) = appref.0.upgrade() {
-                        let indices: Vec<u32> = entity
-                            .read(cx)
-                            .selected
-                            .iter()
-                            .copied()
-                            .collect();
+                        let indices: Vec<u32> = entity.read(cx).selected.iter().copied().collect();
                         if !indices.is_empty() {
                             entity.update(cx, |this, cx| {
                                 this.extract_flow(Some(indices), window, cx);
@@ -670,29 +663,25 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             }),
         )
         .separator()
-        .item(
-            PopupMenuItem::new("Выделить всё").on_click(|_, _, cx| {
-                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
-                    if let Some(entity) = appref.0.upgrade() {
-                        entity.update(cx, |this, cx| {
-                            this.select_all_visible();
-                            cx.notify();
-                        });
-                    }
+        .item(PopupMenuItem::new("Выделить всё").on_click(|_, _, cx| {
+            if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                if let Some(entity) = appref.0.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.select_all_visible();
+                        cx.notify();
+                    });
                 }
-            }),
-        )
-        .item(
-            PopupMenuItem::new("Назад").on_click(|_, _, cx| {
-                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
-                    if let Some(entity) = appref.0.upgrade() {
-                        entity.update(cx, |this, cx| {
-                            this.nav_back(cx);
-                        });
-                    }
+            }
+        }))
+        .item(PopupMenuItem::new("Назад").on_click(|_, _, cx| {
+            if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                if let Some(entity) = appref.0.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.nav_back(cx);
+                    });
                 }
-            }),
-        )
+            }
+        }))
     });
     row.into_any_element()
 }

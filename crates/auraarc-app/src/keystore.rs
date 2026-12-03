@@ -14,9 +14,7 @@ use std::path::PathBuf;
 pub fn vault_path() -> PathBuf {
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        });
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     base.join("AuraArc").join("keystore.vault")
 }
 

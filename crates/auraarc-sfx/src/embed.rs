@@ -18,8 +18,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     BeginUpdateResourceW, EndUpdateResourceW, EnumResourceLanguagesW, EnumResourceNamesW,
-    LoadLibraryExW, UpdateResourceW, ENUMRESLANGPROCW, ENUMRESNAMEPROCW,
-    LOAD_LIBRARY_AS_DATAFILE,
+    LoadLibraryExW, UpdateResourceW, ENUMRESLANGPROCW, ENUMRESNAMEPROCW, LOAD_LIBRARY_AS_DATAFILE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_ICON};
 
@@ -71,7 +70,12 @@ unsafe fn find_group(hmod: HMODULE) -> Result<Option<(u16, u16)>, String> {
     }
     let mut first: Option<u16> = None;
     let cb: ENUMRESNAMEPROCW = Some(name_proc);
-    let listed = EnumResourceNamesW(hmod, RT_GROUP_ICON, cb, &mut first as *mut Option<u16> as isize);
+    let listed = EnumResourceNamesW(
+        hmod,
+        RT_GROUP_ICON,
+        cb,
+        &mut first as *mut Option<u16> as isize,
+    );
     if !listed.as_bool() {
         let le = windows::Win32::Foundation::GetLastError();
         // ERROR_RESOURCE_TYPE_NOT_FOUND (1813) — группы нет вообще: это
@@ -79,7 +83,10 @@ unsafe fn find_group(hmod: HMODULE) -> Result<Option<(u16, u16)>, String> {
         if le.0 == 1813 {
             return Ok(None);
         }
-        return Err(format!("EnumResourceNamesW(RT_GROUP_ICON): ошибка {:#x}", le.0));
+        return Err(format!(
+            "EnumResourceNamesW(RT_GROUP_ICON): ошибка {:#x}",
+            le.0
+        ));
     }
     let id = first.ok_or("RT_GROUP_ICON со строковым именем — замена не поддерживается")?;
     let mut lang: Option<u16> = None;
@@ -160,8 +167,12 @@ pub fn embed_icon_in_exe(exe: &std::path::Path, ico: &[u8]) -> Result<(), String
         let exe_w = exe.to_string_lossy();
         let mut wide: Vec<u16> = exe_w.encode_utf16().collect();
         wide.push(0);
-        let hmod = LoadLibraryExW(PCWSTR::from_raw(wide.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE)
-            .map_err(|e| format!("LoadLibraryExW: {e}"))?;
+        let hmod = LoadLibraryExW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            None,
+            LOAD_LIBRARY_AS_DATAFILE,
+        )
+        .map_err(|e| format!("LoadLibraryExW: {e}"))?;
         let group = find_group(hmod)?;
         let old_icons = enum_icon_resources(hmod);
         let _ = windows::Win32::Foundation::FreeLibrary(hmod);
@@ -178,14 +189,7 @@ pub fn embed_icon_in_exe(exe: &std::path::Path, ico: &[u8]) -> Result<(), String
         // 1) удалить старые RT_ICON (у полной заглушки windres их вставил;
         //    остаются бы осиротевшими после замены группы)
         for (id, lang) in &old_icons {
-            if let Err(e) = UpdateResourceW(
-                h,
-                RT_ICON,
-                PCWSTR(*id as *const u16),
-                *lang,
-                None,
-                0,
-            ) {
+            if let Err(e) = UpdateResourceW(h, RT_ICON, PCWSTR(*id as *const u16), *lang, None, 0) {
                 return Err(rollback(h, format!("удаление RT_ICON {id}: {e}")));
             }
         }
@@ -234,9 +238,11 @@ pub fn has_group_icon(exe: &std::path::Path) -> bool {
     unsafe {
         let mut wide: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
         wide.push(0);
-        let Ok(hmod) =
-            LoadLibraryExW(PCWSTR::from_raw(wide.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE)
-        else {
+        let Ok(hmod) = LoadLibraryExW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            None,
+            LOAD_LIBRARY_AS_DATAFILE,
+        ) else {
             return false;
         };
         let found = find_group(hmod).map(|g| g.is_some()).unwrap_or(false);

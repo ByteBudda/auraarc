@@ -141,7 +141,13 @@ unsafe extern "system" fn drag_helper_wndproc(
         let req = DRAG_QUEUE.lock().ok().and_then(|mut q| q.take());
         if let Some(req) = req {
             DRAG_ACTIVE.store(true, Ordering::SeqCst);
-            run_drag_out_impl(req.paths, req.indices, req.archive, req.password, req.kem_sk);
+            run_drag_out_impl(
+                req.paths,
+                req.indices,
+                req.archive,
+                req.password,
+                req.kem_sk,
+            );
             DRAG_ACTIVE.store(false, Ordering::SeqCst);
         }
         return windows::Win32::Foundation::LRESULT(0);
@@ -179,11 +185,7 @@ fn run_drag_out_impl(
     // зашифрованные архивы — с паролем текущего сеанса
     let res = match kem_sk {
         Some(sk) => auraarc_core::archives::extract_selected_flat_with_secret(
-            &archive,
-            &temp,
-            &indices,
-            &sk,
-            false,
+            &archive, &temp, &indices, &sk, false,
         ),
         None => auraarc_core::archives::extract_selected_flat(
             &archive,

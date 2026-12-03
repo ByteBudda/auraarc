@@ -27,7 +27,7 @@ fn main() {
         &[src],
         &arc,
         &CompressOptions {
-        auth: None,
+            auth: None,
             format: Format::Zip,
             level: 6,
             password: None,
@@ -53,7 +53,7 @@ fn main() {
         &top_level(&tmp),
         &tmp_out,
         &CompressOptions {
-        auth: None,
+            auth: None,
             format: Format::Zip,
             level: 6,
             password: None,

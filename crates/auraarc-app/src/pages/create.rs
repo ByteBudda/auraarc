@@ -404,20 +404,12 @@ impl AuraApp {
                                     .child(if self.volume_mib > 0 {
                                         // Раунд 58 (49): аудит M4 — реальное
                                         // имя: <имя архива>-1.aura
-                                        let stem = self
-                                            .out
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
+                                        let stem = self.out.read(cx).value().to_string();
                                         let stem = std::path::Path::new(&stem)
                                             .file_stem()
                                             .map(|s| s.to_string_lossy().into_owned())
                                             .unwrap_or_else(|| "архив".into());
-                                        format!(
-                                            "{} → {}-1.aura…",
-                                            vol_name(self.volume_mib),
-                                            stem
-                                        )
+                                        format!("{} → {}-1.aura…", vol_name(self.volume_mib), stem)
                                     } else {
                                         "Нет — один файл".to_string()
                                     }),
@@ -469,26 +461,23 @@ impl AuraApp {
                             .mask_toggle()
                             .disabled(!supports_password || self.encrypt_ml_kem),
                     )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(rgb_h(MUTED))
-                            .child(if self.encrypt_ml_kem {
-                                "Шифрование ML-KEM включено — пароль не используется".to_string()
-                            } else {
-                                auraarc_ui::fmt::password_hint(self.fmt).to_string()
-                            }),
-                    ),
+                    .child(div().text_size(px(10.0)).text_color(rgb_h(MUTED)).child(
+                        if self.encrypt_ml_kem {
+                            "Шифрование ML-KEM включено — пароль не используется".to_string()
+                        } else {
+                            auraarc_ui::fmt::password_hint(self.fmt).to_string()
+                        },
+                    )),
             )
             // Раунд 58 (47): шифрование ML-KEM (пост-квантовый конверт) —
             // ключ выбирается в Настройках; архив открывается без пароля
-            .child(if supports_password
-                && self.fmt == auraarc_core::archives::Format::Aura
-            {
-                panel_child_ml_kem_switch(self, cx)
-            } else {
-                div().id("ml-kem-spacer").into_any_element()
-            })
+            .child(
+                if supports_password && self.fmt == auraarc_core::archives::Format::Aura {
+                    panel_child_ml_kem_switch(self, cx)
+                } else {
+                    div().id("ml-kem-spacer").into_any_element()
+                },
+            )
             .child(
                 div()
                     .mt(px(1.0))
@@ -552,9 +541,7 @@ fn panel_child_ml_kem_switch(
                     || this
                         .keystore
                         .as_ref()
-                        .map(|v| {
-                            v.data.entries.iter().any(|e| e.source_path.is_empty())
-                        })
+                        .map(|v| v.data.entries.iter().any(|e| e.source_path.is_empty()))
                         .unwrap_or(false))
             {
                 // Раунд 58 (52), аудит K-3: подсветка отражает ФАКТИЧЕСКИ

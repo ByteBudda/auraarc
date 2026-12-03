@@ -63,9 +63,7 @@ fn entries_of_secret(
 }
 
 /// Пароль из секрета (не-aura форматы умеют только пароль).
-fn secret_password(
-    secret: Option<&auraarc_core::aura::AuraSecret>,
-) -> Option<&str> {
+fn secret_password(secret: Option<&auraarc_core::aura::AuraSecret>) -> Option<&str> {
     match secret {
         Some(auraarc_core::aura::AuraSecret::Password(p)) => Some(p.as_str()),
         _ => None,
@@ -186,8 +184,7 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
     run_delete_secret(
         path,
         indices,
-        password
-            .map(|p| auraarc_core::aura::AuraSecret::Password(p)),
+        password.map(|p| auraarc_core::aura::AuraSecret::Password(p)),
     )
 }
 
@@ -207,7 +204,9 @@ pub fn run_delete_secret(
                 let entries = entries_of_secret(&path, secret.as_ref())?;
                 let mut targets: Vec<String> = Vec::new();
                 for i in &indices {
-                    let Some(e) = entries.get(*i as usize) else { continue };
+                    let Some(e) = entries.get(*i as usize) else {
+                        continue;
+                    };
                     if e.is_dir {
                         // папка — tombstone всех файлов внутри (сам префикс
                         // вычеркнутся естественным образом, файлов в индексе нет)
@@ -228,7 +227,14 @@ pub fn run_delete_secret(
                     return Err("Записи не найдены".to_string());
                 }
                 let n = targets.len();
-                let _guard = install_progress(tx.clone(), "Удаление (без перепаковки)", Some(1), Some(n as u64), cancel, pause);
+                let _guard = install_progress(
+                    tx.clone(),
+                    "Удаление (без перепаковки)",
+                    Some(1),
+                    Some(n as u64),
+                    cancel,
+                    pause,
+                );
                 auraarc_core::aura::append_aura_secret_m_with_removals(
                     &path,
                     &[],
@@ -598,7 +604,10 @@ mod tests {
         let res = wait_done(run_delete(arc.clone(), vec![idx], None));
         assert!(res.is_ok(), "удаление .aura: {res:?}");
         let entries2 = auraarc_core::archives::list_entries(&arc).unwrap();
-        assert!(!entries2.iter().any(|e| e.path == "one.txt"), "one.txt должен исчезнуть");
+        assert!(
+            !entries2.iter().any(|e| e.path == "one.txt"),
+            "one.txt должен исчезнуть"
+        );
         assert!(entries2.iter().any(|e| e.path == "two.txt"));
         // повторное удаление второй записи — тоже работает
         let idx2 = entries2.iter().position(|e| e.path == "two.txt").unwrap() as u32;

@@ -10,9 +10,20 @@ fn main() {
     std::fs::write(src.join("doc.exe"), "v1").unwrap();
     let arc = dir.join("flat.zip");
     let _ = std::fs::remove_file(&arc);
-    compress(&[src.clone()], &arc, &CompressOptions {
-        auth: None, format: Format::Zip, level: 6, password: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None })
-        .unwrap_or_else(|e| panic!("создание: {e}"));
+    compress(
+        &[src.clone()],
+        &arc,
+        &CompressOptions {
+            auth: None,
+            format: Format::Zip,
+            level: 6,
+            password: None,
+            dedup: false,
+            method: auraarc_core::aura::CompressMethod::Auto,
+            volume_size: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("создание: {e}"));
 
     // существующий файл в каталоге назначения
     let dst = dir.join("doc.exe");

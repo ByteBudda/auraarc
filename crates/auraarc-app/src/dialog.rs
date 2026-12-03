@@ -21,13 +21,15 @@ use std::sync::mpsc::{channel, Receiver};
 
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     IFileOpenDialog, IFileSaveDialog, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM,
     FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// Результат диалога: `Ok(None)` — пользователь отменил,
 /// `Err(текст)` — системный диалог не открылся/завершился ошибкой.
@@ -112,8 +114,7 @@ static SAVE_CLASS_FIXED: AtomicBool = AtomicBool::new(false);
 /// создана/уже есть.
 fn register_dialog_class_in_hkcu(clsid_str: &str, friendly: &str, done_flag: &AtomicBool) -> bool {
     use windows::Win32::System::Registry::{
-        RegCreateKeyW, RegSetValueExW, RegCloseKey, HKEY, HKEY_CURRENT_USER,
-        REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
     };
 
     if done_flag.load(Ordering::SeqCst) {
@@ -146,14 +147,14 @@ fn register_dialog_class_in_hkcu(clsid_str: &str, friendly: &str, done_flag: &At
         }
         // (default) = �File Save Dialog�
         let friendly_w = pw(friendly);
-        let friendly_bytes = std::slice::from_raw_parts(
-            friendly_w.as_ptr() as *const u8,
-            friendly_w.len() * 2,
-        );
+        let friendly_bytes =
+            std::slice::from_raw_parts(friendly_w.as_ptr() as *const u8, friendly_w.len() * 2);
         let _ = RegSetValueExW(hk, PCWSTR::null(), 0, REG_SZ, Some(friendly_bytes));
 
         // подключ InprocServer32: (default) = comdlg32.dll, ThreadingModel = Apartment
-        let inproc_key = pw(&format!("Software\\Classes\\CLSID\\{clsid_str}\\InprocServer32"));
+        let inproc_key = pw(&format!(
+            "Software\\Classes\\CLSID\\{clsid_str}\\InprocServer32"
+        ));
         let mut hk2 = HKEY::default();
         let res2 = RegCreateKeyW(
             HKEY_CURRENT_USER,
@@ -165,16 +166,20 @@ fn register_dialog_class_in_hkcu(clsid_str: &str, friendly: &str, done_flag: &At
             return false;
         }
         let comdlg_w = pw(&comdlg);
-        let comdlg_bytes = std::slice::from_raw_parts(
-            comdlg_w.as_ptr() as *const u8,
-            comdlg_w.len() * 2,
-        );
+        let comdlg_bytes =
+            std::slice::from_raw_parts(comdlg_w.as_ptr() as *const u8, comdlg_w.len() * 2);
         let _ = RegSetValueExW(hk2, PCWSTR::null(), 0, REG_SZ, Some(comdlg_bytes));
         let threading = pw("Apartment");
         let threading_bytes =
             std::slice::from_raw_parts(threading.as_ptr() as *const u8, threading.len() * 2);
         let threading_name = pw("ThreadingModel");
-        let _ = RegSetValueExW(hk2, PCWSTR::from_raw(threading_name.as_ptr()), 0, REG_SZ, Some(threading_bytes));
+        let _ = RegSetValueExW(
+            hk2,
+            PCWSTR::from_raw(threading_name.as_ptr()),
+            0,
+            REG_SZ,
+            Some(threading_bytes),
+        );
         let _ = RegCloseKey(hk2);
         let _ = RegCloseKey(hk);
     }
@@ -215,19 +220,19 @@ fn create_dialog_instance<T: windows::core::Interface>(
                             "диалог: устаревшая HKCU-запись {clsid_str} удалена"
                         ));
                     }
-                    if let Ok(d) =
-                        CoCreateInstance::<Option<&windows::core::IUnknown>, T>(clsid, None, CLSCTX_ALL)
-                    {
+                    if let Ok(d) = CoCreateInstance::<Option<&windows::core::IUnknown>, T>(
+                        clsid, None, CLSCTX_ALL,
+                    ) {
                         return Ok(d);
                     }
-                    if class_problem && register_dialog_class_in_hkcu(clsid_str, friendly, done_flag) {
+                    if class_problem
+                        && register_dialog_class_in_hkcu(clsid_str, friendly, done_flag)
+                    {
                         crate::startup::log(&format!(
                             "диалог: класс {clsid_str} дозаписан в HKCU, повторная попытка"
                         ));
                         return CoCreateInstance::<Option<&windows::core::IUnknown>, T>(
-                            clsid,
-                            None,
-                            CLSCTX_ALL,
+                            clsid, None, CLSCTX_ALL,
                         )
                         .map_err(|e2| format!("Не удалось создать диалог: {e2}"));
                     }
@@ -273,12 +278,16 @@ fn modern_open_archive(title: &str) -> DialogResult<PathBuf> {
         let _ = dialog.SetFileTypes(&filter_list);
         let t = pw(title);
         let _ = dialog.SetTitle(PCWSTR::from_raw(t.as_ptr()));
-        if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none() {
+        if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none()
+        {
             return Ok(None); // пользователь отменил — без фолбэка
         };
 
         let item = hr(dialog.GetResult(), "Не удалось получить выбор")?;
-        let display_name: PWSTR = hr(item.GetDisplayName(SIGDN_FILESYSPATH), "Не удалось получить путь")?;
+        let display_name: PWSTR = hr(
+            item.GetDisplayName(SIGDN_FILESYSPATH),
+            "Не удалось получить путь",
+        )?;
         Ok(Some(PathBuf::from(take_pwstr(display_name))))
     }
 }
@@ -296,7 +305,8 @@ fn modern_open_files(title: &str) -> DialogResult<Vec<PathBuf>> {
         hr(dialog.SetOptions(opts), "Не удалось настроить диалог")?;
         let t = pw(title);
         let _ = dialog.SetTitle(PCWSTR::from_raw(t.as_ptr()));
-        if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none() {
+        if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none()
+        {
             return Ok(None); // пользователь отменил — без фолбэка
         };
 
@@ -310,7 +320,11 @@ fn modern_open_files(title: &str) -> DialogResult<Vec<PathBuf>> {
                 }
             }
         }
-        if paths.is_empty() { Ok(None) } else { Ok(Some(paths)) }
+        if paths.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(paths))
+        }
     }
 }
 
@@ -327,12 +341,16 @@ fn modern_pick_folder(title: &str) -> DialogResult<PathBuf> {
         hr(dialog.SetOptions(opts), "Не удалось настроить диалог")?;
         let t = pw(title);
         let _ = dialog.SetTitle(PCWSTR::from_raw(t.as_ptr()));
-        if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none() {
+        if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none()
+        {
             return Ok(None); // пользователь отменил — без фолбэка
         };
 
         let item = hr(dialog.GetResult(), "Не удалось получить выбор")?;
-        let name: PWSTR = hr(item.GetDisplayName(SIGDN_FILESYSPATH), "Не удалось получить путь")?;
+        let name: PWSTR = hr(
+            item.GetDisplayName(SIGDN_FILESYSPATH),
+            "Не удалось получить путь",
+        )?;
         Ok(Some(PathBuf::from(take_pwstr(name))))
     }
 }
@@ -354,12 +372,16 @@ fn modern_save(title: &str, default_name: &str, ext: &str) -> DialogResult<PathB
         let _ = dialog.SetDefaultExtension(PCWSTR::from_raw(e.as_ptr()));
         let t = pw(title);
         let _ = dialog.SetTitle(PCWSTR::from_raw(t.as_ptr()));
-        if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none() {
+        if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none()
+        {
             return Ok(None); // пользователь отменил — без фолбэка
         };
 
         let item = hr(dialog.GetResult(), "Не удалось получить выбор")?;
-        let name: PWSTR = hr(item.GetDisplayName(SIGDN_FILESYSPATH), "Не удалось получить путь")?;
+        let name: PWSTR = hr(
+            item.GetDisplayName(SIGDN_FILESYSPATH),
+            "Не удалось получить путь",
+        )?;
         Ok(Some(PathBuf::from(take_pwstr(name))))
     }
 }
@@ -371,8 +393,8 @@ fn modern_save(title: &str, default_name: &str, ext: &str) -> DialogResult<PathB
 /// Открыть файл(ы) через GetOpenFileNameW. `multi` — мультивыбор.
 unsafe fn classic_open_files(title: &str, filter: &str, multi: bool) -> DialogResult<Vec<PathBuf>> {
     use windows::Win32::UI::Controls::Dialogs::{
-        CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT,
-        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST,
+        CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
+        OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
     let title_w = pw(title);
@@ -390,7 +412,8 @@ unsafe fn classic_open_files(title: &str, filter: &str, multi: bool) -> DialogRe
         ofn.Flags |= OFN_ALLOWMULTISELECT;
     }
 
-    if GetOpenFileNameW(&mut ofn).as_bool() {        // буфер: либо один полный путь, либо �каталог\0имя1\0имя2…\0\0�
+    if GetOpenFileNameW(&mut ofn).as_bool() {
+        // буфер: либо один полный путь, либо �каталог\0имя1\0имя2…\0\0�
         let mut parts: Vec<String> = Vec::new();
         let mut start = 0usize;
         for i in 0..file_buf.len() {
@@ -423,7 +446,10 @@ unsafe fn classic_open_files(title: &str, filter: &str, multi: bool) -> DialogRe
         if err.0 == 0 {
             Ok(None) // отмена пользователя
         } else {
-            Err(format!("Классический диалог не открылся (код {:#06x})", err.0))
+            Err(format!(
+                "Классический диалог не открылся (код {:#06x})",
+                err.0
+            ))
         }
     }
 }
@@ -431,8 +457,8 @@ unsafe fn classic_open_files(title: &str, filter: &str, multi: bool) -> DialogRe
 /// Сохранить файл через GetSaveFileNameW.
 unsafe fn classic_save(title: &str, default_name: &str, ext: &str) -> DialogResult<PathBuf> {
     use windows::Win32::UI::Controls::Dialogs::{
-        CommDlgExtendedError, GetSaveFileNameW, OPENFILENAMEW, OFN_OVERWRITEPROMPT,
-        OFN_PATHMUSTEXIST, OFN_HIDEREADONLY,
+        CommDlgExtendedError, GetSaveFileNameW, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
     let title_w = pw(title);
@@ -464,7 +490,10 @@ unsafe fn classic_save(title: &str, default_name: &str, ext: &str) -> DialogResu
         if err.0 == 0 {
             Ok(None)
         } else {
-            Err(format!("Классический диалог не открылся (код {:#06x})", err.0))
+            Err(format!(
+                "Классический диалог не открылся (код {:#06x})",
+                err.0
+            ))
         }
     }
 }
@@ -494,9 +523,7 @@ unsafe fn classic_pick_folder(title: &str) -> DialogResult<PathBuf> {
     CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
     if ok {
         let len = path.iter().position(|&c| c == 0).unwrap_or(0);
-        Ok(Some(PathBuf::from(String::from_utf16_lossy(
-            &path[..len],
-        ))))
+        Ok(Some(PathBuf::from(String::from_utf16_lossy(&path[..len]))))
     } else {
         Err("Не удалось получить выбранный каталог".into())
     }
@@ -613,10 +640,8 @@ pub fn open_file_dialog_filtered(
             let mut opts = hr(dialog.GetOptions(), "Не удалось получить параметры диалога")?;
             opts |= FOS_FORCEFILESYSTEM;
             hr(dialog.SetOptions(opts), "Не удалось настроить диалог")?;
-            let bufs: Vec<(Vec<u16>, Vec<u16>)> = filters
-                .iter()
-                .map(|(n, s)| (pw(n), pw(s)))
-                .collect();
+            let bufs: Vec<(Vec<u16>, Vec<u16>)> =
+                filters.iter().map(|(n, s)| (pw(n), pw(s))).collect();
             let filter_list: Vec<COMDLG_FILTERSPEC> = bufs
                 .iter()
                 .map(|(n, s)| COMDLG_FILTERSPEC {
@@ -627,17 +652,22 @@ pub fn open_file_dialog_filtered(
             let _ = dialog.SetFileTypes(&filter_list);
             let t = pw(&title);
             let _ = dialog.SetTitle(PCWSTR::from_raw(t.as_ptr()));
-            if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none() {
-            return Ok(None); // пользователь отменил — без фолбэка
-        };
+            if hr_show(dialog.Show(owner_window()), "Не удалось открыть диалог")?.is_none()
+            {
+                return Ok(None); // пользователь отменил — без фолбэка
+            };
 
             let item = hr(dialog.GetResult(), "Не удалось получить выбор")?;
-            let display_name: PWSTR =
-                hr(item.GetDisplayName(SIGDN_FILESYSPATH), "Не удалось получить путь")?;
+            let display_name: PWSTR = hr(
+                item.GetDisplayName(SIGDN_FILESYSPATH),
+                "Не удалось получить путь",
+            )?;
             Ok(Some(PathBuf::from(take_pwstr(display_name))))
         })();
         if let Err(e) = &res {
-            crate::startup::log(&format!("диалог: современный �{title}� не открылся: {e}; фолбэк comdlg32"));
+            crate::startup::log(&format!(
+                "диалог: современный �{title}� не открылся: {e}; фолбэк comdlg32"
+            ));
             let spec = filters
                 .iter()
                 .map(|(n, s)| format!("{n}\x00{s}"))

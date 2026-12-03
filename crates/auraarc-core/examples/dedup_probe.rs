@@ -10,9 +10,20 @@ fn main() {
     std::fs::write(src.join("app.exe"), "новая версия").unwrap();
     let arc = dir.join("pkg.zip");
     let _ = std::fs::remove_file(&arc);
-    compress(&[src.clone()], &arc, &CompressOptions {
-        auth: None, format: Format::Zip, level: 6, password: None, dedup: false, method: auraarc_core::aura::CompressMethod::Auto, volume_size: None })
-        .unwrap_or_else(|e| panic!("создание: {e}"));
+    compress(
+        &[src.clone()],
+        &arc,
+        &CompressOptions {
+            auth: None,
+            format: Format::Zip,
+            level: 6,
+            password: None,
+            dedup: false,
+            method: auraarc_core::aura::CompressMethod::Auto,
+            volume_size: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("создание: {e}"));
 
     // в каталоге назначения уже есть pkg/app.exe
     let dst = dir.join("pkg").join("app.exe");
@@ -20,7 +31,11 @@ fn main() {
 
     extract_selected_dedup(&arc, &dir, &[1]).unwrap();
 
-    assert_eq!(std::fs::read(&dst).unwrap(), "старая версия".as_bytes(), "существующий перезаписан");
+    assert_eq!(
+        std::fs::read(&dst).unwrap(),
+        "старая версия".as_bytes(),
+        "существующий перезаписан"
+    );
     let dup = dir.join("pkg").join("app (2).exe");
     assert!(dup.exists(), "нет app (2).exe");
     assert_eq!(std::fs::read(&dup).unwrap(), "новая версия".as_bytes());

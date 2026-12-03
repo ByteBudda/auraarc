@@ -5,8 +5,8 @@
 pub mod archiver;
 pub mod extractor;
 pub mod format;
-pub mod progress;
 pub(crate) mod outputs;
+pub mod progress;
 
 /// Compiles the Rust code blocks in `README.md` as doctests, so the examples
 /// there cannot drift away from the API (issue #81). Not part of the rendered
@@ -202,7 +202,11 @@ pub fn extract<P: AsRef<Path>>(archive_file: P, config: &ExtractConfig) -> Resul
     let archive_file = archive_file.as_ref();
     let base_dir = config.dest(archive_file)?;
     let extractor = config.extractor(archive_file)?;
-    extractor.perform(archive_file.to_path_buf(), base_dir, config.password.as_deref())
+    extractor.perform(
+        archive_file.to_path_buf(),
+        base_dir,
+        config.password.as_deref(),
+    )
 }
 
 /// Configuration for extracting archive files.
@@ -513,7 +517,6 @@ pub struct ArchiveConfig {
     /// If `true`, it archives the specified files in `targets`.
     #[builder(default = false)]
     pub no_recursive: bool,
-
     // Поле `ignore` (IgnoreType) удалено в форке: дефолтные .gitignore-правила
     // незаметно выбрасывали файлы из архивов AuraArc. Обход — собственный
     // walker (см. walk_files в archiver.rs) без внешних зависимостей.
@@ -593,7 +596,10 @@ impl ArchiveConfig {
         let mut out = Vec::new();
         // корневой target включается, как делал WalkBuilder
         let p = path.as_ref();
-        if std::fs::symlink_metadata(p).map(|m| m.is_file() || m.is_dir()).unwrap_or(false) {
+        if std::fs::symlink_metadata(p)
+            .map(|m| m.is_file() || m.is_dir())
+            .unwrap_or(false)
+        {
             out.push(p.to_path_buf());
         }
         walk_all(p, &mut out, 0);
@@ -614,13 +620,17 @@ pub(crate) fn walk_all(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     if depth >= 64 {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let p = e.path();
         // symlink_metadata: не разворачиваем ссылку
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
         #[cfg(windows)]
         let is_reparse = {
             use std::os::windows::fs::MetadataExt;

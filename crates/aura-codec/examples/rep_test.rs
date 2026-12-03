@@ -7,6 +7,12 @@ fn main() {
         data.push_str(&format!("Line {}.\n", i));
     }
     let data = data.into_bytes();
-    std::fs::write(std::env::args().nth(1).unwrap_or("D:/aura-test-corpus/rep Synthetic.bin".into()), &data).unwrap();
+    std::fs::write(
+        std::env::args()
+            .nth(1)
+            .unwrap_or("D:/aura-test-corpus/rep Synthetic.bin".into()),
+        &data,
+    )
+    .unwrap();
     println!("размер: {}", data.len());
 }

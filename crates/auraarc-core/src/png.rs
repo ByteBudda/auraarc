@@ -132,11 +132,14 @@ pub fn png_precomp(png: &[u8]) -> Option<Vec<u8>> {
     // Оценщик по своим потокам не включает табличные оверхеды контейнера,
     // поэтому добавляем консервативную плашку на заголовки/сегменты.
     let probe = aura_codec::lz_split::sample_coded_len(&raw) as usize;
-    let seg_bytes = scan.segments.iter().try_fold(0usize, |total, (kind, seg)| {
-        total
-            .checked_add(5)?
-            .checked_add(if *kind == KIND_IDAT { 0 } else { seg.len() })
-    })?;
+    let seg_bytes = scan
+        .segments
+        .iter()
+        .try_fold(0usize, |total, (kind, seg)| {
+            total
+                .checked_add(5)?
+                .checked_add(if *kind == KIND_IDAT { 0 } else { seg.len() })
+        })?;
     let est = 8usize
         .checked_add(4)?
         .checked_add(seg_bytes)?

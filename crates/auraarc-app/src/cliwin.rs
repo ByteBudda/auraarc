@@ -218,12 +218,7 @@ pub fn snapshot_dest(dir: &Path) -> std::collections::HashSet<PathBuf> {
     // глубина ограничена — junction-петля (Steam-библиотеки) роняла
     // приложение переполнением стека до начала распаковки.
     const SNAP_MAX_DEPTH: u32 = 64;
-    fn walk(
-        base: &Path,
-        cur: &Path,
-        depth: u32,
-        out: &mut std::collections::HashSet<PathBuf>,
-    ) {
+    fn walk(base: &Path, cur: &Path, depth: u32, out: &mut std::collections::HashSet<PathBuf>) {
         if depth > SNAP_MAX_DEPTH {
             return;
         }
@@ -489,10 +484,7 @@ impl Shared {
     }
 
     /// Раунд 58 (43): подменить журнал операции (из плана очистки Dest).
-    pub(crate) fn set_journal(
-        &self,
-        j: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    ) {
+    pub(crate) fn set_journal(&self, j: Arc<std::sync::Mutex<std::collections::HashSet<String>>>) {
         *self.journal.lock().unwrap() = j;
     }
 
@@ -1123,113 +1115,115 @@ fn run_with_progress_gpui(
     let header = header.to_string();
     let subtitle = subtitle.to_string();
 
-    application().with_assets(AllAssets).run(move |cx: &mut App| {
-        init_ui(cx);
-        auraarc_ui::theme::apply_theme(dark, cx);
+    application()
+        .with_assets(AllAssets)
+        .run(move |cx: &mut App| {
+            init_ui(cx);
+            auraarc_ui::theme::apply_theme(dark, cx);
 
-        let bounds = Bounds::centered(None, size(px(520.0), px(310.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(440.0), px(260.0))),
-            is_resizable: true,
-            is_minimizable: true,
-            titlebar: None,
-            window_decorations: Some(WindowDecorations::Client),
-            ..WindowOptions::default()
-        };
-        let view_shared = shared_in_app.clone();
-        let view_header = header.clone();
-        let view_subtitle = subtitle.clone();
-        let view = cx.new(move |_| ProgressView::new(view_shared, view_header, view_subtitle));
-        let root_view = view.clone();
-        let close_shared = shared_in_app.clone();
-        let window_title = title;
-        let window = match cx.open_window(options, move |window, app| {
-            window.set_window_title(&window_title);
-            window.on_window_should_close(app, move |_, _| {
-                match progress_close_action(false, close_shared.is_done()) {
-                    ProgressCloseAction::Close => true,
-                    ProgressCloseAction::CancelAndClose => {
-                        close_shared.request_cancel();
-                        true
+            let bounds = Bounds::centered(None, size(px(520.0), px(310.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(440.0), px(260.0))),
+                is_resizable: true,
+                is_minimizable: true,
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                ..WindowOptions::default()
+            };
+            let view_shared = shared_in_app.clone();
+            let view_header = header.clone();
+            let view_subtitle = subtitle.clone();
+            let view = cx.new(move |_| ProgressView::new(view_shared, view_header, view_subtitle));
+            let root_view = view.clone();
+            let close_shared = shared_in_app.clone();
+            let window_title = title;
+            let window = match cx.open_window(options, move |window, app| {
+                window.set_window_title(&window_title);
+                window.on_window_should_close(app, move |_, _| {
+                    match progress_close_action(false, close_shared.is_done()) {
+                        ProgressCloseAction::Close => true,
+                        ProgressCloseAction::CancelAndClose => {
+                            close_shared.request_cancel();
+                            true
+                        }
+                    }
+                });
+                root_view
+            }) {
+                Ok(window) => window,
+                Err(error) => {
+                    startup::log(&format!(
+                        "cliwin: не удалось открыть GPUI-окно контекстной операции: {error}"
+                    ));
+                    return;
+                }
+            };
+            opened_in_app.store(true, Ordering::SeqCst);
+
+            let work = work_in_app
+                .lock()
+                .unwrap()
+                .take()
+                .expect("CLI operation work is consumed once");
+            let worker_shared = shared_in_app.clone();
+            let worker = std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // страж сессии держит scoped-обработчик до конца работы
+                    let _progress_scope =
+                        attach_progress_handler(&worker_shared, bytes_total, entries_total);
+                    work()
+                }))
+                .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
+                let result = if worker_shared.try_claim_completion() {
+                    result
+                } else {
+                    // The progress window has already closed. Abort/clean on this
+                    // worker thread, then notify the caller that cancellation is done.
+                    let cleanup = worker_shared.cleanup.lock().unwrap().clone();
+                    run_slot_cleanup(&cleanup);
+                    Err("Операция отменена".to_string())
+                };
+
+                let mut ui = worker_shared.ui.lock().unwrap();
+                ui.done = true;
+                ui.file_done = true;
+                match &result {
+                    Ok(()) => ui.stage = "Готово".to_string(),
+                    Err(_) if worker_shared.cancel.load(Ordering::SeqCst) => {
+                        ui.stage = "Отменено".to_string();
+                        ui.file.clear();
+                    }
+                    Err(error) => {
+                        ui.stage = format!("Ошибка: {error}");
+                        ui.file.clear();
                     }
                 }
+                drop(ui);
+                *worker_shared.finished_at.lock().unwrap() = Some(std::time::Instant::now());
+                let _ = result_tx.send(result);
             });
-            root_view
-        }) {
-            Ok(window) => window,
-            Err(error) => {
-                startup::log(&format!(
-                    "cliwin: не удалось открыть GPUI-окно контекстной операции: {error}"
-                ));
-                return;
-            }
-        };
-        opened_in_app.store(true, Ordering::SeqCst);
+            drop(worker);
 
-        let work = work_in_app
-            .lock()
-            .unwrap()
-            .take()
-            .expect("CLI operation work is consumed once");
-        let worker_shared = shared_in_app.clone();
-        let worker = std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // страж сессии держит scoped-обработчик до конца работы
-                let _progress_scope =
-                    attach_progress_handler(&worker_shared, bytes_total, entries_total);
-                work()
-            }))
-            .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
-            let result = if worker_shared.try_claim_completion() {
-                result
-            } else {
-                // The progress window has already closed. Abort/clean on this
-                // worker thread, then notify the caller that cancellation is done.
-                let cleanup = worker_shared.cleanup.lock().unwrap().clone();
-                run_slot_cleanup(&cleanup);
-                Err("Операция отменена".to_string())
-            };
-
-            let mut ui = worker_shared.ui.lock().unwrap();
-            ui.done = true;
-            ui.file_done = true;
-            match &result {
-                Ok(()) => ui.stage = "Готово".to_string(),
-                Err(_) if worker_shared.cancel.load(Ordering::SeqCst) => {
-                    ui.stage = "Отменено".to_string();
-                    ui.file.clear();
-                }
-                Err(error) => {
-                    ui.stage = format!("Ошибка: {error}");
-                    ui.file.clear();
-                }
-            }
-            drop(ui);
-            *worker_shared.finished_at.lock().unwrap() = Some(std::time::Instant::now());
-            let _ = result_tx.send(result);
-        });
-        drop(worker);
-
-        let refresh_shared = shared_in_app.clone();
-        let refresh_view = view.clone();
-        let task = cx.spawn(async move |cx| loop {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(200))
-                .await;
-            let close = refresh_shared.can_close() || refresh_shared.is_cancelling();
-            let _ = cx.update(|app| {
-                refresh_view.update(app, |_, cx| cx.notify());
+            let refresh_shared = shared_in_app.clone();
+            let refresh_view = view.clone();
+            let task = cx.spawn(async move |cx| loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let close = refresh_shared.can_close() || refresh_shared.is_cancelling();
+                let _ = cx.update(|app| {
+                    refresh_view.update(app, |_, cx| cx.notify());
+                    if close {
+                        let _ = window.update(app, |_, window, _| window.remove_window());
+                    }
+                });
                 if close {
-                    let _ = window.update(app, |_, window, _| window.remove_window());
+                    break;
                 }
             });
-            if close {
-                break;
-            }
+            task.detach();
         });
-        task.detach();
-    });
 
     if !opened.load(Ordering::SeqCst) {
         return None;
@@ -1304,177 +1298,178 @@ pub(crate) fn run_compress_dialog(
 
     let dark = crate::settings::Settings::load().dark_theme;
 
-    application().with_assets(AllAssets).run(move |cx: &mut App| {
-        init_ui(cx);
-        crate::fmtchooser::apply_dialog_theme(cx);
-        auraarc_ui::theme::apply_theme(dark, cx);
+    application()
+        .with_assets(AllAssets)
+        .run(move |cx: &mut App| {
+            init_ui(cx);
+            crate::fmtchooser::apply_dialog_theme(cx);
+            auraarc_ui::theme::apply_theme(dark, cx);
 
-        let (w, h) = crate::fmtchooser::CHOOSER_SIZE;
-        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(500.0), px(390.0))),
-            is_resizable: false,
-            is_minimizable: false,
-            titlebar: None,
-            window_decorations: Some(WindowDecorations::Client),
-            ..WindowOptions::default()
-        };
-        let confirm_shared = shared_for_confirm.clone();
-        let confirm_started = started_for_confirm.clone();
-        let confirm_tx = result_tx_for_confirm.clone();
-        let confirm_make = make_op_for_confirm.clone();
-        let confirm_handle = window_handle_confirm.clone();
-        let _opened = match cx.open_window(options, move |window, cx| {
-            let close_shared = confirm_shared.clone();
-            window.on_window_should_close(cx, move |_, _| {
-                // в фазе диалога воркера ещё нет — закрытие = отмена;
-                // в фазе прогресса — как в run_with_progress_gpui
-                match progress_close_action(false, close_shared.is_done()) {
-                    ProgressCloseAction::Close => true,
-                    ProgressCloseAction::CancelAndClose => {
-                        close_shared.request_cancel();
-                        true
-                    }
-                }
-            });
-            let handle_confirm = confirm_handle.clone();
-            cx.new(move |cx| {
-                let on_confirm = Arc::new(
-                    move |choice: crate::fmtchooser::Choice, window: &mut Window, cx: &mut App| {
-                        let Some(make) = confirm_make.lock().unwrap().take() else {
-                            return;
-                        };
-                        let op = make(&choice);
-                        let confirm_shared2 = confirm_shared.clone();
-                        let confirm_tx2 = confirm_tx.clone();
-                        let bytes_total = op.bytes_total;
-                        let entries_total = op.entries_total;
-                        let work = op.work;
-                        let header = op.header;
-                        let subtitle = op.subtitle;
-                        // план очистки — как в run_with_progress_gpui
-                        let plan = match &op.cleanup {
-                            CancelCleanup::Dest { dir, journal, .. } => CancelCleanup::Dest {
-                                dir: dir.clone(),
-                                keep: Arc::new(snapshot_dest(dir)),
-                                journal: journal.clone(),
-                            },
-                            other => other.clone(),
-                        };
-                        if let CancelCleanup::Dest { journal, .. } = &plan {
-                            confirm_shared2.set_journal(journal.clone());
+            let (w, h) = crate::fmtchooser::CHOOSER_SIZE;
+            let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(500.0), px(390.0))),
+                is_resizable: false,
+                is_minimizable: false,
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                ..WindowOptions::default()
+            };
+            let confirm_shared = shared_for_confirm.clone();
+            let confirm_started = started_for_confirm.clone();
+            let confirm_tx = result_tx_for_confirm.clone();
+            let confirm_make = make_op_for_confirm.clone();
+            let confirm_handle = window_handle_confirm.clone();
+            let _opened = match cx.open_window(options, move |window, cx| {
+                let close_shared = confirm_shared.clone();
+                window.on_window_should_close(cx, move |_, _| {
+                    // в фазе диалога воркера ещё нет — закрытие = отмена;
+                    // в фазе прогресса — как в run_with_progress_gpui
+                    match progress_close_action(false, close_shared.is_done()) {
+                        ProgressCloseAction::Close => true,
+                        ProgressCloseAction::CancelAndClose => {
+                            close_shared.request_cancel();
+                            true
                         }
-                        let slot = confirm_shared2.cleanup.lock().unwrap().clone();
-                        *slot.lock().unwrap() = plan;
-                        confirm_shared2.ui.lock().unwrap().stage = "Подготовка…".to_string();
-                        let _ = op; // move завершился выше
-                        // смена контента: диалог → прогресс
-                        let view = cx.new(|_| {
-                            crate::progress_window::ProgressView::new(
-                                confirm_shared2.clone(),
-                                header.clone(),
-                                subtitle.clone(),
-                            )
-                        });
-                        window.set_window_title("AuraArc — Сжатие");
-                        window.resize(size(px(520.0), px(310.0)));
-                        window.replace_root(cx, |_, _| {
-                            crate::progress_window::ProgressView::new(
-                                confirm_shared2.clone(),
-                                header,
-                                subtitle,
-                            )
-                        });
-                        confirm_started.store(true, Ordering::SeqCst);
-                        // воркер — тот же контракт, что в run_with_progress_gpui
-                        let worker_shared = confirm_shared2.clone();
-                        let result_tx = confirm_tx2;
-                        std::thread::spawn(move || {
-                            let result = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| {
-                                    let _progress_scope = attach_progress_handler(
-                                        &worker_shared,
-                                        bytes_total,
-                                        entries_total,
-                                    );
-                                    work()
-                                }),
-                            )
-                            .unwrap_or_else(|_| Err("внутренняя ошибка операции".to_string()));
-                            let result = if worker_shared.try_claim_completion() {
-                                result
-                            } else {
-                                let cleanup = worker_shared.cleanup.lock().unwrap().clone();
-                                run_slot_cleanup(&cleanup);
-                                Err("Операция отменена".to_string())
+                    }
+                });
+                let handle_confirm = confirm_handle.clone();
+                cx.new(move |cx| {
+                    let on_confirm = Arc::new(
+                        move |choice: crate::fmtchooser::Choice,
+                              window: &mut Window,
+                              cx: &mut App| {
+                            let Some(make) = confirm_make.lock().unwrap().take() else {
+                                return;
                             };
-                            let mut ui = worker_shared.ui.lock().unwrap();
-                            ui.done = true;
-                            ui.file_done = true;
-                            match &result {
-                                Ok(()) => ui.stage = "Готово".to_string(),
-                                Err(_) if worker_shared.cancel.load(Ordering::SeqCst) => {
-                                    ui.stage = "Отменено".to_string();
-                                    ui.file.clear();
-                                }
-                                Err(error) => {
-                                    ui.stage = format!("Ошибка: {error}");
-                                    ui.file.clear();
-                                }
+                            let op = make(&choice);
+                            let confirm_shared2 = confirm_shared.clone();
+                            let confirm_tx2 = confirm_tx.clone();
+                            let bytes_total = op.bytes_total;
+                            let entries_total = op.entries_total;
+                            let work = op.work;
+                            let header = op.header;
+                            let subtitle = op.subtitle;
+                            // план очистки — как в run_with_progress_gpui
+                            let plan = match &op.cleanup {
+                                CancelCleanup::Dest { dir, journal, .. } => CancelCleanup::Dest {
+                                    dir: dir.clone(),
+                                    keep: Arc::new(snapshot_dest(dir)),
+                                    journal: journal.clone(),
+                                },
+                                other => other.clone(),
+                            };
+                            if let CancelCleanup::Dest { journal, .. } = &plan {
+                                confirm_shared2.set_journal(journal.clone());
                             }
-                            drop(ui);
-                            *worker_shared.finished_at.lock().unwrap() =
-                                Some(std::time::Instant::now());
-                            let _ = result_tx.send(result);
-                        });
-                        // цикл обновления/закрытия — как в run_with_progress_gpui
-                        let refresh_shared = confirm_shared2.clone();
-                        let refresh_view = view.clone();
-                        let refresh_handle = handle_confirm.clone();
-                        let task = cx.spawn(async move |cx| loop {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(200))
-                                .await;
-                            let close =
-                                refresh_shared.can_close() || refresh_shared.is_cancelling();
-                            let _ = cx.update(|app| {
-                                refresh_view.update(app, |_, cx| cx.notify());
-                                if close {
-                                    if let Some(handle) = refresh_handle.lock().unwrap().clone() {
-                                        let _ = handle.update(app, |_, window, _| {
-                                            window.remove_window()
-                                        });
+                            let slot = confirm_shared2.cleanup.lock().unwrap().clone();
+                            *slot.lock().unwrap() = plan;
+                            confirm_shared2.ui.lock().unwrap().stage = "Подготовка…".to_string();
+                            let _ = op; // move завершился выше
+                                        // смена контента: диалог → прогресс
+                            let view = cx.new(|_| {
+                                crate::progress_window::ProgressView::new(
+                                    confirm_shared2.clone(),
+                                    header.clone(),
+                                    subtitle.clone(),
+                                )
+                            });
+                            window.set_window_title("AuraArc — Сжатие");
+                            window.resize(size(px(520.0), px(310.0)));
+                            window.replace_root(cx, |_, _| {
+                                crate::progress_window::ProgressView::new(
+                                    confirm_shared2.clone(),
+                                    header,
+                                    subtitle,
+                                )
+                            });
+                            confirm_started.store(true, Ordering::SeqCst);
+                            // воркер — тот же контракт, что в run_with_progress_gpui
+                            let worker_shared = confirm_shared2.clone();
+                            let result_tx = confirm_tx2;
+                            std::thread::spawn(move || {
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        let _progress_scope = attach_progress_handler(
+                                            &worker_shared,
+                                            bytes_total,
+                                            entries_total,
+                                        );
+                                        work()
+                                    }))
+                                    .unwrap_or_else(|_| {
+                                        Err("внутренняя ошибка операции".to_string())
+                                    });
+                                let result = if worker_shared.try_claim_completion() {
+                                    result
+                                } else {
+                                    let cleanup = worker_shared.cleanup.lock().unwrap().clone();
+                                    run_slot_cleanup(&cleanup);
+                                    Err("Операция отменена".to_string())
+                                };
+                                let mut ui = worker_shared.ui.lock().unwrap();
+                                ui.done = true;
+                                ui.file_done = true;
+                                match &result {
+                                    Ok(()) => ui.stage = "Готово".to_string(),
+                                    Err(_) if worker_shared.cancel.load(Ordering::SeqCst) => {
+                                        ui.stage = "Отменено".to_string();
+                                        ui.file.clear();
+                                    }
+                                    Err(error) => {
+                                        ui.stage = format!("Ошибка: {error}");
+                                        ui.file.clear();
                                     }
                                 }
+                                drop(ui);
+                                *worker_shared.finished_at.lock().unwrap() =
+                                    Some(std::time::Instant::now());
+                                let _ = result_tx.send(result);
                             });
-                            if close {
-                                break;
-                            }
-                        });
-                        task.detach();
-                    },
-                );
-                crate::fmtchooser::FormatChooser::new(
-                    defaults.0,
-                    defaults.1,
-                    window,
-                    on_confirm,
-                    cx,
-                )
-            })
-        }) {
-            Ok(handle) => {
-                *window_handle_confirm.lock().unwrap() = Some(handle.into());
-                cx.activate(true);
-            }
-            Err(error) => {
-                startup::log(&format!(
-                    "cliwin: не удалось открыть окно диалога сжатия: {error}"
-                ));
-            }
-        };
-    });
+                            // цикл обновления/закрытия — как в run_with_progress_gpui
+                            let refresh_shared = confirm_shared2.clone();
+                            let refresh_view = view.clone();
+                            let refresh_handle = handle_confirm.clone();
+                            let task = cx.spawn(async move |cx| loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(200))
+                                    .await;
+                                let close =
+                                    refresh_shared.can_close() || refresh_shared.is_cancelling();
+                                let _ = cx.update(|app| {
+                                    refresh_view.update(app, |_, cx| cx.notify());
+                                    if close {
+                                        if let Some(handle) = refresh_handle.lock().unwrap().clone()
+                                        {
+                                            let _ = handle
+                                                .update(app, |_, window, _| window.remove_window());
+                                        }
+                                    }
+                                });
+                                if close {
+                                    break;
+                                }
+                            });
+                            task.detach();
+                        },
+                    );
+                    crate::fmtchooser::FormatChooser::new(
+                        defaults.0, defaults.1, window, on_confirm, cx,
+                    )
+                })
+            }) {
+                Ok(handle) => {
+                    *window_handle_confirm.lock().unwrap() = Some(handle.into());
+                    cx.activate(true);
+                }
+                Err(error) => {
+                    startup::log(&format!(
+                        "cliwin: не удалось открыть окно диалога сжатия: {error}"
+                    ));
+                }
+            };
+        });
 
     // окно не открылось — диалог не показывался, воркера нет
     if window_handle.lock().unwrap().is_none() {
@@ -2126,7 +2121,11 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             sw,
             sh,
             k,
-            if finalizing { "Записано" } else { "Обработано" },
+            if finalizing {
+                "Записано"
+            } else {
+                "Обработано"
+            },
             &v_done,
         );
         stat_card(hdc, cx + sw + gap, sy, sw, sh, k, "Скорость", &v_speed);
@@ -2323,7 +2322,13 @@ fn indeterminate_bar(
         right: (left + segment_w.min(track_w)) as i32,
         bottom: (y + height) as i32,
     };
-    rr(hdc, &segment, (height / 2.0).max(1.0) as i32, c_cyan(), None);
+    rr(
+        hdc,
+        &segment,
+        (height / 2.0).max(1.0) as i32,
+        c_cyan(),
+        None,
+    );
 }
 
 /// Скруглённый прямоугольник с заливкой и рамкой.
@@ -2714,8 +2719,14 @@ mod progress_close_policy_tests {
             progress_close_action(false, false),
             ProgressCloseAction::CancelAndClose
         );
-        assert_eq!(progress_close_action(true, true), ProgressCloseAction::Close);
-        assert_eq!(progress_close_action(false, true), ProgressCloseAction::Close);
+        assert_eq!(
+            progress_close_action(true, true),
+            ProgressCloseAction::Close
+        );
+        assert_eq!(
+            progress_close_action(false, true),
+            ProgressCloseAction::Close
+        );
     }
 }
 
@@ -2765,9 +2776,12 @@ mod cancel_cleanup_tests {
             keep: Arc::new(keep),
             // журнал операции: созданные НАМИ записи (win-нормализованные)
             journal: Arc::new(std::sync::Mutex::new(
-                ["partial2.bin".to_string(), "new\\sub\\partial.bin".to_string()]
-                    .into_iter()
-                    .collect(),
+                [
+                    "partial2.bin".to_string(),
+                    "new\\sub\\partial.bin".to_string(),
+                ]
+                .into_iter()
+                .collect(),
             )),
         };
         run_cleanup(&plan);

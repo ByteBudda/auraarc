@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW,
@@ -11,13 +12,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::UI::Shell::{
-    SHDRAGIMAGE, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+    SHGetFileInfoW, SHDRAGIMAGE, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, GetSystemMetrics, HICON, ICONINFO, IMAGE_ICON, LR_SHARED, LoadImageW,
-    SM_CXICON, SM_CYICON, IDI_APPLICATION,
+    DestroyIcon, GetIconInfo, GetSystemMetrics, LoadImageW, HICON, ICONINFO, IDI_APPLICATION,
+    IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CYICON,
 };
-use windows::core::PCWSTR;
 
 /// Ошибка «не получилось» (E_FAIL).
 fn fail() -> windows::core::Error {

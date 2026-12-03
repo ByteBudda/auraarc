@@ -392,9 +392,8 @@ mod tests {
                         data.extend_from_slice(&[rex, opcode, modrm]);
                         data.extend_from_slice(&rel.to_le_bytes());
                         data.push(0x90);
-                        expected_rip_operands.extend_from_slice(
-                            &rel.wrapping_add((start + 7) as u32).to_le_bytes(),
-                        );
+                        expected_rip_operands
+                            .extend_from_slice(&rel.wrapping_add((start + 7) as u32).to_le_bytes());
                     }
                 }
             }

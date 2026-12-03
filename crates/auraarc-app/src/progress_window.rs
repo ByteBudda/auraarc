@@ -180,8 +180,12 @@ impl ProgressView {
             progress_bar_indeterminate("progress-current-file-bar", 4.0, animation_elapsed)
                 .into_any_element()
         } else {
-            progress_bar("progress-current-file-bar", file_percent.unwrap_or(0.0), 4.0)
-                .into_any_element()
+            progress_bar(
+                "progress-current-file-bar",
+                file_percent.unwrap_or(0.0),
+                4.0,
+            )
+            .into_any_element()
         };
 
         let mut file_name = div()
@@ -244,16 +248,13 @@ impl ProgressView {
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(rgb_h(MUTED))
-                            .child(if finalizing {
-                                finalizing_detail(&snapshot.stage)
-                            } else {
-                                "Текущий файл"
-                            }),
-                    )
+                    .child(div().text_size(px(10.0)).text_color(rgb_h(MUTED)).child(
+                        if finalizing {
+                            finalizing_detail(&snapshot.stage)
+                        } else {
+                            "Текущий файл"
+                        },
+                    ))
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -316,7 +317,11 @@ impl ProgressView {
             .min_h(px(30.0))
             .items_center()
             .child(metric(
-                if finalizing { "Записано" } else { "Обработано" },
+                if finalizing {
+                    "Записано"
+                } else {
+                    "Обработано"
+                },
                 &processed,
             ))
             .child(metric_divider())
@@ -506,11 +511,7 @@ impl Render for ProgressView {
                     .px(px(14.0))
                     .py(px(8.0))
                     .gap(px(6.0))
-                    .child(self.render_route(
-                        overall_label_percent,
-                        finalizing,
-                        &snapshot.stage,
-                    ))
+                    .child(self.render_route(overall_label_percent, finalizing, &snapshot.stage))
                     .child(self.render_progress_card(
                         &snapshot,
                         overall_label_percent,

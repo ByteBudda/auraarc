@@ -216,9 +216,7 @@ pub fn resolve_archive_file(path: &Path) -> Result<PathBuf, String> {
             let in_this_file = tr
                 .0
                 .checked_add(tr.1)
-                .is_some_and(|end| {
-                    end <= std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
-                });
+                .is_some_and(|end| end <= std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
             if in_this_file {
                 return Ok(path.to_path_buf());
             }
@@ -289,8 +287,7 @@ impl AuraReader {
         if want > self.total_len()? {
             return Err(format!(
                 "Повреждённый индекс .aura (чтение за пределами архива: {}..{} из ...)",
-                off,
-                want
+                off, want
             ));
         }
         match self {

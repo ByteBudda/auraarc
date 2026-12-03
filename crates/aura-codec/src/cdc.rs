@@ -104,7 +104,12 @@ pub struct Chunker {
 
 impl Chunker {
     pub fn new() -> Self {
-        Chunker { in_chunk: 0, h: 0, scanned: 0, tail: 0 }
+        Chunker {
+            in_chunk: 0,
+            h: 0,
+            scanned: 0,
+            tail: 0,
+        }
     }
 
     /// Просканировать `buf[..filled]`; возвращает границы завершённых чанков
@@ -177,7 +182,9 @@ mod tests {
         let mut v = Vec::with_capacity(len);
         let mut s = seed;
         for _ in 0..len {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             v.push((s >> 33) as u8);
         }
         v
@@ -205,7 +212,8 @@ mod tests {
         let avg: usize = cs.iter().map(|(_, l)| *l).sum::<usize>() / cs.len();
         assert!(
             avg >= CHUNK_MIN && avg <= CHUNK_MAX,
-            "средний чанк {} КБ", avg / 1024
+            "средний чанк {} КБ",
+            avg / 1024
         );
     }
 

@@ -107,35 +107,45 @@ const KEYFILE_MAGIC: &[u8; 8] = b"AURAKEM1";
 /// текущего пользователя, SYSTEM и Администраторов.
 #[cfg(windows)]
 pub fn restrict_keyfile_acl(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree, BOOL};
+    use windows::Win32::Foundation::{LocalFree, BOOL, HANDLE, HLOCAL};
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        SetNamedSecurityInfoW, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        GetSecurityDescriptorDacl, GetTokenInformation, DACL_SECURITY_INFORMATION, ACL,
-        PSECURITY_DESCRIPTOR, PROTECTED_DACL_SECURITY_INFORMATION, TokenUser, TOKEN_QUERY,
-        TOKEN_USER,
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use std::os::windows::ffi::OsStrExt as _;
     unsafe {
+        // Раунд 58 (70), аудит: дескриптор токена закрываем RAII-обёрткой —
+        // прежний код не закрывал его НИ НА ОДНОМ пути (утечка HANDLE на
+        // каждое сохранение ключа/хранилища).
+        struct TokenGuard(HANDLE);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                use windows::Win32::Foundation::CloseHandle;
+                if !self.0.is_invalid() {
+                    let _ = unsafe { CloseHandle(self.0) };
+                }
+            }
+        }
         // SID текущего пользователя из токена процесса
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
             .map_err(|e| format!("kem: токен пользователя: {e}"))?;
-        // токен закрывается в конце через явный LocalFree-подобный путь не нужен:
-        // HANDLE без прав на дублирование; закрытие CloseHandle
+        let token = TokenGuard(token);
         let mut len = 0u32;
         // проба размера (ожидаем ошибку INSUFFICIENT_BUFFER с нужной длиной)
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut len);
         if len == 0 {
             return Err("kem: не удалось определить SID пользователя".into());
         }
         let mut tbuf = vec![0u8; len as usize];
         GetTokenInformation(
-            token,
+            token.0,
             TokenUser,
             Some(tbuf.as_mut_ptr().cast()),
             len,
@@ -165,13 +175,14 @@ pub fn restrict_keyfile_acl(path: &std::path::Path) -> Result<(), String> {
         let mut present = BOOL::default();
         let mut defaulted = BOOL::default();
         let mut dacl: *mut ACL = std::ptr::null_mut();
-        let _ = GetSecurityDescriptorDacl(PSECURITY_DESCRIPTOR(sd.0), &mut present, &mut dacl, &mut defaulted);
+        let _ = GetSecurityDescriptorDacl(
+            PSECURITY_DESCRIPTOR(sd.0),
+            &mut present,
+            &mut dacl,
+            &mut defaulted,
+        );
         if present.as_bool() && !dacl.is_null() {
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain([0])
-                .collect();
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             let err = SetNamedSecurityInfoW(
                 PCWSTR(wide.as_ptr()),
                 SE_FILE_OBJECT,
@@ -209,7 +220,8 @@ pub fn save_pair_file(
     let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
     restrict_keyfile_acl(path)?; // до записи секрета
     f.write_all(KEYFILE_MAGIC).map_err(|e| e.to_string())?;
-    f.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(&1u16.to_le_bytes())
+        .map_err(|e| e.to_string())?;
     f.write_all(pk.as_bytes()).map_err(|e| e.to_string())?;
     f.write_all(sk.seed()).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())
@@ -332,7 +344,8 @@ pub fn decap_envelope(
     }
     let mut last_err = String::from("Получатель не найден в конверте ML-KEM");
     for i in 0..cnt {
-        let entry = &payload[2 + i * MLKEM_ENVELOPE_ENTRY_LEN..2 + (i + 1) * MLKEM_ENVELOPE_ENTRY_LEN];
+        let entry =
+            &payload[2 + i * MLKEM_ENVELOPE_ENTRY_LEN..2 + (i + 1) * MLKEM_ENVELOPE_ENTRY_LEN];
         match decap_dek(sk, salt, entry) {
             Ok(dek) => return Ok(dek),
             Err(e) => last_err = e,

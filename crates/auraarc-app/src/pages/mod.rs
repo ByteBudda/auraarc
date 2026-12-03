@@ -256,7 +256,8 @@ impl AuraApp {
                 "Менеджер ключей",
                 gpui_kit_assets::IconName::Key,
                 self.page == Page::Keys,
-                (!self.settings.kem_keys.is_empty()).then(|| self.settings.kem_keys.len().to_string()),
+                (!self.settings.kem_keys.is_empty())
+                    .then(|| self.settings.kem_keys.len().to_string()),
                 cx.listener(|this, _, _, cx| this.set_page(Page::Keys, cx)),
             ))
             .child(sidebar_item(

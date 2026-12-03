@@ -152,7 +152,10 @@ fn build_corpus(root: &Path, name: &str, size_mib: u64) -> Corpus {
             std::fs::write(&p, &data).unwrap();
             files.push(p);
         }
-        let total: u64 = files.iter().map(|p| std::fs::metadata(p).unwrap().len()).sum();
+        let total: u64 = files
+            .iter()
+            .map(|p| std::fs::metadata(p).unwrap().len())
+            .sum();
         return Corpus {
             name: name.to_string(),
             files,
@@ -183,8 +186,8 @@ fn build_corpus(root: &Path, name: &str, size_mib: u64) -> Corpus {
             let mut left = total_bytes;
             let mut i = 0;
             while left > 0 {
-                let part = (2 * 1024 * 1024 + (lcg(&mut seed) as u64) % (4 * 1024 * 1024))
-                    .min(left);
+                let part =
+                    (2 * 1024 * 1024 + (lcg(&mut seed) as u64) % (4 * 1024 * 1024)).min(left);
                 let data = gen_mixed(part as usize, &mut seed);
                 let p = dir.join(format!("file_{i:03}.dat"));
                 std::fs::write(&p, &data).unwrap();
@@ -194,8 +197,15 @@ fn build_corpus(root: &Path, name: &str, size_mib: u64) -> Corpus {
             }
         }
     }
-    let total = files.iter().map(|p| std::fs::metadata(p).unwrap().len()).sum();
-    Corpus { name: name.to_string(), files, total }
+    let total = files
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum();
+    Corpus {
+        name: name.to_string(),
+        files,
+        total,
+    }
 }
 
 fn fmt_mib_per_s(bytes: u64, ms: f64) -> String {
@@ -210,7 +220,10 @@ fn main() {
         .nth(1)
         .and_then(|a| a.parse().ok())
         .unwrap_or(5);
-    let size_mib: u64 = std::env::var("AURA_BENCH_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let size_mib: u64 = std::env::var("AURA_BENCH_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
     let root = std::env::temp_dir().join("aura_core_bench");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -233,8 +246,14 @@ fn main() {
         let corpus = build_corpus(&root, name, size_mib);
         let arc = root.join(format!("{name}.aura"));
         let t0 = Instant::now();
-        if let Err(e) = compress_aura_m(&corpus.files, &arc, level, None, CompressMethod::Hybr, false)
-        {
+        if let Err(e) = compress_aura_m(
+            &corpus.files,
+            &arc,
+            level,
+            None,
+            CompressMethod::Hybr,
+            false,
+        ) {
             eprintln!("{name}: ошибка упаковки: {e}");
             continue;
         }

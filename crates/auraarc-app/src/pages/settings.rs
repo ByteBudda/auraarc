@@ -5,16 +5,16 @@ use gpui::{
     SharedString, Styled,
 };
 use gpui_component::{
-    WindowExt as _,
-    button::{Button, ButtonVariants}, h_flex, scroll::ScrollableElement, switch::Switch, v_flex, Disableable,
-    IconName, Sizable, StyledExt as _,
+    button::{Button, ButtonVariants},
+    h_flex,
+    scroll::ScrollableElement,
+    switch::Switch,
+    v_flex, Disableable, IconName, Sizable, StyledExt as _, WindowExt as _,
 };
 
 use crate::state::AuraApp;
 use auraarc_ui::fmt::level_name;
-use auraarc_ui::theme::{
-    glass, rgb_h, tint, ACCENT, CYAN, LABEL_W, TEXT, TEXT_DIM, TEXT_FAINT,
-};
+use auraarc_ui::theme::{glass, rgb_h, tint, ACCENT, CYAN, LABEL_W, TEXT, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::{glass_panel, kv, page_title, section_title, seg_button};
 
 impl AuraApp {
@@ -501,33 +501,25 @@ impl AuraApp {
 
     /// Раунд 58 (53): полноценная страница «Менеджер ключей» — раньше
     /// контейнер был в глубине Настроек и пользователь его не находил.
-    pub fn render_keys(
-    &mut self,
-    window: &mut gpui::Window,
-    cx: &mut Context<Self>,
-) -> AnyElement {
-    // Раунд 58 (56): после разблокировки очистить поле мастер-пароля
-    // (Enter-подписка не имеет window — очистка откладывалась)
-    if self.keystore_ready() {
-        let text = self.keystore_unlock_input.read(cx).value().to_string();
-        if !text.is_empty() {
-            self.keystore_unlock_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
+    pub fn render_keys(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> AnyElement {
+        // Раунд 58 (56): после разблокировки очистить поле мастер-пароля
+        // (Enter-подписка не имеет window — очистка откладывалась)
+        if self.keystore_ready() {
+            let text = self.keystore_unlock_input.read(cx).value().to_string();
+            if !text.is_empty() {
+                self.keystore_unlock_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
         }
+        self.keys_page(window, cx)
     }
-    self.keys_page(window, cx)
-}
 
-/// Содержимое страницы (после возможной очистки поля).
-fn keys_page(
-    &mut self,
-    _window: &mut gpui::Window,
-    cx: &mut Context<Self>,
-) -> AnyElement {
-    // Раунд 58 (56), UX-4/UX-7: заблокированное хранилище — оверлей
-    // разблокировки; содержимое недоступно и не отображается
-    if self.keystore_locked() || self.keystore_missing && self.keystore.is_none() {
-        return v_flex()
+    /// Содержимое страницы (после возможной очистки поля).
+    fn keys_page(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> AnyElement {
+        // Раунд 58 (56), UX-4/UX-7: заблокированное хранилище — оверлей
+        // разблокировки; содержимое недоступно и не отображается
+        if self.keystore_locked() || self.keystore_missing && self.keystore.is_none() {
+            return v_flex()
             .id("page-keys-locked")
             .size_full()
             .items_center()
@@ -561,7 +553,11 @@ fn keys_page(
                     .child(
                         Switch::new("ks-no-ask")
                             .checked(self.keystore_no_ask_toggle)
-                            .label("Не требовать пароль при входе")
+                            .label(if self.keystore_no_ask_toggle {
+                            "Не требовать пароль при входе (vault без пароля — ключи доступны без защиты!)"
+                        } else {
+                            "Не требовать пароль при входе"
+                        })
                             .on_change(cx.listener(|this, v: &bool, _, cx| {
                                 this.keystore_no_ask_toggle = *v;
                                 if this.settings.keystore_no_ask != *v {
@@ -600,57 +596,59 @@ fn keys_page(
                     )),
             )
             .into_any_element();
-    }
-    // Разблокировано: вкладки «Ключи» / «Сохранённые пароли»
-    let passwords_count = self
-        .keystore
-        .as_ref()
-        .map(|v| v.data.passwords.len())
-        .unwrap_or(0);
-    let tab = self.keys_tab;
-    let tab_keys = {
-        let b = gpui_component::button::Button::new("ks-tab-keys")
-            .label(format!("Ключи ({})", self.settings.kem_keys.len()))
-            .small();
-        if tab == 0 { b.primary() } else { b.ghost() }
-    };
-    let tab_pw = {
-        let b = gpui_component::button::Button::new("ks-tab-pw")
-            .label(format!("Сохранённые пароли ({passwords_count})"))
-            .small();
-        if tab == 1 { b.primary() } else { b.ghost() }
-    };
-    let header = h_flex()
-        .gap(px(8.0))
-        .child(
-            tab_keys
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.keys_tab = 0;
-                    cx.notify();
-                })),
-        )
-        .child(
-            tab_pw
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.keys_tab = 1;
-                    cx.notify();
-                })),
-        )
-        .child(
-            gpui_component::button::Button::new("ks-lock")
-                .label("Заблокировать")
-                .small()
-                .icon(gpui_kit_assets::IconName::LockKeyhole)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.keystore_lock(window, cx);
-                })),
-        );
-    let body = if tab == 1 {
-        passwords_tab(self, cx)
-    } else {
-        container_keys_list(self, cx)
-    };
-    v_flex()
+        }
+        // Разблокировано: вкладки «Ключи» / «Сохранённые пароли»
+        let passwords_count = self
+            .keystore
+            .as_ref()
+            .map(|v| v.data.passwords.len())
+            .unwrap_or(0);
+        let tab = self.keys_tab;
+        let tab_keys = {
+            let b = gpui_component::button::Button::new("ks-tab-keys")
+                .label(format!("Ключи ({})", self.settings.kem_keys.len()))
+                .small();
+            if tab == 0 {
+                b.primary()
+            } else {
+                b.ghost()
+            }
+        };
+        let tab_pw = {
+            let b = gpui_component::button::Button::new("ks-tab-pw")
+                .label(format!("Сохранённые пароли ({passwords_count})"))
+                .small();
+            if tab == 1 {
+                b.primary()
+            } else {
+                b.ghost()
+            }
+        };
+        let header = h_flex()
+            .gap(px(8.0))
+            .child(tab_keys.on_click(cx.listener(|this, _, _, cx| {
+                this.keys_tab = 0;
+                cx.notify();
+            })))
+            .child(tab_pw.on_click(cx.listener(|this, _, _, cx| {
+                this.keys_tab = 1;
+                cx.notify();
+            })))
+            .child(
+                gpui_component::button::Button::new("ks-lock")
+                    .label("Заблокировать")
+                    .small()
+                    .icon(gpui_kit_assets::IconName::LockKeyhole)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.keystore_lock(window, cx);
+                    })),
+            );
+        let body = if tab == 1 {
+            passwords_tab(self, cx)
+        } else {
+            container_keys_list(self, cx)
+        };
+        v_flex()
         .id("page-keys")
         .size_full()
         .items_center()
@@ -750,7 +748,9 @@ fn passwords_tab(
             div()
                 .text_size(px(10.0))
                 .text_color(rgb_h(TEXT_FAINT))
-                .child("Пароли не сохранены — они запоминаются при успешном открытии защищённого архива"),
+                .child(
+                "Пароли не сохранены — они запоминаются при успешном открытии защищённого архива",
+            ),
         );
     }
     for (index, display, mask, empty) in entries.iter().cloned() {
@@ -933,25 +933,23 @@ fn container_keys_list(
                         ),
                 )
                 .child(
-                    h_flex()
-                        .gap(px(8.0))
-                        .child(
-                            gpui_component::button::Button::new(SharedString::from(format!(
-                                "pub-remove-{fp}"
-                            )))
-                            .label("Убрать")
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(vault) = this.keystore.clone() {
-                                    let mut vault = vault;
-                                    vault.remove_entry(&fp);
-                                    this.keystore = Some(vault);
-                                    this.keystore_persist();
-                                    cx.notify();
-                                }
-                            })),
-                        ),
+                    h_flex().gap(px(8.0)).child(
+                        gpui_component::button::Button::new(SharedString::from(format!(
+                            "pub-remove-{fp}"
+                        )))
+                        .label("Убрать")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(vault) = this.keystore.clone() {
+                                let mut vault = vault;
+                                vault.remove_entry(&fp);
+                                this.keystore = Some(vault);
+                                this.keystore_persist();
+                                cx.notify();
+                            }
+                        })),
+                    ),
                 ),
         );
     }
@@ -981,7 +979,13 @@ fn container_keys_list(
                 .gap(px(6.0))
                 .min_w_0()
                 .flex_1()
-                .child(div().min_w_0().flex_1().max_w(px(280.0)).child(Input::new(&input).small()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .max_w(px(280.0))
+                        .child(Input::new(&input).small()),
+                )
                 .child(
                     Button::new(SharedString::from(format!("kem-rename-ok-{index}")))
                         .label("ОК")
@@ -1008,7 +1012,11 @@ fn container_keys_list(
                     div()
                         .min_w_0()
                         .text_size(px(11.0))
-                        .text_color(if is_active { rgb_h(ACCENT) } else { rgb_h(TEXT) })
+                        .text_color(if is_active {
+                            rgb_h(ACCENT)
+                        } else {
+                            rgb_h(TEXT)
+                        })
                         .truncate()
                         .child(if is_active {
                             format!("● {label}")
@@ -1027,16 +1035,13 @@ fn container_keys_list(
                             None => "файл ключа недоступен".to_string(),
                         }),
                 )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgb_h(TEXT_DIM))
-                        .child(if archives > 0 {
-                            format!("{archives} арх.")
-                        } else {
-                            String::new()
-                        }),
-                )
+                .child(div().text_size(px(10.0)).text_color(rgb_h(TEXT_DIM)).child(
+                    if archives > 0 {
+                        format!("{archives} арх.")
+                    } else {
+                        String::new()
+                    },
+                ))
         };
         // Раунд 58 (55), UX-3: каждый ключ — отдельная капсула; активный
         // выделяется рамкой и фоном акцента

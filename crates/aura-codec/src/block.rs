@@ -416,9 +416,7 @@ fn has_mz_or_deflate_signature(data: &[u8]) -> bool {
 /// Защита от ложного RAW для PCM: высокий энтропийный исходник может
 /// стать хорошо сжимаемым после stride-delta.
 fn probe_has_delta_signal(sample: &[u8], raw_entropy: f64) -> bool {
-    (1..=4).any(|stride| {
-        raw_entropy - delta_byte_entropy(sample, stride) >= DELTA_ENTROPY_GAIN
-    })
+    (1..=4).any(|stride| raw_entropy - delta_byte_entropy(sample, stride) >= DELTA_ENTROPY_GAIN)
 }
 
 /// Защита от ложного RAW для кода: проверяем, даёт ли BCJ2 на тех же
@@ -446,8 +444,7 @@ fn probe_has_bcj2_signal(sample: &[u8]) -> bool {
     // заголовки пакетов давали zstd-1 лёгкий выигрыш тела и BCJ2-сигнал
     // срабатывал ложно → полный Split-LZ на 32 МиБ за 30–76 с. Настоящий
     // x86-код после BCJ2 zstd-1 берёт на 25–50%, порог 0.95 его не режет.
-    body + side_len + probe_container_overhead
-        < (sample.len() as f64 * BCJ2_PROBE_RATIO) as usize
+    body + side_len + probe_container_overhead < (sample.len() as f64 * BCJ2_PROBE_RATIO) as usize
 }
 
 /// Решающий гейт для высокоэнтропийных и распознаваемых уже сжатых данных.
@@ -493,12 +490,7 @@ fn raw_probe_decision_for_hint(data: &[u8], hint: BlockHint) -> RawProbeDecision
             let Some(sample) = raw_probe_sample(data) else {
                 return RawProbeDecision::default();
             };
-            raw_probe_decision_from_sample(
-                &sample,
-                RAW_PROBE_ENTROPY,
-                format_signature,
-                false,
-            )
+            raw_probe_decision_from_sample(&sample, RAW_PROBE_ENTROPY, format_signature, false)
         }
         BlockHint::Generic | BlockHint::Code => raw_probe_decision(data),
     }
@@ -708,7 +700,6 @@ fn best_delta_transform(data: &[u8]) -> Option<(usize, bool)> {
         }
     }
     best.map(|(s, w, _)| (s, w))
-
 }
 
 fn delta_word_entropy(d: &[u8], word: usize) -> f64 {
@@ -826,7 +817,13 @@ fn compress_block_unchecked_with_hint(
         }
     };
     let descs = [(codec, orig_len, payload.len() as u64)];
-    Ok(write_container(transform, &descs, &[payload], src_hash, history_len))
+    Ok(write_container(
+        transform,
+        &descs,
+        &[payload],
+        src_hash,
+        history_len,
+    ))
 }
 
 fn transform_apply_for_hint(data: &[u8], hint: BlockHint) -> (Vec<u8>, u8) {
@@ -879,11 +876,7 @@ enum StreamKind {
 
 /// Раунд 58 (18): Split-LZ с историей предыдущего чанка — матчи у шва
 /// ссылаются на историю, токены истории не дублируются.
-fn split_ws_history(
-    data: &[u8],
-    start: usize,
-    hybr_level: u32,
-) -> crate::lz_split::SplitStreams {
+fn split_ws_history(data: &[u8], start: usize, hybr_level: u32) -> crate::lz_split::SplitStreams {
     thread_local! {
         static WS: std::cell::RefCell<crate::lz_split::LzWorkspace> = Default::default();
     }
@@ -928,9 +921,9 @@ fn pack_streams(
         // Раунд 58 (43): аудит C-3 — tANS сравнивать не только с rANS, но
         // и с сырым потоком: на несжимаемых Order-0 данных tANS+заголовок
         // раздувал блок (у rANS-ветки сравнение с p.len() уже было).
-        let tans_wins = tans_payload.as_ref().is_some_and(|t| {
-            t.len() <= rans_payload.len() && t.len() < p.len()
-        });
+        let tans_wins = tans_payload
+            .as_ref()
+            .is_some_and(|t| t.len() <= rans_payload.len() && t.len() < p.len());
         if tans_wins {
             let t = tans_payload.unwrap();
             descs.push((CODEC_TANS, p.len() as u64, t.len() as u64));
@@ -1085,13 +1078,8 @@ fn compress_block_hybr_if_smaller_after_probe(
     level: u32,
     src_hash: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, String> {
-    let packed = compress_block_hybr_unchecked(
-        data,
-        history_len,
-        level,
-        src_hash,
-        BlockHint::Generic,
-    )?;
+    let packed =
+        compress_block_hybr_unchecked(data, history_len, level, src_hash, BlockHint::Generic)?;
     Ok((packed.len() < data.len() - history_len).then_some(packed))
 }
 
@@ -1138,8 +1126,7 @@ fn compress_block_hybr_unchecked(
 
     // 1) BCJ2-Split для кодоподобных блоков (этап 04):
     //    тело → Split-LZ (5 потоков), адреса CALL/JMP/Jcc → 3 боковых потока
-    let bcj2_allowed = history_len == 0
-        && matches!(hint, BlockHint::Generic | BlockHint::Code);
+    let bcj2_allowed = history_len == 0 && matches!(hint, BlockHint::Generic | BlockHint::Code);
     let mut has_bcj2_signal =
         bcj2_allowed && std::env::var_os("AURA_NO_BCJ").is_none() && code_like(data);
     // Дельта-трансформ считаем ДО BCJ2-ветки: он на порядки дешевле любого
@@ -1161,17 +1148,15 @@ fn compress_block_hybr_unchecked(
     // не кратен слову, последний частичный кодируется иначе → провал
     // BLAKE3. Не кратен — дельту не берём.
     let (transformed, transform) = if history_len > 0 {
-        let decision = best_delta_transform(&data[history_len..]).filter(|&(word, is_word)| {
-            !is_word || history_len % word == 0
-        });
+        let decision = best_delta_transform(&data[history_len..])
+            .filter(|&(word, is_word)| !is_word || history_len % word == 0);
         apply_delta_with(data, decision)
     } else {
         transform_apply_hybr(data, hint)
     };
     let delta_transformed = is_delta_transform(transform);
     if has_bcj2_signal && delta_transformed {
-        let bcj2_probe_ok = hybr_probe_sample(data)
-            .is_some_and(|s| probe_has_bcj2_signal(&s));
+        let bcj2_probe_ok = hybr_probe_sample(data).is_some_and(|s| probe_has_bcj2_signal(&s));
         if !bcj2_probe_ok {
             has_bcj2_signal = false;
         }
@@ -1200,7 +1185,8 @@ fn compress_block_hybr_unchecked(
                 };
                 let (descs, payloads, total) = pack_streams(entries);
                 if encoded_container_len(descs.len(), total) < fallback_len {
-                    let packed = write_container(transform, &descs, &payloads, src_hash, history_len);
+                    let packed =
+                        write_container(transform, &descs, &payloads, src_hash, history_len);
                     if !delta_transformed {
                         return Ok(packed);
                     }
@@ -1231,28 +1217,25 @@ fn compress_block_hybr_unchecked(
         || fallback_len as f64 > (data.len() - history_len) as f64 * 0.55
         || std::env::var_os("AURA_SPLIT_ALWAYS").is_some();
     if want_split {
-    let s = split_ws_history(&transformed, history_len, hybr_level);
-    if !s.is_empty() {
-        let entries = [
-            (s.literals, StreamKind::Order1),
-            (s.tokens, StreamKind::Order0),
-            (s.offset_slots, StreamKind::Order0),
-            (s.extra_lens, StreamKind::Order0),
-            (s.offset_bits, StreamKind::Order0),
-        ];
-        let (descs, payloads, total) = pack_streams(entries);
-        let best_known = fallback_len.min(
-            bcj2_candidate
-                .as_ref()
-                .map_or(u64::MAX, |c| c.len() as u64),
-        );
-        if encoded_container_len(descs.len(), total) < best_known {
-            let packed = write_container(transform, &descs, &payloads, src_hash, history_len);
-            return Ok(packed);
+        let s = split_ws_history(&transformed, history_len, hybr_level);
+        if !s.is_empty() {
+            let entries = [
+                (s.literals, StreamKind::Order1),
+                (s.tokens, StreamKind::Order0),
+                (s.offset_slots, StreamKind::Order0),
+                (s.extra_lens, StreamKind::Order0),
+                (s.offset_bits, StreamKind::Order0),
+            ];
+            let (descs, payloads, total) = pack_streams(entries);
+            let best_known =
+                fallback_len.min(bcj2_candidate.as_ref().map_or(u64::MAX, |c| c.len() as u64));
+            if encoded_container_len(descs.len(), total) < best_known {
+                let packed = write_container(transform, &descs, &payloads, src_hash, history_len);
+                return Ok(packed);
+            }
         }
-    }
     } // want_split
-    // Split-LZ не дал выигрыша — BCJ2-кандидат, если он был, иначе fallback.
+      // Split-LZ не дал выигрыша — BCJ2-кандидат, если он был, иначе fallback.
     match bcj2_candidate {
         Some(packed) => Ok(packed),
         None => Ok(fallback),
@@ -1320,10 +1303,7 @@ fn decompress_block_history_limited(
     if transform == TRANSFORM_BCJ2_RIP && cnt != 9 {
         return Err(format!("HYBR: BCJ2-RIP требует 9 потоков, получено {cnt}"));
     }
-    if !matches!(transform, TRANSFORM_BCJ2 | TRANSFORM_BCJ2_RIP)
-        && cnt != 1
-        && cnt != 5
-    {
+    if !matches!(transform, TRANSFORM_BCJ2 | TRANSFORM_BCJ2_RIP) && cnt != 1 && cnt != 5 {
         return Err(format!(
             "HYBR: неподдерживаемая комбинация transform={transform}, streams={cnt}"
         ));
@@ -1444,12 +1424,21 @@ fn decompress_block_history_limited(
         streams.push(raw);
     }
     if pos != data_end {
-        if std::env::var_os("POS_DEBUG").is_some() { eprintln!("[POS] pos={pos} data_end={data_end} len={} cnt={cnt} t={transform}", buf.len()); }
+        if std::env::var_os("POS_DEBUG").is_some() {
+            eprintln!(
+                "[POS] pos={pos} data_end={data_end} len={} cnt={cnt} t={transform}",
+                buf.len()
+            );
+        }
         return Err("HYBR: лишние данные после потоков".into());
     }
 
     if matches!(transform, TRANSFORM_BCJ2 | TRANSFORM_BCJ2_RIP) {
-        let side_end = if transform == TRANSFORM_BCJ2_RIP { 9 } else { 8 };
+        let side_end = if transform == TRANSFORM_BCJ2_RIP {
+            9
+        } else {
+            8
+        };
         // Валидность боковых потоков (операнды abs32 — кратно 4).
         for k in 5..side_end {
             if streams[k].len() % 4 != 0 {
@@ -1464,7 +1453,12 @@ fn decompress_block_history_limited(
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        let body = crate::lz_split::join_auto_limited_versioned_history(&s, history, max_output, FORMAT_VERSION)?;
+        let body = crate::lz_split::join_auto_limited_versioned_history(
+            &s,
+            history,
+            max_output,
+            FORMAT_VERSION,
+        )?;
         let side_len = streams[5..side_end].iter().try_fold(0usize, |sum, side| {
             sum.checked_add(side.len())
                 .ok_or("HYBR: длина боковых потоков переполнена")
@@ -1499,7 +1493,12 @@ fn decompress_block_history_limited(
             offset_bits: std::mem::take(&mut streams[4]),
             offset_bits_count: 0,
         };
-        crate::lz_split::join_auto_limited_versioned_history(&s, history, max_output, FORMAT_VERSION)?
+        crate::lz_split::join_auto_limited_versioned_history(
+            &s,
+            history,
+            max_output,
+            FORMAT_VERSION,
+        )?
     } else {
         streams.pop().ok_or("HYBR: поток потерян")?
     };
@@ -1546,13 +1545,9 @@ mod tests {
         let mut combined = history.clone();
         combined.extend_from_slice(&block);
         let chunk_hash = blake3(&block);
-        let packed = compress_block_hybr_history_if_smaller(
-            &combined,
-            history.len(),
-            9,
-            &chunk_hash,
-        )
-        .unwrap();
+        let packed =
+            compress_block_hybr_history_if_smaller(&combined, history.len(), 9, &chunk_hash)
+                .unwrap();
         if let Some(packed) = packed {
             assert_eq!(container_history_len(&packed).unwrap(), history.len());
             let chunk = decompress_block_history(&packed, &history, combined.len()).unwrap();
@@ -1585,8 +1580,7 @@ mod tests {
 
     #[test]
     fn bounded_decompression_limits_raw_and_split_lz_output() {
-        let oversized_raw =
-            v5_block(TRANSFORM_NONE, &[(CODEC_RAW, 101, &[])], &[0u8; 101]);
+        let oversized_raw = v5_block(TRANSFORM_NONE, &[(CODEC_RAW, 101, &[])], &[0u8; 101]);
         assert!(decompress_block_limited(&oversized_raw, 100).is_err());
 
         let literals = [b'a'];
@@ -1601,8 +1595,7 @@ mod tests {
             (CODEC_RAW, 2, &extra_lens[..]),
             (CODEC_RAW, 0, offset_bits),
         ];
-        let split_block =
-            v5_block(TRANSFORM_NONE, &streams, &[b'a'; 220]);
+        let split_block = v5_block(TRANSFORM_NONE, &streams, &[b'a'; 220]);
         assert!(decompress_block_limited(&split_block, 100).is_err());
         assert_eq!(decompress_block(&split_block).unwrap().len(), 220);
     }
@@ -1625,7 +1618,11 @@ mod tests {
         too_many_streams.extend_from_slice(&0u32.to_le_bytes());
         too_many_streams.extend_from_slice(&0u32.to_le_bytes());
         too_many_streams.extend_from_slice(&encoded[table_end + 8..]);
-        let block = v5_block(TRANSFORM_NONE, &[(CODEC_RANS_O0, 1, &too_many_streams)], &[]);
+        let block = v5_block(
+            TRANSFORM_NONE,
+            &[(CODEC_RANS_O0, 1, &too_many_streams)],
+            &[],
+        );
         assert!(decompress_block(&block).is_err());
 
         let data = vec![b'a'; 33_000];
@@ -1762,7 +1759,10 @@ mod tests {
         let (descs, payloads, _) = pack_streams([(large.clone(), StreamKind::Order1)]);
         assert_eq!(descs[0].0, CODEC_RANS_O1);
         assert_eq!(payloads[0][0], 2);
-        assert_eq!(crate::rans::decode(&payloads[0], large.len()).unwrap(), large);
+        assert_eq!(
+            crate::rans::decode(&payloads[0], large.len()).unwrap(),
+            large
+        );
     }
 
     #[test]
@@ -1800,8 +1800,7 @@ mod tests {
         let packed = write_container(TRANSFORM_BCJ2_RIP, &descs, &payloads, &blake3(&data), 0);
         assert_eq!(decompress_block(&packed).unwrap(), data);
 
-        let selected =
-            compress_block_hybr_if_smaller_with_hash(&data, 9, &blake3(&data)).unwrap();
+        let selected = compress_block_hybr_if_smaller_with_hash(&data, 9, &blake3(&data)).unwrap();
         assert!(selected.is_some(), "RIP signal should reach BCJ2");
         if let Some(selected) = selected {
             assert_eq!(decompress_block(&selected).unwrap(), data);
@@ -1872,8 +1871,14 @@ mod tests {
         let unit = synthetic_noise(256 * 1024);
         let data = unit.repeat(4);
         let sample = hybr_probe_sample(&data).expect("large HYBR probe");
-        assert_eq!(sample.len(), HYBR_PROBE_SAMPLE_COUNT * HYBR_PROBE_SAMPLE_LEN);
-        assert_eq!(&sample[..HYBR_PROBE_SAMPLE_LEN], &data[..HYBR_PROBE_SAMPLE_LEN]);
+        assert_eq!(
+            sample.len(),
+            HYBR_PROBE_SAMPLE_COUNT * HYBR_PROBE_SAMPLE_LEN
+        );
+        assert_eq!(
+            &sample[..HYBR_PROBE_SAMPLE_LEN],
+            &data[..HYBR_PROBE_SAMPLE_LEN]
+        );
         assert_eq!(
             &sample[sample.len() - HYBR_PROBE_SAMPLE_LEN..],
             &data[data.len() - HYBR_PROBE_SAMPLE_LEN..]
@@ -1881,7 +1886,10 @@ mod tests {
         // Раунд 58 (22): без fast_zstd высокоэнтропийные блоки уходят в RAW —
         // наш Split-LZ на несжимаемых данных только расширяет.
         let decision = hybr_raw_probe_decision(&data, BlockHint::Generic);
-        assert!(decision.bypass, "high-entropy sampled regions should store RAW");
+        assert!(
+            decision.bypass,
+            "high-entropy sampled regions should store RAW"
+        );
 
         let packed = compress_block_hybr_with_hint(&data, 9, BlockHint::Generic).unwrap();
         assert_eq!(packed.len(), data.len() + 12 + 17 + 32, "RAW-контейнер");
@@ -1894,7 +1902,10 @@ mod tests {
         mz[..2].copy_from_slice(b"MZ");
         assert!(has_mz_or_deflate_signature(&mz));
         let decision = hybr_raw_probe_decision(&mz, BlockHint::Generic);
-        assert!(decision.bypass, "MZ + несжимаемое содержимое → RAW без Split-LZ");
+        assert!(
+            decision.bypass,
+            "MZ + несжимаемое содержимое → RAW без Split-LZ"
+        );
 
         let mut gzip = synthetic_noise(1 << 20);
         gzip[..2].copy_from_slice(b"\x1f\x8b");
@@ -1917,7 +1928,10 @@ mod tests {
         let data = synthetic_limited_entropy(256 * 1024, 200);
         let sample = game_package_probe_sample(&data).expect("game probe sample");
         let entropy = byte_entropy(&sample);
-        assert!(entropy > 7.5 && entropy <= RAW_PROBE_ENTROPY, "entropy={entropy}");
+        assert!(
+            entropy > 7.5 && entropy <= RAW_PROBE_ENTROPY,
+            "entropy={entropy}"
+        );
         let probe_ratio = crate::lz_split::sample_coded_len(&sample) as f64 / sample.len() as f64;
         assert!(probe_ratio > RAW_PROBE_RATIO);
         assert!(!raw_probe_decision(&data).bypass);
@@ -1962,10 +1976,12 @@ mod tests {
     #[test]
     fn precompressed_signature_probe_recognizes_ts_and_zip() {
         for packet_size in MPEG_TS_PACKET_SIZES {
-            let sync_phase = if matches!(packet_size, 192 | 208) { 4 } else { 0 };
-            let mut sample = synthetic_noise(
-                packet_size * MPEG_TS_SYNC_CHECK_PACKETS + sync_phase,
-            );
+            let sync_phase = if matches!(packet_size, 192 | 208) {
+                4
+            } else {
+                0
+            };
+            let mut sample = synthetic_noise(packet_size * MPEG_TS_SYNC_CHECK_PACKETS + sync_phase);
             for packet in 0..MPEG_TS_SYNC_CHECK_PACKETS {
                 let offset = packet * packet_size + sync_phase;
                 sample[offset..offset + 4].copy_from_slice(&[0x47, 0x00, 0x00, 0x10]);
@@ -2037,11 +2053,9 @@ mod tests {
         assert!(should_bypass_compression(&noise));
         assert!(compress_block_hybr_if_smaller(&noise, 9).unwrap().is_none());
         let hash = blake3(&noise);
-        assert!(
-            compress_block_hybr_if_smaller_with_hash(&noise, 9, &hash)
-                .unwrap()
-                .is_none()
-        );
+        assert!(compress_block_hybr_if_smaller_with_hash(&noise, 9, &hash)
+            .unwrap()
+            .is_none());
 
         let packed = compress_block_hybr(&noise, 9).unwrap();
         assert_eq!(packed[5], TRANSFORM_NONE);

@@ -71,11 +71,7 @@ fn main() {
             let t = Instant::now();
             auraarc_core::aura::extract_aura(a, b, &index, None).expect("extract");
             let dt = t.elapsed().as_secs_f64();
-            let total: u64 = index
-                .files
-                .iter()
-                .map(|f| f.size)
-                .sum();
+            let total: u64 = index.files.iter().map(|f| f.size).sum();
             println!(
                 "extract: {} с ({:.0} МиБ/с), {} записей",
                 dt,

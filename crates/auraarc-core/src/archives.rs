@@ -604,7 +604,9 @@ pub fn list_entries_with_password(
 ) -> Result<Vec<ArchiveEntry>> {
     list_entries_with_secret(
         path,
-        password.map(|p| crate::aura::AuraSecret::Password(p.to_string())).as_ref(),
+        password
+            .map(|p| crate::aura::AuraSecret::Password(p.to_string()))
+            .as_ref(),
     )
 }
 
@@ -668,8 +670,7 @@ pub fn list_entries_with_secret(
         crate::aura::AuraSecret::Password(p) => Some(p.as_str()),
         _ => None,
     });
-    let res =
-        aura_arc::entries_with_password(path, detector().as_ref(), pw).map_err(err_str)?;
+    let res = aura_arc::entries_with_password(path, detector().as_ref(), pw).map_err(err_str)?;
     let mut entries: Vec<ArchiveEntry> = res
         .entries
         .iter()
@@ -787,14 +788,8 @@ fn auth_parts(auth: Option<&AuraAuth>) -> (Option<String>, Option<crate::aura::A
             Some(p.clone()),
             Some(crate::aura::AuraSecret::Password(p.clone())),
         ),
-        Some(AuraAuth::MlKem(sk)) => (
-            None,
-            Some(crate::aura::AuraSecret::MlKem(sk.clone())),
-        ),
-        Some(AuraAuth::MlKemPk(pk)) => (
-            None,
-            Some(crate::aura::AuraSecret::MlKemPk(pk.clone())),
-        ),
+        Some(AuraAuth::MlKem(sk)) => (None, Some(crate::aura::AuraSecret::MlKem(sk.clone()))),
+        Some(AuraAuth::MlKemPk(pk)) => (None, Some(crate::aura::AuraSecret::MlKemPk(pk.clone()))),
     }
 }
 
@@ -888,7 +883,13 @@ fn extract_selected_with_auth(
     let pw_ref = pw.as_deref();
     if is_aura(path) {
         let (index, _, _) = crate::aura::open_index_secret(path, secret.as_ref())?;
-        return crate::aura::extract_selected_aura_secret(path, dir, &index, indices, secret.as_ref());
+        return crate::aura::extract_selected_aura_secret(
+            path,
+            dir,
+            &index,
+            indices,
+            secret.as_ref(),
+        );
     }
     let all = list_entries_with_password(path, pw_ref)?;
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -943,7 +944,9 @@ pub fn extract_selected_dedup_with_password(
         // а не весь архив ради нескольких файлов
         let (index, _, _) = crate::aura::open_index_secret(
             path,
-            password.map(|p| crate::aura::AuraSecret::Password(p.to_string())).as_ref(),
+            password
+                .map(|p| crate::aura::AuraSecret::Password(p.to_string()))
+                .as_ref(),
         )?;
         crate::aura::extract_selected_aura(path, temp.path(), &index, indices, password)?;
     } else {
@@ -1060,7 +1063,13 @@ pub fn extract_selected_flat_with_secret(
     sk: &crate::kem::MlKemSecretKey,
     overwrite: bool,
 ) -> Result<()> {
-    extract_selected_flat_auth(path, dir, indices, Some(&AuraAuth::MlKem(sk.clone())), overwrite)
+    extract_selected_flat_auth(
+        path,
+        dir,
+        indices,
+        Some(&AuraAuth::MlKem(sk.clone())),
+        overwrite,
+    )
 }
 
 fn extract_selected_flat_auth(
@@ -1078,7 +1087,13 @@ fn extract_selected_flat_auth(
         // .aura: извлекаем ВСЕ выбранные записи ОДНИМ вызовом — иначе
         // каждый solid-чанк читается и проверяется по числу записей в нём
         let (index, _, _) = crate::aura::open_index_secret(path, secret.as_ref())?;
-        crate::aura::extract_selected_aura_secret(path, temp.path(), &index, indices, secret.as_ref())?;
+        crate::aura::extract_selected_aura_secret(
+            path,
+            temp.path(),
+            &index,
+            indices,
+            secret.as_ref(),
+        )?;
     } else {
         extract_with_auth(path, temp.path(), auth)?;
     }
@@ -1242,16 +1257,10 @@ pub fn compress(files: &[PathBuf], out: &Path, opts: &CompressOptions) -> Result
         // Раунд 58 (47): ML-KEM-авторизация (аудит GUI: архив с ML-KEM
         // нельзя было создать) — Some(MlKem) перекрывает пароль
         let secret = match &opts.auth {
-            Some(AuraAuth::MlKem(sk)) => {
-                Some(crate::aura::AuraSecret::MlKem(sk.clone()))
-            }
+            Some(AuraAuth::MlKem(sk)) => Some(crate::aura::AuraSecret::MlKem(sk.clone())),
             // Раунд 58 (57), аудит K-8: чужой публичный ключ
-            Some(AuraAuth::MlKemPk(pk)) => {
-                Some(crate::aura::AuraSecret::MlKemPk(pk.clone()))
-            }
-            Some(AuraAuth::Password(p)) => {
-                Some(crate::aura::AuraSecret::Password(p.clone()))
-            }
+            Some(AuraAuth::MlKemPk(pk)) => Some(crate::aura::AuraSecret::MlKemPk(pk.clone())),
+            Some(AuraAuth::Password(p)) => Some(crate::aura::AuraSecret::Password(p.clone())),
             None => opts
                 .password
                 .as_deref()
@@ -1538,7 +1547,10 @@ const COPY_TREE_MAX_DEPTH: u32 = 64;
 
 fn copy_tree_limited(src: &Path, dst: &Path, depth: u32) -> Result<()> {
     if depth > COPY_TREE_MAX_DEPTH {
-        return Err(format!("{}: слишком глубокое дерево (≥{COPY_TREE_MAX_DEPTH})", src.display()));
+        return Err(format!(
+            "{}: слишком глубокое дерево (≥{COPY_TREE_MAX_DEPTH})",
+            src.display()
+        ));
     }
     std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {

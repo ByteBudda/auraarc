@@ -7,13 +7,12 @@
 //! распаковывает через totebag (чистый Rust, без 7z.dll), выполняет
 //! RunProgram, создаёт ярлыки.
 
-use auraarc_sfx::config;
 use auraarc_sfx::common::*;
+use auraarc_sfx::config;
 use auraarc_sfx::installer_ui;
 
 use auraarc_core::sfx::Trailer;
 use std::path::PathBuf;
-
 
 fn main() {
     let code = run();
@@ -45,7 +44,11 @@ fn run() -> i32 {
     const TAIL_MAX: u64 = 64 * 1024;
     let tail_len = exe_len.min(TAIL_MAX) as usize;
     let mut tail = vec![0u8; tail_len];
-    if std::io::Seek::seek(&mut exe_f, std::io::SeekFrom::Start(exe_len - tail_len as u64)).is_err()
+    if std::io::Seek::seek(
+        &mut exe_f,
+        std::io::SeekFrom::Start(exe_len - tail_len as u64),
+    )
+    .is_err()
         || std::io::Read::read_exact(&mut exe_f, &mut tail).is_err()
     {
         return fail("AuraArc", "Не удалось прочитать файл установщика");
@@ -60,10 +63,22 @@ fn run() -> i32 {
     // Проверка CRC32 по dll+архив+конфиг (защита от повреждённого файла):
     // секции читаем блоками, обновляя CRC на лету — без копий в памяти
     let mut crc_state = auraarc_core::sfx::crc32_begin();
-    if let Err(e) = stream_range_crc(&mut exe_f, trailer.dll_offset, trailer.dll_len, &mut crc_state, None) {
+    if let Err(e) = stream_range_crc(
+        &mut exe_f,
+        trailer.dll_offset,
+        trailer.dll_len,
+        &mut crc_state,
+        None,
+    ) {
         return fail("AuraArc", &e);
     }
-    if let Err(e) = stream_range_crc(&mut exe_f, trailer.arc_offset, trailer.arc_len, &mut crc_state, None) {
+    if let Err(e) = stream_range_crc(
+        &mut exe_f,
+        trailer.arc_offset,
+        trailer.arc_len,
+        &mut crc_state,
+        None,
+    ) {
         return fail("AuraArc", &e);
     }
     let cfg_bytes = match read_range(&mut exe_f, trailer.cfg_offset, trailer.cfg_len) {
@@ -78,7 +93,11 @@ fn run() -> i32 {
         );
     }
     // голова архива — для детектора формата (первая запись секции)
-    let arc_head = match read_range(&mut exe_f, trailer.arc_offset, trailer.arc_len.min(16 * 1024)) {
+    let arc_head = match read_range(
+        &mut exe_f,
+        trailer.arc_offset,
+        trailer.arc_len.min(16 * 1024),
+    ) {
         Ok(b) => b,
         Err(e) => return fail("AuraArc", &e),
     };
@@ -182,7 +201,8 @@ fn run() -> i32 {
             Ok(()) => 0,
             Err(e) => {
                 // пользователь отменил UAC — код отмены 1602 (MSI)
-                if e.contains("0x800704C7") || e.contains("отменена пользователем") {
+                if e.contains("0x800704C7") || e.contains("отменена пользователем")
+                {
                     return 1602;
                 }
                 fail(
@@ -195,7 +215,8 @@ fn run() -> i32 {
 
     // 5b. Лицензия (если задана): карточка «Принимаю/Отмена»
     if !silent && !setup.license.is_empty() {
-        if !installer_ui::license_card(&setup.title, &setup.license, setup.light, &setup.image_bmp) {
+        if !installer_ui::license_card(&setup.title, &setup.license, setup.light, &setup.image_bmp)
+        {
             return 1602; // отмена установки пользователем
         }
     }
@@ -240,7 +261,9 @@ fn run() -> i32 {
             let left = 3 - tries;
             installer_ui::error_box(
                 &setup.title,
-                &format!("Неверный лицензионный ключ. Попробуйте ещё раз (осталось попыток: {left})."),
+                &format!(
+                    "Неверный лицензионный ключ. Попробуйте ещё раз (осталось попыток: {left})."
+                ),
             );
         }
     }
@@ -282,7 +305,13 @@ fn run() -> i32 {
     let mut card_dir: Option<PathBuf> = None;
     if !silent && !setup.begin_prompt.is_empty() {
         let shown = installer_ui::expand_env(setup.install_path.trim_end_matches('*'));
-        match installer_ui::ask_install(&setup.title, &setup.begin_prompt, &shown, setup.light, &setup.image_bmp) {
+        match installer_ui::ask_install(
+            &setup.title,
+            &setup.begin_prompt,
+            &shown,
+            setup.light,
+            &setup.image_bmp,
+        ) {
             Some(dir) => card_dir = Some(PathBuf::from(dir)),
             None => return 1602, // отмена установки пользователем
         }
@@ -301,7 +330,8 @@ fn run() -> i32 {
                 };
                 let base = installer_ui::expand_env(&base);
                 if ask_user && !silent {
-                    match installer_ui::pick_folder("Выберите каталог установки") {
+                    match installer_ui::pick_folder("Выберите каталог установки")
+                    {
                         Some(p) => p,
                         None => return 1602, // отмена выбора каталога = отмена установки
                     }
@@ -312,7 +342,10 @@ fn run() -> i32 {
         },
     };
     if let Err(e) = std::fs::create_dir_all(&target) {
-        return fail(&setup.title, &format!("Не удалось создать каталог {}: {e}", target.display()));
+        return fail(
+            &setup.title,
+            &format!("Не удалось создать каталог {}: {e}", target.display()),
+        );
     }
 
     // 8. Распаковка: архив из тела установщика → временный файл (потоково,
@@ -342,7 +375,10 @@ fn run() -> i32 {
         Some(&temp_arc),
     ) {
         let _ = std::fs::remove_file(&temp_arc);
-        return fail(&setup.title, &format!("Не удалось создать временный файл: {e}"));
+        return fail(
+            &setup.title,
+            &format!("Не удалось создать временный файл: {e}"),
+        );
     }
     let temp_arc2 = temp_arc.clone();
 
@@ -381,7 +417,13 @@ fn run() -> i32 {
             }
         };
         let staging = staging_dir.path().to_path_buf();
-        let res = extract_with_progress(&temp_arc2, &staging, silent, &setup, payload_pass.as_deref());
+        let res = extract_with_progress(
+            &temp_arc2,
+            &staging,
+            silent,
+            &setup,
+            payload_pass.as_deref(),
+        );
         if let Err(e) = res {
             let _ = std::fs::remove_dir_all(&staging);
             Err(e)
@@ -418,12 +460,22 @@ fn run() -> i32 {
     for (loc, name, tgt, args, sc_icon) in setup
         .shortcuts
         .iter()
-        .map(|s| (s.loc.clone(), s.name.clone(), s.target.clone(), s.args.clone(), s.icon.clone()))
+        .map(|s| {
+            (
+                s.loc.clone(),
+                s.name.clone(),
+                s.target.clone(),
+                s.args.clone(),
+                s.icon.clone(),
+            )
+        })
         .collect::<Vec<_>>()
     {
         let dir = match loc.as_str() {
             "desktop" => installer_ui::expand_env("%USERPROFILE%\\Desktop"),
-            "startmenu" => installer_ui::expand_env("%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs"),
+            "startmenu" => {
+                installer_ui::expand_env("%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs")
+            }
             other => installer_ui::expand_env(other),
         };
         // %TARGET% — путь установки (ExpandEnvironmentStrings его не знает):
@@ -435,7 +487,10 @@ fn run() -> i32 {
         let sc_icon = installer_ui::expand_env(&replace_target(&sc_icon));
         if let Err(e) = installer_ui::create_shortcut(&dir, &name, &tgt, &args, &sc_icon) {
             if !silent {
-                installer_ui::error_box(&setup.title, &format!("Не удалось создать ярлык «{name}»:\n{e}"));
+                installer_ui::error_box(
+                    &setup.title,
+                    &format!("Не удалось создать ярлык «{name}»:\n{e}"),
+                );
             }
         }
     }
@@ -449,7 +504,9 @@ fn run() -> i32 {
             // executable path, включая вложенные каталоги, а не только корень.
             let target_path = target.to_string_lossy().trim_end_matches('\\').to_string();
             let cmd = prog_cmd.replace("%TARGET%", &target_path);
-            if let Err(e) = installer_ui::run_program(&target.to_string_lossy(), &cmd, setup.run_wait) {
+            if let Err(e) =
+                installer_ui::run_program(&target.to_string_lossy(), &cmd, setup.run_wait)
+            {
                 if !silent {
                     installer_ui::error_box(&setup.title, &e);
                 }
@@ -465,7 +522,12 @@ fn run() -> i32 {
     if !silent && !setup.readme.is_empty() {
         installer_ui::readme_card(&setup.title, &setup.readme, setup.light, &setup.image_bmp);
     } else if !silent && !setup.finish_message.is_empty() {
-        installer_ui::finish_card(&setup.title, &setup.finish_message, setup.light, &setup.image_bmp);
+        installer_ui::finish_card(
+            &setup.title,
+            &setup.finish_message,
+            setup.light,
+            &setup.image_bmp,
+        );
     }
     if run_after {
         run_programs();
