@@ -30,6 +30,10 @@ pub struct Settings {
     /// извлечении (x.bak) — можно отключить.
     #[serde(default = "default_true")]
     pub overwrite_backups: bool,
+    /// Раунд 58 (56), UX-4: не требовать мастер-пароль при запуске
+    /// (хранилище пересохраняется с пустым паролем).
+    #[serde(default)]
+    pub keystore_no_ask: bool,
     /// SFX-модуль карточек установщика: "glass" | "classic".
     #[serde(default = "default_sfx_module")]
     pub sfx_module: String,
@@ -76,6 +80,7 @@ impl Default for Settings {
             plain_sfx: false,
             create_ml_kem: false,
             overwrite_backups: true,
+            keystore_no_ask: false,
             sfx_module: "glass".into(),
             recent: Vec::new(),
             kem_keyfile: None,

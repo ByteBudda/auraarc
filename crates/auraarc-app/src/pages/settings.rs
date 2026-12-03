@@ -501,55 +501,333 @@ impl AuraApp {
 
     /// Раунд 58 (53): полноценная страница «Менеджер ключей» — раньше
     /// контейнер был в глубине Настроек и пользователь его не находил.
-    pub fn render_keys(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .id("page-keys")
+    pub fn render_keys(
+    &mut self,
+    window: &mut gpui::Window,
+    cx: &mut Context<Self>,
+) -> AnyElement {
+    // Раунд 58 (56): после разблокировки очистить поле мастер-пароля
+    // (Enter-подписка не имеет window — очистка откладывалась)
+    if self.keystore_ready() {
+        let text = self.keystore_unlock_input.read(cx).value().to_string();
+        if !text.is_empty() {
+            self.keystore_unlock_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+    self.keys_page(window, cx)
+}
+
+/// Содержимое страницы (после возможной очистки поля).
+fn keys_page(
+    &mut self,
+    window: &mut gpui::Window,
+    cx: &mut Context<Self>,
+) -> AnyElement {
+    // Раунд 58 (56), UX-4/UX-7: заблокированное хранилище — оверлей
+    // разблокировки; содержимое недоступно и не отображается
+    if self.keystore_locked() || self.keystore_missing && self.keystore.is_none() {
+        return v_flex()
+            .id("page-keys-locked")
             .size_full()
             .items_center()
             .overflow_y_scrollbar()
             .p(px(16.0))
             .gap(px(14.0))
             .child(page_title(
-                "Менеджер ключей",
-                "ML-KEM-ключи: свои и чужие; привязка «архив → ключ» по uid переживает перенос файла",
+                "Менеджер ключей — заблокировано",
+                "Ключи и сохранённые пароли зашифрованы мастер-паролем",
             ))
-            // Раунд 58 (55), UX-2: генерация ключа — ЗДЕСЬ, не в Настройках
             .child(
-                h_flex()
-                    .gap(px(8.0))
+                glass_panel()
+                    .w(px(420.0))
+                    .p(px(18.0))
+                    .gap(px(10.0))
+                    .v_flex()
                     .child(
-                        Button::new("keys-generate")
-                            .label("Создать ключ…")
-                            .icon(IconName::Plus)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.generate_kem_key_flow(window, cx)
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb_h(TEXT_DIM))
+                            .child(if self.keystore_missing {
+                                "Хранилище ещё не создано — установите мастер-пароль:"
+                            } else {
+                                "Введите мастер-пароль хранилища:"
+                            }),
+                    )
+                    .child(
+                        gpui_component::input::Input::new(&self.keystore_unlock_input)
+                            .mask_toggle(),
+                    )
+                    .child(
+                        Switch::new("ks-no-ask")
+                            .checked(self.keystore_no_ask_toggle)
+                            .label("Не требовать пароль при входе")
+                            .on_change(cx.listener(|this, v: &bool, _, cx| {
+                                this.keystore_no_ask_toggle = *v;
+                                if this.settings.keystore_no_ask != *v {
+                                    this.settings.keystore_no_ask = *v;
+                                    this.settings.save();
+                                }
+                                cx.notify();
                             })),
                     )
                     .child(
-                        Button::new("keys-pick")
-                            .label("Добавить файл ключа…")
-                            .small()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_kem_keyfile_flow(window, cx)
-                            })),
-                    ),
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                gpui_component::button::Button::new("ks-unlock")
+                                    .label(if self.keystore_missing {
+                                        "Установить пароль"
+                                    } else {
+                                        "Разблокировать"
+                                    })
+                                    .primary()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.keystore_unlock_submit(Some(window), cx);
+                                    })),
+                            ),
+                    )
+                    .children((!self.keystore_error.is_empty()).then(|| {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(gpui::rgb(0xff6b6b))
+                            .child(self.keystore_error.clone())
+                    }))
+                    .child(auraarc_ui::widgets::hint(
+                        "Пока хранилище заблокировано, ML-KEM-архивы не открываются и сохранённые пароли недоступны.",
+                    )),
             )
-            .child(
-                glass_panel()
-                    .v_flex()
-                    .p(px(12.0))
-                    .gap(px(10.0))
-                    .w_full()
-                    .max_w(px(1200.0))
-                    .child(container_keys_list(self, cx)),
-            )
-            .into_any_element()
+            .into_any_element();
+    }
+    // Разблокировано: вкладки «Ключи» / «Сохранённые пароли»
+    let passwords_count = self
+        .keystore
+        .as_ref()
+        .map(|v| v.data.passwords.len())
+        .unwrap_or(0);
+    let tab = self.keys_tab;
+    let tab_keys = {
+        let b = gpui_component::button::Button::new("ks-tab-keys")
+            .label(format!("Ключи ({})", self.settings.kem_keys.len()))
+            .small();
+        if tab == 0 { b.primary() } else { b.ghost() }
+    };
+    let tab_pw = {
+        let b = gpui_component::button::Button::new("ks-tab-pw")
+            .label(format!("Сохранённые пароли ({passwords_count})"))
+            .small();
+        if tab == 1 { b.primary() } else { b.ghost() }
+    };
+    let header = h_flex()
+        .gap(px(8.0))
+        .child(
+            tab_keys
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.keys_tab = 0;
+                    cx.notify();
+                })),
+        )
+        .child(
+            tab_pw
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.keys_tab = 1;
+                    cx.notify();
+                })),
+        )
+        .child(
+            gpui_component::button::Button::new("ks-lock")
+                .label("Заблокировать")
+                .small()
+                .icon(gpui_kit_assets::IconName::LockKeyhole)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.keystore_lock(window, cx);
+                })),
+        );
+    let body = if tab == 1 {
+        passwords_tab(self, cx)
+    } else {
+        container_keys_list(self, cx)
+    };
+    v_flex()
+        .id("page-keys")
+        .size_full()
+        .items_center()
+        .overflow_y_scrollbar()
+        .p(px(16.0))
+        .gap(px(14.0))
+        .child(page_title(
+            "Менеджер ключей",
+            "ML-KEM-ключи: свои и чужие; привязка «архив → ключ» по uid переживает перенос файла",
+        ))
+        .child(header)
+        // Раунд 58 (55), UX-2: генерация ключа — ЗДЕСЬ, не в Настройках
+        .child(
+            h_flex()
+                .gap(px(8.0))
+                .child(
+                    gpui_component::button::Button::new("keys-generate")
+                        .label("Создать ключ…")
+                        .icon(gpui_kit_assets::IconName::Plus)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.generate_kem_key_flow(window, cx)
+                        })),
+                )
+                .child(
+                    gpui_component::button::Button::new("keys-pick")
+                        .label("Добавить файл ключа…")
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_kem_keyfile_flow(window, cx)
+                        })),
+                ),
+        )
+        .child(
+            glass_panel()
+                .v_flex()
+                .p(px(12.0))
+                .gap(px(10.0))
+                .w_full()
+                .max_w(px(1200.0))
+                .child(body),
+        )
+        .into_any_element()
     }
 }
 
-/// Раунд 58 (50): менеджер ключей — карточки с человекочитаемым именем,
-/// отпечатком, числом привязанных архивов; поиск; действия: активировать,
-/// переименовать (инлайн), экспорт .pub, убрать из контейнера.
+/// Раунд 58 (56), UX-5: вкладка «Сохранённые пароли».
+fn passwords_tab(
+    this: &mut crate::state::AuraApp,
+    cx: &mut gpui::Context<crate::state::AuraApp>,
+) -> gpui::AnyElement {
+    let entries: Vec<(usize, String, String, bool)> = this
+        .keystore
+        .as_ref()
+        .map(|v| {
+            v.data
+                .passwords
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let display = if p.archive_id.is_empty() {
+                        p.last_known_path.clone()
+                    } else if p.archive_id.starts_with("path:") {
+                        p.archive_id
+                            .strip_prefix("path:")
+                            .unwrap_or(&p.archive_id)
+                            .to_string()
+                    } else {
+                        format!("{} (uid {}…)", p.last_known_path, &p.archive_id[..8])
+                    };
+                    (
+                        i,
+                        display,
+                        "•".repeat(p.password.len().clamp(4, 16)),
+                        p.password.is_empty(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut list = v_flex().gap(px(4.0));
+    if entries.is_empty() {
+        list = list.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb_h(TEXT_FAINT))
+                .child("Пароли не сохранены — они запоминаются при успешном открытии защищённого архива"),
+        );
+    }
+    for (index, display, mask, empty) in entries.iter().cloned() {
+        list = list.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.0))
+                .p(px(6.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(tint(TEXT_FAINT, 0.25))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(10.0))
+                        .font_family("Cascadia Code")
+                        .text_color(rgb_h(TEXT_DIM))
+                        .truncate()
+                        .child(display),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_family("Cascadia Code")
+                        .text_color(if empty {
+                            rgb_h(TEXT_FAINT)
+                        } else {
+                            rgb_h(TEXT)
+                        })
+                        .child(if empty {
+                            "(пусто)".to_string()
+                        } else {
+                            mask
+                        }),
+                )
+                .child(
+                    gpui_component::button::Button::new(SharedString::from(format!(
+                        "pw-del-{index}"
+                    )))
+                    .label("Убрать")
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(vault) = this.keystore.clone() {
+                            let mut vault = vault;
+                            vault.remove_password(index);
+                            this.keystore = Some(vault);
+                            this.keystore_persist();
+                            cx.notify();
+                        }
+                    })),
+                ),
+        );
+    }
+    v_flex()
+        .gap(px(6.0))
+        .child(
+            h_flex()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb_h(TEXT_DIM))
+                        .child("Сохранённые пароли архивов"),
+                )
+                .child(
+                    gpui_component::button::Button::new("pw-clear-all")
+                        .label("Очистить всё")
+                        .small()
+                        .danger()
+                        .disabled(entries.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(vault) = this.keystore.clone() {
+                                let mut vault = vault;
+                                vault.clear_passwords();
+                                this.keystore = Some(vault);
+                                this.keystore_persist();
+                                cx.notify();
+                            }
+                        })),
+                ),
+        )
+        .child(list)
+        .child(auraarc_ui::widgets::hint(
+            "Пароли хранятся ТОЛЬКО в зашифрованном хранилище (мастер-пароль). После блокировки они недоступны.",
+        ))
+        .into_any_element()
+}
+
 fn container_keys_list(
     this: &mut crate::state::AuraApp,
     cx: &mut gpui::Context<crate::state::AuraApp>,

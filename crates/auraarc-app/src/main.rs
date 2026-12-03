@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod assoc;
+mod keystore;
 mod cli;
 mod cliwin;
 mod dialog;

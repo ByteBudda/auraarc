@@ -21,14 +21,14 @@ use auraarc_ui::theme::{
 use auraarc_ui::widgets::{background_layer, toolbar_button};
 
 impl Render for AuraApp {
-    fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyElement = match self.page {
             Page::Home => self.render_home(cx),
             Page::Browse => self.render_browse(cx),
             Page::Create => self.render_create(cx),
             Page::Sfx => self.render_sfx(cx),
             Page::Settings => self.render_settings(cx),
-            Page::Keys => self.render_keys(cx),
+            Page::Keys => self.render_keys(window, cx),
         };
 
         v_flex()

@@ -2,9 +2,12 @@
 
 use gpui::{
     div, px, AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled,
+    SharedString, StatefulInteractiveElement, Styled,
 };
-use gpui_component::{h_flex, v_flex, StyledExt as _};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    h_flex, v_flex, scroll::ScrollableElement as _, StyledExt as _,
+};
 
 use auraarc_ui::theme::{rgb_h, tint, BG_DEEP, CYAN, TEXT, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::glass_panel;
@@ -108,6 +111,50 @@ impl AuraApp {
                             .text_color(rgb_h(TEXT_FAINT))
                             .child(note),
                     )
+                    // Раунд 58 (56), UX-6: сохранённые пароли/ключ —
+                    // выпадающий список (их могут быть десятки)
+                    .children((!self.pw_candidates.is_empty()).then(|| {
+                        let n = self.pw_candidates.len();
+                        v_flex()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("pw-candidates-toggle")
+                                    .label(format!(
+                                        "Использовать сохранённое ({n})"
+                                    ))
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pw_list_open = !this.pw_list_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .children(self.pw_list_open.then(|| {
+                                let mut list = v_flex()
+                                    .gap(px(2.0))
+                                    .p(px(6.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(tint(BG_DEEP, 0.5))
+                                    .max_h(px(220.0))
+                                    .overflow_y_scrollbar();
+                                for (label, value) in self.pw_candidates.clone() {
+                                    let v = value.clone();
+                                    list = list.child(
+                                        Button::new(SharedString::from(format!(
+                                            "pw-cand-{label}"
+                                        )))
+                                        .label(label)
+                                        .small()
+                                        .ghost()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.pw_apply_candidate(&v, window, cx);
+                                        }))
+                                    );
+                                }
+                                list
+                            }))
+                    }))
                     .child(Input::new(&self.pw_entry).mask_toggle().disabled(busy))
                     .child(
                         h_flex()

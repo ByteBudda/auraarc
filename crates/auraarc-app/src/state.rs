@@ -441,6 +441,30 @@ pub struct AuraApp {
     pub key_rename: Option<(String, Entity<InputState>)>,
     /// Раунд 58 (50): кэш отпечатков blake3(pk)[..16] по пути файла ключа.
     pub kem_fingerprints: std::collections::HashMap<String, String>,
+
+    // --- Раунд 58 (56), UX-4/UX-5/UX-7: зашифрованное хранилище ---
+    /// Расшифрованное хранилище; None = заблокировано (или ещё не
+    /// создано — тогда менеджер предлагает установить мастер-пароль).
+    pub keystore: Option<auraarc_core::vault::Vault>,
+    /// Мастер-пароль (в памяти, пока разблокировано — нужен для
+    /// перезаписи хранилища после каждой привязки/переименования).
+    pub keystore_pw: Option<zeroize::Zeroizing<String>>,
+    /// Поле ввода мастер-пароля в оверлее разблокировки.
+    pub keystore_unlock_input: Entity<InputState>,
+    /// Галочка «Не требовать пароль при входе» (в оверлее).
+    pub keystore_no_ask_toggle: bool,
+    /// Открытая вкладка менеджера: 0 — ключи, 1 — сохранённые пароли.
+    pub keys_tab: usize,
+    /// Текст ошибки разблокировки (отображается в оверлее).
+    pub keystore_error: String,
+    /// Файл хранилища ещё не создан — мастер-пароль устанавливается
+    /// первым вводом.
+    pub keystore_missing: bool,
+    /// Раунд 58 (56), UX-6: кандидаты для оверлея пароля (метка,
+    /// значение «p:<текст>» — пароль, «k:<keyfile>» — ключ).
+    pub pw_candidates: Vec<(String, String)>,
+    /// Список кандидатов развёрнут.
+    pub pw_list_open: bool,
     /// Пароль на странице «Создать» (7z/zip; пусто — без шифрования).
     pub pw_field: Entity<InputState>,
     /// ОТДЕЛЬНОЕ поле пароля оверлея (аудит: переиспользование pw_field
@@ -629,6 +653,25 @@ impl AuraApp {
         let weak_self = cx.entity().downgrade();
         cx.set_global(AppRef(weak_self));
 
+        // Раунд 58 (56), UX-4/UX-7: поле мастер-пароля оверлея
+        // разблокировки; Enter — разблокировать
+        let unlock_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder("Мастер-пароль хранилища")
+        });
+        cx.subscribe(&unlock_input, |this, _, ev: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                // Раунд 58 (56): Enter — разблокировать; подписка не имеет
+                // window — очистка поля произойдёт при следующей перерисовке
+                this.keystore_unlock_submit(None, cx);
+            }
+        })
+        .detach();
+        // Галочка «Не требовать пароль при входе» — при следующем
+        // запуске хранилище открывается само (пустой пароль в файле)
+        let try_no_ask_unlock =
+            settings.keystore_no_ask && crate::keystore::vault_exists();
+
         let mut app_state = Self {
             page: Page::Home,
             dropping: false,
@@ -648,6 +691,17 @@ impl AuraApp {
             key_search_text: String::new(),
             key_rename: None,
             kem_fingerprints: std::collections::HashMap::new(),
+            // Раунд 58 (56), UX-4: хранилище при старте — заблокировано,
+            // если файл есть и не стоит галочка «не требовать пароль»
+            keystore: None,
+            keystore_pw: None,
+            keystore_unlock_input: unlock_input.clone(),
+            keystore_no_ask_toggle: settings.keystore_no_ask,
+            keys_tab: 0,
+            keystore_error: String::new(),
+            keystore_missing: !crate::keystore::vault_exists(),
+            pw_candidates: Vec::new(),
+            pw_list_open: false,
             selected: HashSet::new(),
             anchor: None,
             sources: Vec::new(),
@@ -721,6 +775,17 @@ impl AuraApp {
             drag_pending: None,
             drag_just_done: false,
         };
+        // Раунд 58 (56), UX-4: галочка «Не требовать пароль при входе» —
+        // хранилище открывается само пустым паролем
+        if try_no_ask_unlock {
+            if let Ok(v) = crate::keystore::load("") {
+                let vault = v.clone();
+                app_state.keystore = Some(v);
+                app_state.keystore_pw = Some(zeroize::Zeroizing::new(String::new()));
+                app_state.keystore_missing = false;
+                app_state.keystore_restore_to_settings(&vault);
+            }
+        }
 
         // Страховка оверлея приёма файлов: при отмене перетаскивания (Esc
         // или дроп вне окна) событие on_file_drop_exit иногда не приходит,
@@ -1201,6 +1266,9 @@ impl AuraApp {
             mode: PwMode::Add,
         };
         self.last_pw = Some(prompt.clone());
+        // Раунд 58 (56), UX-6: сохранённые пароли/ключ для архива
+        self.pw_candidates = self.pw_candidates_for(&prompt.path);
+        self.pw_list_open = false;
         self.pw = Some(prompt);
         cx.notify();
     }
@@ -2363,6 +2431,10 @@ impl AuraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Раунд 58 (56), UX-5: пароль проверен — запоминаем в хранилище
+        if self.keystore_ready() {
+            self.remember_archive_password(&path, &pw);
+        }
         self.apply_browse(entries, path, window, cx);
         self.set_last_password(Some(pw));
     }
@@ -2377,6 +2449,9 @@ impl AuraApp {
             mode,
         };
         self.last_pw = Some(prompt.clone());
+        // Раунд 58 (56), UX-6: сохранённые пароли/ключ для архива
+        self.pw_candidates = self.pw_candidates_for(&prompt.path);
+        self.pw_list_open = false;
         self.pw = Some(prompt);
         cx.notify();
     }
@@ -2396,10 +2471,349 @@ impl AuraApp {
     /// «архив → ключ» из настроек, затем активный ключ контейнера.
     /// Раунд 58 (50): привязка по uid архива (секция футера kind 3)
     /// имеет приоритет — она переживает перенос и переименование файла.
+    // ================= Раунд 58 (56): хранилище (UX-4/UX-7) =================
+
+    /// Хранилище заблокировано? (файл есть, но не расшифрован)
+    pub fn keystore_locked(&self) -> bool {
+        self.keystore.is_none() && crate::keystore::vault_exists()
+    }
+
+    /// Нужно ли шифровать хранилище (файл уже создан или создаётся).
+    pub fn keystore_ready(&self) -> bool {
+        self.keystore.is_some()
+    }
+
+    /// Разблокировка по полю оверлея (Enter/кнопка). window — из кнопки
+    /// (очистка поля); из Enter-подписки None — поле очистится при
+    /// следующей перерисовке менеджера.
+    pub fn keystore_unlock_submit(
+        &mut self,
+        mut window: Option<&mut gpui::Window>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let pass = self
+            .keystore_unlock_input
+            .read(cx)
+            .value()
+            .to_string();
+        let clear_input = |this: &mut Self, cx: &mut gpui::Context<Self>, window: Option<&mut gpui::Window>| {
+            if let Some(window) = window {
+                this.keystore_unlock_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        };
+        if pass.is_empty() && !self.keystore_missing {
+            // пустой пароль — только для режима «не требовать» (файл
+            // уже сохранён с пустым паролем); иначе это ошибка ввода
+            if crate::keystore::vault_exists() {
+                match crate::keystore::load("") {
+                    Ok(vault) => {
+                        self.keystore = Some(vault.clone());
+                        self.keystore_pw = Some(zeroize::Zeroizing::new(String::new()));
+                        self.keystore_missing = false;
+                        self.keystore_error.clear();
+                        self.keystore_restore_to_settings(&vault);
+                        clear_input(self, cx, window);
+                        cx.notify();
+                        return;
+                    }
+                    Err(_) => {
+                        self.keystore_error =
+                            "Пустой пароль не подходит: хранилище защищено".into();
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                self.keystore_error = "Введите мастер-пароль".into();
+                cx.notify();
+                return;
+            }
+        }
+        self.keystore_error.clear();
+        if self.keystore_missing || !crate::keystore::vault_exists() {
+            // Установка мастер-пароля: новое хранилище + миграция из
+            // settings.json (список файлов, имена, привязки)
+            let mut vault = auraarc_core::vault::Vault::new();
+            self.keystore_migrate_into(&mut vault);
+            match crate::keystore::save(&vault, &pass) {
+                Ok(()) => {
+                    self.keystore = Some(vault);
+                    self.keystore_pw = Some(zeroize::Zeroizing::new(pass));
+                    self.keystore_missing = false;
+                    clear_input(self, cx, window);
+                    cx.notify();
+                }
+                Err(e) => {
+                    self.keystore_error = format!("Хранилище не сохранено: {e}");
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        match crate::keystore::load(&pass) {
+            Ok(vault) => {
+                self.keystore = Some(vault.clone());
+                // Раунд 58 (56), UX-4: галочка «Не требовать пароль» —
+                // пересохранить хранилище с пустым паролем (при следующем
+                // запуске откроется само); сняли галочку — вернём пароль
+                let effective_pw = if self.keystore_no_ask_toggle {
+                    String::new()
+                } else {
+                    pass.clone()
+                };
+                self.keystore_pw = Some(zeroize::Zeroizing::new(effective_pw.clone()));
+                let _ = crate::keystore::save(&vault, &effective_pw);
+                self.keystore_missing = false;
+                // восстановить имена/привязки из хранилища в рабочие
+                // настройки (файловые пути по source_path)
+                self.keystore_restore_to_settings(&vault);
+                clear_input(self, cx, window);
+                cx.notify();
+            }
+            Err(e) => {
+                self.keystore_error = e;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Сохранить хранилище (вызывать после КАЖДОГО изменения данных).
+    pub fn keystore_persist(&mut self) {
+        let Some(vault) = self.keystore.clone() else {
+            return;
+        };
+        let Some(pw) = self.keystore_pw.clone() else {
+            return;
+        };
+        let _ = crate::keystore::save(&vault, &pw);
+    }
+
+    /// Кнопка «Заблокировать»: ключи и пароли стираются из памяти.
+    pub fn keystore_lock(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.keystore = None;
+        self.keystore_pw = None;
+        // кэш ключей в памяти больше не действует
+        self.kem_key = None;
+        self.kem_key_from = None;
+        self.create_kem_pick = None;
+        self.kem_fingerprints.clear();
+        self.keys_tab = 0;
+        self.toast_ok("Хранилище заблокировано", window, cx);
+        cx.notify();
+    }
+
+    /// Перенести текущие ключи/имена/привязки из settings.json в новое
+    /// хранилище (один раз, при установке мастер-пароля).
+    fn keystore_migrate_into(&mut self, vault: &mut auraarc_core::vault::Vault) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for keyfile in self.settings.kem_keys.clone() {
+            let Ok((sk, pk)) =
+                auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile))
+            else {
+                continue;
+            };
+            let label = self.kem_key_label(&keyfile);
+            let is_default =
+                self.settings.kem_keyfile.as_deref() == Some(keyfile.as_str());
+            let mut entry = auraarc_core::vault::make_keypair_entry(
+                &label,
+                &sk,
+                &pk,
+                now,
+                is_default,
+            );
+            entry.source_path = keyfile.clone();
+            vault.upsert_entry(entry, now);
+        }
+        for (id, keyfile) in self.settings.kem_archive_keys.clone() {
+            let fp = match auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile)) {
+                Ok((_, pk)) => auraarc_core::vault::fingerprint_of(pk.as_bytes()),
+                Err(_) => continue,
+            };
+            let uid = id.strip_prefix("uid:").map(str::to_string);
+            let path = match &uid {
+                Some(_) => String::new(),
+                None => id.clone(),
+            };
+            vault.bind_archive(uid.as_deref(), &path, &fp, now);
+        }
+    }
+
+    /// После разблокировки: имена и привязки из хранилища — в рабочие
+    /// настройки (файловые операции продолжают работать по путям).
+    fn keystore_restore_to_settings(&mut self, vault: &auraarc_core::vault::Vault) {
+        let mut changed = false;
+        for e in &vault.data.entries {
+            if e.source_path.is_empty() {
+                continue;
+            }
+            if !self.settings.kem_keys.iter().any(|k| k == &e.source_path) {
+                self.settings.kem_keys.push(e.source_path.clone());
+                changed = true;
+            }
+            if !e.label.trim().is_empty()
+                && self.settings.kem_key_labels.get(&e.source_path)
+                    != Some(&e.label)
+            {
+                self.settings
+                    .kem_key_labels
+                    .insert(e.source_path.clone(), e.label.clone());
+                changed = true;
+            }
+            if e.is_default {
+                if self.settings.kem_keyfile.as_deref() != Some(e.source_path.as_str()) {
+                    self.settings.kem_keyfile = Some(e.source_path.clone());
+                    changed = true;
+                }
+            }
+        }
+        for b in &vault.data.bindings {
+            let keyfile = match vault
+                .data
+                .entries
+                .iter()
+                .find(|e| e.fingerprint == b.key_fingerprint)
+            {
+                Some(e) if !e.source_path.is_empty() => e.source_path.clone(),
+                _ => continue,
+            };
+            let id = if b.archive_uid.is_empty()
+                || b.archive_uid.starts_with("path:")
+            {
+                b.archive_uid.clone()
+            } else {
+                format!("uid:{}", b.archive_uid)
+            };
+            let path = if id.starts_with("uid:") {
+                id.clone()
+            } else {
+                b.last_known_path.clone()
+            };
+            if path.is_empty() {
+                continue;
+            }
+            if self.settings.kem_archive_keys.get(&path) != Some(&keyfile) {
+                self.settings.kem_archive_keys.insert(path, keyfile);
+                changed = true;
+            }
+        }
+        if changed {
+            self.settings.save();
+        }
+    }
+
+    /// Раунд 58 (56), UX-5: сохранить пароль успешно проверенного архива.
+    pub fn remember_archive_password(&mut self, archive: &std::path::Path, pw: &str) {
+        let Some(vault) = self.keystore.clone() else {
+            return;
+        };
+        if pw.is_empty() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut vault = vault;
+        let id = match auraarc_core::aura::read_archive_uid(archive) {
+            Some(uid) => uid,
+            None => normalize_archive_key(archive),
+        };
+        vault.remember_password(&id, &normalize_archive_key(archive), pw.as_bytes(), now);
+        self.keystore = Some(vault);
+        self.keystore_persist();
+    }
+
+    /// Раунд 58 (56), UX-6: кандидаты для оверлея пароля — сохранённые
+    /// пароли + ключ привязки (метка, значение).
+    pub fn pw_candidates_for(&self, archive: &std::path::Path) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let Some(vault) = &self.keystore else {
+            return out;
+        };
+        let uid = auraarc_core::aura::read_archive_uid(archive);
+        let norm = normalize_archive_key(archive);
+        for (i, p) in vault.data.passwords.iter().enumerate() {
+            let matches = uid
+                .as_deref()
+                .map(|u| p.archive_id == u)
+                .unwrap_or(false)
+                || p.archive_id == norm
+                || p.last_known_path.to_lowercase() == norm;
+            if matches {
+                if let Ok(s) = String::from_utf8(p.password.clone()) {
+                    out.push((format!("Пароль #{}", i + 1), format!("p:{s}")));
+                }
+            }
+        }
+        // ключ привязки — одним пунктом
+        if let Some(vault2) = self.keystore.as_ref() {
+            if let Some(b) = vault2.binding_for(uid.as_deref(), &norm) {
+                if let Some(e) = vault2
+                    .data
+                    .entries
+                    .iter()
+                    .find(|e| e.fingerprint == b.key_fingerprint)
+                {
+                    let label = if e.label.is_empty() {
+                        "ML-KEM ключ".to_string()
+                    } else {
+                        e.label.clone()
+                    };
+                    out.push((format!("Ключ: {label}"), format!("k:{}", e.source_path)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Раунд 58 (56), UX-6: применить выбранного кандидата в оверлее.
+    pub fn pw_apply_candidate(
+        &mut self,
+        value: &str,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.pw_list_open = false;
+        if let Some(text) = value.strip_prefix("p:") {
+            self.pw_entry
+                .update(cx, |s, cx| s.set_value(text, window, cx));
+            self.password_submit(cx);
+            return;
+        }
+        if let Some(keyfile) = value.strip_prefix("k:") {
+            // подставить ключ в кэш — последующие операции найдут его
+            if let Ok((sk, _pk)) =
+                auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
+            {
+                self.kem_key = Some(sk);
+                self.kem_key_from = Some(keyfile.to_string());
+                self.pw = None;
+                self.toast_ok("Ключ подставлен — повторите операцию", window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    // ================= конец хранилища =================
+
     pub(crate) fn kem_secret_for(
         &mut self,
         archive: &std::path::Path,
     ) -> Option<auraarc_core::kem::MlKemSecretKey> {
+        // Раунд 58 (56), UX-4: пока хранилище заблокировано, ключи
+        // недоступны (архив ML-KEM не откроется до разблокировки)
+        if self.keystore_locked() {
+            return None;
+        }
         if let Some(uid) = auraarc_core::aura::read_archive_uid(archive) {
             let key = format!("uid:{uid}");
             if let Some(keyfile) = self.settings.kem_archive_keys.get(&key).cloned() {
@@ -2464,6 +2878,23 @@ impl AuraApp {
         }
         if changed {
             self.settings.save();
+        }
+        // Раунд 58 (56), UX-4: привязка — и в зашифрованном хранилище
+        if let (Some(vault), Some(pw)) = (self.keystore.clone(), self.keystore_pw.clone()) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut vault = vault;
+            if let Ok(pk) = auraarc_core::kem::public_of(&sk) {
+                let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
+                match auraarc_core::aura::read_archive_uid(archive) {
+                    Some(uid) => vault.bind_archive(Some(&uid), &normalize_archive_key(archive), &fp, now),
+                    None => vault.bind_archive(None, &normalize_archive_key(archive), &fp, now),
+                }
+                self.keystore = Some(vault);
+                let _ = crate::keystore::save(&self.keystore.clone().unwrap(), &pw);
+            }
         }
     }
 
@@ -2563,8 +2994,29 @@ impl AuraApp {
         if !label.is_empty() {
             self.settings
                 .kem_key_labels
-                .insert(keyfile.clone(), label);
+                .insert(keyfile.clone(), label.clone());
             self.settings.save();
+            // Раунд 58 (56), UX-4: имя — и в зашифрованном хранилище
+            let fp = self.kem_key_fingerprint(&keyfile);
+            if let Some(vault) = self.keystore.clone() {
+                let _now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut vault = vault;
+                if let Some(fp) = fp {
+                    if let Some(e) = vault
+                        .data
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.fingerprint == fp)
+                    {
+                        e.label = label;
+                    }
+                    self.keystore = Some(vault);
+                    self.keystore_persist();
+                }
+            }
         }
         cx.notify();
     }
@@ -2637,9 +3089,33 @@ impl AuraApp {
     }
 
     /// Раунд 58 (49): добавить файл ключа в контейнер (без дубликатов).
+    /// Раунд 58 (56), UX-4: материал ключа — и в зашифрованное хранилище.
     fn add_key_to_container(&mut self, keyfile: &str) {
         if !self.settings.kem_keys.iter().any(|k| k == keyfile) {
             self.settings.kem_keys.push(keyfile.to_string());
+        }
+        if let Some(vault) = self.keystore.clone() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok((sk, pk)) =
+                auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
+            {
+                let label = self.kem_key_label(keyfile);
+                let mut entry = auraarc_core::vault::make_keypair_entry(
+                    &label,
+                    &sk,
+                    &pk,
+                    now,
+                    false,
+                );
+                entry.source_path = keyfile.to_string();
+                let mut vault = vault;
+                vault.upsert_entry(entry, now);
+                self.keystore = Some(vault);
+                self.keystore_persist();
+            }
         }
     }
 
@@ -2652,6 +3128,8 @@ impl AuraApp {
     ) {
         match auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
             Ok((sk, _pk)) => {
+                // Раунд 58 (56): публичный нужен для хранилища — до move
+                let pk_for_vault = auraarc_core::kem::public_of(&sk).ok();
                 self.kem_key = Some(sk);
                 self.kem_key_from = Some(keyfile.to_string());
                 self.settings.kem_keyfile = Some(keyfile.to_string());
@@ -2660,6 +3138,20 @@ impl AuraApp {
                 self.create_kem_pick = Some(keyfile.to_string());
                 self.kem_fingerprints.remove(keyfile);
                 self.settings.save();
+                // Раунд 58 (56), UX-4: ключ по умолчанию — и в хранилище
+                if let Some(vault) = self.keystore.clone() {
+                    let _now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let mut vault = vault;
+                    if let Some(pk) = pk_for_vault {
+                        let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
+                        vault.set_default_by_fingerprint(&fp);
+                        self.keystore = Some(vault);
+                        self.keystore_persist();
+                    }
+                }
                 cx.notify();
             }
             Err(e) => {
@@ -2712,10 +3204,31 @@ impl AuraApp {
         }
         self.kem_fingerprints.remove(keyfile);
         self.settings.save();
+        // Раунд 58 (56), UX-4: удалить карточку и привязки из хранилища
+        if let Some(vault) = self.keystore.clone() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut vault = vault;
+            if let Ok((_, pk)) =
+                auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
+            {
+                let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
+                vault.remove_entry(&fp);
+                self.keystore = Some(vault);
+                self.keystore_persist();
+            }
+            let _ = now;
+        }
         cx.notify();
     }
 
     pub(crate) fn kem_secret(&mut self) -> Option<auraarc_core::kem::MlKemSecretKey> {
+        // Раунд 58 (56), UX-4: активный ключ тоже за блокировкой
+        if self.keystore_locked() {
+            return None;
+        }
         let path = self.settings.kem_keyfile.clone()?;
         if self.kem_key.is_some() && self.kem_key_from.as_deref() == Some(path.as_str()) {
             return self.kem_key.clone();
@@ -2790,6 +3303,9 @@ impl AuraApp {
             mode,
         };
         self.last_pw = Some(prompt.clone());
+        // Раунд 58 (56), UX-6: сохранённые пароли/ключ для архива
+        self.pw_candidates = self.pw_candidates_for(&prompt.path);
+        self.pw_list_open = false;
         self.pw = Some(prompt);
         cx.notify();
     }
@@ -2801,6 +3317,11 @@ impl AuraApp {
         pass: String,
         cx: &mut Context<Self>,
     ) {
+        // Раунд 58 (56), UX-5: пароль проверен — запоминаем в хранилище
+        if self.keystore_ready() {
+            let p = prompt.path.clone();
+            self.remember_archive_password(&p, &pass);
+        }
         self.set_last_password(Some(pass.clone()));
         if self.busy_notify(cx) {
             return;
@@ -2968,6 +3489,9 @@ impl AuraApp {
     /// выполняет вызывающий код.
     pub fn reask_password(&mut self) {
         if let Some(p) = self.last_pw.clone() {
+            // Раунд 58 (56), UX-6: кандидаты пересчитываются заново
+            self.pw_candidates = self.pw_candidates_for(&p.path);
+            self.pw_list_open = false;
             self.pw = Some(p);
         }
     }

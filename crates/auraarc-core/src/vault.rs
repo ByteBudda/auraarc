@@ -70,6 +70,11 @@ pub struct KeyEntry {
     /// Короткая заметка («Договор №14, бухгалтерия»).
     #[serde(default)]
     pub notes: String,
+    /// Раунд 58 (56): путь .key-файла, из которого ключ попал в хранилище
+    /// (для активации/экспорта/удаления); может быть пустым (сгенерирован
+    /// в приложении без файла).
+    #[serde(default)]
+    pub source_path: String,
 }
 
 /// Привязка архива к ключу: по отпечатку ключа (не по имени).
@@ -85,11 +90,30 @@ pub struct ArchiveBinding {
     pub updated_at: u64,
 }
 
+/// Раунд 58 (56), UX-5: сохранённый пароль архива (в шифрованном
+/// хранилище; для выпадающего списка при извлечении).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PasswordEntry {
+    /// uid архива или «path:<путь>» — тот же идентификатор, что у
+    /// привязок ключей.
+    pub archive_id: String,
+    /// Последний известный путь (отображение/fallback).
+    pub last_known_path: String,
+    #[serde(with = "b64_bytes")]
+    pub password: Vec<u8>,
+    /// Unix-время последнего использования (сек).
+    pub updated_at: u64,
+}
+
 /// Данные хранилища (то, что шифруется).
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct VaultData {
     pub entries: Vec<KeyEntry>,
     pub bindings: Vec<ArchiveBinding>,
+    /// Раунд 58 (56): сохранённые пароли архивов (вкладка «Сохранённые
+    /// пароли»); для старых хранилищ — пусто.
+    #[serde(default)]
+    pub passwords: Vec<PasswordEntry>,
 }
 
 /// Хранилище в памяти (только в разблокированном состоянии).
@@ -302,6 +326,7 @@ pub fn make_keypair_entry(
         last_used_at: now,
         is_default,
         notes: String::new(),
+        source_path: String::new(),
     }
 }
 
@@ -454,6 +479,73 @@ impl Vault {
         {
             e.last_used_at = now;
         }
+    }
+
+    // --- Раунд 58 (56): сохранённые пароли ---
+
+    /// Пароли, подходящие архиву: по uid, затем по нормализованному пути.
+    pub fn passwords_for(
+        &self,
+        archive_uid: Option<&str>,
+        path: &str,
+    ) -> Vec<&PasswordEntry> {
+        let norm = path.to_lowercase();
+        self.data
+            .passwords
+            .iter()
+            .filter(|p| {
+                archive_uid
+                    .map(|uid| p.archive_id == uid)
+                    .unwrap_or(false)
+                    || p.last_known_path.to_lowercase() == norm
+            })
+            .collect()
+    }
+
+    /// Запомнить пароль архива (uid или path-идентификатор);
+    /// дубликат по паролю не создаётся.
+    pub fn remember_password(
+        &mut self,
+        archive_id: &str,
+        path: &str,
+        password: &[u8],
+        now: u64,
+    ) {
+        let norm = path.to_lowercase();
+        if let Some(p) = self.data.passwords.iter_mut().find(|p| {
+            p.archive_id == archive_id
+                || p.last_known_path.to_lowercase() == norm
+        }) {
+            p.archive_id = archive_id.to_string();
+            p.last_known_path = path.to_string();
+            if p.password != password {
+                p.password = password.to_vec();
+            }
+            p.updated_at = now;
+            return;
+        }
+        self.data.passwords.push(PasswordEntry {
+            archive_id: archive_id.to_string(),
+            last_known_path: path.to_string(),
+            password: password.to_vec(),
+            updated_at: now,
+        });
+    }
+
+    /// Удалить сохранённый пароль по индексу; возвращает удалённый.
+    pub fn remove_password(&mut self, index: usize) -> Option<PasswordEntry> {
+        if index < self.data.passwords.len() {
+            Some(self.data.passwords.remove(index))
+        } else {
+            None
+        }
+    }
+
+    /// Очистить все сохранённые пароли; возвращает, сколько было.
+    pub fn clear_passwords(&mut self) -> usize {
+        let n = self.data.passwords.len();
+        self.data.passwords.clear();
+        n
     }
 
     // --- шифрование/файлы ---
