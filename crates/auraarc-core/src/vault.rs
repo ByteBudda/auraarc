@@ -526,26 +526,29 @@ impl Vault {
     }
 
     /// Запомнить пароль архива (uid или path-идентификатор);
-    /// дубликат по паролю не создаётся.
+    /// дубликат по паролю не создаётся. Возвращает: изменились ли данные
+    /// (0 — нет: перезапись хранилища с Argon2 не нужна).
     pub fn remember_password(
         &mut self,
         archive_id: &str,
         path: &str,
         password: &[u8],
         now: u64,
-    ) {
+    ) -> bool {
         let norm = path.to_lowercase();
         if let Some(p) = self.data.passwords.iter_mut().find(|p| {
             p.archive_id == archive_id
                 || p.last_known_path.to_lowercase() == norm
         }) {
+            let changed = p.password != password
+                || p.archive_id != archive_id;
             p.archive_id = archive_id.to_string();
             p.last_known_path = path.to_string();
             if p.password != password {
                 p.password = password.to_vec();
             }
             p.updated_at = now;
-            return;
+            return changed;
         }
         self.data.passwords.push(PasswordEntry {
             archive_id: archive_id.to_string(),
@@ -553,6 +556,7 @@ impl Vault {
             password: password.to_vec(),
             updated_at: now,
         });
+        true
     }
 
     /// Удалить сохранённый пароль по индексу; возвращает удалённый.

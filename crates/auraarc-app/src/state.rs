@@ -2536,6 +2536,14 @@ impl AuraApp {
         }
         self.keystore_error.clear();
         if self.keystore_missing || !crate::keystore::vault_exists() {
+            // Раунд 58 (57): пустой мастер-пароль при УСТАНОВКЕ — ошибка,
+            // а не тихое создание незащищённого хранилища
+            if pass.is_empty() {
+                self.keystore_error =
+                    "Введите непустой мастер-пароль (или галочку «Не требовать пароль» — тогда при следующем запуске)".into();
+                cx.notify();
+                return;
+            }
             // Установка мастер-пароля: новое хранилище + миграция из
             // settings.json (список файлов, имена, привязки)
             let mut vault = auraarc_core::vault::Vault::new();
@@ -2731,9 +2739,14 @@ impl AuraApp {
             Some(uid) => uid,
             None => normalize_archive_key(archive),
         };
-        vault.remember_password(&id, &normalize_archive_key(archive), pw.as_bytes(), now);
+        // Раунд 58 (57): перезапись хранилища (Argon2 ~64 МиБ) только при
+        // реальном изменении — пароль открыли повторно, писать нечего
+        let changed =
+            vault.remember_password(&id, &normalize_archive_key(archive), pw.as_bytes(), now);
         self.keystore = Some(vault);
-        self.keystore_persist();
+        if changed {
+            self.keystore_persist();
+        }
     }
 
     /// Раунд 58 (56), UX-6: кандидаты для оверлея пароля — сохранённые
@@ -2911,6 +2924,10 @@ impl AuraApp {
         }
         match auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
             Ok((sk, _)) => {
+                // Раунд 58 (57): выбор СВОЕГО ключа отменяет чужой .pub
+                // (pub_fp в start_create имеет приоритет — иначе выбор
+                // своего ключа молча игнорировался)
+                self.create_kem_pub_fp = None;
                 self.create_kem_pick = Some(keyfile.to_string());
                 self.kem_key = Some(sk);
                 self.kem_key_from = Some(keyfile.to_string());

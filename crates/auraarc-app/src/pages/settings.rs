@@ -727,7 +727,12 @@ fn passwords_tab(
                             .unwrap_or(&p.archive_id)
                             .to_string()
                     } else {
-                        format!("{} (uid {}…)", p.last_known_path, &p.archive_id[..8])
+                        // срез безопасен: uid 64 hex; короткие id — целиком
+                        format!(
+                            "{} (uid {}…)",
+                            p.last_known_path,
+                            &p.archive_id[..p.archive_id.len().min(8)]
+                        )
                     };
                     (
                         i,

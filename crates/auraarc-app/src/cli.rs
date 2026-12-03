@@ -43,26 +43,16 @@ fn cli_saved_kem_key(path: &Path) -> Option<auraarc_core::kem::MlKemSecretKey> {
     if !crate::keystore::vault_exists() {
         return None;
     }
+    // уже расшифровано раньше в этом процессе (пароль архивных кандидатов)
+    if let Some(vault) = crate::keystore::cached_cli_vault() {
+        return saved_kem_key_from(&vault, path);
+    }
     let mut pw = String::new();
     loop {
         match crate::keystore::load(&pw) {
             Ok(vault) => {
-                let uid = auraarc_core::aura::read_archive_uid(path);
-                let norm = path
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .replace('\\', "/");
-                let binding = vault.binding_for(uid.as_deref(), &norm)?;
-                let entry = vault
-                    .data
-                    .entries
-                    .iter()
-                    .find(|e| e.fingerprint == binding.key_fingerprint)?;
-                let seed = entry.private_key.as_deref()?;
-                let mut arr = [0u8; 64];
-                if seed.len() < 64 { return None; }
-                arr.copy_from_slice(&seed[..64]);
-                return Some(auraarc_core::kem::MlKemSecretKey::from_seed(arr));
+                crate::keystore::cache_cli_vault(vault.clone());
+                return saved_kem_key_from(&vault, path);
             }
             Err(_) => {
                 if !pw.is_empty() {
@@ -78,6 +68,28 @@ fn cli_saved_kem_key(path: &Path) -> Option<auraarc_core::kem::MlKemSecretKey> {
     }
 }
 
+/// Ключ привязки из уже расшифрованного хранилища.
+fn saved_kem_key_from(
+    vault: &auraarc_core::vault::Vault,
+    path: &Path,
+) -> Option<auraarc_core::kem::MlKemSecretKey> {
+    let uid = auraarc_core::aura::read_archive_uid(path);
+    let norm = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    let binding = vault.binding_for(uid.as_deref(), &norm)?;
+    let entry = vault
+        .data
+        .entries
+        .iter()
+        .find(|e| e.fingerprint == binding.key_fingerprint)?;
+    let seed = entry.private_key.as_deref()?;
+    let mut arr = [0u8; 64];
+    if seed.len() < 64 {
+        return None;
+    }
+    arr.copy_from_slice(&seed[..64]);
+    Some(auraarc_core::kem::MlKemSecretKey::from_seed(arr))
+}
+
 /// Раунд 58 (56), UX-6: сохранённый пароль архива из хранилища
 /// (контекстное меню; хранилище уже разблокировано cli_saved_kem_key
 /// или открывается пустым паролем в режиме «не требовать»).
@@ -85,9 +97,14 @@ fn cli_saved_password(path: &Path) -> Option<String> {
     if !crate::keystore::vault_exists() {
         return None;
     }
-    let pw = String::new();
-    let Ok(vault) = crate::keystore::load(&pw) else {
-        return None;
+    // приоритет: уже расшифрованное в этом процессе; затем попытка с
+    // пустым паролем (режим «не требовать пароль при входе»)
+    let vault = match crate::keystore::cached_cli_vault() {
+        Some(v) => v,
+        None => match crate::keystore::load("") {
+            Ok(v) => v,
+            Err(_) => return None,
+        },
     };
     let uid = auraarc_core::aura::read_archive_uid(path);
     let norm = path.to_string_lossy().to_lowercase().replace('\\', "/");

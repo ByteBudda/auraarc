@@ -36,3 +36,18 @@ pub fn load(password: &str) -> Result<Vault, String> {
     let (vault, _header) = Vault::load_from_file(&vault_path(), password)?;
     Ok(vault)
 }
+
+// Раунд 58 (57): в CLI-процессе хранилище расшифровывается один раз
+// (cli_saved_kem_key) и переиспользуется (cli_saved_password) — второй
+// Argon2-вывод не нужен.
+static CLI_VAULT: std::sync::Mutex<Option<Vault>> = std::sync::Mutex::new(None);
+
+pub fn cache_cli_vault(vault: Vault) {
+    if let Ok(mut slot) = CLI_VAULT.lock() {
+        *slot = Some(vault);
+    }
+}
+
+pub fn cached_cli_vault() -> Option<Vault> {
+    CLI_VAULT.lock().ok().and_then(|s| s.clone())
+}
