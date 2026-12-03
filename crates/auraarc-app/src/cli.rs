@@ -337,19 +337,47 @@ fn build_compress_op(
     arg_vol: Option<u64>,
 ) -> Box<dyn FnOnce(&crate::fmtchooser::Choice) -> cliwin::CompressOpSpec + Send> {
     Box::new(move |choice: &crate::fmtchooser::Choice| {
-        let (fmt, lvl, vol, pw) = choice;
+        let (fmt, lvl, vol, pw, use_kem) = choice;
         let vol = *vol;
         let fmt = *fmt;
         let lvl = *lvl;
+        let use_kem = *use_kem;
+        // Раунд 58 (60), K-16: ML-KEM из контекстного меню — активный
+        // ключ Менеджера ключей; без ключа — понятная ошибка вместо
+        // архива, который нельзя открыть
+        let kem_auth = if use_kem && fmt == Format::Aura {
+            let s = Settings::load();
+            match s
+                .kem_keyfile
+                .clone()
+                .map(|kf| auraarc_core::kem::load_pair_file(std::path::Path::new(&kf)))
+            {
+                Some(Ok((sk, _pk))) => Some(auraarc_core::archives::AuraAuth::MlKem(sk)),
+                _ => {
+                    mb_error("ML-KEM: нет активного ключа — выберите его в Менеджере ключей");
+                    return cliwin::CompressOpSpec {
+                        header: "—".into(),
+                        subtitle: String::new(),
+                        bytes_total: 0,
+                        entries_total: 0,
+                        cleanup: cliwin::CancelCleanup::None,
+                        work: Box::new(|| Ok(())),
+                    };
+                }
+            }
+        } else {
+            None
+        };
         let opts = CompressOptions {
             format: fmt,
             level: lvl.min(auraarc_ui::fmt::max_level_for(fmt)),
             password: pw
                 .clone()
-                .filter(|_| auraarc_ui::fmt::supports_password(fmt)),
+                .filter(|_| auraarc_ui::fmt::supports_password(fmt))
+                .filter(|_| kem_auth.is_none()),
             dedup: false,
             method: auraarc_core::aura::CompressMethod::Hybr,
-            auth: None,
+            auth: kem_auth,
             volume_size: arg_vol
                 .or_else(|| if fmt == Format::Aura { Some(vol) } else { None })
                 .filter(|v| *v > 0)

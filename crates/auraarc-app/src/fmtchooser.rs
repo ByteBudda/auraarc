@@ -13,7 +13,7 @@ use gpui_component::init as init_ui;
 use gpui_component::{
     input::{Input, InputState},
     slider::{Slider, SliderEvent, SliderState},
-    h_flex, v_flex,
+    h_flex, v_flex, switch::Switch,
 };
 
 use auraarc_core::archives::Format;
@@ -39,7 +39,7 @@ const VOLUME_PRESETS: [(u64, &str); 6] = [
     (8 * 1024, "8 ГБ"),
 ];
 
-pub(crate) type Choice = (Format, u32, u64, Option<String>);
+pub(crate) type Choice = (Format, u32, u64, Option<String>, bool);
 
 pub(crate) struct FormatChooser {
     format: Format,
@@ -47,6 +47,9 @@ pub(crate) struct FormatChooser {
     level_slider: Entity<SliderState>,
     volume_mib: u64,
     password: Entity<InputState>,
+    /// Раунд 58 (60), K-16: шифрование ML-KEM из контекстного меню
+    /// (активный ключ из Менеджера ключей); только .aura.
+    use_kem: bool,
     /// Раунд 58 (42): одиночное окно — после «Сжать» содержимое окна
     /// заменяется видом прогресса (cliwin::run_compress_dialog), нового
     /// GPUI-приложения не создаётся (второе application().run() в процессе
@@ -76,6 +79,7 @@ impl FormatChooser {
             level_slider,
             volume_mib: 0,
             password,
+            use_kem: false,
             on_confirm,
         }
     }
@@ -113,7 +117,8 @@ impl FormatChooser {
 
     fn confirm(&self, window: &mut Window, cx: &mut Context<Self>) {
         let password = self.password.read(cx).value().to_string();
-        let password = (supports_password(self.format) && !password.is_empty()).then_some(password);
+        let password = (supports_password(self.format) && !password.is_empty() && !self.use_kem)
+            .then_some(password);
         let volume_mib = if self.format == Format::Aura {
             self.volume_mib
         } else {
@@ -124,6 +129,7 @@ impl FormatChooser {
             self.level.min(max_level_for(self.format)),
             volume_mib,
             password,
+            self.use_kem && self.format == Format::Aura,
         );
         (self.on_confirm.clone())(choice, window, cx);
     }
@@ -306,6 +312,25 @@ impl Render for FormatChooser {
             .overflow_hidden()
             .child(password_input);
 
+        // Раунд 58 (60), K-16: шифрование ML-KEM активным ключом из
+        // Менеджера ключей; для 7z/zip строка не рисуется
+        let is_aura = self.format == Format::Aura;
+        let kem_switch_row = is_aura.then(|| {
+            Switch::new("chooser-kem")
+                .checked(self.use_kem)
+                .label("Шифрование ML-KEM (пост-квантовое)")
+                .on_change(cx.listener(|this, v: &bool, window, cx| {
+                    this.use_kem = *v;
+                    if *v {
+                        // взаимно исключает пароль (KEM-конверт не
+                        // совместим с паролем в одном архиве)
+                        this.password
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                    cx.notify();
+                }))
+        });
+
         let volume_note = if active {
             None
         } else {
@@ -355,7 +380,8 @@ impl Render for FormatChooser {
                     .w_full()
                     .gap(px(7.0))
                     .child(section_label("Пароль"))
-                    .child(password_field),
+                    .child(password_field)
+                    .children(kem_switch_row),
             )
             .child(div().flex_1())
             .child(self.render_footer(cx))
