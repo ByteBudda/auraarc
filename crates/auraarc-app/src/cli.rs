@@ -110,8 +110,30 @@ fn cli_saved_password(path: &Path) -> Option<String> {
     let norm = path.to_string_lossy().to_lowercase().replace('\\', "/");
     let cands = vault.passwords_for(uid.as_deref(), &norm);
     cands
-        .first()
-        .and_then(|p| String::from_utf8(p.password.clone()).ok())
+        .iter()
+        .filter_map(|p| String::from_utf8(p.password.clone()).ok())
+        .next()
+}
+
+/// Все сохранённые пароли архива (для перебора при неудаче).
+fn cli_saved_passwords(path: &Path) -> Vec<String> {
+    if !crate::keystore::vault_exists() {
+        return Vec::new();
+    }
+    let vault = match crate::keystore::cached_cli_vault() {
+        Some(v) => v,
+        None => match crate::keystore::load("") {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        },
+    };
+    let uid = auraarc_core::aura::read_archive_uid(path);
+    let norm = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    vault
+        .passwords_for(uid.as_deref(), &norm)
+        .iter()
+        .filter_map(|p| String::from_utf8(p.password.clone()).ok())
+        .collect()
 }
 
 pub fn run_extract(args: &[String]) -> i32 {
@@ -149,9 +171,16 @@ pub fn run_extract(args: &[String]) -> i32 {
             );
             continue;
         }
+        // Раунд 58 (58), UX-6: ВСЕ сохранённые пароли — перебираются при
+        // неудаче (их могут быть десятки)
+        let saved_pws = if archives::password_required(&path) {
+            cli_saved_passwords(&path)
+        } else {
+            Vec::new()
+        };
         let password = if archives::password_required(&path) {
-            // Раунд 58 (56), UX-6: сохранённый пароль — автоматически
-            // (он был проверен при запоминании; неверный — обычный запрос)
+            // Раунд 58 (56), UX-6: сохранённый пароль подставляется
+            // автоматически; если ни один не подошёл — обычный запрос
             match cli_saved_password(&path) {
                 Some(p) => Some(p),
                 None => match cliwin::prompt_password(
@@ -226,6 +255,7 @@ pub fn run_extract(args: &[String]) -> i32 {
         let path2 = path.clone();
         let dest2 = dest.clone();
         let kem_sk_cli2 = kem_sk_cli.clone();
+        let saved_pws2 = saved_pws.clone();
         let subtitle = format!(
             "{} → {}",
             path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
@@ -246,10 +276,25 @@ pub fn run_extract(args: &[String]) -> i32 {
             },
             move || match kem_sk_cli2 {
                 Some(sk) => archives::extract_with_secret(&path2, &dest2, &sk),
-                None => match password {
-                    Some(p) => archives::extract_with_password(&path2, &dest2, Some(&p)),
-                    None => archives::extract(&path2, &dest2),
-                },
+                None => {
+                    // Раунд 58 (58), UX-6: перебор сохранённых паролей
+                    // (десятки) + введённый вручную; первый успешный —
+                    // победитель, иначе последняя ошибка
+                    if saved_pws2.is_empty() && password.is_none() {
+                        return archives::extract(&path2, &dest2);
+                    }
+                    let mut last_err = None;
+                    for p in saved_pws2.iter().chain(password.iter()) {
+                        match archives::extract_with_password(&path2, &dest2, Some(p)) {
+                            Ok(()) => return Ok(()),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    match last_err {
+                        Some(e) => Err(e),
+                        None => archives::extract(&path2, &dest2),
+                    }
+                }
             },
         );
         if code_run == 2 {
