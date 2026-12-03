@@ -521,7 +521,7 @@ impl AuraApp {
 /// Содержимое страницы (после возможной очистки поля).
 fn keys_page(
     &mut self,
-    window: &mut gpui::Window,
+    _window: &mut gpui::Window,
     cx: &mut Context<Self>,
 ) -> AnyElement {
     // Раунд 58 (56), UX-4/UX-7: заблокированное хранилище — оверлей

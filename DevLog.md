@@ -1517,3 +1517,9 @@ PoC audit_integrity воспроизводился: без пароля можн
 PoC audit_integrity теперь падает на открытии: «Архив запечатан:
 Требуется пароль». Тесты 115 core + workspace все зелёные; media-
 раундтрип на D:/aura-test-corpus бит-в-бит OK (8.8 ГиБ).
+
+## Раунд 58 (65) — чистая сборка: 0 предупреждений
+windows-core в auraarc-app переведён на workspace-зависимость (uchoice.rs
+его использует); убраны неиспользуемые mut/импорты (aura.rs open_index
+trailer, vault.rs header-чтение, overlay.rs Button, settings.rs
+keys_page _window, state.rs keystore_unlock_submit).

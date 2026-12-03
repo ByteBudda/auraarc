@@ -903,7 +903,7 @@ fn open_index_trailer(
             (None, index)
         }
     };
-    let mut index = index;
+    
     if crypto.is_some()
         && footer_mac(&footer, mac_key.as_ref()) != footer_hash
     {

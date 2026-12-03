@@ -47,7 +47,7 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
 ] }
 
-windows-core = "0.58"
+windows-core = { workspace = true }
 
 # Фоновая картинка SFX: конвертация PNG/JPG → 32bpp BMP + base64
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }

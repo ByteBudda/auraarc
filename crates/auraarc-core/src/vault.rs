@@ -655,7 +655,7 @@ impl Vault {
         let mut bytes = Vec::new();
         use std::io::Read as _;
         std::fs::File::open(path)
-            .and_then(|mut f| f.take(VaultHeader::LEN as u64).read_to_end(&mut bytes))
+            .and_then(|f| f.take(VaultHeader::LEN as u64).read_to_end(&mut bytes))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         VaultHeader::parse(&bytes)
     }

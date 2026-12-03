@@ -2592,7 +2592,7 @@ impl AuraApp {
     /// следующей перерисовке менеджера.
     pub fn keystore_unlock_submit(
         &mut self,
-        mut window: Option<&mut gpui::Window>,
+        window: Option<&mut gpui::Window>,
         cx: &mut gpui::Context<Self>,
     ) {
         let pass = self

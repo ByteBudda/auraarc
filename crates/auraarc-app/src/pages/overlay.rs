@@ -5,7 +5,6 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
     h_flex, v_flex, scroll::ScrollableElement as _, StyledExt as _,
 };
 
