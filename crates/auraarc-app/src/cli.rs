@@ -231,25 +231,12 @@ pub fn run_extract(args: &[String]) -> i32 {
             .file_name()
             .map(|s| s.to_string_lossy()[..stem_len].to_string())
             .unwrap_or_else(|| "архив".into());
-        // Умная распаковка («без тар-бомб»): если в корне архива ровно одна
-        // папка — распаковываем её содержимое ПРЯМО в каталог архива (без
-        // матрёшки «Папка/Папка/файл»), если это не создаст конфликтов с
-        // существующими файлами. Иначе — привычная обёртка <имя архива>.
-        let direct = archives::list_entries(&path).ok().and_then(|entries| {
-            let root = archives::smart_root_dir(&entries)?;
-            let prefix = format!("{root}/");
-            // конфликт: файл каталога архива уже существует на пути записи
-            // (существующие каталоги — не конфликт: файлы лягут в них)
-            let conflict = entries.iter().any(|e| {
-                !e.is_dir && e.path != root && parent.join(e.path.strip_prefix(&prefix).unwrap_or(&e.path)).exists()
-            });
-            (!conflict).then_some(())
-        });
-        let dest = if direct.is_some() {
-            parent.to_path_buf()
-        } else {
-            unique_dest(parent, &stem, "")
-        };
+        // Раунд 58 (67), жалоба пользователя: извлечение из контекстного
+        // меню Проводника — ВСЕГДА в одноимённую папку рядом с архивом
+        // (как «Extract to <имя>\» у 7-Zip), а не прямо в каталог архива.
+        // «Умная» распаковка без папки смешивала файлы архива с чужими
+        // файлами каталога — убрана.
+        let dest = unique_dest(parent, &stem, "");
         let (bytes_total, entries_total) = archives::list_totals(&path, None)
             .unwrap_or((0, 0));
         let path2 = path.clone();
@@ -302,24 +289,6 @@ pub fn run_extract(args: &[String]) -> i32 {
             continue;
         }
         if code_run == 0 {
-            // прямой режим: содержимое единственной корневой папки выносим
-            // на уровень каталога архива (иначе tar-архив вида «myapp/…»
-            // дал бы «myapp/myapp/…» или двойную вложенность)
-            if direct.is_some() {
-                let root = archives::list_entries(&path)
-                    .ok()
-                    .and_then(|es| archives::smart_root_dir(&es));
-                if let Some(root) = root {
-                    let inner = dest.join(&root);
-                    if let Ok(rd) = std::fs::read_dir(&inner) {
-                        for e in rd.flatten() {
-                            let target = dest.join(e.file_name());
-                            let _ = std::fs::rename(e.path(), &target);
-                        }
-                        let _ = std::fs::remove_dir(&inner);
-                    }
-                }
-            }
             // показать результат: открыть папку назначения
             let _ = std::process::Command::new("explorer").arg(&dest).spawn();
         } else {
