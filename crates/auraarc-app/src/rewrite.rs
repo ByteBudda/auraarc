@@ -537,6 +537,44 @@ mod tests {
     use super::*;
     use crate::ops::OpEvent;
 
+    /// Раунд 58 (61): жалоба «удалить из архива не работает» — то же,
+    /// что делает UI: .aura → tombstone без перепаковки.
+    #[test]
+    fn delete_aura_tombstone() {
+        let base = std::env::temp_dir().join(format!("auraarc-rt-aura-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let f1 = base.join("one.txt");
+        std::fs::write(&f1, b"one").unwrap();
+        let f2 = base.join("two.txt");
+        std::fs::write(&f2, b"two").unwrap();
+        let arc = base.join("t.aura");
+        let opts = auraarc_core::archives::CompressOptions {
+            format: auraarc_core::archives::Format::Aura,
+            level: 6,
+            password: None,
+            auth: None,
+            dedup: false,
+            method: auraarc_core::aura::CompressMethod::Hybr,
+            volume_size: None,
+        };
+        auraarc_core::archives::compress(&[f1.clone(), f2.clone()], &arc, &opts).unwrap();
+        let entries = auraarc_core::archives::list_entries(&arc).unwrap();
+        let idx = entries.iter().position(|e| e.path == "one.txt").unwrap() as u32;
+        let res = wait_done(run_delete(arc.clone(), vec![idx], None));
+        assert!(res.is_ok(), "удаление .aura: {res:?}");
+        let entries2 = auraarc_core::archives::list_entries(&arc).unwrap();
+        assert!(!entries2.iter().any(|e| e.path == "one.txt"), "one.txt должен исчезнуть");
+        assert!(entries2.iter().any(|e| e.path == "two.txt"));
+        // повторное удаление второй записи — тоже работает
+        let idx2 = entries2.iter().position(|e| e.path == "two.txt").unwrap() as u32;
+        let res2 = wait_done(run_delete(arc.clone(), vec![idx2], None));
+        assert!(res2.is_ok(), "повторное удаление: {res2:?}");
+        let entries3 = auraarc_core::archives::list_entries(&arc).unwrap();
+        assert!(entries3.iter().all(|e| e.is_dir || e.path != "two.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     fn wait_done(h: OpHandle) -> Result<String, String> {
         loop {
             match h.rx.recv() {

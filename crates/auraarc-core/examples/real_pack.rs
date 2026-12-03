@@ -25,7 +25,14 @@ fn main() {
             if a.is_file() {
                 files.push(a.to_path_buf());
             } else {
-                collect(a, &mut files);
+                // Раунд 58 (61): источники — записи ВЕРХНЕГО уровня
+                // (каталоги и файлы). Раньше collect собирал все файлы
+                // рекурсивно, каждый становился отдельным корнем и хранился
+                // под basename: иерархия каталогов терялась, одинаковые
+                // имена переименовывались в «x (1)» и diff -r не сходился.
+                for e in std::fs::read_dir(a).expect("read_dir").flatten() {
+                    files.push(e.path());
+                }
             }
             files.sort();
             let total: u64 = files
@@ -77,17 +84,5 @@ fn main() {
             );
         }
         _ => eprintln!("режим: pack | extract"),
-    }
-}
-
-fn collect(p: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(p) else { return };
-    for e in rd.flatten() {
-        let sub = e.path();
-        if sub.is_dir() {
-            collect(&sub, out);
-        } else {
-            out.push(sub);
-        }
     }
 }

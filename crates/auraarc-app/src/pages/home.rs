@@ -233,12 +233,7 @@ fn recent_row(
             .small()
             .ghost()
             .on_click(move |_, window, cx| {
-                recent_action(
-                    &action_path,
-                    archive_info.map(|info| info.needs_unlock),
-                    window,
-                    cx,
-                );
+                recent_action(&action_path, window, cx);
             }),
     )
     .hover(|style| style.bg(glass(0.04)))
@@ -246,7 +241,6 @@ fn recent_row(
 
 fn recent_action(
     path: &str,
-    needs_unlock: Option<bool>,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
@@ -258,8 +252,17 @@ fn recent_action(
     };
     let path = std::path::PathBuf::from(path);
     entity.update(cx, |this, cx| {
+        // Раунд 58 (61): жалоба «Разблокировать не работает — открывает
+        // сразу архив, а извлечь никак: ключ не применён». Решение по
+        // фактическому состоянию файла на момент клика, а не по кэшу
+        // needs_unlock (он заполняется при старте и мог устареть:
+        // свежесозданный зашифрованный архив показывал «Извлечь»).
+        if auraarc_core::archives::password_required(&path) {
+            this.unlock_recent(path, window, cx);
+            return;
+        }
         this.open_archive(path.clone(), window, cx);
-        if needs_unlock == Some(false) && this.arc_path.as_deref() == Some(path.as_path()) {
+        if this.arc_path.as_deref() == Some(path.as_path()) {
             this.extract_flow(None, window, cx);
         }
     });

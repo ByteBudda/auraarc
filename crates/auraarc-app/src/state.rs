@@ -911,6 +911,13 @@ impl AuraApp {
     /// Переключить страницу приложения.
     pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        // Раунд 58 (61): кэш needs_unlock в Недавних устаревал (заполнялся
+        // один раз при старте) — свежесозданный зашифрованный архив
+        // показывал «Извлечь» вместо «Разблокировать». Обновляем при
+        // каждом заходе на главную.
+        if page == Page::Home {
+            self.refresh_recent_archive_info(cx);
+        }
         cx.notify();
     }
 
@@ -938,6 +945,42 @@ impl AuraApp {
                 self.toast_err(format!("Не удалось открыть архив: {e}"), window, cx)
             }
         }
+    }
+
+    /// Раунд 58 (61): кнопка «Разблокировать» в Недавних. Раньше она
+    /// просто открывала архив: KEM-ключ не проверялся и не применялся,
+    /// извлечение падало («ключ не применён»), а парольный архив по
+    /// устаревшему кэшу needs_unlock иногда извлекался без пароля.
+    pub fn unlock_recent(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if auraarc_core::archives::aura_is_kem(&path) {
+            // kem_gate сам сообщит: хранилище заблокировано (→ Менеджер
+            // ключей) или ключ не привязан/не активен
+            let Some(sk) = self.kem_gate(&path, window, cx) else {
+                return;
+            };
+            if !auraarc_core::aura::kem_key_opens(&path, &sk) {
+                self.set_page(Page::Keys, cx);
+                self.toast_err(
+                    "Активный ключ не открывает этот архив — выберите нужный в Менеджере ключей",
+                    window,
+                    cx,
+                );
+                return;
+            }
+            // привязка «архив → ключ» и кэш расшифрованного ключа —
+            // следующее извлечение пройдёт без вопросов
+            self.kem_key = Some(sk);
+            self.remember_kem_key_for(&path);
+            self.toast_ok("Архив разблокирован: ключ применён", window, cx);
+        }
+        // парольный архив: open_archive запросит пароль оверлеем —
+        // после проверки архив откроется, пароль сохранится в сессии
+        self.open_archive(path, window, cx);
     }
 
     /// Применить список записей: перейти на страницу «Обзор».
@@ -1009,159 +1052,122 @@ impl AuraApp {
         .detach();
     }
 
-    /// Удалить выбранные записи из архива (пересборка) с подтверждением.
-    pub fn delete_selected_flow(&self, window: &Window, cx: &Context<Self>) {
+    /// Удалить выбранные записи из архива с подтверждением.
+    /// Раунд 58 (61): жалоба «пункт в меню правой кнопки не работает» —
+    /// прежняя цепочка (spawn_in → active_window → alert-dialog → on_ok
+    /// через AppRef) не доходила до run_delete из popup-меню. Теперь
+    /// удаление запускается синхронно из обработчика клика.
+    pub fn delete_selected_flow(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.arc_path.clone() else {
             return;
         };
         let indices: Vec<u32> = self.selected.iter().copied().collect();
         if indices.is_empty() {
-            // Раунд 58 (49): аудит M7 — раньше полная тишина; тост через
-            // spawn (window здесь &Window, а push_notification нужен &mut)
-            cx.spawn_in(window, async move |_, mut cx| {
-                with_app(&mut cx, |_, window, app| {
-                    window.push_notification(
-                        Notification::error("Ничего не выделено — кликните по файлам архива"),
-                        app,
-                    );
-                });
-            })
-            .detach();
+            self.toast_err(
+                "Ничего не выделено — кликните по файлам архива",
+                window,
+                cx,
+            );
             return;
         }
-        let n = indices.len();
-        cx.spawn_in(window, async move |_, cx| {
-            let _ = cx.update(|_window, app| {
-                let Some(window) = app.active_window() else {
+        self.start_delete_confirmed(path, indices, cx);
+    }
+
+    /// Раунд 58 (61): тело подтверждённого удаления — прямой запуск
+    /// (требование пароля / KEM-ветка / tombstone без перепаковки).
+    pub fn start_delete_confirmed(
+        &mut self,
+        path: PathBuf,
+        indices: Vec<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let password_required =
+            auraarc_core::archives::password_required(&path);
+        let pw = if password_required {
+            self.last_password.clone()
+        } else {
+            None
+        };
+        match pw {
+            Some(p) if password_required => {
+                if self.busy_notify(cx) {
                     return;
-                };
-                let _ = window.update(app, |_, window, cx| {
-                    window.open_alert_dialog(cx, move |alert, _window, _cx| {
-                        let path = path.clone();
-                        let indices = indices.clone();
-                        alert
-                            .title("Удалить из архива")
-                            .description(if auraarc_core::archives::is_aura(&path) {
-                                format!(
-                                    "Удалить выбранные записи ({n})?\nБыстро, без перепаковки (tombstone в футере)."
-                                )
-                            } else {
-                                format!("Удалить выбранные записи ({n})?\nАрхив будет пересобран.")
-                            })
-                            .ok_text("Удалить")
-                            .cancel_text("Отмена")
-                            .on_ok(move |_, _, app| {
-                                if let Some(weak) = app.try_global::<AppRef>().map(|r| r.0.clone())
-                                {
-                                    let _ = weak.update(app, |this, cx| {
-                                        let path = path.clone();
-                                        let indices = indices.clone();
-                                        let pw = if auraarc_core::archives::password_required(&path)
-                                            && !auraarc_core::archives::aura_is_kem(&path)
-                                        {
-                                            // Раунд 58 (39): KEM-архив — удаление
-                                            // tombstone'ом не требует ключа
-                                            this.last_password.clone()
-                                        } else {
-                                            None
-                                        };
-                                        match pw {
-                                            Some(p)
-                                                if auraarc_core::archives::password_required(
-                                                    &path,
-                                                ) =>
-                                            {
-                                                if this.busy_notify(cx) {
-                                                    return;
-                                                }
-                                                let handle = rewrite::run_delete(
-                                                    path.clone(),
-                                                    indices.clone(),
-                                                    Some(p),
-                                                );
-                                                let subtitle = path.to_string_lossy().to_string();
-                                                let gw = crate::cliwin::gui_open(
-                                                    "AuraArc — Удаление",
-                                                    "Изменение архива",
-                                                    &subtitle,
-                                                    handle.cleanup.clone(),
-                                                    handle.cancel.clone(),
-                                                    handle.pause.clone(),
-                                                    this.settings.dark_theme,
-                                                    cx,
-                                                );
-                                                let result_dir = path
-                                                    .parent()
-                                                    .unwrap_or(std::path::Path::new("."))
-                                                    .to_path_buf();
-                                                this.begin_op_edited_result_w(
-                                                    "Удаление из архива…",
-                                                    handle,
-                                                    gw,
-                                                    result_dir,
-                                                    cx,
-                                                );
-                                            }
-                                            // Раунд 58 (48): KEM-архив — удаление
-                                            // tombstone'ом ключа не требует
-                                            // (футер открыт), не спрашиваем пароль
-                                            _ if auraarc_core::archives::password_required(&path)
-                                                && !auraarc_core::archives::aura_is_kem(&path) =>
-                                            {
-                                                // пароль неизвестен — запрос через оверлей
-                                                if this.busy_notify(cx) {
-                                                    return;
-                                                }
-                                                this.ask_password(
-                                                    PwMode::Delete,
-                                                    path,
-                                                    PathBuf::new(),
-                                                    Some(indices),
-                                                    cx,
-                                                );
-                                            }
-                                            _ => {
-                                                if this.busy_notify(cx) {
-                                                    return;
-                                                }
-                                                let handle = rewrite::run_delete(
-                                                    path.clone(),
-                                                    indices.clone(),
-                                                    None,
-                                                );
-                                                let subtitle = path.to_string_lossy().to_string();
-                                                let gw = crate::cliwin::gui_open(
-                                                    "AuraArc — Удаление",
-                                                    "Изменение архива",
-                                                    &subtitle,
-                                                    handle.cleanup.clone(),
-                                                    handle.cancel.clone(),
-                                                    handle.pause.clone(),
-                                                    this.settings.dark_theme,
-                                                    cx,
-                                                );
-                                                let result_dir = path
-                                                    .parent()
-                                                    .unwrap_or(std::path::Path::new("."))
-                                                    .to_path_buf();
-                                                this.begin_op_edited_result_w(
-                                                    "Удаление из архива…",
-                                                    handle,
-                                                    gw,
-                                                    result_dir,
-                                                    cx,
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
-                                true
-                            })
-                    });
-                });
-            });
-        })
-        .detach();
+                }
+                let handle =
+                    rewrite::run_delete(path.clone(), indices, Some(p));
+                let subtitle = path.to_string_lossy().to_string();
+                let gw = crate::cliwin::gui_open(
+                    "AuraArc — Удаление",
+                    "Изменение архива",
+                    &subtitle,
+                    handle.cleanup.clone(),
+                    handle.cancel.clone(),
+                    handle.pause.clone(),
+                    self.settings.dark_theme,
+                    cx,
+                );
+                let result_dir = path
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_path_buf();
+                self.begin_op_edited_result_w(
+                    "Удаление из архива…",
+                    handle,
+                    gw,
+                    result_dir,
+                    cx,
+                );
+            }
+            // Раунд 58 (48): KEM-архив — удаление tombstone'ом ключа не
+            // требует (футер открыт), не спрашиваем пароль
+            _ if password_required
+                && !auraarc_core::archives::aura_is_kem(&path) =>
+            {
+                // пароль неизвестен — запрос через оверлей
+                if self.busy_notify(cx) {
+                    return;
+                }
+                self.ask_password(
+                    PwMode::Delete,
+                    path,
+                    PathBuf::new(),
+                    Some(indices),
+                    cx,
+                );
+            }
+            _ => {
+                if self.busy_notify(cx) {
+                    return;
+                }
+                let handle = rewrite::run_delete(path.clone(), indices, None);
+                let subtitle = path.to_string_lossy().to_string();
+                let gw = crate::cliwin::gui_open(
+                    "AuraArc — Удаление",
+                    "Изменение архива",
+                    &subtitle,
+                    handle.cleanup.clone(),
+                    handle.cancel.clone(),
+                    handle.pause.clone(),
+                    self.settings.dark_theme,
+                    cx,
+                );
+                let result_dir = path
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_path_buf();
+                self.begin_op_edited_result_w(
+                    "Удаление из архива…",
+                    handle,
+                    gw,
+                    result_dir,
+                    cx,
+                );
+            }
+        }
     }
 
     /// Добавить файлы/каталоги в открытый архив (пересборка).
