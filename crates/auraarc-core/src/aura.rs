@@ -632,6 +632,12 @@ pub fn read_trailer(bytes: &[u8]) -> Option<(u64, u64, u64, [u8; 32], u32)> {
     if footer_offset.checked_add(footer_len)? != data_end {
         return None;
     }
+    // Раунд 58 (69): злонамеренный трейлер не заставляет резервировать
+    // произвольный объём — длина футера обязана быть в лимитах ещё до
+    // любого чтения/выделения (иначе u64::MAX → паника/OOM).
+    if !(20..=MAX_AURA_FOOTER_BYTES as u64).contains(&footer_len) {
+        return None;
+    }
     let total_orig = u64::from_le_bytes(t[32..40].try_into().ok()?);
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&t[40..72]);
@@ -734,11 +740,17 @@ pub fn set_archive_uid(
 pub fn read_archive_uid(path: &Path) -> Option<String> {
     let arc_path = crate::volumes::resolve_archive_file(path).ok()?;
     let (footer_offset, footer_len, total_orig, _, flags) = read_trailer_file(&arc_path)?;
-    if flags & FLAG_ENCRYPTED != 0 && footer_len == 0 {
+    // Раунд 58 (69): границы проверяются ДО выделения буфера: трейлер
+    // может объявить футер в 16 ЭБ или за концом файла. Для многотомника
+    // total_len() — суммарная длина, смещения в трейлере глобальные.
+    let mut r = crate::volumes::AuraReader::open(&arc_path).ok()?;
+    let total_len = r.total_len().ok()?;
+    let footer_len = usize::try_from(footer_len).ok()?;
+    let footer_end = footer_offset.checked_add(footer_len as u64)?;
+    if footer_len < 20 || footer_len > MAX_AURA_FOOTER_BYTES || footer_end > total_len {
         return None;
     }
-    let mut r = crate::volumes::AuraReader::open(&arc_path).ok()?;
-    let mut footer = vec![0u8; usize::try_from(footer_len).ok()?];
+    let mut footer = vec![0u8; footer_len];
     r.read_at(footer_offset, &mut footer).ok()?;
     let index = parse_footer(&footer, total_orig, flags).ok()?;
     let s = index
@@ -6798,7 +6810,33 @@ mod hostile_tests {
     }
 
     #[test]
-    fn corrupted_footer_hash_detected() {
+    fn hostile_trailer_footer_len_is_rejected_by_parser() {
+    let fh = blake3::hash(b"x");
+    let too_big = build_trailer(MAX_AURA_FOOTER_BYTES as u64 + 1, 0, 0, fh.as_bytes(), 0).unwrap();
+    assert!(read_trailer(&too_big).is_none(), "футер больше лимита не должен приниматься");
+    let too_small = build_trailer(19, 0, 0, fh.as_bytes(), 0).unwrap();
+    assert!(read_trailer(&too_small).is_none(), "футер короче минимума не должен приниматься");
+}
+
+#[test]
+fn read_archive_uid_rejects_footer_outside_file() {
+    let d = std::env::temp_dir().join(format!("aura_uid_bounds_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let arc = d.join("hostile.aura");
+    let mut bytes = vec![0u8; 4096];
+    let fh = blake3::hash(&bytes);
+    bytes.extend_from_slice(&build_trailer(1024 * 1024, 0, 0, fh.as_bytes(), 0).unwrap());
+    std::fs::write(&arc, &bytes).unwrap();
+    assert!(
+        read_archive_uid(&arc).is_none(),
+        "футер за концом файла не должен читаться"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn corrupted_footer_hash_detected() {
         let d = std::env::temp_dir().join(format!("aura_corr_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let src = d.join("src");

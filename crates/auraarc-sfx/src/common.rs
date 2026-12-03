@@ -136,8 +136,12 @@ pub fn extract_sfx_payload(
     target: &std::path::Path,
     password: Option<&str>,
 ) -> Result<(), String> {
-    let (index, _, _) =
-        auraarc_core::aura::open_index(arc).map_err(|e| e.to_string())?;
+    // Раунд 58 (69): зашифрованный payload запечатан — индекс требует
+    // секрет. Без этого установщик с паролем payload ВСЕГДА падал на
+    // «Требуется пароль», хотя пароль уже ввели (или передали /P=).
+    let secret = password.map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
+    let (index, _, _) = auraarc_core::aura::open_index_secret(arc, secret.as_ref())
+        .map_err(|e| e.to_string())?;
     auraarc_core::aura::extract_aura(
         arc,
         target,
@@ -202,7 +206,14 @@ pub fn extract_with_progress_ui(
             // раунд 54: процент по байтам (гладкий) при известном объёме
             // Раунд 58 (48): totals напрямую из индекса .aura (без list_totals,
             // тянущего aura-arc)
-            let totals = auraarc_core::aura::open_index(&arc2).ok().and_then(|(idx, _, _)| {
+            // Раунд 58 (69): тоталы прогресса тоже требуют секрет для
+    // зашифрованного payload (иначе окно показывает неопределённость).
+    let progress_secret = pass_owned
+        .as_deref()
+        .map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
+    let totals = auraarc_core::aura::open_index_secret(&arc2, progress_secret.as_ref())
+        .ok()
+        .and_then(|(idx, _, _)| {
                 let files = idx.files.iter().filter(|f| !f.is_dir);
                 let bytes: u64 = files.clone().map(|f| f.size).sum();
                 Some((bytes, files.count() as u64))
@@ -474,7 +485,29 @@ mod tests {
     }
 
     #[test]
-    fn stage_move_rollback_restores_overwritten() {
+    #[test]
+fn sealed_payload_requires_and_uses_password() {
+    let base = tmp("sealed");
+    let src = base.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"secret payload").unwrap();
+    let arc = base.join("payload.aura");
+    auraarc_core::aura::compress_aura_pw(&[src], &arc, 4, Some("pw1")).unwrap();
+    let out = base.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    // Раунд 58 (69): без пароля футер запечатан — честная ошибка
+    assert!(extract_sfx_payload(&arc, &out, None).is_err());
+    // с паролем — индекс открывается, данные извлекаются
+    extract_sfx_payload(&arc, &out, Some("pw1")).unwrap();
+    assert_eq!(
+        std::fs::read(out.join("src").join("a.txt")).unwrap(),
+        b"secret payload"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stage_move_rollback_restores_overwritten() {
         // Раунд 58 (44): аудит L-3 — ошибка переноса откатывает и созданное,
         // и перезаписанное
         let base = tmp("rb");

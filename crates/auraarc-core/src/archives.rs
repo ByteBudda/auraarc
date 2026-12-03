@@ -589,7 +589,13 @@ pub fn list_totals(path: &Path, password: Option<&str>) -> Option<(u64, u64)> {
 pub fn is_aura(path: &Path) -> bool {
     // после обрыва append трейлера в хвосте может не быть — тогда архив
     // опознаётся обратным сканом (open_index), а не только по последним 96 Б
-    crate::aura::read_trailer_file(path).is_some() || crate::aura::open_index(path).is_ok()
+    crate::aura::read_trailer_file(path).is_some()
+        // Раунд 58 (69): обрыв append мог затереть трейлер, но заголовок
+        // шифрования (AURACR0x, 64 Б в начале) остался. Без этой ветки
+        // зашифрованный .aura опознавался как «не aura» — правка шла мимо
+        // append, и резервный трейлер/ключ не использовались.
+        || crate::aura::read_crypto_mode(path).is_some()
+        || crate::aura::open_index(path).is_ok()
 }
 
 pub fn list_entries_with_password(
