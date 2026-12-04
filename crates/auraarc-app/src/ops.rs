@@ -1212,14 +1212,22 @@ pub fn run_build_sfx(
                         .suffix(".exe")
                         .tempfile()
                         .map_err(|e| e.to_string())?;
-                    let tmp_stub = tmp_stub_file.path().to_path_buf();
+                    // Раунд 58 (76), жалоба: «файл занят» при вставке иконки.
+                    // Причина 1: tempfile держал ОТКРЫТЫЙ ХЕНДЛ нашего же
+                    // процесса, а BeginUpdateResourceW открывает файл на
+                    // запись — sharing violation («занят другим процессом»).
+                    // Хендл закрывается сразу, остаётся только путь.
+                    let tmp_stub = tmp_stub_file.into_temp_path();
+                    let tmp_stub_path = tmp_stub.to_path_buf();
                     let embedded = (|| -> Result<Vec<u8>, String> {
-                        std::fs::write(&tmp_stub, &stub)
-                            .map_err(|e| format!("{}: {e}", tmp_stub.display()))?;
-                        auraarc_sfx::embed::embed_icon_in_exe(&tmp_stub, &ico)?;
-                        std::fs::read(&tmp_stub).map_err(|e| format!("{}: {e}", tmp_stub.display()))
+                        std::fs::write(&tmp_stub_path, &stub).map_err(|e| {
+                            format!("{}: {e}", tmp_stub_path.display())
+                        })?;
+                        auraarc_sfx::embed::embed_icon_in_exe(&tmp_stub_path, &ico)?;
+                        std::fs::read(&tmp_stub_path)
+                            .map_err(|e| format!("{}: {e}", tmp_stub_path.display()))
                     })();
-                    drop(tmp_stub_file); // файл-времянка удаляется сама
+                    drop(tmp_stub); // файл-времянка удаляется сама
                     match embedded {
                         Ok(s) => s,
                         Err(e) => {

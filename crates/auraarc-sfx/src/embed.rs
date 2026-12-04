@@ -19,6 +19,7 @@ use windows::Win32::Foundation::{HANDLE, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     BeginUpdateResourceW, EndUpdateResourceW, EnumResourceLanguagesW, EnumResourceNamesW,
     LoadLibraryExW, UpdateResourceW, ENUMRESLANGPROCW, ENUMRESNAMEPROCW, LOAD_LIBRARY_AS_DATAFILE,
+            LOAD_LIBRARY_AS_IMAGE_RESOURCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_ICON};
 
@@ -52,8 +53,12 @@ unsafe fn find_group(hmod: HMODULE) -> Result<Option<(u16, u16)>, String> {
         if slot.is_none() {
             *slot = res_id(name);
         }
-        // достаточно первого имени — перечисление можно прервать
-        windows::Win32::Foundation::BOOL(0)
+        // Раунд 58 (76), жалоба «файл занят»: FALSE от колбэка — штатный
+        // способ прервать, EnumResourceNamesW вернёт FALSE и GetLastError
+        // будет мусорным (0x3b02 от LoadLibraryEx) — это трактовалось как
+        // ошибка перечисления и вставка иконки всегда срывалась.
+        // RT_GROUP_ICON в стабе 1-2, перебираем все без прерывания.
+        windows::Win32::Foundation::BOOL(1)
     }
     unsafe extern "system" fn lang_proc(
         _: HMODULE,
@@ -66,7 +71,7 @@ unsafe fn find_group(hmod: HMODULE) -> Result<Option<(u16, u16)>, String> {
         if slot.is_none() {
             *slot = Some(lang);
         }
-        windows::Win32::Foundation::BOOL(0)
+        windows::Win32::Foundation::BOOL(1)
     }
     let mut first: Option<u16> = None;
     let cb: ENUMRESNAMEPROCW = Some(name_proc);
@@ -79,7 +84,9 @@ unsafe fn find_group(hmod: HMODULE) -> Result<Option<(u16, u16)>, String> {
     if !listed.as_bool() {
         let le = windows::Win32::Foundation::GetLastError();
         // ERROR_RESOURCE_TYPE_NOT_FOUND (1813) — группы нет вообще: это
-        // норма для лайт-стаба, новая группа создаётся с ID 1
+        // норма для лайт-стаба, новая группа создаётся с ID 1.
+        // Раунд 58 (76): колбэки больше не прерывают перечисление, поэтому
+        // здесь FALSE — только честная ошибка.
         if le.0 == 1813 {
             return Ok(None);
         }
@@ -170,15 +177,36 @@ pub fn embed_icon_in_exe(exe: &std::path::Path, ico: &[u8]) -> Result<(), String
         let hmod = LoadLibraryExW(
             PCWSTR::from_raw(wide.as_ptr()),
             None,
-            LOAD_LIBRARY_AS_DATAFILE,
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
         )
         .map_err(|e| format!("LoadLibraryExW: {e}"))?;
         let group = find_group(hmod)?;
         let old_icons = enum_icon_resources(hmod);
         let _ = windows::Win32::Foundation::FreeLibrary(hmod);
 
-        let h = BeginUpdateResourceW(PCWSTR::from_raw(wide.as_ptr()), false)
-            .map_err(|e| format!("BeginUpdateResourceW: {e}"))?;
+        let h = {
+            // Раунд 58 (76), жалоба: «файл занят» при вставке иконки.
+            // Причина 2: свежезаписанный .exe на миг открывает антивирус
+            // (Defender сканирует перед подписью закрытия) — ретраи на
+            // sharing/lock violation решают.
+            const RETRIES: usize = 8;
+            let mut attempt = 0usize;
+            loop {
+                match BeginUpdateResourceW(PCWSTR::from_raw(wide.as_ptr()), false) {
+                    Ok(h) => break h,
+                    Err(e) => {
+                        // windows 0.58: HRESULT::from_win32 принимает сырой код
+                        let raw = e.code().0 & 0xFFFF;
+                        let transient = matches!(raw, 32 | 33); // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+                        attempt += 1;
+                        if !transient || attempt >= RETRIES {
+                            return Err(format!("BeginUpdateResourceW: {e}"));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(150 * attempt as u64));
+                    }
+                }
+            }
+        };
 
         // ошибка очистки ресурсов → откат (диск не тронут)
         let rollback = |h: HANDLE, e: String| -> String {
@@ -241,7 +269,7 @@ pub fn has_group_icon(exe: &std::path::Path) -> bool {
         let Ok(hmod) = LoadLibraryExW(
             PCWSTR::from_raw(wide.as_ptr()),
             None,
-            LOAD_LIBRARY_AS_DATAFILE,
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
         ) else {
             return false;
         };
