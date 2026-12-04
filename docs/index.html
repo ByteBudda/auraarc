@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AuraArc — архиватор для Windows с пост-квантовым шифрованием</title>
-<meta name="description" content="Нативный архиватор для Windows: собственный кодек HYBR (22 уровня), ML-KEM-768 и XChaCha20-Poly1305, BLAKE3-проверка каждого чанка, многотомные .aura и SFX-установщики. Открытый код, без внешних DLL.">
+<meta name="description" content="Нативный архиватор для Windows: собственный кодек HYBR (22 уровня .aura, 9 профилей), ML-KEM-768 и XChaCha20-Poly1305, BLAKE3-проверка каждого чанка, многотомные .aura и SFX-установщики. Открытый код, без внешних DLL.">
 <meta name="author" content="AuraArc">
 <meta name="theme-color" content="#0d111c" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f4f6fb" media="(prefers-color-scheme: light)">
@@ -98,11 +98,11 @@
     </a>
     <nav class="nav" id="nav" aria-label="Основная навигация">
       <a href="#features">Возможности</a>
+      <a href="#codec">Кодек</a>
       <a href="#security">Безопасность</a>
       <a href="#formats">Форматы</a>
       <a href="#sfx">SFX</a>
       <a href="#cli">CLI</a>
-      <a href="#download">Скачать</a>
     </nav>
     <div class="header-actions">
       <button class="icon-btn" id="themeToggle" type="button" aria-label="Переключить тему" aria-pressed="false">
@@ -131,7 +131,7 @@
       <div class="hero-copy">
         <p class="eyebrow"><span class="dot"></span> Windows 10/11 · x64 · v0.3.0 · Rust + GPUI</p>
         <h1>Архивы,<br>которым можно <span class="grad">доверять</span>.</h1>
-        <p class="lede">AuraArc — нативный архиватор для Windows с собственным кодеком <b>HYBR</b> и пост-квантовым шифрованием. Двадцать два уровня сжатия, проверка <b>каждого чанка</b> через BLAKE3 и установщики SFX — без внешних DLL.</p>
+        <p class="lede">AuraArc — нативный архиватор для Windows с собственным кодеком <b>HYBR</b> и пост-квантовым шифрованием. Двадцать два уровня сжатия (девять профилей HYBR), проверка <b>каждого чанка</b> через BLAKE3 и установщики SFX — без внешних DLL.</p>
         <div class="cta-row">
           <a class="btn btn-primary btn-lg" href="https://github.com/ByteBudda/auraarc/releases/latest" target="_blank" rel="noopener">
             <svg class="i" aria-hidden="true"><use href="#i-download"></use></svg>
@@ -230,7 +230,7 @@
 
   <section class="stats" aria-label="Ключевые цифры">
     <div class="wrap stats-grid">
-      <div class="stat"><b>22</b><span>уровня HYBR</span></div>
+      <div class="stat"><b>22</b><span>уровня .aura</span></div>
       <div class="stat"><b>18+</b><span>форматов на чтение</span></div>
       <div class="stat"><b>293</b><span>автотеста</span></div>
       <div class="stat"><b>0</b><span>внешних DLL</span></div>
@@ -251,7 +251,7 @@
             <h3>Собственный кодек HYBR</h3>
             <span class="tag">codec</span>
           </div>
-          <p>Split-LZ, BCJ2-фильтры и rANS-энтропия с оптимальным DP-парсингом на уровне 9. Двадцать два профиля сжатия — от быстрых до максимальных.</p>
+          <p>Split-LZ на пять потоков, BCJ2/RIP и дельта-трансформы, rANS order-1/order-0 и tANS-фолбэк. Шкала 0–22 сводится к девяти профилям HYBR; на L9 включаются DP-разбор и цепочечный LDM.</p>
         </article>
         <article class="card reveal" style="--d:.06s">
           <div class="card-top">
@@ -283,7 +283,7 @@
             <h3>SFX-установщики</h3>
             <span class="tag">setup</span>
           </div>
-          <p>Один <code>Setup.exe</code>: ярлыки, каталог установки, тихий режим <code>/S</code>, права администратора. Lite-режим — только распаковка.</p>
+          <p>Один <code>Setup.exe</code>: ярлыки, каталог установки, тихий режим <code>/S</code>, права администратора. Lite-режим — только распаковка. Payload — только <code>.aura</code>.</p>
         </article>
         <article class="card reveal" style="--d:.22s">
           <div class="card-top">
@@ -294,6 +294,102 @@
           <p>7z, zip, tar-семейство, rar/cab/cpio/ar/lha на чтение. Контекстное меню «Сжать в архив», drag&amp;drop и ассоциации файлов.</p>
         </article>
       </div>
+    </div>
+  </section>
+
+  <section class="section" id="codec">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="eyebrow"><span class="dot"></span> Движок</p>
+        <h2>HYBR: пять потоков вместо одного</h2>
+        <p class="lede">Каждый чанк до 32 МиБ проходит сканер, трансформы и Split-LZ. Литералы, токены, слоты, длины и биты смещений сжимаются отдельно — так rANS видит статистику, которую смешанный поток размывает.</p>
+      </div>
+      <div class="codec-grid">
+        <div class="codec-steps reveal">
+          <div class="codec-step">
+            <span class="step-num">01</span>
+            <div>
+              <b>Сканер и FastCDC</b>
+              <p>Энтропийная проба относит блок к коду, тексту, PCM или уже сжатым данным. Границы режутся FastCDC по 16–256 КиБ, а BLAKE3-хеш сегмента ищется в глобальном индексе дедупликации.</p>
+            </div>
+          </div>
+          <div class="codec-step">
+            <span class="step-num">02</span>
+            <div>
+              <b>Трансформы под данные</b>
+              <p>Для x86 — BCJ, BCJ2 и BCJ2 с RIP: CALL, JMP и Jcc уходят в отдельные потоки. Для PCM — дельта со сдвигом 1–4 байта и word-дельта 16/32/64. Трансформ применяется только при выигрыше.</p>
+            </div>
+          </div>
+          <div class="codec-step">
+            <span class="step-num">03</span>
+            <div>
+              <b>Матчер и Split-LZ</b>
+              <p>Четырёхканальные set-associative таблицы hash4/hash8, ленивый разбор, а на L9 — цепочечный LDM и DP-парсинг. Найденные совпадения раскладываются на пять независимых потоков.</p>
+            </div>
+          </div>
+          <div class="codec-step">
+            <span class="step-num">04</span>
+            <div>
+              <b>Энтропия и контейнер</b>
+              <p>Литералы — rANS order-1 с 64 контекстами, служебные потоки — order-0; для них же пробуется tANS. Если Split-LZ не короче RAW, чанк остаётся несжатым.</p>
+            </div>
+          </div>
+        </div>
+        <div class="reveal" style="--d:.08s">
+          <div class="stack-card codec-streams">
+            <div class="stack-head"><b>Split-LZ · пять потоков</b><span class="badge">HYBR v5</span></div>
+            <div class="stream-row">
+              <span class="stream-id">L</span>
+              <div><b>Литералы</b><small>rANS order-1 · 64 контекста</small></div>
+              <span class="stream-src">байты</span>
+            </div>
+            <div class="stream-row">
+              <span class="stream-id">T</span>
+              <div><b>Токены</b><small>опкоды match / literal / rep</small></div>
+              <span class="stream-src">order-0</span>
+            </div>
+            <div class="stream-row">
+              <span class="stream-id">S</span>
+              <div><b>Слоты смещений</b><small>классы дистанций</small></div>
+              <span class="stream-src">order-0</span>
+            </div>
+            <div class="stream-row">
+              <span class="stream-id">E</span>
+              <div><b>Доп. длины</b><small>хвосты длин совпадений</small></div>
+              <span class="stream-src">order-0</span>
+            </div>
+            <div class="stream-row">
+              <span class="stream-id">B</span>
+              <div><b>Биты смещений</b><small>младшие биты дистанции</small></div>
+              <span class="stream-src">raw</span>
+            </div>
+            <p class="stack-note">Боковые BCJ2-потоки CALL / JMP / Jcc и RIP-адреса хранятся отдельными дескрипторами рядом с этой пятёркой.</p>
+          </div>
+        </div>
+      </div>
+      <div class="codec-facts reveal">
+        <div class="codec-fact">
+          <svg class="i" aria-hidden="true"><use href="#i-layers"></use></svg>
+          <b>Дедупликация</b>
+          <p>Одинаковые FastCDC-сегменты хранятся один раз: BLAKE3 → ссылка на блок, смещение и длину — внутри и между файлами.</p>
+        </div>
+        <div class="codec-fact">
+          <svg class="i" aria-hidden="true"><use href="#i-archive"></use></svg>
+          <b>Preflate и PNG</b>
+          <p>PNG и deflate-контейнеры (ZIP, DOCX и др.) разбираются на журнал реконструкции и сырые данные, а собираются байт-в-байт.</p>
+        </div>
+        <div class="codec-fact">
+          <svg class="i" aria-hidden="true"><use href="#i-shield"></use></svg>
+          <b>Reed–Solomon FEC</b>
+          <p>Группы до 128 × 64 КиБ и два шарда чётности: до двух повреждённых шардов в группе восстанавливаются. Паритет пишется, только когда окупается.</p>
+        </div>
+        <div class="codec-fact">
+          <svg class="i" aria-hidden="true"><use href="#i-zap"></use></svg>
+          <b>Девять профилей</b>
+          <p>Пользовательская шкала 0–22 сводится к девяти профилям HYBR — от быстрого L1 до L9 с DP-разбором и LDM.</p>
+        </div>
+      </div>
+      <p class="codec-audit reveal">Замеры и известные ограничения описаны в <a href="https://github.com/ByteBudda/auraarc/blob/main/CODEC_AUDIT_2026-12-02.md" target="_blank" rel="noopener">аудите кодека</a>.</p>
     </div>
   </section>
 
@@ -500,7 +596,7 @@ AuraArc.exe C:\Photos.aura</pre>
       <div class="faq">
         <details class="reveal">
           <summary>Чем .aura отличается от 7z и zip?</summary>
-          <div class="faq-body">Это собственный формат AuraArc: кодек HYBR с 22 уровнями, пост-квантовое шифрование ML-KEM-768, XChaCha20-Poly1305 на каждый чанк, дедупликация по BLAKE3 и запечатанный индекс. 7z и zip поддерживаются для совместимости, но не дают такой связки шифрования и проверки целостности.</div>
+          <div class="faq-body">Это собственный формат AuraArc: кодек HYBR (девять профилей на шкале 0–22), пост-квантовое шифрование ML-KEM-768, XChaCha20-Poly1305 на каждый чанк, дедупликация FastCDC-сегментов по BLAKE3 и запечатанный индекс. 7z и zip поддерживаются для совместимости, но не дают такой связки шифрования и проверки целостности.</div>
         </details>
         <details class="reveal">
           <summary>Открою ли .aura в 7-Zip или WinRAR?</summary>
@@ -546,6 +642,7 @@ AuraArc.exe C:\Photos.aura</pre>
         <h4>Продукт</h4>
         <ul>
           <li><a href="#features">Возможности</a></li>
+          <li><a href="#codec">Кодек</a></li>
           <li><a href="#security">Безопасность</a></li>
           <li><a href="#formats">Форматы</a></li>
           <li><a href="#download">Скачать</a></li>
@@ -558,6 +655,7 @@ AuraArc.exe C:\Photos.aura</pre>
           <li><a href="https://github.com/ByteBudda/auraarc/blob/main/DevLog.md" target="_blank" rel="noopener">DevLog <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
           <li><a href="https://github.com/ByteBudda/auraarc/blob/main/ROADMAP.md" target="_blank" rel="noopener">Roadmap <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
           <li><a href="https://github.com/ByteBudda/auraarc/blob/main/SECURITY_AUDIT_2026-12-02.md" target="_blank" rel="noopener">Аудит безопасности <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
+          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/CODEC_AUDIT_2026-12-02.md" target="_blank" rel="noopener">Аудит кодека <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
         </ul>
       </div>
       <div class="footer-col">

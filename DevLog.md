@@ -1691,3 +1691,13 @@ settings.json сохранена: однократная миграция в vau
   переведены (70 cliwin + 12 ops + 3 rewrite, включая многострочные).
 - state.rs ow_replace: KEM-ветка без clone().unwrap() — if let Some(sk),
   ключ всегда Some после гейта (is_kem && kem_sk.is_none() → выход).
+
+## Раунд 58 (74) — установка собирается под MSVC (44 МБ вместо 66)
+Жалоба: «cargo build --release даёт нормальный exe, а твои сборки
+существенно больше». Причина: дефолтный build — x86_64-pc-windows-msvc
+(44 МБ), рабочие сборки — windows-gnu через llvm-mingw (66 МБ). Разница
+системная (mingw-рантайм + DWARF-EH + встройки std: +27% даже на
+sfx-lite), ICF/--gc-sections у ld.lld экономят лишь ~13 КБ.
+Решение: установка — target/release (MSVC), 293 теста зелёные,
+44 210 688 байт; gnu-таргет остаётся вторым (для сборок вне машины с
+MSVC-SDK), config дополнен link-argами --gc-sections/--icf=all.
