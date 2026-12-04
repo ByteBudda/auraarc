@@ -41,22 +41,27 @@ pub struct Settings {
     pub recent: Vec<String>,
     /// Раунд 58 (39): путь к файлу ключа ML-KEM (.key от save_pair_file);
     /// нужен для распаковки/добавления в KEM-архивы из GUI.
-    #[serde(default)]
+    /// Раунд 58 (72): vault — единственный источник НА ДИСКЕ; поля ниже
+    /// НЕ сериализуются (plaintext-зеркало в settings.json удалено) и
+    /// служат только рантайм-кэшем, заполняемым из хранилища при
+    /// разблокировке. Десериализация оставлена: старый settings.json
+    /// однократно мигрирует в vault при настройке мастер-пароля.
+    #[serde(default, skip_serializing)]
     pub kem_keyfile: Option<String>,
     /// Раунд 58 (49): контейнер ключей — все .key, добавленные в
     /// приложение (свои и чужие). Файлы хранятся с защищённым DACL
     /// (save_pair_file); активный — kem_keyfile.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub kem_keys: Vec<String>,
     /// Раунд 58 (49): память «архив → ключ»: нормализованный путь архива
     /// → путь файла ключа; подставляется автоматически при операциях.
     /// Раунд 58 (50): ключ «uid:<hex>» — привязка по uid архива (переживает
     /// перенос/переименование файла), ключ-путь — для старых архивов.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub kem_archive_keys: std::collections::HashMap<String, String>,
     /// Раунд 58 (50): человекочитаемые имена ключей (карточки):
     /// путь файла ключа → имя («ООО «Аура»», «ИП Сидоров»).
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub kem_key_labels: std::collections::HashMap<String, String>,
 }
 

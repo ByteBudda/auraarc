@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="ru" class="no-js">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AuraArc — архиватор для Windows с пост-квантовым шифрованием</title>
+<meta name="description" content="Нативный архиватор для Windows: собственный кодек HYBR (22 уровня), ML-KEM-768 и XChaCha20-Poly1305, BLAKE3-проверка каждого чанка, многотомные .aura и SFX-установщики. Открытый код, без внешних DLL.">
+<meta name="author" content="AuraArc">
+<meta name="theme-color" content="#0d111c" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f4f6fb" media="(prefers-color-scheme: light)">
+<link rel="canonical" href="https://bytebudda.github.io/auraarc/">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="assets/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<link rel="stylesheet" href="style.css">
+<script>
+(function () {
+  var d = document.documentElement;
+  d.classList.remove('no-js');
+  d.classList.add('js');
+  var t = null;
+  try { t = localStorage.getItem('auraarc-theme'); } catch (e) {}
+  if (t !== 'light' && t !== 'dark') {
+    t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  d.setAttribute('data-theme', t);
+})();
+</script>
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:site_name" content="AuraArc">
+<meta property="og:title" content="AuraArc — архивы, которым можно доверять">
+<meta property="og:description" content="Собственный кодек HYBR, пост-квантовое шифрование ML-KEM-768, XChaCha20-Poly1305 и BLAKE3 на каждый чанк. Многотомные .aura и SFX-установщики для Windows.">
+<meta property="og:url" content="https://bytebudda.github.io/auraarc/">
+<meta property="og:image" content="https://bytebudda.github.io/auraarc/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="AuraArc — архиватор с пост-квантовым шифрованием">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="AuraArc — архивы, которым можно доверять">
+<meta name="twitter:description" content="Нативный архиватор для Windows: HYBR, ML-KEM-768, XChaCha20-Poly1305, BLAKE3, многотомные .aura и SFX-установщики.">
+<meta name="twitter:image" content="https://bytebudda.github.io/auraarc/assets/og.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "AuraArc",
+  "applicationCategory": "UtilitiesApplication",
+  "operatingSystem": "Windows 10, Windows 11",
+  "softwareVersion": "0.3.0",
+  "url": "https://bytebudda.github.io/auraarc/",
+  "downloadUrl": "https://github.com/ByteBudda/auraarc/releases/latest",
+  "isAccessibleForFree": true,
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "RUB" },
+  "description": "Архиватор для Windows с собственным кодеком HYBR, пост-квантовым шифрованием ML-KEM-768, XChaCha20-Poly1305 и проверкой целостности BLAKE3."
+}
+</script>
+</head>
+<body id="top">
+
+<a class="skip-link" href="#main">Перейти к содержимому</a>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="m21 8-9-5-9 5 9 5 9-5Z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 3 14h8l-1 8 11-14h-8l1-6Z"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-3.5 8-10V5l-8-3-8 3v7c0 6.5 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></symbol>
+  <symbol id="i-package" viewBox="0 0 24 24"><path d="M16.5 9.4 7.55 4.24"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="M3.27 6.96 12 12.01l8.73-5.05"/><path d="M12 22.08V12"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m20 6-11 11-5-5"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.19-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.7 0 0 .84-.28 2.75 1.05A9.4 9.4 0 0 1 12 6.8c.85 0 1.71.12 2.51.34 1.91-1.33 2.75-1.05 2.75-1.05.55 1.4.2 2.44.1 2.7.64.72 1.03 1.63 1.03 2.75 0 3.94-2.34 4.81-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.47-.01 2.81 0 .27.18.59.69.49A10.03 10.03 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 3h7v7"/><path d="M21 3 10 14"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></symbol>
+  <symbol id="i-windows" viewBox="0 0 24 24"><path d="M3 5.5 10 4v7H3zM12 3.8 21 2v9h-9zM3 13h7v7l-7-1.5zM12 13h9v9l-9-1.8z"/></symbol>
+</svg>
+
+<header class="site-header" id="header">
+  <div class="wrap header-inner">
+    <a class="brand" href="#top" aria-label="AuraArc — в начало страницы">
+      <span class="brand-mark" aria-hidden="true">A</span>
+      <span>AuraArc</span>
+    </a>
+    <nav class="nav" id="nav" aria-label="Основная навигация">
+      <a href="#features">Возможности</a>
+      <a href="#security">Безопасность</a>
+      <a href="#formats">Форматы</a>
+      <a href="#sfx">SFX</a>
+      <a href="#cli">CLI</a>
+      <a href="#download">Скачать</a>
+    </nav>
+    <div class="header-actions">
+      <button class="icon-btn" id="themeToggle" type="button" aria-label="Переключить тему" aria-pressed="false">
+        <svg class="i icon-only-dark" aria-hidden="true"><use href="#i-sun"></use></svg>
+        <svg class="i icon-only-light" aria-hidden="true"><use href="#i-moon"></use></svg>
+      </button>
+      <a class="btn btn-primary btn-sm header-cta" href="https://github.com/ByteBudda/auraarc/releases/latest" target="_blank" rel="noopener">
+        <svg class="i" aria-hidden="true"><use href="#i-download"></use></svg>
+        Скачать
+      </a>
+      <button class="icon-btn nav-toggle" id="navToggle" type="button" aria-label="Открыть меню" aria-expanded="false" aria-controls="nav">
+        <svg class="i icon-only-dark" aria-hidden="true"><use href="#i-menu"></use></svg>
+        <svg class="i icon-only-light" aria-hidden="true"><use href="#i-menu"></use></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+  <section class="hero">
+    <div class="hero-orb orb-1" aria-hidden="true"></div>
+    <div class="hero-orb orb-2" aria-hidden="true"></div>
+    <div class="hero-orb orb-3" aria-hidden="true"></div>
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="dot"></span> Windows 10/11 · x64 · v0.3.0 · Rust + GPUI</p>
+        <h1>Архивы,<br>которым можно <span class="grad">доверять</span>.</h1>
+        <p class="lede">AuraArc — нативный архиватор для Windows с собственным кодеком <b>HYBR</b> и пост-квантовым шифрованием. Двадцать два уровня сжатия, проверка <b>каждого чанка</b> через BLAKE3 и установщики SFX — без внешних DLL.</p>
+        <div class="cta-row">
+          <a class="btn btn-primary btn-lg" href="https://github.com/ByteBudda/auraarc/releases/latest" target="_blank" rel="noopener">
+            <svg class="i" aria-hidden="true"><use href="#i-download"></use></svg>
+            Скачать AuraArc
+          </a>
+          <a class="btn btn-ghost btn-lg" href="https://github.com/ByteBudda/auraarc" target="_blank" rel="noopener">
+            <svg class="i" aria-hidden="true"><use href="#i-github"></use></svg>
+            Код на GitHub
+          </a>
+        </div>
+        <ul class="hero-points">
+          <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg> Открытый исходный код</li>
+          <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg> Без внешних DLL</li>
+          <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg> Полностью офлайн</li>
+        </ul>
+      </div>
+
+      <div class="hero-visual">
+        <div class="visual">
+          <div class="window" aria-hidden="true">
+            <div class="win-bar">
+              <div class="win-brand"><span class="win-mark">A</span><span>AuraArc</span></div>
+              <div class="win-title">Новый архив</div>
+              <div class="win-controls"><span>—</span><span>▢</span><span>×</span></div>
+            </div>
+            <div class="win-body">
+              <aside class="win-side">
+                <div class="win-nav"><svg class="i"><use href="#i-home"></use></svg> Главная</div>
+                <div class="win-nav"><svg class="i"><use href="#i-folder"></use></svg> Обзор</div>
+                <div class="win-nav active"><svg class="i"><use href="#i-plus"></use></svg> Создать</div>
+                <div class="win-nav"><svg class="i"><use href="#i-box"></use></svg> SFX</div>
+                <div class="win-nav"><svg class="i"><use href="#i-gear"></use></svg> Настройки</div>
+                <div class="win-side-foot"><span class="mini-chip">HYBR · 9</span></div>
+              </aside>
+              <div class="win-main">
+                <div class="win-head">
+                  <div>
+                    <div class="win-h">Создать архив</div>
+                    <div class="win-sub">C:\Archives\work.aura</div>
+                  </div>
+                  <span class="win-btn">Обзор…</span>
+                </div>
+                <div class="win-drop">
+                  <svg class="i"><use href="#i-folder"></use></svg>
+                  <div><b>Перетащите файлы и папки</b><span>или нажмите, чтобы выбрать</span></div>
+                </div>
+                <div class="win-list-head"><span>Источники · 3</span><span>12,4 ГБ</span></div>
+                <div class="win-row">
+                  <span class="fic img">PNG</span>
+                  <div class="fname">textures\atlas.png<span>4,2 ГБ</span></div>
+                  <span class="fmeta">FastCDC</span>
+                </div>
+                <div class="win-row">
+                  <span class="fic">ZZ</span>
+                  <div class="fname">backup\sources.7z<span>3,8 ГБ</span></div>
+                  <span class="fmeta">preflate</span>
+                </div>
+                <div class="win-row">
+                  <span class="fic doc">DOC</span>
+                  <div class="fname">docs\spec-final.pdf<span>4,4 ГБ</span></div>
+                  <span class="fmeta">BCJ2</span>
+                </div>
+                <div class="win-opts">
+                  <div class="opt">
+                    <div class="opt-label">Формат</div>
+                    <div class="chips-mini"><span class="on">.aura</span><span>7z</span><span>zip</span></div>
+                  </div>
+                  <div class="opt">
+                    <div class="opt-label">Уровень <span class="slider-num">9</span></div>
+                    <div class="slider"><i></i></div>
+                  </div>
+                  <div class="toggles">
+                    <span class="tg on">Пароль</span>
+                    <span class="tg on">ML-KEM</span>
+                    <span class="tg">Дедуп</span>
+                    <span class="tg">Тома</span>
+                  </div>
+                </div>
+                <div class="win-actions">
+                  <span class="win-note"><svg class="i"><use href="#i-check"></use></svg> BLAKE3 по чанкам</span>
+                  <span class="win-create">Создать архив</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="progress-card" aria-hidden="true">
+            <div class="wp-top"><span>Упаковка · work.aura</span><b>68 %</b></div>
+            <div class="bar"><i></i></div>
+            <div class="wp-sub"><svg class="i"><use href="#i-shield"></use></svg> XChaCha20 · ETA 00:12</div>
+          </div>
+        </div>
+        <p class="caption">Схема интерфейса · <span>тёмное</span> и светлое стекло</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="stats" aria-label="Ключевые цифры">
+    <div class="wrap stats-grid">
+      <div class="stat"><b>22</b><span>уровня HYBR</span></div>
+      <div class="stat"><b>18+</b><span>форматов на чтение</span></div>
+      <div class="stat"><b>293</b><span>автотеста</span></div>
+      <div class="stat"><b>0</b><span>внешних DLL</span></div>
+    </div>
+  </section>
+
+  <section class="section" id="features">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="eyebrow"><span class="dot"></span> Возможности</p>
+        <h2>Всё для архивов — в одном окне</h2>
+        <p class="lede">Сжатие, шифрование, проверка целостности и установщики работают на одном движке и не требуют сторонних библиотек.</p>
+      </div>
+      <div class="cards">
+        <article class="card reveal" style="--d:.02s">
+          <div class="card-top">
+            <span class="card-ico"><svg class="i" aria-hidden="true"><use href="#i-zap"></use></svg></span>
+            <h3>Собственный кодек HYBR</h3>
+            <span class="tag">codec</span>
+          </div>
+          <p>Split-LZ, BCJ2-фильтры и rANS-энтропия с оптимальным DP-парсингом на уровне 9. Двадцать два профиля сжатия — от быстрых до максимальных.</p>
+        </article>
+        <article class="card reveal" style="--d:.06s">
+          <div class="card-top">
+            <span class="card-ico"><svg class="i" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+            <h3>Пост-квантовое шифрование</h3>
+            <span class="tag">ml-kem</span>
+          </div>
+          <p>ML-KEM-768 инкапсулирует ключ данных, пароль проходит через Argon2id, а каждый чанк шифруется XChaCha20-Poly1305.</p>
+        </article>
+        <article class="card reveal" style="--d:.1s">
+          <div class="card-top">
+            <span class="card-ico"><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg></span>
+            <h3>Целостность по чанкам</h3>
+            <span class="tag">blake3</span>
+          </div>
+          <p>BLAKE3-хеш каждого чанка и запечатанный MAC индекса: повреждение или подмена метаданных ловятся до распаковки.</p>
+        </article>
+        <article class="card reveal" style="--d:.14s">
+          <div class="card-top">
+            <span class="card-ico"><svg class="i" aria-hidden="true"><use href="#i-layers"></use></svg></span>
+            <h3>Многотомные архивы</h3>
+            <span class="tag">volumes</span>
+          </div>
+          <p><code>data-1.aura</code>, <code>data-2.aura</code>… Обзор, проверка и извлечение из любого тома — без предварительной сборки.</p>
+        </article>
+        <article class="card reveal" style="--d:.18s">
+          <div class="card-top">
+            <span class="card-ico"><svg class="i" aria-hidden="true"><use href="#i-package"></use></svg></span>
+            <h3>SFX-установщики</h3>
+            <span class="tag">setup</span>
+          </div>
+          <p>Один <code>Setup.exe</code>: ярлыки, каталог установки, тихий режим <code>/S</code>, права администратора. Lite-режим — только распаковка.</p>
+        </article>
+        <article class="card reveal" style="--d:.22s">
+          <div class="card-top">
+            <span class="card-ico"><svg class="i" aria-hidden="true"><use href="#i-windows"></use></svg></span>
+            <h3>Форматы и интеграция</h3>
+            <span class="tag">shell</span>
+          </div>
+          <p>7z, zip, tar-семейство, rar/cab/cpio/ar/lha на чтение. Контекстное меню «Сжать в архив», drag&amp;drop и ассоциации файлов.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="security">
+    <div class="wrap">
+      <div class="security-grid">
+        <div class="reveal">
+          <p class="eyebrow"><span class="dot"></span> Безопасность</p>
+          <h2 style="margin-top:14px;font-size:clamp(28px,3.7vw,40px);font-weight:740;letter-spacing:-.035em;">Ключ раньше пароля, шифр — на каждый чанк</h2>
+          <p class="lede" style="margin-top:14px;">Запечатанный <code>.aura</code> нельзя даже перечислить без ключа. Шифрование и проверка целостности встроены в формат, а не добавлены сверху.</p>
+          <div class="sec-list">
+            <div class="sec-item">
+              <span class="sec-check"><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg></span>
+              <div><b>Argon2id с жёсткими лимитами</b><p>Параметры KDF проверяются до расшифровки: m ≤ 1 ГиБ, t ≤ 32, p ≤ 8. Подменённый заголовок хранилища не вызывает OOM или зависание.</p></div>
+            </div>
+            <div class="sec-item">
+              <span class="sec-check"><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg></span>
+              <div><b>XChaCha20-Poly1305 по чанкам</b><p>Каждые 32 МиБ открытых данных шифруются отдельно; AAD — их BLAKE3-хеш. Счётчик nonce исключает повтор.</p></div>
+            </div>
+            <div class="sec-item">
+              <span class="sec-check"><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg></span>
+              <div><b>Пост-квантовый ML-KEM-768</b><p>Ключ данных инкапсулируется в конверт получателя. Приватный ключ лежит в отдельном файле с DACL только для текущего пользователя.</p></div>
+            </div>
+            <div class="sec-item">
+              <span class="sec-check"><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg></span>
+              <div><b>Запечатанный индекс</b><p>MAC футера считается от ключа данных: без ключа архив нельзя ни открыть, ни перечислить — только честное «Требуется пароль».</p></div>
+            </div>
+            <div class="sec-item">
+              <span class="sec-check"><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg></span>
+              <div><b>Секреты не протекают</b><p>Пароли не передаются аргументами CLI, не печатаются в логах и отладочном выводе, затираются в памяти (zeroize).</p></div>
+            </div>
+          </div>
+        </div>
+        <div class="reveal" style="--d:.08s">
+          <div class="stack-card">
+            <div class="stack-head"><b>Анатомия .aura</b><span class="badge">AURAARC1</span></div>
+            <div class="layer">
+              <span class="layer-num">1</span>
+              <div><b>Заголовок · 64 байта</b><small>AURACR01 · Argon2id / AURACR02 · ML-KEM-768</small></div>
+              <svg class="i" aria-hidden="true"><use href="#i-lock"></use></svg>
+            </div>
+            <div class="layer">
+              <span class="layer-num">2</span>
+              <div><b>Чанки по 32 МиБ</b><small>XChaCha20-Poly1305 + BLAKE3 на каждый</small></div>
+              <svg class="i" aria-hidden="true"><use href="#i-layers"></use></svg>
+            </div>
+            <div class="layer">
+              <span class="layer-num">3</span>
+              <div><b>Запечатанный индекс</b><small>TLV: файлы, тома, tombstone, uid, MAC</small></div>
+              <svg class="i" aria-hidden="true"><use href="#i-archive"></use></svg>
+            </div>
+            <div class="layer">
+              <span class="layer-num">4</span>
+              <div><b>Трейлер · 96 байт</b><small>AURAARC1 · смещения, длины, контроль</small></div>
+              <svg class="i" aria-hidden="true"><use href="#i-check"></use></svg>
+            </div>
+            <p class="stack-note">Повреждение или подмена любого слоя фиксируются до распаковки — с точностью до чанка.</p>
+          </div>
+        </div>
+      </div>
+      <div class="callout reveal">
+        <svg class="i" aria-hidden="true"><use href="#i-info"></use></svg>
+        <p><b>Режим «не требовать пароль»</b> защищает хранилище ключей пустым мастер-паролем: <code>keystore.vault</code> на диске доступен локально без ввода секрета. Включайте осознанно — приложение показывает предупреждение в настройках.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="formats">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="eyebrow"><span class="dot"></span> Форматы</p>
+        <h2>Открывает больше, чем создаёт</h2>
+        <p class="lede">Для обмена используйте 7z, zip или tar — их прочитают другие архиваторы. <code>.aura</code> — собственный формат AuraArc.</p>
+      </div>
+      <div class="formats-grid">
+        <article class="card formats-card reveal">
+          <h3><svg class="i" aria-hidden="true"><use href="#i-folder"></use></svg> Чтение <span>18+</span></h3>
+          <div class="chips">
+            <span class="own">.aura</span><span>.7z</span><span>.zip</span><span>.jar</span><span>.war</span><span>.ear</span>
+            <span>.tar</span><span>.tar.gz</span><span>.tar.bz2</span><span>.tar.xz</span><span>.tar.zst</span>
+            <span>.rar</span><span>.cab</span><span>.cpio</span><span>.ar</span><span>.a</span><span>.lib</span><span>.lha</span><span>.lzh</span>
+          </div>
+        </article>
+        <article class="card formats-card reveal" style="--d:.06s">
+          <h3><svg class="i" aria-hidden="true"><use href="#i-archive"></use></svg> Создание <span>8</span></h3>
+          <div class="chips">
+            <span class="own">.aura</span><span>.7z</span><span>.zip</span><span>.tar</span>
+            <span>.tar.gz</span><span>.tar.bz2</span><span>.tar.xz</span><span>.tar.zst</span>
+          </div>
+          <p style="margin-top:16px;color:var(--muted);font-size:13.5px;">RAR, LHA, CPIO и AR — только чтение: проприетарные или не поддерживаемые на запись форматы.</p>
+        </article>
+      </div>
+      <div class="formats-note reveal">
+        <svg class="i" aria-hidden="true"><use href="#i-info"></use></svg>
+        <p><b>.aura запечатан по умолчанию.</b> Если архив создан с паролем или ML-KEM-ключом, без ключа он не открывается ни в одном другом приложении. Для обмена создавайте 7z или zip.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="sfx">
+    <div class="wrap">
+      <div class="sfx-grid">
+        <div class="reveal">
+          <p class="eyebrow"><span class="dot"></span> Установщики</p>
+          <h2 style="margin-top:14px;font-size:clamp(28px,3.7vw,40px);font-weight:740;letter-spacing:-.035em;">SFX-установщик из вашего архива</h2>
+          <p class="lede" style="margin-top:14px;">Соберите один <code>Setup.exe</code>: установка, ярлыки и тихий режим — без сторонних инсталляторов.</p>
+          <ul class="sfx-list">
+            <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg><span><b>Payload — запечатанный .aura.</b> Кодек HYBR и шифрование сохраняются внутри установщика.</span></li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg><span><b>Трейлер с CRC32.</b> Конфиг и payload проверяются до запуска установки.</span></li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg><span><b>Полный и Lite.</b> Полный ставит ярлыки, каталог и автозапуск; Lite только распаковывает.</span></li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg><span><b>Тихая установка <code>/S</code>.</b> Для развёртывания: вопрос перед установкой отключается флагом.</span></li>
+          </ul>
+        </div>
+        <div class="reveal" style="--d:.08s">
+          <div class="code-card">
+            <div class="code-head">
+              <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="code-title">setup.tree</span>
+            </div>
+            <pre class="sfx-tree"><span class="p">Setup.exe</span>
+├─ <span class="k">payload.aura</span>   <span class="cm">HYBR · ML-KEM-768</span>
+├─ <span class="k">install.cfg</span>    <span class="cm">ярлыки · каталог · /S · admin</span>
+└─ <span class="k">trailer</span>        <span class="cm">CRC32 · защита конфига</span></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="cli">
+    <div class="wrap cli-wrap">
+      <div class="section-head reveal">
+        <p class="eyebrow"><span class="dot"></span> CLI</p>
+        <h2>Работает и из консоли</h2>
+        <p class="lede">Те же движки без графического интерфейса — для скриптов и автоматизации.</p>
+      </div>
+      <div class="code-card reveal">
+        <div class="code-head">
+          <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="code-title">PowerShell</span>
+          <button class="copy-btn" type="button" data-copy="pre" aria-label="Скопировать команды">
+            <svg class="i" aria-hidden="true"><use href="#i-copy"></use></svg>
+            <span>Копировать</span>
+          </button>
+        </div>
+        <pre><span class="cm"># упаковать папку в .aura, уровень 9, тома по 1024 МиБ</span>
+AuraArc.exe <span class="k">--compress</span> C:\Photos <span class="k">--fmt</span>=aura <span class="k">--level</span>=9 <span class="k">--vol</span>=1024
+
+<span class="cm"># распаковать (пароль или ML-KEM-ключ спросит диалог)</span>
+AuraArc.exe <span class="k">--extract</span> C:\Photos.aura C:\Restore
+
+<span class="cm"># открыть архив в интерфейсе</span>
+AuraArc.exe C:\Photos.aura</pre>
+      </div>
+      <p class="cli-note"><svg class="i" aria-hidden="true"><use href="#i-info"></use></svg><span>Пароль не передаётся флагом командной строки. В логах остаются только пути, форматы и коды ошибок — без секретов.</span></p>
+    </div>
+  </section>
+
+  <section class="section" id="download">
+    <div class="wrap">
+      <div class="download-card reveal">
+        <div>
+          <div class="download-brand">
+            <span class="brand-mark" aria-hidden="true">A</span>
+            <div><b>AuraArc</b><span>версия 0.3.0 · Windows x64</span></div>
+          </div>
+          <h2>Забирайте и распаковывайте</h2>
+          <p class="lede">Портативное приложение: один exe, без установщика, аккаунтов и внешних зависимостей. Исходники открыты — можно собрать самому.</p>
+          <div class="dl-actions">
+            <a class="btn btn-primary btn-lg" href="https://github.com/ByteBudda/auraarc/releases/latest" target="_blank" rel="noopener">
+              <svg class="i" aria-hidden="true"><use href="#i-download"></use></svg>
+              Скачать с GitHub
+            </a>
+            <a class="btn btn-ghost btn-lg" href="https://github.com/ByteBudda/auraarc" target="_blank" rel="noopener">
+              <svg class="i" aria-hidden="true"><use href="#i-github"></use></svg>
+              Исходный код
+            </a>
+          </div>
+          <div class="dl-meta">
+            <span>Windows 10/11</span><span>≈ 66 МБ</span><span>Rust · GPUI</span><span>Без .NET</span><span>Офлайн</span>
+          </div>
+        </div>
+        <div class="req">
+          <h3>Требования</h3>
+          <ul>
+            <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg> Windows 10 или 11, x64</li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg> GPU с DirectX 11 для интерфейса</li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg> ≈ 100 МБ на диске</li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-check"></use></svg> Интернет не требуется</li>
+          </ul>
+          <p class="fine">Сборки не подписаны сертификатом: SmartScreen может предупредить. Сверьте SHA-256 в описании релиза или соберите exe из исходников.</p>
+          <p class="fine" style="margin-top:10px;"><a href="https://github.com/ByteBudda/auraarc/releases" target="_blank" rel="noopener" style="color:var(--accent);">Все релизы и контрольные суммы →</a></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-alt" id="faq">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="eyebrow"><span class="dot"></span> FAQ</p>
+        <h2>Частые вопросы</h2>
+      </div>
+      <div class="faq">
+        <details class="reveal">
+          <summary>Чем .aura отличается от 7z и zip?</summary>
+          <div class="faq-body">Это собственный формат AuraArc: кодек HYBR с 22 уровнями, пост-квантовое шифрование ML-KEM-768, XChaCha20-Poly1305 на каждый чанк, дедупликация по BLAKE3 и запечатанный индекс. 7z и zip поддерживаются для совместимости, но не дают такой связки шифрования и проверки целостности.</div>
+        </details>
+        <details class="reveal">
+          <summary>Открою ли .aura в 7-Zip или WinRAR?</summary>
+          <div class="faq-body">Нет. <code>.aura</code> — закрытый для внешних архиваторов формат. Если архив запечатан, его не откроет даже AuraArc без пароля или ML-KEM-ключа. Для передачи данных используйте 7z или zip.</div>
+        </details>
+        <details class="reveal">
+          <summary>Что будет, если забыть пароль?</summary>
+          <div class="faq-body">Восстановления нет: Argon2id и AEAD спроектированы без бэкдора и мастер-ключа. Храните пароль отдельно, а для долгосрочного доступа используйте ML-KEM-ключ с резервной копией.</div>
+        </details>
+        <details class="reveal">
+          <summary>Работает ли AuraArc на Linux или macOS?</summary>
+          <div class="faq-body">Сейчас приложение поддерживает только Windows 10/11 x64: интерфейс построен на GPUI с Win32-интеграцией. Ядро и кодек написаны на чистом Rust — перенос возможен, но в текущем релизе его нет.</div>
+        </details>
+        <details class="reveal">
+          <summary>Нужен ли интернет или аккаунт?</summary>
+          <div class="faq-body">Нет. AuraArc полностью локальный: без телеметрии, облака и регистрации. Настройки хранятся в <code>%APPDATA%\AuraArc</code>.</div>
+        </details>
+        <details class="reveal">
+          <summary>Почему SmartScreen предупреждает?</summary>
+          <div class="faq-body">Исполняемые файлы не подписаны сертификатом code signing. Это не признак вредоносного кода: исходники открыты, а SHA-256 сборки публикуется в релизе. Можно собрать exe самостоятельно: <code>cargo build --release --target x86_64-pc-windows-gnu</code>.</div>
+        </details>
+        <details class="reveal">
+          <summary>Где хранятся настройки и ключи?</summary>
+          <div class="faq-body">В <code>%APPDATA%\AuraArc</code>: <code>settings.json</code> и <code>keystore.vault</code>. Хранилище защищено ChaCha20-Poly1305 с Argon2id и DACL на файл. Режим «не требовать пароль» использует пустой мастер-пароль — включайте его только на доверенной машине.</div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="AuraArc — в начало страницы">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <span>AuraArc</span>
+        </a>
+        <p>Нативный архиватор для Windows: собственный кодек HYBR, пост-квантовое шифрование и установщики SFX.</p>
+      </div>
+      <div class="footer-col">
+        <h4>Продукт</h4>
+        <ul>
+          <li><a href="#features">Возможности</a></li>
+          <li><a href="#security">Безопасность</a></li>
+          <li><a href="#formats">Форматы</a></li>
+          <li><a href="#download">Скачать</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Ресурсы</h4>
+        <ul>
+          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/README.md" target="_blank" rel="noopener">README <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
+          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/DevLog.md" target="_blank" rel="noopener">DevLog <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
+          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/ROADMAP.md" target="_blank" rel="noopener">Roadmap <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
+          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/SECURITY_AUDIT_2026-12-02.md" target="_blank" rel="noopener">Аудит безопасности <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Проект</h4>
+        <ul>
+          <li><a href="https://github.com/ByteBudda/auraarc" target="_blank" rel="noopener">GitHub <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
+          <li><a href="https://github.com/ByteBudda/auraarc/issues" target="_blank" rel="noopener">Issues <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
+          <li><a href="https://github.com/ByteBudda/auraarc/releases" target="_blank" rel="noopener">Releases <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© <span id="year">2026</span> AuraArc</span>
+      <span><i class="dot" aria-hidden="true"></i> Открытый исходный код</span>
+      <span>Не связано с RARLAB / WinRAR</span>
+      <a class="to-top" href="#top">Наверх <svg class="i" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+    </div>
+  </div>
+</footer>
+
+<script src="app.js" defer></script>
+</body>
+</html>

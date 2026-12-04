@@ -2926,8 +2926,10 @@ impl AuraApp {
         }
     }
 
-    /// После разблокировки: имена и привязки из хранилища — в рабочие
-    /// настройки (файловые операции продолжают работать по путям).
+    /// После разблокировки: имена и привязки из хранилища — в РАНТАЙМ-кэш
+    /// (settings.kem_* больше не пишутся на диск — раунд 58 (72): vault
+    /// единственный источник на диске; файловые операции продолжают
+    /// работать по путям из source_path).
     fn keystore_restore_to_settings(&mut self, vault: &auraarc_core::vault::Vault) {
         let mut changed = false;
         for e in &vault.data.entries {
@@ -2981,9 +2983,9 @@ impl AuraApp {
                 changed = true;
             }
         }
-        if changed {
-            self.settings.save();
-        }
+        // Раунд 58 (72): settings.save() больше не нужен — kem_* поля не
+        // сериализуются; кэш живёт в памяти до конца сеанса.
+        let _ = changed;
     }
 
     /// Раунд 58 (56), UX-5: сохранить пароль успешно проверенного архива.
@@ -3152,9 +3154,9 @@ impl AuraApp {
                 }
             }
         }
-        if changed {
-            self.settings.save();
-        }
+        // Раунд 58 (72): settings.save() убран — привязка живёт только
+        // в зашифрованном хранилище (+ рантайм-кэш)
+        let _ = changed;
         // Раунд 58 (56), UX-4: привязка — и в зашифрованном хранилище
         if let (Some(vault), Some(pw)) = (self.keystore.clone(), self.keystore_pw.clone()) {
             let now = std::time::SystemTime::now()

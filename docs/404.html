@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru" class="no-js">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>404 — AuraArc</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="assets/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="stylesheet" href="style.css">
+<script>
+(function () {
+  var d = document.documentElement;
+  d.classList.remove('no-js'); d.classList.add('js');
+  var t = null;
+  try { t = localStorage.getItem('auraarc-theme'); } catch (e) {}
+  if (t !== 'light' && t !== 'dark') {
+    t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  d.setAttribute('data-theme', t);
+})();
+</script>
+</head>
+<body>
+<main class="page-404">
+  <div>
+    <span class="brand-mark" aria-hidden="true" style="width:44px;height:44px;border-radius:12px;font-size:22px;margin:0 auto 18px;">A</span>
+    <p class="code-404">404</p>
+    <h1>Страница не найдена</h1>
+    <p class="lede" style="margin:12px auto 0;max-width:44ch;">Возможно, ссылка устарела — вернитесь на главную или откройте репозиторий на GitHub.</p>
+    <div class="cta-row" style="justify-content:center;margin-top:26px;">
+      <a class="btn btn-primary" href="./index.html">На главную</a>
+      <a class="btn btn-ghost" href="https://github.com/ByteBudda/auraarc" rel="noopener">GitHub</a>
+    </div>
+  </div>
+</main>
+</body>
+</html>

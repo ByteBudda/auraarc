@@ -1674,3 +1674,13 @@ append/tombstone, а `rebuild_opts` возвращает понятную оши
 
 Проверка: `cargo check --workspace --release --tests` чисто;
 `cargo test --workspace --release` — все зелёные (см. отчёт).
+
+## Раунд 58 (72) — хранилище: единственный источник на диске
+Совместимость не нужна (до релиза) — settings.json больше не содержит
+plaintext-зеркало ключей/привязок: kem_keyfile / kem_keys /
+kem_archive_keys / kem_key_labels помечены skip_serializing. В памяти
+поля остаются рантайм-кэшем, заполняемым из vault при разблокировке
+(keystore_restore_to_settings — без settings.save()). Привязка архива к
+ключу живёт только в зашифрованном хранилище. Десериализация старых
+settings.json сохранена: однократная миграция в vault при настройке
+мастер-пароля. Раундтрип бит-в-бит, 293 теста, 0 предупреждений.

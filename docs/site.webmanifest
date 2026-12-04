@@ -1,0 +1,28 @@
+{
+  "name": "AuraArc — архиватор для Windows",
+  "short_name": "AuraArc",
+  "description": "Архиватор с собственным кодеком HYBR, пост-квантовым шифрованием и установщиками SFX.",
+  "lang": "ru",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0d111c",
+  "theme_color": "#0d111c",
+  "icons": [
+    {
+      "src": "assets/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "assets/favicon-32.png",
+      "sizes": "32x32",
+      "type": "image/png"
+    },
+    {
+      "src": "assets/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}
