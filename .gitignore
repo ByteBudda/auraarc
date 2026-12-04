@@ -9,3 +9,13 @@ bin.aura
 bin.7z
 bin.zip
 test_ws.log
+
+# служебные .md-файлы (аудиты, дорожные карты, журнал) — только README.md в репозитории
+AUDIT.md
+AUDIT_*.md
+BUILD_STATUS.md
+CODEC_AUDIT_*.md
+DevLog.md
+ROADMAP.md
+SECURITY_AUDIT_*.md
+ui_roadmap.md
