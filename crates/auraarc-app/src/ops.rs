@@ -3,6 +3,7 @@
 //! глобальный хук `aura_arc::progress`: экстракторы и архиваторы сообщают
 //! о каждой записи, а операции пересылают это в UI событием Progress.
 
+use crate::cliwin::LockRecover;
 use auraarc_core::archives::CompressOptions;
 use auraarc_core::sfx::SfxConfig;
 use std::path::{Path, PathBuf};
@@ -130,7 +131,7 @@ pub(crate) fn install_progress_journal(
         // Раунд 58 (43): журналируем имя записи для очистки отмены
         if let Some(j) = &journal {
             if !info.file.is_empty() {
-                j.lock().unwrap().insert(info.file.replace('/', "\\"));
+                j.lock_recover().insert(info.file.replace('/', "\\"));
             }
         }
         let mut send = false;
@@ -290,7 +291,7 @@ pub(crate) fn commit_file_set(
         });
     }
 
-    *slot.lock().unwrap() = crate::cliwin::CancelCleanup::ReplaceFiles {
+    *slot.lock_recover() = crate::cliwin::CancelCleanup::ReplaceFiles {
         temporary: temporary.clone(),
         replacements: replacements.clone(),
     };
@@ -520,7 +521,7 @@ fn run_extract_job(
         Some(journal.clone()),
     );
     // политика отмены: снапшот назначения — удаляем только созданное
-    *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
+    *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
         dir: dir.clone(),
         keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
         journal,
@@ -583,7 +584,7 @@ pub fn run_extract_selected_secret_ex(
             Some(journal.clone()),
         );
         let n = indices.len();
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
             journal,
@@ -678,7 +679,7 @@ pub fn run_extract_selected_ex(
         );
         let n = indices.len();
         // политика отмены: снапшот назначения — удаляем только созданное
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
             journal,
@@ -748,7 +749,7 @@ pub fn run_extract_rename_ex(
         );
         let n = indices.len();
         // политика отмены: снапшот назначения — удаляем только созданное
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Dest {
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
             keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
             journal,
@@ -922,7 +923,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                 .map(|name| name.to_os_string())
                 .unwrap_or_else(|| std::ffi::OsString::from("archive.aura"));
             let stage_base = stage_dir.join(file_name);
-            *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![stage_dir.clone()]);
+            *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(vec![stage_dir.clone()]);
             let mut backups = Vec::new();
             let mut volume_count = 0u32; // для записи uid после commit
                                          // Раунд 58 (64): секрет нужен и после закрытия замыкания —
@@ -1007,7 +1008,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
         // Пишем рядом с назначением, затем заменяем его атомарно: отмена или
         // ошибка упаковки никогда не удалит прежний архив пользователя.
         let temporary = unique_sibling_path(&out, "partial", Some(opts.format.ext()));
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![temporary.clone()]);
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(vec![temporary.clone()]);
         let mut backups = Vec::new();
         let mut res = run_tracked(cancel, slot, || {
             auraarc_core::archives::compress(&files, &temporary, &opts)?;
@@ -1092,7 +1093,7 @@ pub fn run_edit_sfx_payload(
     edit: auraarc_core::sfx::PayloadEdit,
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, _pause| {
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![path.clone()]);
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(vec![path.clone()]);
         let res = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
             let _ = tx.send(OpEvent::Progress(ProgressMsg {
                 stage: "Правка содержимого".into(),
@@ -1122,7 +1123,7 @@ pub fn run_edit_sfx_payload(
 /// payload (sfx::write_installer_config): payload и dll не трогаются.
 pub fn run_update_sfx(path: PathBuf, cfg: auraarc_core::sfx::SfxConfig) -> OpHandle {
     spawn_job(move |tx, slot, _cancel, _pause| {
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![path.clone()]);
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(vec![path.clone()]);
         let _ = tx.send(OpEvent::Progress(ProgressMsg {
             stage: "Обновление конфига".into(),
             file: path.display().to_string(),
@@ -1154,7 +1155,7 @@ pub fn run_build_sfx(
             .and_then(|extension| extension.to_str())
             .unwrap_or("exe");
         let temporary = unique_sibling_path(&out_path, "partial", Some(extension));
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![temporary.clone()]);
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(vec![temporary.clone()]);
         let mut backups = Vec::new();
         let res = run_tracked(cancel, slot, || {
             (|| -> Result<String, String> {
@@ -1349,7 +1350,7 @@ mod progress_tests {
         std::fs::write(&partial, b"partial output").unwrap();
 
         let slot = crate::cliwin::new_cancel_slot();
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(vec![partial.clone()]);
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(vec![partial.clone()]);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let result = std::thread::spawn(move || {

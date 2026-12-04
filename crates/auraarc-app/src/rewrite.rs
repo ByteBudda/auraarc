@@ -3,6 +3,7 @@
 //! распаковывается во временный каталог, меняется и собирается заново
 //! (так же делают многие архиваторы для «удалить/добавить»).
 
+use crate::cliwin::LockRecover;
 use crate::ops::{install_progress, source_totals, OpEvent, OpHandle};
 use auraarc_core::archives::{CompressOptions, Format};
 use std::path::{Path, PathBuf};
@@ -159,7 +160,7 @@ fn rebuild(
     }
     // Временный файл уникален для каждой операции и сохраняет исходное
     // расширение в конце имени — архиватор выбирается по suffix.
-    *slot.lock().unwrap() =
+    *slot.lock_recover() =
         crate::cliwin::CancelCleanup::Files(vec![tmp.to_path_buf(), tmp_out.to_path_buf()]);
     let (total_bytes, total_count) = source_totals(&sources, cancel, pause)?;
     {
@@ -263,7 +264,7 @@ pub fn run_delete_secret(
         if let Some(path) = &temp_output {
             cleanup.push(path.clone());
         }
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(cleanup);
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(cleanup);
         let mut backups = Vec::new();
 
         let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
@@ -354,7 +355,7 @@ pub fn run_add_ex(
         if let Some(path) = &temp_output {
             cleanup.push(path.clone());
         }
-        *slot.lock().unwrap() = crate::cliwin::CancelCleanup::Files(cleanup);
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(cleanup);
         let mut backups = Vec::new();
 
         let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {

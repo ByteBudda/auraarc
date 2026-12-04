@@ -279,6 +279,9 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 
 /* ---------- window mock ---------- */
 .visual { position: relative; }
+.hero-grid > *, .stats-grid > *, .cards > *, .security-grid > *, .formats-grid > *, .sfx-grid > *, .download-card > *, .footer-grid > * { min-width: 0; }
+.window, .win-body, .win-side, .win-main, .code-card { min-width: 0; }
+
 .window {
   position: relative;
   border: 1px solid var(--line-2);

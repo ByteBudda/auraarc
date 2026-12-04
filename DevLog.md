@@ -1684,3 +1684,10 @@ kem_archive_keys / kem_key_labels помечены skip_serializing. В памя
 ключу живёт только в зашифрованном хранилище. Десериализация старых
 settings.json сохранена: однократная миграция в vault при настройке
 мастер-пароля. Раундтрип бит-в-бит, 293 теста, 0 предупреждений.
+
+## Раунд 58 (73) — мелкие рекомендации аудита закрыты
+- cliwin/ops/rewrite: отравленный Mutex больше не роняет операцию —
+  трейт LockRecover (lock().unwrap_or_else(into_inner)), 85+ мест
+  переведены (70 cliwin + 12 ops + 3 rewrite, включая многострочные).
+- state.rs ow_replace: KEM-ветка без clone().unwrap() — if let Some(sk),
+  ключ всегда Some после гейта (is_kem && kem_sk.is_none() → выход).

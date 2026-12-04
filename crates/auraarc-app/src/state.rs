@@ -2220,33 +2220,37 @@ impl AuraApp {
         let label = "Извлечение…";
         let flat = !self.settings.extract_full_paths;
         let subtitle = format!("{} → {}", p.path.display(), p.dir.display());
-        let handle = match (&p.selected, pw) {
-            (_, _) if kem_sk.is_some() => match &p.selected {
-                None => {
-                    ops::run_extract_secret(p.path.clone(), p.dir.clone(), kem_sk.clone().unwrap())
-                }
+        // Раунд 58 (73), аудит: KEM-ветка без unwrap — ключ уже проверен
+        // выше (is_kem && kem_sk.is_none() → выход); ключевое извлечение
+        // всегда через ветку kem_sk Some.
+        let handle = if let Some(sk) = kem_sk {
+            match &p.selected {
+                None => ops::run_extract_secret(p.path.clone(), p.dir.clone(), sk),
                 Some(idx) => ops::run_extract_selected_secret_ex(
                     p.path.clone(),
                     p.dir.clone(),
                     idx.clone(),
-                    kem_sk.clone().unwrap(),
+                    sk,
                     flat,
                     true,
                 ),
-            },
-            (None, None) => ops::run_extract(p.path, p.dir.clone()),
-            (None, Some(pw)) => ops::run_extract_pw(p.path, p.dir.clone(), pw),
-            (Some(idx), None) => {
-                ops::run_extract_selected_ex(p.path, p.dir.clone(), idx.clone(), None, flat, true)
             }
-            (Some(idx), Some(pw)) => ops::run_extract_selected_ex(
-                p.path,
-                p.dir.clone(),
-                idx.clone(),
-                Some(pw),
-                flat,
-                true,
-            ),
+        } else {
+            match (&p.selected, pw) {
+                (None, None) => ops::run_extract(p.path, p.dir.clone()),
+                (None, Some(pw)) => ops::run_extract_pw(p.path, p.dir.clone(), pw),
+                (Some(idx), None) => {
+                    ops::run_extract_selected_ex(p.path, p.dir.clone(), idx.clone(), None, flat, true)
+                }
+                (Some(idx), Some(pw)) => ops::run_extract_selected_ex(
+                    p.path,
+                    p.dir.clone(),
+                    idx.clone(),
+                    Some(pw),
+                    flat,
+                    true,
+                ),
+            }
         };
         let gw = crate::cliwin::gui_open(
             "AuraArc — Извлечение",
