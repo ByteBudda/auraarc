@@ -187,15 +187,22 @@ pub(crate) fn source_totals(
         pause: &PauseToken,
     ) -> Result<(), String> {
         check_cancel_pause(cancel, pause)?;
+        // Раунд 58 (77), стресс-тест: счётчик должен совпадать с тем, что
+        // репортит упаковка (collect_entries считает файлы И каталоги,
+        // ссылки/точки повторной обработки пропускает) — иначе «109/109»
+        // замирало, пока обработка продолжалась.
         // reparse-точки не разворачиваем + ограничение глубины — защита от
         // вечного обхода на junction-циклах
         if p.is_dir() && !is_reparse(p) && depth < 64 {
+            *count += 1; // каталог — тоже запись .aura
             if let Ok(rd) = std::fs::read_dir(p) {
                 for entry in rd.flatten() {
                     check_cancel_pause(cancel, pause)?;
                     walk(&entry.path(), bytes, count, depth + 1, cancel, pause)?;
                 }
             }
+        } else if is_reparse(p) {
+            // ссылки упаковка пропускает — не считаем
         } else if let Ok(metadata) = std::fs::metadata(p) {
             *bytes += metadata.len();
             *count += 1;

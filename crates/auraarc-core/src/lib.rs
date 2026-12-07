@@ -3,6 +3,7 @@
 
 pub mod archives;
 pub mod aura;
+pub mod disk;
 mod extract_cache;
 mod extract_order;
 pub mod kem;

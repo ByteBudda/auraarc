@@ -815,7 +815,7 @@ mod tests {
         assert_eq!(back.data.passwords.len(), 1);
         assert_eq!(back.data.passwords[0].password, b"secret");
         // старое хранилище без поля passwords — тоже читается
-        let mut vault2 = Vault::new();
+        let vault2 = Vault::new();
         vault2.save_to_file(&path, "pw2").unwrap();
         let (back2, _) = Vault::load_from_file(&path, "pw2").unwrap();
         assert!(back2.data.passwords.is_empty());

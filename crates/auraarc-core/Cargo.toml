@@ -35,6 +35,7 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
 # Этап 3+: ML-KEM-768 (FIPS 203) — post-quantum конверт ключа архива

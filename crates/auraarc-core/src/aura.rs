@@ -2827,15 +2827,44 @@ pub fn compress_aura_volumes_secret(
     if vol_size < 4 * 1024 {
         return Err("объём тома слишком мал (минимум 4 КиБ)".into());
     }
+    // Раунд 58 (77), стресс-тест 213,6 ГБ — КРИТИЧНО: тома нарезаются из
+    // временного монолита КОПИРОВАНИЕМ (split_aura), вершина потребления
+    // диска ≈ 2× входа. Отказ ДО многочасовой работы, если 2× не влезает.
+    let entries = collect_entries(files)?;
+    let input = entries_input_bytes(&entries);
+    let need = worst_case_output(input)
+        .saturating_add(input)
+        .saturating_mul(105)
+        .saturating_div(100);
+    crate::disk::preflight_disk_space(
+        out_base,
+        need,
+        "многотомной упаковки (монолит + тома ≈ 2× объёма данных)",
+    )?;
+    drop(entries);
     let tmp = tmp_aura_path(out_base);
     let res = compress_aura_secret(files, &tmp, level, secret, method, dedup);
     if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
+        // Раунд 58 (77): не уничтожаем многочасовой монолит — Large уйдёт
+        // в *.tmprescue_*, маленький удаляется
+        crate::disk::keep_or_remove(&tmp);
         return Err(e);
     }
+    // Раунд 58 (77): перед нарезкой — свободно ли ещё место на тома?
+    let monolith = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    crate::disk::preflight_disk_space(
+        out_base,
+        monolith.saturating_add(64 * 1024 * 1024),
+        "нарезки на тома (монолит уже собран)",
+    )?;
     let vols = crate::volumes::split_aura(&tmp, out_base, vol_size);
-    let _ = std::fs::remove_file(&tmp);
+    if vols.is_err() {
+        // тома не собраны — монолит остаётся (переименовывается в rescue)
+        crate::disk::keep_or_remove(&tmp);
+        return Err(vols.unwrap_err());
+    }
     let vols = vols?;
+    let _ = std::fs::remove_file(&tmp);
     Ok(vols.len() as u32)
 }
 
@@ -2864,6 +2893,31 @@ fn tmp_aura_path(out: &Path) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     out.with_extension(format!("aura.tmp{}_{}", std::process::id(), n))
+}
+
+/// Раунд 58 (77): пессимистичная оценка выхода = суммарный размер входных
+/// файлов (худший случай — raw-хранение без сжатия; FEC добавляет ~3 %).
+fn entries_input_bytes(entries: &[(String, bool, PathBuf, Option<u64>)]) -> u64 {
+    entries
+        .iter()
+        .filter(|(_, is_dir, _, _)| !is_dir)
+        .filter_map(|(_, _, path, _)| std::fs::metadata(path).ok().map(|m| m.len()))
+        .sum()
+}
+
+/// Раунд 58 (77): запас поверх пессимистичной оценки — запас на FEC
+/// (≈ 3 %) и метаданные.
+fn worst_case_output(input_bytes: u64) -> u64 {
+    input_bytes
+        .saturating_mul(105)
+        .saturating_div(100)
+        .saturating_add(64 * 1024 * 1024)
+}
+
+/// Раунд 58 (77): preflight диска назначения перед многочасовой работой.
+fn preflight_single(out: &Path, entries: &[(String, bool, PathBuf, Option<u64>)]) -> Result<(), String> {
+    let need = worst_case_output(entries_input_bytes(entries));
+    crate::disk::preflight_disk_space(out, need, "упаковки (с запасом на FEC и метаданные)")
 }
 
 fn aura_progress_name(path: &Path) -> String {
@@ -2975,6 +3029,11 @@ fn pack_dedup(
                             }
                             match res_rx.recv() {
                                 Ok(Ok((id, info, comp, fec_blob))) => {
+                                    // Раунд 58 (77): кредит читателю — по факту
+                                    // результата (см. pack_entries); сбой отправки
+                                    // не критичен (при панике читателя его сторона
+                                    // окна закрывается, writer обязан дописать чанк)
+                                    let _ = permit_release.send(());
                                     push_ordered_result(
                                         &mut pending,
                                         &mut next,
@@ -3040,9 +3099,8 @@ fn pack_dedup(
                                                     last_copy = pos;
                                                 }
                                             }
-                                            permit_release.send(()).map_err(|_| {
-                                                "Читатель упаковки остановлен".to_string()
-                                            })?;
+                                            // Раунд 58 (77): кредит читателю уже
+                                            // выдан по факту результата (выше)
                                             Ok(())
                                         },
                                     )?;
@@ -3569,6 +3627,9 @@ fn compress_aura_dedup_impl(
         plan.as_ref().map(|p| (p.key.clone(), p.params.nonce_base));
     let kem_envelope = plan.as_ref().and_then(|p| p.envelope.clone());
 
+    // Раунд 58 (77): диск назначения проверяется ДО многочасовой работы
+    preflight_single(out, &entries)?;
+
     let tmp = tmp_aura_path(out);
     let _ = std::fs::remove_file(&tmp);
     let header_len: u64 = if crypto_params.is_some() {
@@ -3583,13 +3644,9 @@ fn compress_aura_dedup_impl(
             tf.write_all(&cp.to_bytes()).map_err(|e| e.to_string())?;
         }
     }
-    struct TmpGuard(std::path::PathBuf);
-    impl Drop for TmpGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let guard = TmpGuard(tmp.clone());
+    // Раунд 58 (77): большой tmp при ошибке НЕ удаляется — переименовывается
+    // в *.tmprescue_* (часы работы не теряются)
+    let guard = crate::disk::TmpGuard(tmp.clone());
 
     let packed = pack_dedup(
         &entries,
@@ -3759,6 +3816,17 @@ fn pack_entries(
                             }
                             match res_rx.recv() {
                                 Ok(Ok((seq, info, comp, fec_blob))) => {
+                                    // Раунд 58 (77), стресс-тест: creditwindow
+                                    // освобождается по факту ГОТОВОГО
+                                    // результата, а не записи (раньше один
+                                    // тяжёлый чанк глотал окно: ридер блок,
+                                    // воркеры простаивали, temp замирал).
+                                    // pending ограничен пулом (по результату
+                                    // на воркера) — память не растёт. Сбой
+                                    // отправки не критичен: при панике/отмене
+                                    // читателя его сторона окна закрывается,
+                                    // writer обязан дописать готовый чанк.
+                                    let _ = permit_release.send(());
                                     push_ordered_result(
                                         &mut pending,
                                         &mut next,
@@ -3820,9 +3888,8 @@ fn pack_entries(
                                                     last_copy = pos;
                                                 }
                                             }
-                                            permit_release.send(()).map_err(|_| {
-                                                "Читатель упаковки остановлен".to_string()
-                                            })?;
+                                            // Раунд 58 (77): кредит читателю уже выдан
+                                            // по факту результата (выше)
                                             Ok(())
                                         },
                                     )?;
@@ -4242,6 +4309,9 @@ fn compress_aura_pw_m(
         plan.as_ref().map(|p| (p.key.clone(), p.params.nonce_base));
     let kem_envelope = plan.as_ref().and_then(|p| p.envelope.clone());
 
+    // Раунд 58 (77): диск назначения проверяется ДО многочасовой работы
+    preflight_single(out, &entries)?;
+
     // атомарная запись: пишем во временный файл и переименовываем в конце.
     // Иначе обрыв упаковки (сбой/закрытие процесса) оставляет битый .aura
     let tmp = tmp_aura_path(out);
@@ -4261,13 +4331,9 @@ fn compress_aura_pw_m(
     }
     // RAII-guard: при любом выходе с ошибкой (?) до rename недописанный
     // tmp (могут быть гигабайты) удаляется; после успешного rename — нет
-    struct TmpGuard(std::path::PathBuf);
-    impl Drop for TmpGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let guard = TmpGuard(tmp.clone());
+    // Раунд 58 (77): большой tmp при ошибке НЕ удаляется — переименовывается
+    // в *.tmprescue_* (часы работы не теряются)
+    let guard = crate::disk::TmpGuard(tmp.clone());
 
     let packed = pack_entries(
         &entries,
@@ -4968,13 +5034,8 @@ pub fn gc_aura_secret(
             tf.write_all(&cp.to_bytes()).map_err(|e| e.to_string())?;
         }
     }
-    struct TmpGuard(std::path::PathBuf);
-    impl Drop for TmpGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let guard = TmpGuard(tmp.clone());
+    // Раунд 58 (77): большой tmp при ошибке НЕ удаляется (см. disk::TmpGuard)
+    let guard = crate::disk::TmpGuard(tmp.clone());
     let cfg = codec_cfg_for(level, method);
     let fec = index.flags & FLAG_HAS_FEC != 0;
     let is_dedup = index.flags & FLAG_HAS_DEDUP != 0;
@@ -5978,7 +6039,7 @@ pub fn verify_aura_secret(
 
 #[cfg(test)]
 mod multi_recipient_tests {
-    use super::*;
+    // use super::*; — модуль без ссылок на super (имена только std)
 
     /// Раунд 58 (37): мультикапсула KEM на уровне kem.rs — несколько
     /// получателей в одном payload, чужой ключ не декапсулирует.
