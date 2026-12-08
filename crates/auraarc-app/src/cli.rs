@@ -539,16 +539,27 @@ fn collect_batch(items: &[PathBuf]) -> Batch {
             );
             let start = std::time::Instant::now();
             let mut last_len = usize::MAX;
-            while start.elapsed() < std::time::Duration::from_millis(1400) {
-                std::thread::sleep(std::time::Duration::from_millis(120));
+            let mut stable_checks = 0u32;
+            // Раунд 58 (80): раньше окно сбора партии было 0,5-1,4 с —
+            // на одиночном файле это чистые 600+ мс простоя до диалога
+            // (жалоба: «сохранение в разы дольше других архиваторов»).
+            // Сиблинги Проводника приходят в первые ~150 мс; считаем
+            // партию собранной после двух стабильных проверок (240 мс).
+            while start.elapsed() < std::time::Duration::from_millis(500) {
+                std::thread::sleep(std::time::Duration::from_millis(60));
                 let len = std::fs::read_to_string(&batch)
                     .map(|s| s.lines().count())
                     .unwrap_or(0);
                 if len == last_len && len >= items.len() {
                     // изменений нет уже 120 мс — считаем выделение собранным
-                    if start.elapsed() > std::time::Duration::from_millis(500) {
+                    stable_checks += 1;
+                    if start.elapsed() > std::time::Duration::from_millis(180)
+                        && stable_checks >= 2
+                    {
                         break;
                     }
+                } else {
+                    stable_checks = 0;
                 }
                 last_len = len;
             }
@@ -580,6 +591,7 @@ fn collect_batch(items: &[PathBuf]) -> Batch {
 }
 
 pub fn run_compress(args: &[String]) -> i32 {
+    let t_entry = std::time::Instant::now();
     if args.is_empty() {
         mb_error("Не выбраны файлы для сжатия.");
         return 1;
@@ -637,6 +649,10 @@ pub fn run_compress(args: &[String]) -> i32 {
             // сменой контента (второе application().run() в процессе не
             // поднимает окно прогресса). Спецификацию операции собирает
             // замыкание make_op после подтверждения диалога.
+            crate::startup::log(&format!(
+                "cli: до диалога (сбор партии и опции) {} мс",
+                t_entry.elapsed().as_millis()
+            ));
             let make_op = build_compress_op(items.clone(), arg_vol.filter(|v| *v > 0));
             return cliwin::run_compress_dialog((def_fmt, def_lvl), make_op);
         }

@@ -1328,12 +1328,17 @@ pub(crate) fn run_compress_dialog(
 
     let dark = crate::settings::Settings::load().dark_theme;
 
+    let started_at = std::time::Instant::now();
     application()
         .with_assets(AllAssets)
         .run(move |cx: &mut App| {
             init_ui(cx);
             crate::fmtchooser::apply_dialog_theme(cx);
             auraarc_ui::theme::apply_theme(dark, cx);
+            crate::startup::log(&format!(
+                "cli: диалог GPUI готов через {} мс (инициализация приложения)",
+                started_at.elapsed().as_millis()
+            ));
 
             let (w, h) = crate::fmtchooser::CHOOSER_SIZE;
             let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
@@ -1415,6 +1420,10 @@ pub(crate) fn run_compress_dialog(
                                 )
                             });
                             confirm_started.store(true, Ordering::SeqCst);
+                            crate::startup::log(&format!(
+                                "cli: «Сжать» подтверждено через {} мс от старта процесса",
+                                started_at.elapsed().as_millis()
+                            ));
                             // воркер — тот же контракт, что в run_with_progress_gpui
                             let worker_shared = confirm_shared2.clone();
                             let result_tx = confirm_tx2;
