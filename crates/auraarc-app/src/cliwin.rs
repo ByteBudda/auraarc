@@ -624,6 +624,15 @@ impl Shared {
         if !self.snapshot().done {
             return false;
         }
+        // Раунд 58 (79), жалоба: «сохранение в разы дольше других
+        // архиваторов». Окно CLI-операций (контекстное меню) держало
+        // «Готово» ровно 3 секунды ПОСЛЕ конца работы (42 мс на мелких
+        // файлах) — выглядело как медленное сохранение. CLI закрываем
+        // сразу; 3-секундная пауза остаётся только для окон, открытых
+        // из GUI (там пользователь реально смотрит на результат).
+        if !self.gui {
+            return true;
+        }
         self.finished_at
             .lock_recover()
             .map(|finished| finished.elapsed() >= std::time::Duration::from_secs(3))
@@ -1059,6 +1068,7 @@ pub fn run_with_progress(
 ) -> i32 {
     let work: Box<dyn FnOnce() -> Result<(), String> + Send + 'static> = Box::new(work);
     let work_slot = Arc::new(Mutex::new(Some(work)));
+    let t_gpui = std::time::Instant::now();
     if let Some(code) = run_with_progress_gpui(
         title,
         header,
@@ -1068,6 +1078,10 @@ pub fn run_with_progress(
         cleanup.clone(),
         work_slot.clone(),
     ) {
+        crate::startup::log(&format!(
+            "cliwin: GPUI-окно всего {} мс",
+            t_gpui.elapsed().as_millis()
+        ));
         return code;
     }
 

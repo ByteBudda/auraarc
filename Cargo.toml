@@ -20,10 +20,9 @@ codegen-units = 16
 # всё равно пишутся panic-hook'ом через std::backtrace::Backtrace)
 strip = true
 debug = false
-# gpui-pre-windows встраивает шейдеры через fxc.exe (только на Windows SDK);
-# debug-assertions=true включает штатный рантайм-путь: HLSL компилируется
-# на машине пользователя через d3dcompiler_47.dll.
-debug-assertions = true
+# gpui-pre-windows: шейдеры компилируются fxc.exe (Windows SDK 26100) на
+# этапе сборки — рантайм не тратит секунды на d3dcompiler (раунд 58 (79)).
+debug-assertions = false
 
 # На песочнице с 4 ГБ RAM оптимизация гигантского крейта windows-0.62
 # при opt-level>=2 убивается OOM-киллером — зависимости собираем в opt-level=1,

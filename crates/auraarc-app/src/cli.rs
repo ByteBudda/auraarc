@@ -742,8 +742,13 @@ pub fn run_compress(args: &[String]) -> i32 {
         entries_total,
         cliwin::CancelCleanup::Files(vec![part_dir.clone()]),
         move || {
+            let t0 = std::time::Instant::now();
             let part_dir = part_dir2.clone();
             archives::compress(&items2, &out2, &opts2)?;
+            crate::startup::log(&format!(
+                "cli: компрессия ядра {} мс",
+                t0.elapsed().as_millis()
+            ));
             if multi {
                 // раунд 54: тома stem-N.aura лежат в part_dir — переносятся
                 // по месту итога (rename одного файла терял бы тома)
@@ -769,7 +774,12 @@ pub fn run_compress(args: &[String]) -> i32 {
             } else {
                 std::fs::rename(&out2, &out_final)
                     .map_err(|e| format!("не удалось переименовать результат: {e}"))
-            }
+            }?;
+            crate::startup::log(&format!(
+                "cli: финализация (тома/rename) {} мс",
+                t0.elapsed().as_millis()
+            ));
+            Ok(())
         },
     );
     let _ = std::fs::remove_dir_all(&part_dir); // пусто после переименования
