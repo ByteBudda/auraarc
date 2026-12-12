@@ -29,6 +29,14 @@ getrandom = "0.2"
 # Этап 3: зануление производного ключа и расшифрованных чанков
 zeroize = "1"
 
+# Этап 3+: ML-KEM-768 (FIPS 203) — post-quantum конверт ключа архива
+ml-kem = { version = "0.3", features = ["getrandom"] }
+lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "encoder"] }
+
+# Свободное место на диске вне Windows (statvfs в disk.rs)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Раунд 58 (43): аудит K-8 — ACL файла ключей ML-KEM (Windows)
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
@@ -38,6 +46,3 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
-# Этап 3+: ML-KEM-768 (FIPS 203) — post-quantum конверт ключа архива
-ml-kem = { version = "0.3", features = ["getrandom"] }
-lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "encoder"] }

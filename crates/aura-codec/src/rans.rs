@@ -416,16 +416,18 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
     let mut lens = Vec::with_capacity(n_streams);
     for j in 0..n_streams {
         let state_start = pos + j * 4;
-        let state = u32::from_le_bytes(payload[state_start..state_start + 4].try_into().unwrap());
+        let mut state_bytes = [0u8; 4];
+        state_bytes.copy_from_slice(&payload[state_start..state_start + 4]);
+        let state = u32::from_le_bytes(state_bytes);
         if !(L..(1 << 31)).contains(&state) {
             return Err(format!("rANS: недопустимое начальное состояние {state}"));
         }
         states.push(state);
 
         let len_start = pos + n_streams * 4 + j * 4;
-        lens.push(u32::from_le_bytes(
-            payload[len_start..len_start + 4].try_into().unwrap(),
-        ));
+        let mut len_bytes = [0u8; 4];
+        len_bytes.copy_from_slice(&payload[len_start..len_start + 4]);
+        lens.push(u32::from_le_bytes(len_bytes));
     }
     pos = states_end;
     let total_comp = lens.iter().try_fold(0usize, |sum, &len| {
@@ -526,7 +528,7 @@ mod tests {
             match rnd() % 8 {
                 0 | 1 => v.extend_from_slice(&[0xE8, 0, 0, 0, 0]),
                 2 => v.extend_from_slice(&[0xE9, 0, 0, 0, 0]),
-                _ => v.extend_from_slice(&(rnd() as u32).to_le_bytes()),
+                _ => v.extend_from_slice(&rnd().to_le_bytes()),
             }
         }
         v.truncate(len);

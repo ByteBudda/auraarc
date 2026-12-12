@@ -15,6 +15,11 @@ path = "src/main.rs"
 tempfile = { workspace = true }
 auraarc-core = { workspace = true }
 aura-arc = { workspace = true }
+# Фоновая картинка карточки: base64 BMP из конфига
+base64 = "0.22"
+
+# Win32 нужен только стабу-установщику и embedding иконки (Windows PE)
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -32,6 +37,3 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# Фоновая картинка карточки: base64 BMP из конфига
-base64 = "0.22"

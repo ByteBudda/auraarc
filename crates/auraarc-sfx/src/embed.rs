@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{HANDLE, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     BeginUpdateResourceW, EndUpdateResourceW, EnumResourceLanguagesW, EnumResourceNamesW,
     LoadLibraryExW, UpdateResourceW, ENUMRESLANGPROCW, ENUMRESNAMEPROCW, LOAD_LIBRARY_AS_DATAFILE,
-            LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+    LOAD_LIBRARY_AS_IMAGE_RESOURCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_ICON};
 

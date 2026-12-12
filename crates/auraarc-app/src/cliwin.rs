@@ -13,19 +13,26 @@ use gpui::{
 use gpui_component::init as init_ui;
 use gpui_kit_assets::AllAssets;
 use gpui_platform::application;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS,
     DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, HGDIOBJ,
     PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
@@ -44,17 +51,21 @@ use crate::startup;
 // Палитра (как в SFX-установщике). Раунд 54: светлая тема — цвета
 // выбираются функциями по настройке (UI_LIGHT ставится перед созданием
 // окна: Win32-окна сжатия/распаковки больше не игнорируют светлую тему).
+#[cfg(windows)]
 static UI_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Выбрать тему Win32-окон: true — светлая (settings.dark_theme == false).
+#[cfg(windows)]
 pub(crate) fn set_ui_light(light: bool) {
     UI_LIGHT.store(light, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(windows)]
 pub(crate) fn ui_is_light() -> bool {
     UI_LIGHT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+#[cfg(windows)]
 pub(crate) fn c_bg() -> u32 {
     if ui_is_light() {
         0xEFF3FA
@@ -62,6 +73,7 @@ pub(crate) fn c_bg() -> u32 {
         0x0A1120
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_panel() -> u32 {
     if ui_is_light() {
         0xFFFFFF
@@ -69,6 +81,7 @@ pub(crate) fn c_panel() -> u32 {
         0x101B30
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_field() -> u32 {
     if ui_is_light() {
         0xF7F9FD
@@ -88,8 +101,7 @@ pub(crate) trait LockRecover {
 
 impl<T> LockRecover for std::sync::Mutex<T> {
     type Guard<'a>
-    =
-        std::sync::MutexGuard<'a, T>
+        = std::sync::MutexGuard<'a, T>
     where
         T: 'a;
     fn lock_recover(&self) -> Self::Guard<'_> {
@@ -97,6 +109,7 @@ impl<T> LockRecover for std::sync::Mutex<T> {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn c_hover() -> u32 {
     if ui_is_light() {
         0xDCE6F4
@@ -104,6 +117,7 @@ pub(crate) fn c_hover() -> u32 {
         0x1A2745
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_border() -> u32 {
     if ui_is_light() {
         0xC7D3E6
@@ -111,6 +125,7 @@ pub(crate) fn c_border() -> u32 {
         0x223452
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_text() -> u32 {
     if ui_is_light() {
         0x1A2438
@@ -118,6 +133,7 @@ pub(crate) fn c_text() -> u32 {
         0xECF3FF
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_dim() -> u32 {
     if ui_is_light() {
         0x3D4C6E
@@ -125,6 +141,7 @@ pub(crate) fn c_dim() -> u32 {
         0xB9C6E0
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_faint() -> u32 {
     if ui_is_light() {
         0x556180
@@ -132,6 +149,7 @@ pub(crate) fn c_faint() -> u32 {
         0x8291B5
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_cyan() -> u32 {
     if ui_is_light() {
         0x0A6E97
@@ -139,6 +157,7 @@ pub(crate) fn c_cyan() -> u32 {
         0x38C8F8
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_blue() -> u32 {
     if ui_is_light() {
         0x1D5FBF
@@ -146,6 +165,7 @@ pub(crate) fn c_blue() -> u32 {
         0x2E7CF6
     }
 }
+#[cfg(windows)]
 pub(crate) fn c_track() -> u32 {
     if ui_is_light() {
         0xD3DCE9
@@ -154,17 +174,22 @@ pub(crate) fn c_track() -> u32 {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn col(c: u32) -> COLORREF {
     COLORREF(((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF))
 }
 
+#[cfg(windows)]
 pub(crate) fn pw(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 // Кнопки (клиентские координаты, масштаб применяется при отрисовке)
+#[cfg(windows)]
 const BTN_BG: i32 = 103; // «В фоновый режим»
+#[cfg(windows)]
 const BTN_PAUSE: i32 = 102;
+#[cfg(windows)]
 const BTN_CANCEL: i32 = 101;
 
 /// Снимок для отрисовки.
@@ -212,6 +237,10 @@ pub enum CancelCleanup {
     },
     /// Извлечение: каталог назначения; `keep` — пути, существовавшие
     /// до операции (относительные), они не удаляются никогда;
+    /// `targets` — целевые пути операции относительно `dir`: очистка при
+    /// отмене ограничена ими (и их каталогами-предками), чужие деревья в
+    /// `dir` не обходятся и не трогаются. Пустой `targets` — прежний
+    /// журнальный режим (CLI с пустым свежим каталогом).
     /// `journal` — имена записей, которые ОПЕРАЦИЯ фактически писала
     /// (из обработчика прогресса): при отмене удаляются только
     /// неизменянные И созданные нами — файлы параллельных операций
@@ -219,6 +248,7 @@ pub enum CancelCleanup {
     Dest {
         dir: PathBuf,
         keep: Arc<std::collections::HashSet<PathBuf>>,
+        targets: Arc<std::collections::HashSet<PathBuf>>,
         journal: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     },
 }
@@ -258,6 +288,26 @@ pub fn snapshot_dest(dir: &Path) -> std::collections::HashSet<PathBuf> {
         }
     }
     walk(dir, dir, 0, &mut out);
+    out
+}
+
+/// Точечный `keep` для Dest-очистки: существовавшие до операции целевые
+/// пути извлечения и их каталоги-предки. Заменяет полный обход дерева
+/// назначения (`snapshot_dest`): стоимость O(целевые пути) со статом на
+/// компонент, а не O(всё дерево). Семантика очистки та же: журнал
+/// операции содержит ровно целевые пути, а нецелевые существующие файлы
+/// журнал не совпадает и при отмене не трогается в обоих вариантах.
+pub fn dest_keep(dir: &Path, targets: &[PathBuf]) -> std::collections::HashSet<PathBuf> {
+    let mut out = std::collections::HashSet::new();
+    for rel in targets {
+        let mut cur = PathBuf::new();
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            if std::fs::symlink_metadata(dir.join(&cur)).is_ok() {
+                out.insert(cur.clone());
+            }
+        }
+    }
     out
 }
 
@@ -302,6 +352,40 @@ impl JournalIndex {
     }
 }
 
+/// Индекс целевых путей операции: сами пути и их каталоги-предки.
+/// Активен, только если список целей непуст; тогда очистка ограничена
+/// целями — посторонние поддеревья каталога назначения не трогаются
+/// (точечный `keep` их не покрывает, а совпадение листа журнала могло бы
+/// задеть одноимённые чужие файлы).
+struct TargetIndex {
+    paths: std::collections::HashSet<PathBuf>,
+    ancestors: std::collections::HashSet<PathBuf>,
+    active: bool,
+}
+
+impl TargetIndex {
+    fn build(targets: &std::collections::HashSet<PathBuf>) -> Self {
+        let mut ancestors = std::collections::HashSet::new();
+        for t in targets {
+            let mut cur = PathBuf::new();
+            let comps: Vec<&std::ffi::OsStr> = t.components().map(|c| c.as_os_str()).collect();
+            for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+                cur.push(comp);
+                ancestors.insert(cur.clone());
+            }
+        }
+        Self {
+            paths: targets.clone(),
+            ancestors,
+            active: !targets.is_empty(),
+        }
+    }
+
+    fn in_scope(&self, rel: &Path) -> bool {
+        self.paths.contains(rel) || self.ancestors.contains(rel)
+    }
+}
+
 /// Удалить в каталоге только то, чего не было в снапшоте (созданное
 /// операцией). Каталоги удаляются снизу вверх и только пустые.
 /// Раунд 58 (43): аудит A-1 — при активном журнале удаляются ТОЛЬКО файлы
@@ -313,6 +397,7 @@ fn delete_untracked(
     depth: u32,
     keep: &std::collections::HashSet<PathBuf>,
     journal: &JournalIndex,
+    targets: &TargetIndex,
 ) {
     // Раунд 58 (43): аудит A-2 — junction/symlink удаляются как записи
     // (remove_file/remove_dir на самой точке), внутрь не заходим;
@@ -334,21 +419,38 @@ fn delete_untracked(
             // прежний каталог не удаляем, но обходим вглубь: внутри могли
             // появиться созданные операцией файлы
             if !reparse && p.is_dir() {
-                delete_untracked(base, &p, depth + 1, keep, journal);
+                delete_untracked(base, &p, depth + 1, keep, journal, targets);
             }
             continue;
         }
         if reparse {
-            // junction/symlink: снести саму точку, содержимое не трогать
+            // junction/symlink: снести саму точку, содержимое не трогать.
+            // При активных целях — только свои целевые пути: чужую точку
+            // точечный keep не покрывает, а снос был бы потерей данных.
+            if targets.active && !(targets.paths.contains(rel) && journal.contains(rel, false)) {
+                continue;
+            }
             let _ = if p.is_dir() {
                 std::fs::remove_dir(&p)
             } else {
                 std::fs::remove_file(&p)
             };
         } else if p.is_dir() {
-            delete_untracked(base, &p, depth + 1, keep, journal);
+            // Каталог вне области операции не обходим и не удаляем: внутри
+            // могут лежать одноимённые чужие файлы (совпадение листа
+            // журнала при плоском режиме).
+            if targets.active && !targets.in_scope(rel) {
+                continue;
+            }
+            delete_untracked(base, &p, depth + 1, keep, journal, targets);
             let _ = std::fs::remove_dir(&p);
-        } else if !journal.active || !journal.contains(rel, true) {
+        } else if !journal.active
+            || !(if targets.active {
+                targets.paths.contains(rel) && journal.contains(rel, true)
+            } else {
+                journal.contains(rel, true)
+            })
+        {
             // Раунд 58 (43): аудит A-1 — файл не из журнала операции:
             // либо журнал пуст (ничего не писали), либо это файл
             // параллельной операции — не трогаем
@@ -395,9 +497,15 @@ fn run_cleanup(plan: &CancelCleanup) {
                 remove_owned_path(path);
             }
         }
-        CancelCleanup::Dest { dir, keep, journal } => {
+        CancelCleanup::Dest {
+            dir,
+            keep,
+            targets,
+            journal,
+        } => {
             let index = JournalIndex::build(&journal.lock_recover());
-            delete_untracked(dir, dir, 0, keep, &index)
+            let target_index = TargetIndex::build(targets);
+            delete_untracked(dir, dir, 0, keep, &index, &target_index)
         }
     }
 }
@@ -408,6 +516,7 @@ pub fn run_slot_cleanup(slot: &CancelSlot) {
     run_cleanup(&plan);
 }
 
+#[allow(dead_code)] // hover/last_wh читает только Win32-окно прогресса
 pub(crate) struct Shared {
     ui: Mutex<UiState>,
     cancel: crate::ops::CancelToken,
@@ -428,6 +537,9 @@ pub(crate) struct Shared {
     hover: std::sync::atomic::AtomicI32,
     last_wh: Mutex<(i32, i32)>,
     finished_at: Mutex<Option<std::time::Instant>>,
+    /// Время последнего события прогресса: тишина ядра превращается в
+    // «Работает…» с пульсом, а не в замерший экран.
+    last_event_at: Mutex<Option<std::time::Instant>>,
     // Раунд 58 (43): журнал записей текущей операции Dest (аудит A-1);
     // заполняется обработчиком прогресса, читается очисткой отмены.
     journal: std::sync::Mutex<Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
@@ -488,6 +600,9 @@ impl Shared {
             hover: std::sync::atomic::AtomicI32::new(0),
             last_wh: Mutex::new((0, 0)),
             finished_at: Mutex::new(None),
+            // Операция стартует без события: через QUIET_AFTER это должно
+            // выглядеть как «Работает…», а не как вечное «Прошло».
+            last_event_at: Mutex::new(Some(std::time::Instant::now())),
         })
     }
 
@@ -501,6 +616,44 @@ impl Shared {
 
     pub(crate) fn snapshot(&self) -> UiState {
         self.ui.lock_recover().clone()
+    }
+
+    /// Тишина ядра: сколько прошло с последнего события прогресса.
+    /// После завершения операции тишина не важна — возвращается ноль.
+    pub(crate) fn quiet(&self) -> std::time::Duration {
+        if self.snapshot().done {
+            return std::time::Duration::ZERO;
+        }
+        self.last_event_at
+            .lock_recover()
+            .map(|at| at.elapsed())
+            .unwrap_or_default()
+    }
+
+    /// Честный статус операции для любого представления: этап + прогресс +
+    /// тишина ядра. Чистый расчёт — см. [`crate::op_status`].
+    pub(crate) fn status(&self) -> crate::op_status::OperationStatus {
+        let snapshot = self.snapshot();
+        let input = crate::op_status::StatusInput {
+            stage: &snapshot.stage,
+            file: &snapshot.file,
+            file_bytes_done: snapshot.file_bytes_done,
+            file_size: snapshot.file_size,
+            file_done: snapshot.file_done,
+            entries_done: snapshot.entries_done,
+            entries_total: snapshot.entries_total,
+            bytes_done: snapshot.bytes_done,
+            bytes_total: snapshot.bytes_total,
+            done: snapshot.done,
+            cancelling: self.cancel.load(Ordering::SeqCst),
+            paused: snapshot.paused || self.pause.load(Ordering::SeqCst),
+            quiet: if snapshot.done {
+                std::time::Duration::ZERO
+            } else {
+                self.quiet()
+            },
+        };
+        crate::op_status::OperationStatus::evaluate(&input)
     }
 
     /// Раунд 58 (43): подменить журнал операции (из плана очистки Dest).
@@ -537,6 +690,7 @@ impl Shared {
         }
         *self.cur_size.lock_recover() = info.file_size.unwrap_or(0);
         *self.cur_file_bytes.lock_recover() = info.file_bytes_done;
+        *self.last_event_at.lock_recover() = Some(std::time::Instant::now());
     }
 
     fn apply_message(&self, message: &crate::ops::ProgressMsg) {
@@ -583,40 +737,14 @@ impl Shared {
         }
     }
 
+    /// Доля общей шкалы 0..=100. Во время записи архива, сброса на диск и
+    /// замены файла честной доли нет — такие фазы рисуются как indeterminate
+    /// (`OperationStatus::overall`), и здесь возвращается 0.
+    #[cfg_attr(not(windows), allow(dead_code))] // читает только Win32-paint
     pub(crate) fn percent(&self) -> f32 {
-        self.percent_est() as f32
-    }
-
-    fn percent_est(&self) -> f64 {
-        let snap = self.snapshot();
-        if snap.bytes_total > 0 {
-            let percent = self.estimate_bytes() / snap.bytes_total as f64 * 100.0;
-            if snap.done {
-                percent.clamp(0.0, 100.0)
-            } else {
-                percent.clamp(0.0, 99.0)
-            }
-        } else if snap.entries_total > 0 {
-            let percent = snap.entries_done as f64 / snap.entries_total as f64 * 100.0;
-            if snap.done {
-                percent.clamp(0.0, 100.0)
-            } else {
-                percent.clamp(0.0, 99.0)
-            }
-        } else {
-            0.0
-        }
-    }
-
-    pub(crate) fn file_percent(&self) -> f32 {
-        let snap = self.snapshot();
-        if snap.done || snap.file_done {
-            return 100.0;
-        }
-        match snap.file_size.filter(|size| *size > 0) {
-            Some(size) => (snap.file_bytes_done.min(size) as f64 / size as f64 * 100.0)
-                .clamp(0.0, 99.0) as f32,
-            None => 0.0,
+        match self.status().overall {
+            crate::op_status::BarMode::Fill(value) => value.clamp(0.0, 100.0),
+            crate::op_status::BarMode::Indeterminate => 0.0,
         }
     }
 
@@ -687,37 +815,39 @@ impl Shared {
     }
 }
 
-pub(crate) fn is_finalizing_snapshot(snapshot: &UiState) -> bool {
-    !snapshot.done
-        && matches!(
-            snapshot.stage.as_str(),
-            "Сохранение архива" | "Синхронизация с диском" | "Сохранение томов"
-        )
-}
-
 static SHARED: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 static LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
 fn set_shared(shared: Arc<Shared>) {
     *SHARED.lock_recover() = Some(shared);
 }
 
+#[cfg(windows)]
 fn get_shared() -> Option<Arc<Shared>> {
     SHARED.lock_recover().clone()
 }
 
 /// The Win32 CLI loop owns at most one operation per process.
+#[cfg(windows)]
 fn shared_for(_hwnd: HWND) -> Option<Arc<Shared>> {
     get_shared()
 }
 
-/// Завести Live (таймер «Прошло») для CLI-операции, если ещё не заведён.
-fn set_live() {
+/// Завести Live (таймер «Прошло») для CLI-операции, если ещё не заведён;
+/// возвращает существующий или только что созданный экземпляр.
+fn set_live() -> Arc<Live> {
     let mut live = LIVE.lock_recover();
     if live.is_none() {
         *live = Some(Arc::new(Live {
             start: std::time::Instant::now(),
             bytes: Mutex::new(0),
         }));
+    }
+    match live.as_ref() {
+        Some(live) => Arc::clone(live),
+        None => Arc::new(Live {
+            start: std::time::Instant::now(),
+            bytes: Mutex::new(0),
+        }),
     }
 }
 
@@ -736,6 +866,17 @@ impl GuiWindow {
     ) {
         self.shared.apply_message(message);
         self.view.update(cx, |_, cx| cx.notify());
+    }
+
+    /// Живой тик представления из общего 100-мс цикла операции: двигает
+    /// пульс и «Прошло», пока операция активна. После завершения ничего не
+    /// делает — итог рисует [`GuiWindow::finish`].
+    pub fn tick(&self, cx: &mut Context<crate::state::AuraApp>) {
+        if crate::op_status::tick_action(&self.shared.status())
+            == crate::op_status::TickAction::Repaint
+        {
+            self.view.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// Отмена только устанавливает токен; очистку и остановку выполняет
@@ -769,9 +910,33 @@ impl GuiWindow {
     }
 }
 
+/// Открыть каталог результата программой по умолчанию (Проводник/open/xdg-open).
+pub(crate) fn open_folder(path: &Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// Не-Windows: MessageBox недоступен — итог только в журнал
+/// (в GUI результат и так показывает окно прогресса).
+#[cfg(not(windows))]
+pub fn show_operation_completion(
+    result: std::result::Result<String, String>,
+    _result_folder: Option<PathBuf>,
+) {
+    match &result {
+        Ok(message) => startup::log(&format!("Операция завершена: {message}")),
+        Err(error) => startup::log(&format!("Операция не выполнена: {error}")),
+    }
+}
+
 /// Открыть отдельное окно прогресса для одной операции GUI.
 /// Показать явный итог операции, не блокируя UI-поток. При наличии
 /// каталога результата предлагает открыть его в Проводнике.
+#[cfg(windows)]
 pub fn show_operation_completion(
     result: std::result::Result<String, String>,
     result_folder: Option<PathBuf>,
@@ -813,7 +978,7 @@ pub fn show_operation_completion(
                 };
                 if answer.0 == IDYES.0 {
                     if let Some(folder) = result_folder {
-                        let _ = std::process::Command::new("explorer").arg(folder).spawn();
+                        open_folder(&folder);
                     }
                 }
             }
@@ -892,8 +1057,10 @@ pub fn gui_open(
         cx.background_executor()
             .timer(std::time::Duration::from_millis(200))
             .await;
-        let close = refresh_shared.can_close() || refresh_shared.is_cancelling();
-        let _ = cx.update(|app| {
+        // Закрываем только по can_close() (done от воркера): при отмене
+        // окно остаётся видимым на время очистки («Отмена…»), а не исчезает мгновенно.
+        let close = refresh_shared.can_close();
+        cx.update(|app| {
             refresh_view.update(app, |_, cx| cx.notify());
             if close {
                 let _ = window.update(app, |_, window, _| window.remove_window());
@@ -908,6 +1075,7 @@ pub fn gui_open(
     Some(GuiWindow { shared, view })
 }
 
+#[cfg(windows)]
 fn ensure_class() -> bool {
     static CLASS_OK: AtomicBool = AtomicBool::new(false);
     static CLASS_LOCK: Mutex<()> = Mutex::new(());
@@ -939,6 +1107,7 @@ fn ensure_class() -> bool {
     ok
 }
 
+#[cfg(windows)]
 fn create_window_for(title_w: &[u16]) -> HWND {
     let module = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let class_name = pw("AuraArcCliProgress");
@@ -987,6 +1156,7 @@ impl Live {
     }
 }
 
+#[cfg(windows)]
 fn fmt_mb(b: u64) -> String {
     let v = b as f64 / 1_048_576.0;
     let s = if v >= 100.0 {
@@ -997,6 +1167,7 @@ fn fmt_mb(b: u64) -> String {
     s.replace('.', ",")
 }
 
+#[cfg(windows)]
 fn fmt_mmss(secs: u64) -> String {
     let m = secs / 60;
     format!("{}:{:02}", m, secs % 60)
@@ -1013,11 +1184,7 @@ fn attach_progress_handler(
     bytes_total: u64,
     entries_total: u64,
 ) -> aura_arc::progress::ProgressScope {
-    let live = {
-        set_live();
-        LIVE.lock_recover().clone()
-    }
-    .unwrap();
+    let live = set_live();
     {
         let mut ui = shared.ui.lock_recover();
         ui.bytes_total = bytes_total;
@@ -1120,14 +1287,10 @@ fn run_with_progress_gpui(
     }
 
     let shared = Shared::new(false);
-    let plan = match &cleanup {
-        CancelCleanup::Dest { dir, journal, .. } => CancelCleanup::Dest {
-            dir: dir.clone(),
-            keep: Arc::new(snapshot_dest(dir)),
-            journal: journal.clone(),
-        },
-        other => other.clone(),
-    };
+    // План очистки берём как есть: вызывающий уже посчитал keep по целевым
+    // путям (ops) или по пустому свежему каталогу назначения (CLI) —
+    // полный обход дерева здесь больше не нужен.
+    let plan = cleanup.clone();
     // журнал передаётся обработчику прогресса через Shared (раунд 58 (43))
     if let CancelCleanup::Dest { journal, .. } = &plan {
         shared.set_journal(journal.clone());
@@ -1192,10 +1355,9 @@ fn run_with_progress_gpui(
             };
             opened_in_app.store(true, Ordering::SeqCst);
 
-            let work = work_in_app
-                .lock_recover()
-                .take()
-                .expect("CLI operation work is consumed once");
+            let Some(work) = work_in_app.lock_recover().take() else {
+                return;
+            };
             let worker_shared = shared_in_app.clone();
             let worker = std::thread::spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1237,19 +1399,36 @@ fn run_with_progress_gpui(
 
             let refresh_shared = shared_in_app.clone();
             let refresh_view = view.clone();
-            let task = cx.spawn(async move |cx| loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(200))
-                    .await;
-                let close = refresh_shared.can_close() || refresh_shared.is_cancelling();
-                let _ = cx.update(|app| {
-                    refresh_view.update(app, |_, cx| cx.notify());
+            let task = cx.spawn(async move |cx| {
+                // После завершения окно держит «Готово» без постоянных
+                // перерисовок, но сам переход в Done нужно показать один раз:
+                // иначе быстрая операция могла закрыться, так и не нарисовав
+                // итог, а медленная — три секунды показывать старый этап.
+                let mut was_done = false;
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(200))
+                        .await;
+                    // Закрываем только по can_close() (done от воркера): при отмене
+                    // окно остаётся видимым на время очистки («Отмена…»), а не исчезает мгновенно.
+                    let close = refresh_shared.can_close();
+                    let status = refresh_shared.status();
+                    let live = crate::op_status::tick_action(&status)
+                        == crate::op_status::TickAction::Repaint;
+                    let done = status.phase == crate::op_status::OpPhase::Done;
+                    let just_finished = done && !was_done;
+                    was_done = done;
+                    cx.update(|app| {
+                        if live || just_finished {
+                            refresh_view.update(app, |_, cx| cx.notify());
+                        }
+                        if close {
+                            let _ = window.update(app, |_, window, _| window.remove_window());
+                        }
+                    });
                     if close {
-                        let _ = window.update(app, |_, window, _| window.remove_window());
+                        break;
                     }
-                });
-                if close {
-                    break;
                 }
             });
             task.detach();
@@ -1265,6 +1444,7 @@ fn run_with_progress_gpui(
         // Очистка завершилась в worker-е до отправки result; окно уже закрыто.
         return Some(2);
     }
+    #[cfg(windows)]
     if shared.hidden.load(Ordering::SeqCst) && result.is_ok() {
         let body = pw("Операция успешно завершена");
         let title = pw("AuraArc");
@@ -1276,6 +1456,10 @@ fn run_with_progress_gpui(
                 MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
             );
         }
+    }
+    #[cfg(not(windows))]
+    if shared.hidden.load(Ordering::SeqCst) && result.is_ok() {
+        startup::log("Операция успешно завершена");
     }
     match result {
         Ok(()) => Some(0),
@@ -1356,7 +1540,7 @@ pub(crate) fn run_compress_dialog(
             let confirm_tx = result_tx_for_confirm.clone();
             let confirm_make = make_op_for_confirm.clone();
             let confirm_handle = window_handle_confirm.clone();
-            let _opened = match cx.open_window(options, move |window, cx| {
+            match cx.open_window(options, move |window, cx| {
                 let close_shared = confirm_shared.clone();
                 window.on_window_should_close(cx, move |_, _| {
                     // в фазе диалога воркера ещё нет — закрытие = отмена;
@@ -1386,15 +1570,9 @@ pub(crate) fn run_compress_dialog(
                             let work = op.work;
                             let header = op.header;
                             let subtitle = op.subtitle;
-                            // план очистки — как в run_with_progress_gpui
-                            let plan = match &op.cleanup {
-                                CancelCleanup::Dest { dir, journal, .. } => CancelCleanup::Dest {
-                                    dir: dir.clone(),
-                                    keep: Arc::new(snapshot_dest(dir)),
-                                    journal: journal.clone(),
-                                },
-                                other => other.clone(),
-                            };
+                            // план очистки — как в run_with_progress_gpui:
+                            // keep уже посчитан вызывающим, без обхода дерева
+                            let plan = op.cleanup.clone();
                             if let CancelCleanup::Dest { journal, .. } = &plan {
                                 confirm_shared2.set_journal(journal.clone());
                             }
@@ -1474,13 +1652,11 @@ pub(crate) fn run_compress_dialog(
                                 cx.background_executor()
                                     .timer(std::time::Duration::from_millis(200))
                                     .await;
-                                let close =
-                                    refresh_shared.can_close() || refresh_shared.is_cancelling();
-                                let _ = cx.update(|app| {
+                                let close = refresh_shared.can_close();
+                                cx.update(|app| {
                                     refresh_view.update(app, |_, cx| cx.notify());
                                     if close {
-                                        if let Some(handle) = refresh_handle.lock_recover().clone()
-                                        {
+                                        if let Some(handle) = *refresh_handle.lock_recover() {
                                             let _ = handle
                                                 .update(app, |_, window, _| window.remove_window());
                                         }
@@ -1523,8 +1699,9 @@ pub(crate) fn run_compress_dialog(
         .recv()
         .unwrap_or_else(|_| Err("поток операции завершился аварийно".into()));
     if shared.cancel.load(Ordering::SeqCst) {
-        return Some(2).unwrap_or(2);
+        return 2;
     }
+    #[cfg(windows)]
     if shared.hidden.load(Ordering::SeqCst) && result.is_ok() {
         let body = pw("Операция успешно завершена");
         let title = pw("AuraArc");
@@ -1537,6 +1714,10 @@ pub(crate) fn run_compress_dialog(
             );
         }
     }
+    #[cfg(not(windows))]
+    if shared.hidden.load(Ordering::SeqCst) && result.is_ok() {
+        startup::log("Операция успешно завершена");
+    }
     match result {
         Ok(()) => 0,
         Err(error) => {
@@ -1548,6 +1729,37 @@ pub(crate) fn run_compress_dialog(
 }
 
 /// Legacy Win32-окно используется только если GPUI не смогло открыть окно.
+/// Не-Windows fallback вместо Win32-окна: план очистки и прогресс-обработчик
+/// те же, работа выполняется без окна на текущем потоке.
+#[cfg(not(windows))]
+fn run_with_progress_win32(
+    _title: &str,
+    _header: &str,
+    _subtitle: &str,
+    bytes_total: u64,
+    entries_total: u64,
+    cleanup: CancelCleanup,
+    work: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> i32 {
+    let shared = Shared::new(false);
+    set_shared(shared.clone());
+    let plan = cleanup.clone();
+    if let CancelCleanup::Dest { journal, .. } = &plan {
+        shared.set_journal(journal.clone());
+    }
+    let slot = shared.cleanup.lock_recover().clone();
+    *slot.lock_recover() = plan;
+    let _progress_scope = attach_progress_handler(&shared, bytes_total, entries_total);
+    match work() {
+        Ok(()) => 0,
+        Err(e) => {
+            startup::log(&format!("cliwin: операция завершена с ошибкой: {e}"));
+            1
+        }
+    }
+}
+
+#[cfg(windows)]
 fn run_with_progress_win32(
     title: &str,
     header: &str,
@@ -1559,15 +1771,9 @@ fn run_with_progress_win32(
 ) -> i32 {
     let shared = Shared::new(false);
     set_shared(shared.clone());
-    // снапшот назначения делаем ДО начала работы (CLI: здесь же)
-    let plan = match &cleanup {
-        CancelCleanup::Dest { dir, journal, .. } => CancelCleanup::Dest {
-            dir: dir.clone(),
-            keep: Arc::new(snapshot_dest(dir)),
-            journal: journal.clone(),
-        },
-        other => other.clone(),
-    };
+    // План очистки берём как есть от вызывающего (см. run_with_progress_gpui):
+    // keep уже посчитан по целевым путям, обход дерева назначения не нужен.
+    let plan = cleanup.clone();
     if let CancelCleanup::Dest { journal, .. } = &plan {
         shared.set_journal(journal.clone());
     }
@@ -1711,10 +1917,12 @@ fn run_with_progress_win32(
 }
 
 #[derive(Clone)]
+#[cfg(windows)]
 struct Meta {
     header: String,
     subtitle: String,
 }
+#[cfg(windows)]
 static META: Mutex<Option<Meta>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1732,6 +1940,7 @@ fn progress_close_action(_gui: bool, done: bool) -> ProgressCloseAction {
 }
 
 /// В CLI-контексте крестик равен отмене: не оставляем worker без окна.
+#[cfg(windows)]
 fn close_cli_progress_window(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(hwnd, 7);
@@ -1740,6 +1949,7 @@ fn close_cli_progress_window(hwnd: HWND) {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1847,6 +2057,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 /// Прямоугольники кнопок (клиентские координаты при k=1).
+#[cfg(windows)]
 fn button_rects(w: i32, h: i32, k: f32) -> [(i32, RECT); 3] {
     let bs = |x: f32, y: f32, bw: f32, bh: f32| RECT {
         left: (x * k) as i32,
@@ -1866,6 +2077,7 @@ fn button_rects(w: i32, h: i32, k: f32) -> [(i32, RECT); 3] {
     ]
 }
 
+#[cfg(windows)]
 fn hit_button(hwnd: HWND, x: i32, y: i32, k: f32) -> i32 {
     let Some(shared) = shared_for(hwnd) else {
         return 0;
@@ -1882,6 +2094,7 @@ fn hit_button(hwnd: HWND, x: i32, y: i32, k: f32) -> i32 {
     0
 }
 
+#[cfg(windows)]
 fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32) {
     unsafe {
         let Some(shared) = shared_for(hwnd) else {
@@ -1890,10 +2103,18 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
         let meta = META.lock_recover().clone();
         let Some(meta) = meta else { return };
         let snap = shared.snapshot();
-        let finalizing = is_finalizing_snapshot(&snap);
+        // Один честный статус на все представления (см. op_status).
+        let status = shared.status();
+        let finalizing = matches!(
+            status.phase,
+            crate::op_status::OpPhase::Writing
+                | crate::op_status::OpPhase::Syncing
+                | crate::op_status::OpPhase::Splitting
+                | crate::op_status::OpPhase::Committing
+                | crate::op_status::OpPhase::Linking
+        );
         let animation_elapsed = shared.elapsed().as_secs_f32();
         let overall_percent = shared.percent();
-        let file_percent = shared.file_percent();
         let w = rc.right as f32;
         *shared.last_wh.lock_recover() = (rc.right, rc.bottom);
 
@@ -1942,19 +2163,31 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
 
         let current_label = if snap.done {
             snap.stage.clone()
-        } else if finalizing {
-            format!("{}: {}", snap.stage, snap.file)
+        } else if let Some(_detail) = status.detail {
+            let caption = if status.detail_caption.is_empty() {
+                status.headline.clone()
+            } else {
+                status.detail_caption.clone()
+            };
+            if snap.file.is_empty() {
+                caption
+            } else {
+                format!("{caption}: {}", snap.file)
+            }
+        } else if status.quiet {
+            format!("{} · работает…", status.headline)
         } else if snap.file.is_empty() {
-            format!("{} · текущий файл", snap.stage)
+            status.headline.clone()
         } else {
-            format!("Текущий файл: {}", snap.file)
+            format!("{}: {}", status.headline, snap.file)
         };
-        let current_pct = if finalizing {
-            format!("{} МБ", fmt_mb(snap.file_bytes_done))
-        } else if snap.file_done || snap.done || snap.file_size.unwrap_or(0) > 0 {
-            format!("{file_percent:.0}%")
-        } else {
-            "—".to_string()
+        // Только известные ядру величины: проценты записи или её байты.
+        let current_pct = match (status.detail, status.phase) {
+            (Some(crate::op_status::BarMode::Fill(_)), _) => status.detail_label.clone(),
+            (Some(crate::op_status::BarMode::Indeterminate), _) => status.detail_label.clone(),
+            (None, crate::op_status::OpPhase::Writing) => String::new(),
+            (None, _) if status.quiet => "…".to_string(),
+            (None, _) => String::new(),
         };
         let _ = text(
             hdc,
@@ -1997,49 +2230,47 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             c_track(),
             None,
         );
-        if finalizing {
-            indeterminate_bar(hdc, bx, current_y, bw, current_h, animation_elapsed);
-        } else if file_percent > 0.0 {
-            gradient_bar(
-                hdc,
-                bx,
-                current_y,
-                bw * file_percent / 100.0,
-                current_h,
-                bw,
-                c_cyan(),
-                c_blue(),
-            );
+        match status.detail {
+            Some(crate::op_status::BarMode::Indeterminate) => {
+                indeterminate_bar(hdc, bx, current_y, bw, current_h, animation_elapsed);
+            }
+            Some(crate::op_status::BarMode::Fill(percent)) if percent > 0.0 => {
+                gradient_bar(
+                    hdc,
+                    bx,
+                    current_y,
+                    bw * percent / 100.0,
+                    current_h,
+                    bw,
+                    c_cyan(),
+                    c_blue(),
+                );
+            }
+            _ => {}
         }
 
-        let finalizing_heading = match snap.stage.as_str() {
-            "Сохранение томов" => "Сохранение томов",
-            "Синхронизация с диском" => "Синхронизация архива",
-            _ => "Сохранение архива",
-        };
-        let overall_label = if finalizing && snap.entries_total > 0 {
-            format!(
-                "{finalizing_heading} · {} / {} файлов",
-                snap.entries_done.min(snap.entries_total),
-                snap.entries_total
-            )
-        } else if finalizing {
-            finalizing_heading.to_string()
+        let overall_label = if finalizing || snap.done {
+            status.headline.clone()
         } else if snap.entries_total > 0 {
             format!(
-                "Вся операция · {} / {} файлов",
+                "{} · {} / {} файлов",
+                status.headline,
                 snap.entries_done.min(snap.entries_total),
                 snap.entries_total
             )
         } else {
-            "Вся операция".to_string()
+            status.headline.clone()
         };
-        let overall_pct = if finalizing {
-            "…".to_string()
-        } else if snap.done || snap.bytes_total > 0 || snap.entries_total > 0 {
-            format!("{overall_percent:.0}%")
+        // В тишине ядра шкала не замирает на старом проценте: она
+        // становится бегущей, а проценты заменяются на «…».
+        let overall_mode = if status.quiet {
+            crate::op_status::BarMode::Indeterminate
         } else {
-            "—".to_string()
+            status.overall
+        };
+        let overall_pct = match overall_mode {
+            crate::op_status::BarMode::Fill(percent) => format!("{percent:.0}%"),
+            crate::op_status::BarMode::Indeterminate => "…".to_string(),
         };
         let _ = text(
             hdc,
@@ -2080,19 +2311,23 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             c_track(),
             None,
         );
-        if finalizing {
-            indeterminate_bar(hdc, bx, overall_y, bw, overall_h, animation_elapsed);
-        } else if overall_percent > 0.0 {
-            gradient_bar(
-                hdc,
-                bx,
-                overall_y,
-                bw * overall_percent / 100.0,
-                overall_h,
-                bw,
-                c_cyan(),
-                c_blue(),
-            );
+        match overall_mode {
+            crate::op_status::BarMode::Indeterminate => {
+                indeterminate_bar(hdc, bx, overall_y, bw, overall_h, animation_elapsed);
+            }
+            crate::op_status::BarMode::Fill(percent) if percent > 0.0 => {
+                gradient_bar(
+                    hdc,
+                    bx,
+                    overall_y,
+                    bw * percent / 100.0,
+                    overall_h,
+                    bw,
+                    c_cyan(),
+                    c_blue(),
+                );
+            }
+            _ => {}
         }
 
         let sy = cy + chh + 8.0 * k;
@@ -2101,7 +2336,11 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
         let gap = 8.0 * k;
         let estimate = shared.estimate_bytes();
         let elapsed = shared.elapsed().as_secs_f64();
-        let speed = if elapsed > 0.5 {
+        let speed = if elapsed > 0.5
+            && matches!(status.overall, crate::op_status::BarMode::Fill(_))
+            && !status.quiet
+            && !status.paused
+        {
             estimate / 1_048_576.0 / elapsed
         } else {
             0.0
@@ -2139,7 +2378,7 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             format!("{} МБ/с", fmt_speed(speed))
         };
         let v_elapsed = fmt_mmss(shared.elapsed_secs());
-        let v_eta = if finalizing || snap.done {
+        let v_eta = if finalizing || snap.done || status.quiet {
             "—".to_string()
         } else if speed > 0.0
             && overall_percent > 0.0
@@ -2151,6 +2390,12 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             format!("~{}", fmt_mmss(eta))
         } else {
             "—".to_string()
+        };
+        // Пока ядро молчит, вместо остановившегося ETA — честный статус.
+        let (tail_label, tail_value) = if status.quiet {
+            ("Статус", "Работает…".to_string())
+        } else {
+            ("Осталось", v_eta)
         };
 
         stat_card(
@@ -2176,8 +2421,8 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
             sw,
             sh,
             k,
-            "Осталось",
-            &v_eta,
+            tail_label,
+            &tail_value,
         );
 
         let paused = snap.paused;
@@ -2230,6 +2475,7 @@ fn paint(hwnd: HWND, rc: &RECT, hdc: windows::Win32::Graphics::Gdi::HDC, k: f32)
     }
 }
 
+#[cfg(windows)]
 fn fmt_speed(mbps: f64) -> String {
     let s = if mbps >= 100.0 {
         format!("{:.0}", mbps)
@@ -2239,6 +2485,7 @@ fn fmt_speed(mbps: f64) -> String {
     s.replace('.', ",")
 }
 
+#[cfg(windows)]
 fn stat_card(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     x: f32,
@@ -2287,6 +2534,7 @@ fn stat_card(
 /// Градиентная полоса: слева направо from → to. Заливка обрезается
 /// скруглённым регионом всего трека — раньше квадратная заливка торчала
 /// из скруглённой дорожки (визуально «дешёвый» тестовый вид).
+#[cfg(windows)]
 fn gradient_bar(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     x: f32,
@@ -2339,6 +2587,7 @@ fn gradient_bar(
     }
 }
 
+#[cfg(windows)]
 fn indeterminate_bar(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     x: f32,
@@ -2371,6 +2620,7 @@ fn indeterminate_bar(
 }
 
 /// Скруглённый прямоугольник с заливкой и рамкой.
+#[cfg(windows)]
 pub(crate) fn rr(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     r: &RECT,
@@ -2397,6 +2647,7 @@ pub(crate) fn rr(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(windows)]
 pub(crate) fn text(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     s: &str,
@@ -2455,10 +2706,14 @@ pub(crate) fn text(
 // + «ОК»/«Отмена». Enter/кнопка «ОК» — подтверждение, Esc — отмена.
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 const PW_ID_EDIT: i32 = 301;
+#[cfg(windows)]
 const PW_ID_OK: i32 = 302;
+#[cfg(windows)]
 const PW_ID_CANCEL: i32 = 303;
 
+#[cfg(windows)]
 unsafe extern "system" fn pw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     const WM_COMMAND: u32 = 0x0111;
     const WM_CTLCOLOREDIT: u32 = 0x0133;
@@ -2516,6 +2771,7 @@ unsafe extern "system" fn pw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Прочитать поле пароля и закрыть окно (ok — «ОК»/Enter).
+#[cfg(windows)]
 unsafe fn pw_finish(hwnd: HWND, ok: bool) {
     if ok {
         // HWND поля ищем по идентификатору
@@ -2533,12 +2789,24 @@ unsafe fn pw_finish(hwnd: HWND, ok: bool) {
     PostQuitMessage(0);
 }
 
+#[cfg(windows)]
 static PW_DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static PW_OK: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static PW_TEXT: Mutex<Option<String>> = Mutex::new(None);
+#[cfg(windows)]
 static PW_LABEL: Mutex<String> = Mutex::new(String::new());
 
 /// Спросить пароль (модально). Some — «ОК», None — отмена/Esc.
+/// Не-Windows: Win32-диалог ввода пароля недоступен (в GUI пароль вводится
+/// оверлеем приложения; CLI-подсказка остаётся Windows-фичей).
+#[cfg(not(windows))]
+pub fn prompt_password(_title: &str, _label: &str) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
 pub fn prompt_password(title: &str, label: &str) -> Option<String> {
     set_ui_light(!crate::settings::Settings::load().dark_theme);
     PW_DONE.store(false, Ordering::SeqCst);
@@ -2813,6 +3081,7 @@ mod cancel_cleanup_tests {
         let plan = CancelCleanup::Dest {
             dir: d.clone(),
             keep: Arc::new(keep),
+            targets: Arc::new(HashSet::new()),
             // журнал операции: созданные НАМИ записи (win-нормализованные)
             journal: Arc::new(std::sync::Mutex::new(
                 [
@@ -2859,6 +3128,7 @@ mod cancel_cleanup_tests {
         run_cleanup(&CancelCleanup::Dest {
             dir: d.clone(),
             keep: Arc::new(keep),
+            targets: Arc::new(HashSet::new()),
             // Раунд 58 (43): аудит A-1 — без журнала (файл не писался
             // операцией) ничего не удаляется: защита параллельных операций
             journal: Arc::new(std::sync::Mutex::new(Default::default())),
@@ -2876,6 +3146,7 @@ mod cancel_cleanup_tests {
         run_cleanup(&CancelCleanup::Dest {
             dir: d.clone(),
             keep: Arc::new(Default::default()),
+            targets: Arc::new(HashSet::new()),
             journal: Arc::new(std::sync::Mutex::new(
                 ["docs\\extracted.txt".to_string()].into_iter().collect(),
             )),
@@ -2883,6 +3154,62 @@ mod cancel_cleanup_tests {
         assert!(
             !d.join("docs/extracted.txt").exists(),
             "созданное в существующем каталоге удаляется по журналу"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn targeted_cleanup_scoped_to_targets() {
+        let d = tmp("targeted_scope");
+        // чужие предсуществующие: одноимённый файл в чужой подпапке и
+        // пустой чужой каталог — точечный keep их не покрывает
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        std::fs::write(d.join("other/note.txt"), b"user").unwrap();
+        std::fs::create_dir(d.join("empty_user")).unwrap();
+        // предсуществующие цель и каталог цели (как dest_keep по листингу)
+        std::fs::create_dir(d.join("docs")).unwrap();
+        std::fs::write(d.join("note.txt"), b"overwritten").unwrap();
+        // созданная операция цель внутри существующего каталога
+        std::fs::write(d.join("docs/new.txt"), b"new").unwrap();
+
+        run_cleanup(&CancelCleanup::Dest {
+            dir: d.clone(),
+            keep: Arc::new(
+                [PathBuf::from("note.txt"), PathBuf::from("docs")]
+                    .into_iter()
+                    .collect(),
+            ),
+            targets: Arc::new(
+                [
+                    PathBuf::from("note.txt"),
+                    PathBuf::from("docs"),
+                    PathBuf::from("docs/new.txt"),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            journal: Arc::new(std::sync::Mutex::new(
+                ["note.txt".to_string(), "docs\\new.txt".to_string()]
+                    .into_iter()
+                    .collect(),
+            )),
+        });
+
+        assert!(
+            d.join("other/note.txt").exists(),
+            "одноимённый чужой файл вне целей не удаляется"
+        );
+        assert!(
+            d.join("empty_user").exists(),
+            "пустой чужой каталог вне целей не удаляется"
+        );
+        assert!(
+            d.join("note.txt").exists(),
+            "предсуществующая цель из keep не удаляется"
+        );
+        assert!(
+            !d.join("docs/new.txt").exists(),
+            "созданная цель по журналу удаляется"
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -3023,7 +3350,7 @@ mod progress_estimate_tests {
     }
 
     #[test]
-    fn final_archive_write_stays_in_a_non_completed_phase() {
+    fn final_archive_write_is_indeterminate_until_done() {
         let shared = Shared::new(true);
         {
             let mut ui = shared.ui.lock_recover();
@@ -3034,11 +3361,55 @@ mod progress_estimate_tests {
             ui.file_bytes_done = 42;
         }
 
-        assert!(is_finalizing_snapshot(&shared.snapshot()));
-        assert_eq!(shared.percent(), 99.0);
+        let status = shared.status();
+        assert_eq!(status.phase, crate::op_status::OpPhase::Syncing);
+        assert_eq!(status.overall, crate::op_status::BarMode::Indeterminate);
+        assert_eq!(status.headline, "Сброс на диск");
+        // Честной доли здесь нет: 99% выглядели бы как застывший прогресс.
+        assert_eq!(shared.percent(), 0.0);
 
-        shared.ui.lock_recover().done = true;
-        assert!(!is_finalizing_snapshot(&shared.snapshot()));
+        // Сохранение архива: байты записи растут, но 100% ещё рано.
+        {
+            let mut ui = shared.ui.lock_recover();
+            ui.stage = "Сохранение архива".into();
+            ui.file_done = true;
+        }
+        let status = shared.status();
+        assert_eq!(status.phase, crate::op_status::OpPhase::Writing);
+        assert!(status.overall_label.starts_with("Записано"));
+        assert_eq!(shared.percent(), 0.0);
+
+        // Завершение приходит отдельным событием — только тогда 100%.
+        {
+            let mut ui = shared.ui.lock_recover();
+            ui.done = true;
+            ui.stage = "Готово".into();
+        }
         assert_eq!(shared.percent(), 100.0);
+        assert!(shared.can_close());
+    }
+
+    #[test]
+    fn silent_core_switches_the_cli_window_to_working_state() {
+        let shared = Shared::new(true);
+        {
+            let mut ui = shared.ui.lock_recover();
+            ui.stage = "Сохранение архива".into();
+            ui.file = "archive.aura".into();
+            ui.bytes_total = 4096;
+            ui.bytes_done = 4096;
+        }
+        // Событий давно не было: ядро пишет футер/сбрасывает на диск.
+        *shared.last_event_at.lock_recover() =
+            Some(std::time::Instant::now() - crate::op_status::QUIET_AFTER * 2);
+        let status = shared.status();
+        assert!(status.quiet);
+        assert!(status
+            .activity_text(Duration::from_secs(7))
+            .starts_with("Работает…"));
+        assert_eq!(
+            crate::op_status::tick_action(&status),
+            crate::op_status::TickAction::Repaint
+        );
     }
 }

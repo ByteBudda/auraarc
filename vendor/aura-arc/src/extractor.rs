@@ -36,6 +36,7 @@
 //! ```
 
 use chrono::NaiveDateTime;
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use typed_builder::TypedBuilder;
@@ -50,6 +51,7 @@ mod lha;
 #[cfg(feature = "rar")]
 mod rar;
 pub mod safe_fs;
+mod selected;
 mod sevenz;
 mod tar;
 mod zip;
@@ -167,6 +169,155 @@ impl Entries {
     }
 }
 
+/// Приводит имя записи к виду, в котором его сравнивает самая либеральная
+/// ветка извлечения: обратные слеши — прямые, без ведущих «./» и «/», без
+/// повторных «/». Хвостовой «/» каталога сохраняется. В отличие от
+/// [`safe_relative`] имя не переписывается (важно для «..»: такая запись
+/// считается небезопасной, а не «схлопнутой» в другой файл).
+pub fn normalize_entry_name(name: &str) -> String {
+    let mut normalized = name.replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    while normalized.contains("//") {
+        normalized = normalized.replace("//", "/");
+    }
+    normalized.trim_start_matches('/').to_string()
+}
+
+/// Значение, которым запись отвечает [`ToteExtractor::on_entry`] при
+/// выборочном извлечении.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryAction {
+    /// Запись нужно извлечь.
+    Extract,
+    /// Запись не выбрана: её данные не читаются и не пишутся.
+    Skip,
+    /// Имя записи опасно (traversal, диск, зарезервированное имя Windows):
+    /// извлечение останавливается, а не пропускается молча.
+    Unsafe,
+}
+
+/// Набор выбранных записей для выборочного извлечения ([`perform_selected`]).
+///
+/// Имена сравниваются после [`normalize_entry_name`], целиком, с учётом
+/// регистра. Записи с одинаковым именем пишутся в один файл, поэтому
+/// извлекаются либо все, либо ни одна.
+///
+/// # Пример
+///
+/// ```
+/// use aura_arc::extractor::{Entry, EntrySelection};
+///
+/// let entries = vec![
+///     Entry::builder().name("docs/").build(),
+///     Entry::builder().name("docs/a.txt").build(),
+///     Entry::builder().name("docs/b.txt").build(),
+///     Entry::builder().name("root.txt").build(),
+/// ];
+/// // выбран каталог целиком и один файл
+/// let selection = EntrySelection::from_entries(&entries, ["docs/", "root.txt"]).unwrap();
+/// assert!(selection.contains("docs/a.txt"));
+/// assert!(!selection.contains("readme.txt"));
+/// ```
+///
+/// [`perform_selected`]: ToteExtractor::perform_selected
+#[derive(Clone, Debug, Default)]
+pub struct EntrySelection {
+    /// Нормализованные имена выбранных записей.
+    names: HashSet<String>,
+}
+
+impl EntrySelection {
+    /// Пустой выбор: ни одна запись не извлекается.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Выбор по именам записей без разворачивания каталогов: извлекается
+    /// ровно то, что перечислено (каталог — только как каталог).
+    pub fn from_names<I, S>(names: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut selection = Self::new();
+        for name in names {
+            selection.names.insert(normalize_entry_name(name.as_ref()));
+        }
+        Ok(selection)
+    }
+
+    /// Выбор по текущему списку записей архива: выбранное имя каталога
+    /// («docs» или «docs/») разворачивается во всех его потомков, остальные
+    /// имена берутся как есть. Так выбор папки не «теряет» содержимое и
+    /// не зависит от того, хранит ли формат записи каталогов.
+    pub fn from_entries<I, S>(entries: &[Entry], selectors: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut wanted: HashSet<String> = HashSet::new();
+        for selector in selectors {
+            let normalized = normalize_entry_name(selector.as_ref());
+            if normalized.is_empty() {
+                continue;
+            }
+            // каталог может быть записан и с хвостовым «/», и без него
+            let dir = normalized.trim_end_matches('/');
+            if !dir.is_empty() {
+                wanted.insert(dir.to_string());
+            }
+            wanted.insert(normalized);
+        }
+        let mut selection = Self::new();
+        for entry in entries {
+            let name = normalize_entry_name(&entry.name);
+            let body = name.trim_end_matches('/');
+            let covered = wanted.contains(&name)
+                || wanted.contains(body)
+                || wanted.iter().any(|dir| {
+                    !dir.ends_with('/')
+                        && body.starts_with(dir.as_str())
+                        && body[dir.len()..].starts_with('/')
+                });
+            if covered {
+                // запись каталога может прийти с «/» и без него —
+                // сохраняем оба вида, contains() понимает любой
+                let body = body.to_string();
+                selection.names.insert(name);
+                selection.names.insert(body);
+            }
+        }
+        Ok(selection)
+    }
+
+    /// Добавить запись (имя нормализуется).
+    pub fn insert<S: AsRef<str>>(&mut self, name: S) {
+        self.names.insert(normalize_entry_name(name.as_ref()));
+    }
+
+    /// Выбрана ли запись с этим именем (каталог — и с «/», и без него).
+    pub fn contains(&self, name: &str) -> bool {
+        let normalized = normalize_entry_name(name);
+        self.names.contains(&normalized)
+            || (!normalized.ends_with('/') && self.names.contains(&format!("{normalized}/")))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Нормализованные имена выбранных записей (в произвольном порядке).
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
+    }
+}
+
 /// The trait for extracting the archive file.
 /// If you want to support a new format for extraction, you need to implement the `ToteExtractor` trait.
 /// Then, the call [`perform`](ToteExtractor::perform) and/or [`list`](ToteExtractor::list) method of [`ToteExtractor`].
@@ -178,6 +329,39 @@ pub trait ToteExtractor {
     /// Does the archive require a password (encrypted header or entries)?
     fn requires_password(&self, _archive_file: PathBuf) -> bool {
         false
+    }
+    /// Какое действие выполнить с записью при выборочном извлечении.
+    ///
+    /// По умолчанию запись выбранного имени извлекается, остальные
+    /// пропускаются. Backend-ы, которые извлекают выборочно, переопределяют
+    /// это, чтобы отдельно отвергать опасные имена.
+    fn on_entry(&self, path: &str, selection: &EntrySelection) -> EntryAction {
+        if selection.contains(path) {
+            EntryAction::Extract
+        } else {
+            EntryAction::Skip
+        }
+    }
+    /// Extract only the entries of the given archive file that `selection`
+    /// picks out, into the specified directory.
+    ///
+    /// Backends that cannot honour a selection keep the default, which reports
+    /// [`Error::UnsupportedFormat`] *before* touching the destination, so the
+    /// caller can fall back to [`perform`](ToteExtractor::perform).
+    ///
+    /// Implementations must write nothing but selected entries, must still route
+    /// every output through [`SafeDir`], and must return an error — never a
+    /// partial success — when a selected entry is unsafe or missing.
+    fn perform_selected(
+        &self,
+        _archive_file: PathBuf,
+        _opts: PathBuf,
+        _password: Option<&str>,
+        _selection: &EntrySelection,
+    ) -> Result<()> {
+        Err(Error::UnsupportedFormat(
+            "selected extraction is not supported by this format".to_string(),
+        ))
     }
 }
 
@@ -240,6 +424,53 @@ mod tests {
         assert!(r.is_err());
     }
 
+    /// Создаёт zip с тремя файлами (arg 2 — каталог).
+    fn make_zip(path: &Path, files: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = ::zip::ZipWriter::new(file);
+        let options = ::zip::write::SimpleFileOptions::default()
+            .compression_method(::zip::CompressionMethod::Deflated);
+        for (name, body) in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(body).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    /// Создаёт tar.pax с тремя файлами; каталог «docs/» записывается явной
+    /// записью каталога.
+    fn make_tar(path: &Path, files: &[(&str, &[u8])]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut builder = ::tar::Builder::new(file);
+        for (name, body) in files {
+            let mut header = ::tar::Header::new_ustar();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *body).unwrap();
+        }
+        builder.into_inner().unwrap();
+    }
+
+    fn files_under(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            for entry in std::fs::read_dir(&current).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push(path.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     #[test]
     fn test_destination1() {
         let archive_file = PathBuf::from("/tmp/archive.zip");
@@ -283,12 +514,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn make_test_file_link(link: &Path, target: &Path) -> bool {
+    pub(super) fn make_test_file_link(link: &Path, target: &Path) -> bool {
         std::os::unix::fs::symlink(target, link).is_ok()
     }
 
     #[cfg(windows)]
-    fn make_test_file_link(link: &Path, target: &Path) -> bool {
+    pub(super) fn make_test_file_link(link: &Path, target: &Path) -> bool {
         match std::os::windows::fs::symlink_file(target, link) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
@@ -364,6 +595,161 @@ mod tests {
         );
     }
 
+    #[test]
+    fn selected_zip_writes_only_the_chosen_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("three.zip");
+        // из трёх файлов выбираем средний
+        make_zip(
+            &archive,
+            &[("a.txt", b"AAA"), ("b.txt", b"BBB"), ("c.txt", b"CCC")],
+        );
+        let dest = temp.path().join("out");
+        let selection = EntrySelection::from_names(["b.txt"]).unwrap();
+        let config = crate::ExtractConfig::builder().dest(&dest).build();
+        crate::extract_selected(&archive, &config, &selection).unwrap();
+
+        let got = files_under(&dest);
+        assert_eq!(got.len(), 1, "должен извлечься только b.txt: {got:?}");
+        assert!(got[0].ends_with("/b.txt"));
+        assert_eq!(std::fs::read(&got[0]).unwrap(), b"BBB");
+    }
+
+    #[test]
+    fn selected_tar_directory_pulls_in_its_subtree() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("dirs.tar");
+        make_tar(
+            &archive,
+            &[
+                ("root.txt", b"ROOT"),
+                ("docs/a.txt", b"A"),
+                ("docs/sub/b.txt", b"B"),
+                ("docsish/c.txt", b"NOT-A-CHILD"),
+            ],
+        );
+        let entries = Entries {
+            path: archive.clone(),
+            entries: vec![
+                Entry::builder().name("root.txt").build(),
+                Entry::builder().name("docs/").build(),
+                Entry::builder().name("docs/a.txt").build(),
+                Entry::builder().name("docs/sub/b.txt").build(),
+                Entry::builder().name("docsish/c.txt").build(),
+            ],
+        };
+        // выбран каталог без «/» — его потомки тоже
+        let selection = EntrySelection::from_entries(&entries.entries, ["docs"]).unwrap();
+        let dest = temp.path().join("out");
+        let config = crate::ExtractConfig::builder().dest(&dest).build();
+        crate::extract_selected(&archive, &config, &selection).unwrap();
+
+        let got = files_under(&dest);
+        assert_eq!(got.len(), 2, "только docs/: {got:?}");
+        assert!(got.iter().any(|p| p.ends_with("/docs/a.txt")));
+        assert!(got.iter().any(|p| p.ends_with("/docs/sub/b.txt")));
+        assert!(dest.join("docs").is_dir());
+        assert!(!dest.join("root.txt").exists());
+        assert!(!dest.join("docsish").exists());
+    }
+
+    #[test]
+    fn selected_tar_gz_and_zst_paths_are_supported() {
+        // tar.gz/tar.xz/tar.bz2/tar.zst идут через тот же backend
+        let temp = tempfile::tempdir().unwrap();
+        for (ext, compress) in [
+            ("tar.gz", 0u8),
+            ("tar.zst", 1u8),
+            ("tar.bz2", 2u8),
+            ("tar.xz", 3u8),
+        ] {
+            let plain = temp.path().join(format!("src-{ext}.tar"));
+            make_tar(&plain, &[("one.txt", b"1"), ("two.txt", b"2")]);
+            let archive = temp.path().join(format!("packed.{ext}"));
+            let raw = std::fs::read(&plain).unwrap();
+            let packed = match compress {
+                0 => {
+                    use std::io::Write;
+                    let mut encoder =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    encoder.write_all(&raw).unwrap();
+                    encoder.finish().unwrap()
+                }
+                1 => ruzstd::encoding::compress_to_vec(
+                    raw.as_slice(),
+                    ruzstd::encoding::CompressionLevel::Fastest,
+                ),
+                2 => {
+                    use std::io::Write;
+                    let mut encoder =
+                        bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+                    encoder.write_all(&raw).unwrap();
+                    encoder.finish().unwrap()
+                }
+                _ => {
+                    use std::io::Write;
+                    let mut encoder =
+                        lzma_rust2::XzWriter::new(Vec::new(), Default::default()).unwrap();
+                    encoder.write_all(&raw).unwrap();
+                    encoder.finish().unwrap()
+                }
+            };
+            std::fs::write(&archive, packed).unwrap();
+
+            let dest = temp.path().join(format!("out-{ext}"));
+            let selection = EntrySelection::from_names(["two.txt"]).unwrap();
+            let config = crate::ExtractConfig::builder().dest(&dest).build();
+            crate::extract_selected(&archive, &config, &selection)
+                .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            let got = files_under(&dest);
+            assert_eq!(got.len(), 1, "{ext}: {got:?}");
+            assert!(got[0].ends_with("/two.txt"), "{ext}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn selected_missing_entry_writes_nothing_and_does_not_panic() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("three.zip");
+        make_zip(&archive, &[("a.txt", b"A"), ("b.txt", b"B")]);
+        let dest = temp.path().join("out");
+        let selection = EntrySelection::from_names(["nope.txt"]).unwrap();
+        let config = crate::ExtractConfig::builder().dest(&dest).build();
+        crate::extract_selected(&archive, &config, &selection).unwrap();
+        assert!(files_under(&dest).is_empty());
+    }
+
+    #[test]
+    fn selected_tar_symlink_is_not_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("link.tar");
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let mut builder = ::tar::Builder::new(file);
+            let mut header = ::tar::Header::new_ustar();
+            header.set_entry_type(::tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_link_name(&outside).unwrap();
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "made-link", std::io::empty())
+                .unwrap();
+            builder.into_inner().unwrap();
+        }
+        let dest = temp.path().join("out");
+        let selection = EntrySelection::from_names(["made-link"]).unwrap();
+        let config = crate::ExtractConfig::builder().dest(&dest).build();
+        crate::extract_selected(&archive, &config, &selection).unwrap();
+        assert!(files_under(&dest).is_empty());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    }
+
+    /// Раунд 58 (82): даже если fast-path (FILE_CREATE) пробуется первым,
+    /// существующая ссылка — не цель: create_file возвращает ошибку, файл по
+    /// ссылке не создаётся, цель ссылки не меняется.
     #[test]
     fn safe_file_replaces_regular_file_without_following_final_symlink() {
         let temp = tempfile::tempdir().unwrap();

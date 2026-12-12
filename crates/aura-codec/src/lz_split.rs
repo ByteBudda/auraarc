@@ -26,6 +26,20 @@
 
 pub const MIN_MATCH: usize = 4;
 
+#[inline]
+fn le_u32_at(data: &[u8], offset: usize) -> u32 {
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(&data[offset..offset + 4]);
+    u32::from_le_bytes(bytes)
+}
+
+#[inline]
+fn le_u64_at(data: &[u8], offset: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&data[offset..offset + 8]);
+    u64::from_le_bytes(bytes)
+}
+
 // Раунд 58 (11): rep-offsets (v3 контейнера). Слоты 253..255 — маркеры
 // «расстояние равно одному из трёх последних» (MTF), стоят 1 слот-байт и
 // ноль бит смещения вместо 14–17 бит. Конверсия выполняется в эмиттерах
@@ -236,7 +250,7 @@ impl LdmPrefixProbe {
 
     #[inline]
     fn should_rescue(&self, pos: usize) -> bool {
-        self.sparse_prefix && pos % LDM_RESCUE_INTERVAL == 0
+        self.sparse_prefix && pos.is_multiple_of(LDM_RESCUE_INTERVAL)
     }
 }
 
@@ -457,14 +471,14 @@ struct PositionHashes {
 #[inline]
 fn position_hashes(data: &[u8], pos: usize, bits4: u32, bits8: u32) -> PositionHashes {
     if pos + 8 <= data.len() {
-        let word = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        let word = le_u64_at(data, pos);
         PositionHashes {
             word,
             h4: hash4_value(word as u32, bits4),
             h8: hash8_value(word, bits8),
         }
     } else {
-        let word4 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        let word4 = le_u32_at(data, pos);
         PositionHashes {
             word: 0,
             h4: hash4_value(word4, bits4),
@@ -546,7 +560,7 @@ impl TablePair {
     fn insert(&mut self, hashes: PositionHashes, pos: u32, data: &[u8]) {
         let ways = self.ways;
         let pu = pos as usize;
-        let tag4 = u32::from_le_bytes(data[pu..pu + MIN_MATCH].try_into().unwrap());
+        let tag4 = le_u32_at(data, pu);
         Self::insert_one(
             &mut self.h4e,
             &mut self.next_h4,
@@ -555,7 +569,7 @@ impl TablePair {
             ((tag4 as u64) << 32) | pos as u64,
         );
         if hashes.h8 != NO_POSITION_HASH && pu + 8 <= data.len() {
-            let word = u64::from_le_bytes(data[pu..pu + 8].try_into().unwrap());
+            let word = le_u64_at(data, pu);
             Self::insert_one(
                 &mut self.h8e,
                 &mut self.next_h8,
@@ -623,9 +637,9 @@ fn find_match(
     let match_cap = cap_len.min(n - i);
     // Тег текущей позиции: кандидат сначала проверяется по тегу (одна
     // кэш-горячая загрузка), и только при совпадении — по данным.
-    let expect4 = u32::from_le_bytes(data[i..i + MIN_MATCH].try_into().unwrap());
+    let expect4 = le_u32_at(data, i);
     let expect8 = if hashes.h8 != NO_POSITION_HASH && i + 8 <= n {
-        u64::from_le_bytes(data[i..i + 8].try_into().unwrap())
+        le_u64_at(data, i)
     } else {
         0
     };
@@ -1404,12 +1418,11 @@ fn dp_parse(
 
                 let rep_cap = (n - gi).min(m - i).min(256);
                 if rep_cap >= MIN_MATCH {
-                    let expect4r = u32::from_le_bytes(data[gi..gi + 4].try_into().unwrap());
+                    let expect4r = le_u32_at(data, gi);
                     for &r in &cur_rep {
                         if r != 0 && r <= gi && r <= max_off && r <= i + 1 {
                             let lo = gi - r;
-                            if u32::from_le_bytes(data[lo..lo + 4].try_into().unwrap()) != expect4r
-                            {
+                            if le_u32_at(data, lo) != expect4r {
                                 continue;
                             }
                             let l = match_len(data, lo, gi, rep_cap).min(m - i);
@@ -1458,7 +1471,7 @@ fn dp_parse(
                         )
                     } else {
                         (
-                            off as usize,
+                            off,
                             len0.min(m - i),
                             reg_total - opt_len_extra(len0.min(m - i), ex_avg),
                         )
@@ -1636,7 +1649,7 @@ fn split_greedy_core(
     let ldm_enabled = ws.ldm_on;
     let mut ldm_depth = if ldm_enabled { LDM_DEPTH } else { 0 };
     let mut ldm_probe = LdmPrefixProbe::new(ldm_enabled);
-    let mut tables = &mut ws.tables;
+    let tables = &mut ws.tables;
     // borrow-check workaround: LDM-поля отдельно от tables
     let (ldm_head, ldm_chain) = if ldm_enabled {
         (&mut ws.ldm_head, &mut ws.ldm_chain)
@@ -1680,7 +1693,7 @@ fn split_greedy_core(
         let streak_hot = miss_streak < MISS_STREAK_H8_OFF;
         let far_hot = miss_streak < MISS_STREAK_FAR_OFF && !sparse_mode;
         let (off1, len1) = find_match(
-            &tables,
+            tables,
             data,
             i,
             hashes,
@@ -1700,13 +1713,13 @@ fn split_greedy_core(
         // match_len на повторяющихся данных даёт квадратику.
         let mut rep_used = false;
         if i + 4 <= n {
-            let expect4r = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+            let expect4r = le_u32_at(data, i);
             let rep_cap = (n - i).min(256);
             let mut rep_best: (usize, usize) = (0, 0);
             for &r in &rep.mtf {
                 if r != 0 && r <= i && r <= max_off {
                     let lo = i - r;
-                    if u32::from_le_bytes(data[lo..lo + 4].try_into().unwrap()) != expect4r {
+                    if le_u32_at(data, lo) != expect4r {
                         continue;
                     }
                     let l = match_len(data, lo, i, rep_cap);
@@ -1759,13 +1772,13 @@ fn split_greedy_core(
                 if p + 4 > n {
                     return 0;
                 }
-                let expect4n = u32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+                let expect4n = le_u32_at(data, p);
                 let cap = (n - p).min(256);
                 let mut best = 0usize;
                 for &r in &rep.mtf {
                     if r != 0 && r <= p && r <= max_off {
                         let lo = p - r;
-                        if u32::from_le_bytes(data[lo..lo + 4].try_into().unwrap()) != expect4n {
+                        if le_u32_at(data, lo) != expect4n {
                             continue;
                         }
                         let l = match_len(data, lo, p, cap);
@@ -1779,7 +1792,7 @@ fn split_greedy_core(
             if i + 1 + MIN_MATCH <= n {
                 let next_hashes = position_hashes(data, i + 1, bits, bits);
                 let (_, len2) = find_match(
-                    &tables,
+                    tables,
                     data,
                     i + 1,
                     next_hashes,
@@ -1794,7 +1807,7 @@ fn split_greedy_core(
                 if !skip && cfg.lazy2 && use_len < 32 && i + 2 + MIN_MATCH <= n {
                     let next2_hashes = position_hashes(data, i + 2, bits, bits);
                     let (_, len3) = find_match(
-                        &tables,
+                        tables,
                         data,
                         i + 2,
                         next2_hashes,
@@ -1838,7 +1851,7 @@ fn split_greedy_core(
             // Sparse-режим: вставляем каждую 4-ю позицию — вставки в 4 таблицы
             // (кэш-промахи) здесь дороже пользы от редких матчей.
             if !sparse_mode || (i & 1) == 0 {
-                insert_pos_hashed(&mut tables, i, hashes, data);
+                insert_pos_hashed(tables, i, hashes, data);
             }
             if ldm_enabled && hashes.h8 != NO_POSITION_HASH {
                 if ldm_hash == NO_HASH {
@@ -1886,9 +1899,9 @@ fn split_greedy_core(
             cfg.insert_step
         };
         while p + MIN_MATCH <= n && p < end {
-            if (p - i) % insert_step_eff == 0 {
+            if (p - i).is_multiple_of(insert_step_eff) {
                 let hashes = position_hashes(data, p, bits, bits);
-                insert_pos_hashed(&mut tables, p, hashes, data);
+                insert_pos_hashed(tables, p, hashes, data);
                 if ldm_enabled && hashes.h8 != NO_POSITION_HASH {
                     ldm_insert_hashed(ldm_head, ldm_chain, p, hash8_ldm_value(hashes.word));
                 }
@@ -2240,7 +2253,7 @@ mod tests {
         for pos in 0..=data.len() - MIN_MATCH {
             let hashes = position_hashes(&data, pos, 18, 18);
             let h4 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-            let expected_h4 = (h4.wrapping_mul(2654435761) >> (32 - 18)) as u32;
+            let expected_h4 = h4.wrapping_mul(2654435761) >> (32 - 18);
             assert_eq!(hashes.h4, expected_h4);
 
             if pos + 8 <= data.len() {
@@ -2271,7 +2284,7 @@ mod tests {
             match rnd() % 8 {
                 0 | 1 => v.extend_from_slice(&[0xE8, 0, 0, 0, 0]),
                 2 => v.extend_from_slice(&[0xE9, 0, 0, 0, 0]),
-                _ => v.extend_from_slice(&(rnd() as u32).to_le_bytes()),
+                _ => v.extend_from_slice(&rnd().to_le_bytes()),
             }
         }
         v.truncate(len);
@@ -2328,7 +2341,7 @@ mod tests {
         let out = join(&s, data.len()).unwrap();
         assert_eq!(out, data);
         // совпадение через 300К должно быть найдено
-        assert!(s.tokens.len() > 0);
+        assert!(!s.tokens.is_empty());
         let max_slot = *s.offset_slots.iter().max().unwrap();
         assert!(
             max_slot as u32 >= 20,

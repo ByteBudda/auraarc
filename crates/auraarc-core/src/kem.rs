@@ -239,7 +239,11 @@ pub fn load_pair_file(path: &std::path::Path) -> Result<(MlKemSecretKey, MlKemPu
     if buf.len() != 8 + 2 + MLKEM768_EK_LEN + MLKEM768_SEED_LEN || &buf[..8] != KEYFILE_MAGIC {
         return Err("Повреждённый файл ключей ML-KEM".into());
     }
-    let ver = u16::from_le_bytes(buf[8..10].try_into().unwrap());
+    let ver = u16::from_le_bytes(
+        buf[8..10]
+            .try_into()
+            .map_err(|_| "Повреждённый файл ключей ML-KEM")?,
+    );
     if ver != 1 {
         return Err(format!("Неподдерживаемая версия файла ключей: {ver}"));
     }
@@ -280,7 +284,10 @@ pub fn encap_dek(
     getrandom::getrandom(&mut dek[..]).map_err(|e| format!("getrandom (DEK): {e}"))?;
     let nonce = envelope_nonce(salt, ct.as_slice());
     let sealed = crate::aura::aead_seal(
-        shared.as_slice().try_into().expect("shared key 32 байт"),
+        shared
+            .as_slice()
+            .try_into()
+            .map_err(|_| "shared key ML-KEM не 32 байта")?,
         &nonce,
         b"aura-kem-dek-v1",
         &dek[..],
@@ -316,7 +323,10 @@ pub fn build_envelope(
         let (ct, shared) = ek.encapsulate();
         let nonce = envelope_nonce(salt, ct.as_slice());
         let sealed = crate::aura::aead_seal(
-            shared.as_slice().try_into().expect("shared key 32 байт"),
+            shared
+                .as_slice()
+                .try_into()
+                .map_err(|_| "shared key ML-KEM не 32 байта")?,
             &nonce,
             b"aura-kem-dek-v1",
             &dek[..],

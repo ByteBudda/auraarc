@@ -34,7 +34,6 @@ impl AuraApp {
                 .overflow_hidden()
                 .children(recent.iter().enumerate().map(|(index, path)| {
                     recent_row(
-                        index,
                         path,
                         index + 1 == recent.len(),
                         self.recent_archive_info.get(path).copied(),
@@ -139,7 +138,6 @@ impl AuraApp {
 }
 
 fn recent_row(
-    index: usize,
     path: &str,
     is_last: bool,
     archive_info: Option<RecentArchiveInfo>,
@@ -163,10 +161,9 @@ fn recent_row(
         Some(_) => "Извлечь",
     };
     let archive_badge = if needs_unlock {
-        div()
-            .text_size(px(15.0))
+        Icon::new(gpui_kit_assets::IconName::Lock)
+            .with_size(gpui_component::Size::Small)
             .text_color(rgb_h(WARN))
-            .child("🔒")
             .into_any_element()
     } else {
         Icon::new(gpui_kit_assets::IconName::FileArchive)
@@ -176,7 +173,8 @@ fn recent_row(
     };
 
     let mut row = h_flex()
-        .id(index)
+        // Идентичность по пути архива, не по позиции в MRU-списке.
+        .id(gpui::ElementId::Name(format!("recent-{path}").into()))
         .items_center()
         .gap(px(12.0))
         .px(px(12.0))
@@ -201,7 +199,7 @@ fn recent_row(
             .gap(px(2.0))
             .child(
                 div()
-                    .id(SharedString::from(format!("recent-name-{index}")))
+                    .id(SharedString::from(format!("recent-name-{path}")))
                     .cursor_pointer()
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
@@ -221,14 +219,14 @@ fn recent_row(
     .child(
         div()
             .w(px(90.0))
-            .font_family("Cascadia Code")
+            .font_family(auraarc_ui::theme::MONO_FONT)
             .text_size(px(10.0))
             .text_align(gpui::TextAlign::Right)
             .text_color(rgb_h(SUB))
             .child(size),
     )
     .child(
-        Button::new(SharedString::from(format!("recent-action-{index}")))
+        Button::new(SharedString::from(format!("recent-action-{path}")))
             .label(action_label)
             .small()
             .ghost()
@@ -253,14 +251,15 @@ fn recent_action(path: &str, window: &mut gpui::Window, cx: &mut gpui::App) {
         // фактическому состоянию файла на момент клика, а не по кэшу
         // needs_unlock (он заполняется при старте и мог устареть:
         // свежесозданный зашифрованный архив показывал «Извлечь»).
+        // Извлечение после открытия — через pending_extract: парольный
+        // путь уходит в оверлей, обычный KEM/список читается в фоне;
+        // синхронная проверка arc_path больше не работает.
+        this.pending_extract = Some(path.clone());
         if auraarc_core::archives::password_required(&path) {
             this.unlock_recent(path, window, cx);
             return;
         }
         this.open_archive(path.clone(), window, cx);
-        if this.arc_path.as_deref() == Some(path.as_path()) {
-            this.extract_flow(None, window, cx);
-        }
     });
 }
 

@@ -1,7 +1,7 @@
 //! Настройки AuraArc: JSON-файл в %APPDATA%/AuraArc/settings.json.
 
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
@@ -39,6 +39,19 @@ pub struct Settings {
     pub sfx_module: String,
     /// Последние открытые архивы (не более 6).
     pub recent: Vec<String>,
+    /// Вид «Обзора»: колонка сортировки ("name"|"size"|"packed"|"date").
+    #[serde(default = "default_browse_sort")]
+    pub browse_sort_key: String,
+    /// Вид «Обзора»: направление сортировки (true — по возрастанию).
+    #[serde(default = "default_true")]
+    pub browse_sort_asc: bool,
+    /// Вид «Обзора»: категория фильтра ("all"|"dirs"|"docs"|"media"|"archives").
+    #[serde(default = "default_browse_filter")]
+    pub browse_filter: String,
+    /// Вид «Обзора»: поиск по всему архиву по умолчанию для новых архивов
+    /// (отсутствие поля в старом settings.json = глобальный поиск).
+    #[serde(default = "default_true")]
+    pub browse_search_global: bool,
     /// Раунд 58 (39): путь к файлу ключа ML-KEM (.key от save_pair_file);
     /// нужен для распаковки/добавления в KEM-архивы из GUI.
     /// Раунд 58 (72): vault — единственный источник НА ДИСКЕ; поля ниже
@@ -69,6 +82,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_browse_sort() -> String {
+    "name".into()
+}
+
+fn default_browse_filter() -> String {
+    "all".into()
+}
+
 fn default_sfx_module() -> String {
     "glass".into()
 }
@@ -88,6 +109,10 @@ impl Default for Settings {
             keystore_no_ask: false,
             sfx_module: "glass".into(),
             recent: Vec::new(),
+            browse_sort_key: "name".into(),
+            browse_sort_asc: true,
+            browse_filter: "all".into(),
+            browse_search_global: true,
             kem_keyfile: None,
             kem_keys: Vec::new(),
             kem_archive_keys: std::collections::HashMap::new(),
@@ -96,27 +121,49 @@ impl Default for Settings {
     }
 }
 
+/// Базовый каталог конфигурации приложения (без суффикса AuraArc):
+/// Windows — %APPDATA%, остальные — $XDG_CONFIG_HOME или ~/.config.
+pub(crate) fn app_config_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("APPDATA") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(v) = std::env::var("XDG_CONFIG_HOME") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".config");
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Каталог приложения AuraArc внутри базового каталога конфигурации.
+pub(crate) fn app_dir() -> PathBuf {
+    app_config_dir().join("AuraArc")
+}
+
 /// Раунд 58 (49): каталог-контейнер ключей ML-KEM — защищённое хранилище
 /// (файлы с ограниченным DACL из save_pair_file).
 pub fn kem_keys_dir() -> PathBuf {
+    // На Windows ключи исторически лежат в %LOCALAPPDATA%\AuraArc\keys;
+    // вне Windows — рядом с настройками (app_config_dir).
     let base = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            settings_path()
-                .parent()
-                .unwrap_or(Path::new("."))
-                .to_path_buf()
-        });
+        .unwrap_or_else(app_config_dir);
     let dir = base.join("AuraArc").join("keys");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
 fn settings_path() -> PathBuf {
-    let base = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    base.join("AuraArc").join("settings.json")
+    app_dir().join("settings.json")
 }
 
 impl Settings {
@@ -149,7 +196,8 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(&path, json);
+            // Атомарное сохранение через временный файл + атомарная замена
+            let _ = auraarc_core::disk::atomic_replace_file(&path, &json);
         }
     }
 

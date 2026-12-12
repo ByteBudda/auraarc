@@ -209,6 +209,49 @@ pub fn extract<P: AsRef<Path>>(archive_file: P, config: &ExtractConfig) -> Resul
     )
 }
 
+/// Extract only the selected entries of an archive file.
+///
+/// Entries are addressed by their normalized archive name (see
+/// [`extractor::normalize_entry_name`]); selecting a directory name selects its
+/// whole subtree. The caller builds the selection from the entry list, usually
+/// [`extractor::EntrySelection::from_entries`], so directory entries and formats
+/// that do not store them behave the same.
+///
+/// Only selected entries are written, each through [`extractor::SafeDir`]. When
+/// the format cannot honour a selection, this returns
+/// [`Error::UnsupportedFormat`] without touching the destination, and the caller
+/// can fall back to [`extract`]. Any other error (unsafe or duplicate selected
+/// entry, unreadable data) is final: the destination may already hold entries
+/// written before it, so a caller that must not keep a partial result should
+/// extract into a private directory.
+///
+/// ```
+/// use aura_arc::{extract_selected, ExtractConfig};
+/// use aura_arc::extractor::EntrySelection;
+///
+/// let config = ExtractConfig::builder().dest("results/doc_selected").build();
+/// let selection = EntrySelection::from_names(["README.md"]).unwrap();
+/// match extract_selected("../testdata/test.zip", &config, &selection) {
+///     Ok(_) => println!("Extraction successful"),
+///     Err(e) => eprintln!("Error: {e}"),
+/// }
+/// ```
+pub fn extract_selected<P: AsRef<Path>>(
+    archive_file: P,
+    config: &ExtractConfig,
+    selection: &crate::extractor::EntrySelection,
+) -> Result<()> {
+    let archive_file = archive_file.as_ref();
+    let base_dir = config.dest(archive_file)?;
+    let extractor = config.extractor(archive_file)?;
+    extractor.perform_selected(
+        archive_file.to_path_buf(),
+        base_dir,
+        config.password.as_deref(),
+        selection,
+    )
+}
+
 /// Configuration for extracting archive files.
 ///
 /// This struct holds all the options needed to extract an archive file.

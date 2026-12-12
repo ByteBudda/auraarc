@@ -37,6 +37,13 @@ pub const BG_DEEP: u32 = BG;
 /// Shared width for aligned form labels.
 pub const LABEL_W: f32 = 140.0;
 
+/// Моноширинный шрифт числовых колонок. Единая точка вместо литералов
+/// `"Cascadia Code"` по страницам; на не-Windows — системный аналог.
+#[cfg(windows)]
+pub const MONO_FONT: &str = "Cascadia Code";
+#[cfg(not(windows))]
+pub const MONO_FONT: &str = "DejaVu Sans Mono";
+
 /// `false` is the product default: Light. Settings can opt into Dark.
 static THEME_DARK: AtomicBool = AtomicBool::new(false);
 

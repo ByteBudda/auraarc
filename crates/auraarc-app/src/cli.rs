@@ -269,6 +269,8 @@ pub fn run_extract(args: &[String]) -> i32 {
             cliwin::CancelCleanup::Dest {
                 dir: dest.clone(),
                 keep: Arc::new(std::collections::HashSet::new()),
+                // свежий уникальный каталог: целей нет — журнальный режим
+                targets: Arc::new(std::collections::HashSet::new()),
                 // Раунд 58 (43): аудит A-1 — журнал заполняется
                 // обработчиком прогресса через Shared (run_with_progress)
                 journal: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -302,7 +304,7 @@ pub fn run_extract(args: &[String]) -> i32 {
         }
         if code_run == 0 {
             // показать результат: открыть папку назначения
-            let _ = std::process::Command::new("explorer").arg(&dest).spawn();
+            cliwin::open_folder(&dest);
         } else {
             // ошибка уже показана окном — только код выхода
             code = 1;
@@ -553,8 +555,7 @@ fn collect_batch(items: &[PathBuf]) -> Batch {
                 if len == last_len && len >= items.len() {
                     // изменений нет уже 120 мс — считаем выделение собранным
                     stable_checks += 1;
-                    if start.elapsed() > std::time::Duration::from_millis(180)
-                        && stable_checks >= 2
+                    if start.elapsed() > std::time::Duration::from_millis(180) && stable_checks >= 2
                     {
                         break;
                     }

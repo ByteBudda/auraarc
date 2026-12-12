@@ -10,8 +10,6 @@ path = "src/main.rs"
 [dependencies]
 tempfile = { workspace = true }
 auraarc-core = { workspace = true }
-# Раунд 57: вставка .ico в exe установщика (UpdateResourceW)
-auraarc-sfx = { workspace = true }
 auraarc-ui = { workspace = true }
 aura-arc = { workspace = true }
 gpui = { workspace = true }
@@ -20,6 +18,21 @@ gpui-component = { workspace = true }
 gpui-kit-assets = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# Фоновая картинка SFX: конвертация PNG/JPG → 32bpp BMP + base64
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+base64 = "0.22"
+zeroize = "1"
+getrandom = "0.2"
+
+# Не-Windows диалоги файлов (бэкенд dialog.rs)
+[target.'cfg(not(windows))'.dependencies]
+rfd = "0.15"
+
+# Win32 нужен только на Windows (слой 2: все Win32-модули app ограждены cfg)
+[target.'cfg(windows)'.dependencies]
+# Раунд 57: вставка .ico в exe установщика (UpdateResourceW)
+auraarc-sfx = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -46,11 +59,4 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_FileSystem",
 ] }
-
 windows-core = { workspace = true }
-
-# Фоновая картинка SFX: конвертация PNG/JPG → 32bpp BMP + base64
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
-base64 = "0.22"
-zeroize = "1"
-getrandom = "0.2"

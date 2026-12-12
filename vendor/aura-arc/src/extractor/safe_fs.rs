@@ -21,10 +21,16 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{ERROR_NOT_SUPPORTED, STATUS_TRANSACTIONAL_CONFLICT};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 #[cfg(unix)]
 mod unix;
@@ -191,12 +197,53 @@ impl SafeDir {
                 parent
             }
         };
+        // Раунд 58 (82): на Windows новый файл создаётся сразу по конечному
+        // имени — NtCreateFile с FILE_CREATE (без FILE_OPEN_IF) и
+        // FILE_OPEN_REPARSE_POINT. Это одна операция вместо предварительного
+        // open+metadata (ensure_regular_or_absent) и temp+rename: именно она
+        // составляет прирост на распаковке тысяч мелких файлов.
+        // Безопасность держится на самом вызове, а не на проверке перед ним:
+        // * объект не существует — иначе STATUS_OBJECT_NAME_COLLISION
+        //   (FILE_CREATE никогда не перезаписывает);
+        // * существующая ссылка/каталог не открываются и не следуются:
+        //   FILE_OPEN_REPARSE_POINT открыл бы сам репарсер (его отвергает
+        //   try_direct_output), а каталог даёт STATUS_FILE_IS_A_DIRECTORY;
+        // * последний компонент никогда не резолвится в чужую цель: открыть
+        //   цель по ссылке с FILE_CREATE нельзя — там нет пустого места,
+        //   вызов даёт коллизию.
+        // любой сбой — прежний путь ниже: проверка цели, при её отсутствии
+        // повтор FILE_CREATE (закрывает гонку), иначе temp + бэкап + atomic
+        // rename, либо ошибка политики (symlink/каталог — тест
+        // safe_file_replaces_regular_file_without_following_final_symlink).
+        #[cfg(windows)]
+        if let Some(file) = try_direct_output(&parent, name)? {
+            return Ok(SafeFile {
+                file,
+                parent,
+                destination_name: name.clone(),
+                direct: true,
+                committed: false,
+            });
+        }
         platform::ensure_regular_or_absent(&parent, name).map_err(|error| {
             with_io_context(
                 error,
                 format!("validate extraction target {}", relative.display()),
             )
         })?;
+        // Цели нет. Повторяем FILE_CREATE: если между проверкой и этим
+        // вызовом файл появился (гонка), получаем коллизию и уходим в
+        // атомарный путь — существующий файл не перезаписываем вслепую.
+        #[cfg(windows)]
+        if let Ok(file) = platform::create_new_file(&parent, name) {
+            return Ok(SafeFile {
+                file,
+                parent,
+                destination_name: name.clone(),
+                direct: true,
+                committed: false,
+            });
+        }
         #[cfg(unix)]
         let (temp_name, file) = platform::create_temp_file(&parent).map_err(|error| {
             with_io_context(
@@ -217,19 +264,89 @@ impl SafeDir {
             #[cfg(unix)]
             temp_name,
             destination_name: name.clone(),
+            #[cfg(windows)]
+            direct: false,
             committed: false,
         })
     }
 }
 
+/// Windows fast path (раунд 58, 82): попытаться создать новый выходной
+/// файл сразу по конечному имени. `Err` — ошибка, после которой создавать
+/// выход нельзя (повторится в атомарном пути, так что лучше показать
+/// сразу); `Ok(None)` — имя занято или FILE_CREATE недоступен, вызывающий
+/// идёт прежним путём с проверкой цели. Смысл FILE_CREATE здесь не
+/// ослабляет защиту — см. комментарий в `SafeDir::create_file`.
+#[cfg(windows)]
+fn try_direct_output(parent: &File, name: &OsStr) -> io::Result<Option<File>> {
+    match platform::create_new_file(parent, name) {
+        Ok(file) => match recheck_new_output(&file) {
+            Ok(()) => Ok(Some(file)),
+            // Диск/ФС капризничает: прежний путь даст тот же отказ, но с
+            // учётом политики; вызывающий закроет этот handle откатом (не
+            // commit — файл оборван).
+            Err(error) if direct_retry_fallback(&error) => Ok(None),
+            Err(error) => Err(error),
+        },
+        // Имя занято (обычный файл / symlink / каталог) или FILE_CREATE
+        // недоступен (отказ доступа, свойства ФС): прежний путь ниже сам
+        // решает — бэкап+rename или ошибка политики.
+        Err(_) => Ok(None),
+    }
+}
+
+/// Отказ после успешного FILE_CREATE (проверка handle): капкан по пути
+/// (NOT_SUPPORTED) и сырой `STATUS_TRANSACTIONAL_CONFLICT` у ФС — повод
+/// идти прежним путём. Остальные ошибки (отказ ввода-вывода, недоступный
+/// каталог) повторятся ниже, так что возвращаем их сразу.
+#[cfg(windows)]
+fn direct_retry_fallback(error: &io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..8 {
+        let Some(link) = current else {
+            return false;
+        };
+        if let Some(inner) = link.downcast_ref::<io::Error>() {
+            if let Some(code) = inner.raw_os_error() {
+                let code = code as u32;
+                return code == ERROR_NOT_SUPPORTED as u32
+                    || code == STATUS_TRANSACTIONAL_CONFLICT as u32;
+            }
+        }
+        current = link.source();
+    }
+    false
+}
+
+/// Проверка успешного FILE_CREATE по самому handle, без открытия пути
+/// повторно: файл обязан быть обычным и не репарсером. FILE_OPEN_REPARSE_POINT
+/// делает проверку настоящей даже при замене имени на ссылку в тот же
+/// момент — handle всегда указывает на сам объект, а не на его цель.
+#[cfg(windows)]
+fn recheck_new_output(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file() {
+        return Err(with_io_context(
+            platform::invalid_target(),
+            "validate new extraction target",
+        ));
+    }
+    Ok(())
+}
+
 /// A temporary output file that replaces its target only after a successful
 /// write. Dropping it without committing removes the temporary sibling.
+/// (Windows: для нового файла `direct` — имя уже конечное, Drop закрывает
+/// handle, а оборванная запись удаляется диспозицией, как и temp.)
 pub struct SafeFile {
     file: File,
     parent: Arc<File>,
     #[cfg(unix)]
     temp_name: OsString,
     destination_name: OsString,
+    /// Windows: файл создан сразу по конечному имени, commit не переименовывает.
+    #[cfg(windows)]
+    direct: bool,
     committed: bool,
 }
 
@@ -246,9 +363,18 @@ impl SafeFile {
         self.file.flush().map_err(|error| {
             with_io_context(error, format!("flush temporary output for {destination}"))
         })?;
-        platform::ensure_regular_or_absent(&self.parent, &self.destination_name).map_err(
-            |error| with_io_context(error, format!("validate extraction target {destination}")),
-        )?;
+        #[cfg(windows)]
+        if self.direct {
+            // Имя уже конечное; замены и бэкапа нет.
+            self.committed = true;
+            return Ok(());
+        }
+        // Раунд 58 (81): на Windows backup_existing уже открывает конечную
+        // запись и проверяет, что это обычный файл. Повторный
+        // ensure_regular_or_absent — лишний open+metadata+close на каждый файл.
+        // Оставляем его только когда бэкап отключён или не удался.
+        #[cfg(windows)]
+        let mut target_checked = false;
         // Раунд 58 (50): аудит A-1 ч.2 — перезаписанный файл не теряется:
         // перед заменой переносится в `<имя>.bak` рядом (с суффиксом при
         // коллизии). Ошибка бэкапа НЕ срывает извлечение, только лог.
@@ -262,8 +388,17 @@ impl SafeFile {
                         destination,
                         backup.to_string_lossy()
                     );
+                    #[cfg(windows)]
+                    {
+                        target_checked = true;
+                    }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    #[cfg(windows)]
+                    {
+                        target_checked = true;
+                    }
+                }
                 Err(error) => {
                     eprintln!(
                         "[aura] бэкап {} не создан: {error} — файл будет перезаписан",
@@ -272,6 +407,16 @@ impl SafeFile {
                 }
             }
         }
+        #[cfg(windows)]
+        if !target_checked {
+            platform::ensure_regular_or_absent(&self.parent, &self.destination_name).map_err(
+                |error| with_io_context(error, format!("validate extraction target {destination}")),
+            )?;
+        }
+        #[cfg(not(windows))]
+        platform::ensure_regular_or_absent(&self.parent, &self.destination_name).map_err(
+            |error| with_io_context(error, format!("validate extraction target {destination}")),
+        )?;
         #[cfg(unix)]
         platform::rename(
             &self.file,
@@ -393,6 +538,17 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// Имена обычных записей каталога — чтобы убедиться, что временные
+    /// файлы (`.auraarc-<pid>-<n>.tmp`) за собой убраны.
+    fn visible_entries(dir: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
     #[test]
     fn safe_file_commit_installs_and_replaces_nested_file() {
         let temp = tempfile::tempdir().expect("temporary directory");
@@ -421,10 +577,88 @@ mod tests {
         );
         // Раунд 58 (50): аудит A-1 ч.2 — прежнее содержимое не потеряно
         let backup = output_dir.join("nested/a.bak");
-        assert!(backup.exists(), "бэкап перезаписанного файла создан");
         assert_eq!(std::fs::read(&backup).unwrap(), b"first contents");
     }
 
+    /// Раунд 58 (82): Windows создаёт новый файл сразу по конечному имени
+    /// (FILE_CREATE), без temp-соседа и без rename. Проверяем два следствия:
+    /// до commit конечное имя уже занято (temp не виден) и откат без commit
+    /// убирает оборванную запись.
+    #[cfg(windows)]
+    #[test]
+    fn safe_file_new_target_lands_directly_without_temp_sibling() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let output_dir = temp.path().join("extract");
+        let root = SafeDir::open(&output_dir).expect("open extraction root");
+
+        let mut output = root
+            .create_file(Path::new("fresh.txt"))
+            .expect("create output");
+        output.write_all(b"fresh").unwrap();
+        assert_eq!(visible_entries(&output_dir), ["fresh.txt"]);
+        output.commit().expect("install output");
+        assert_eq!(
+            std::fs::read(output_dir.join("fresh.txt")).unwrap(),
+            b"fresh"
+        );
+
+        // откат без commit: оборванная запись не остаётся
+        let mut dropped = root
+            .create_file(Path::new("aborted.txt"))
+            .expect("create output");
+        dropped.write_all(b"partial").unwrap();
+        drop(dropped);
+        assert_eq!(visible_entries(&output_dir), ["fresh.txt"]);
+    }
+
+    /// Раунд 58 (82): fast-path не открывает цель по ссылке. FILE_CREATE
+    /// видит занятое имя (STATUS_OBJECT_NAME_COLLISION), проверка цели
+    /// отвергает репарсер — файл не создаётся, ссылка не трогается.
+    #[test]
+    fn safe_file_rejects_a_symlink_target_on_create() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let output_dir = temp.path().join("extract");
+        std::fs::create_dir(&output_dir).expect("create output directory");
+        let outside = temp.path().join("victim.txt");
+        std::fs::write(&outside, b"original").expect("write victim");
+        if !super::super::tests::make_test_file_link(&output_dir.join("link.txt"), &outside) {
+            eprintln!("skipping symlink-target test: symlink privilege unavailable");
+            return;
+        }
+
+        let root = SafeDir::open(&output_dir).expect("open extraction root");
+        let error = match root.create_file(Path::new("link.txt")) {
+            Ok(_) => panic!("create through a symlink target must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+        // ссылка осталась ссылкой, а не превратилась в файл
+        assert!(
+            std::fs::symlink_metadata(output_dir.join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(visible_entries(&output_dir), ["link.txt"]);
+    }
+
+    /// Раунд 58 (82): каталог с тем же именем — не цель для файла. Выход не
+    /// создаётся, содержимое каталога не трогается (без temp/rename внутрь).
+    #[test]
+    fn safe_file_rejects_a_directory_target() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let output_dir = temp.path().join("extract");
+        let target = output_dir.join("entry");
+        std::fs::create_dir_all(&target).expect("create directory target");
+        std::fs::write(target.join("inner.txt"), b"inner").expect("write inner");
+
+        let root = SafeDir::open(&output_dir).expect("open extraction root");
+        assert!(root.create_file(Path::new("entry")).is_err());
+        assert_eq!(visible_entries(&output_dir), ["entry"]);
+        assert_eq!(visible_entries(&target), ["inner.txt"]);
+        assert!(!target.join("entry.bak").exists());
+    }
     /// Раунд 58 (50): повторная перезапись — коллизия имени бэкапа даёт
     /// суффикс, оба бэкапа сохраняются.
     #[test]

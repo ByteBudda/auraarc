@@ -174,6 +174,11 @@ impl Default for Chunker {
     }
 }
 
+/// Значение Gear-таблицы (для отладки/расширенных проверок).
+pub fn gear_at(b: u8) -> u64 {
+    GEAR[b as usize]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +216,7 @@ mod tests {
         let cs = cut(&d);
         let avg: usize = cs.iter().map(|(_, l)| *l).sum::<usize>() / cs.len();
         assert!(
-            avg >= CHUNK_MIN && avg <= CHUNK_MAX,
+            (CHUNK_MIN..=CHUNK_MAX).contains(&avg),
             "средний чанк {} КБ",
             avg / 1024
         );
@@ -255,7 +260,7 @@ mod tests {
             let take = (d.len() - pos).min(1 << 20);
             // buf[..in_chunk] уже содержит неполный чанк с прошлого прохода
             buf[c.in_chunk..c.in_chunk + take].copy_from_slice(&d[pos..pos + take]);
-            for (a, b) in c.scan(&mut buf, c.in_chunk + take) {
+            for (a, b) in c.scan(&buf, c.in_chunk + take) {
                 got_lens.push(b - a);
             }
             c.rotate(&mut buf, c.in_chunk + take);
@@ -266,9 +271,4 @@ mod tests {
         }
         assert_eq!(want_lens, got_lens);
     }
-}
-
-/// Значение Gear-таблицы (для отладки/расширенных проверок).
-pub fn gear_at(b: u8) -> u64 {
-    GEAR[b as usize]
 }

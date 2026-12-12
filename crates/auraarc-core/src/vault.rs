@@ -244,7 +244,11 @@ impl VaultHeader {
         if bytes[..8] != VAULT_MAGIC {
             return Err("Это не хранилище ключей AuraArc (магия не совпала)".into());
         }
-        let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let version = u16::from_le_bytes(
+            bytes[8..10]
+                .try_into()
+                .map_err(|_| "Повреждённый хранилище ключей (короткий заголовок)")?,
+        );
         if version > VAULT_VERSION {
             return Err(format!(
                 "Хранилище ключей новее этой версии (формат {version})"
@@ -254,9 +258,14 @@ impl VaultHeader {
         if kdf_mode != KDF_MODE_PASSWORD {
             return Err("Режим хранилища не поддерживается (только мастер-пароль)".into());
         }
-        let m = u32::from_le_bytes(bytes[11..15].try_into().unwrap());
-        let t = u32::from_le_bytes(bytes[15..19].try_into().unwrap());
-        let p = u32::from_le_bytes(bytes[19..23].try_into().unwrap());
+        let le32 = |range: std::ops::Range<usize>| -> Result<u32, String> {
+            Ok(u32::from_le_bytes(bytes[range].try_into().map_err(
+                |_| "Повреждённый хранилище ключей (короткий заголовок)",
+            )?))
+        };
+        let m = le32(11..15)?;
+        let t = le32(15..19)?;
+        let p = le32(19..23)?;
         // Раунд 58 (70), аудит: m<8 Argon2 всё равно отвергнет, а вот
         // огромные m/t/p приводили к многогигабайтному выделению до
         // проверки AEAD. Лимиты — до любого вывода ключа.
@@ -269,8 +278,12 @@ impl VaultHeader {
         {
             return Err("Повреждённое хранилище ключей (параметры KDF вне лимитов)".into());
         }
-        let salt: [u8; 16] = bytes[23..39].try_into().unwrap();
-        let nonce: [u8; 12] = bytes[39..51].try_into().unwrap();
+        let salt: [u8; 16] = bytes[23..39]
+            .try_into()
+            .map_err(|_| "Повреждённый хранилище ключей (короткий заголовок)")?;
+        let nonce: [u8; 12] = bytes[39..51]
+            .try_into()
+            .map_err(|_| "Повреждённый хранилище ключей (короткий заголовок)")?;
         Ok(Self {
             version,
             kdf_mode,
@@ -316,14 +329,14 @@ pub fn fingerprint_of(public_key: &[u8]) -> String {
 }
 
 /// Случайный UID архива (16 байт), hex.
-pub fn random_uid() -> String {
+pub fn random_uid() -> Result<String, String> {
     let mut bytes = [0u8; ARCHIVE_UID_LEN];
-    getrandom::getrandom(&mut bytes).expect("RNG");
-    hex(&bytes)
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("getrandom (UID): {e}"))?;
+    Ok(hex(&bytes))
 }
 
 /// Случайный идентификатор карточки ключа (16 байт), hex.
-fn random_id() -> String {
+fn random_id() -> Result<String, String> {
     random_uid()
 }
 
@@ -390,10 +403,14 @@ mod b64_bytes_opt {
 }
 
 /// Раунд 58 (57), аудит K-8: карточка ЧУЖОГО публичного ключа (.pub).
-pub fn make_public_entry(label: &str, pk: &crate::kem::MlKemPublicKey, now: u64) -> KeyEntry {
+pub fn make_public_entry(
+    label: &str,
+    pk: &crate::kem::MlKemPublicKey,
+    now: u64,
+) -> Result<KeyEntry, String> {
     let pk_bytes = pk.as_bytes().to_vec();
-    KeyEntry {
-        id: random_id(),
+    Ok(KeyEntry {
+        id: random_id()?,
         label: label.trim().to_string(),
         fingerprint: fingerprint_of(&pk_bytes),
         param_set: "ML-KEM-768".into(),
@@ -405,7 +422,7 @@ pub fn make_public_entry(label: &str, pk: &crate::kem::MlKemPublicKey, now: u64)
         is_default: false,
         notes: String::new(),
         source_path: String::new(),
-    }
+    })
 }
 
 /// Создать новую карточку ключа (пара).
@@ -415,11 +432,11 @@ pub fn make_keypair_entry(
     pk: &crate::kem::MlKemPublicKey,
     now: u64,
     is_default: bool,
-) -> KeyEntry {
+) -> Result<KeyEntry, String> {
     let pk_bytes = pk.as_bytes().to_vec();
     let sk_bytes = sk.seed().to_vec();
-    KeyEntry {
-        id: random_id(),
+    Ok(KeyEntry {
+        id: random_id()?,
         label: label.trim().to_string(),
         fingerprint: fingerprint_of(&pk_bytes),
         param_set: "ML-KEM-768".into(),
@@ -431,7 +448,7 @@ pub fn make_keypair_entry(
         is_default,
         notes: String::new(),
         source_path: String::new(),
-    }
+    })
 }
 
 impl Vault {
@@ -655,8 +672,8 @@ impl Vault {
             version: VAULT_VERSION,
             kdf_mode: KDF_MODE_PASSWORD,
             kdf: KdfParams::default(),
-            salt: fresh_salt(),
-            nonce: fresh_salt12(),
+            salt: fresh_salt()?,
+            nonce: fresh_salt12()?,
         };
         self.save_with_header(path, password, header)
     }
@@ -695,11 +712,10 @@ impl Vault {
             f.write_all(&ct).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
         }
-        // rename поверх существующего: на Windows File::rename падает при
-        // существующем назначении — удаляем, окно между fsync и rename
-        // закрывается старым файлом
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp_path, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Атомарная замена через MoveFileExW (Windows) / rename (Unix)
+        // Это устраняет окно потери данных между fsync и rename.
+        crate::disk::atomic_replace_from_temp(&tmp_path, path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(())
     }
 
@@ -742,24 +758,21 @@ impl Vault {
     }
 }
 
-fn fresh_salt() -> [u8; 16] {
+fn fresh_salt() -> Result<[u8; 16], String> {
     let mut s = [0u8; 16];
-    getrandom::getrandom(&mut s).expect("RNG");
-    s
+    getrandom::getrandom(&mut s).map_err(|e| format!("getrandom (соль): {e}"))?;
+    Ok(s)
 }
 
-fn fresh_salt12() -> [u8; 12] {
+fn fresh_salt12() -> Result<[u8; 12], String> {
     let mut s = [0u8; 12];
-    getrandom::getrandom(&mut s).expect("RNG");
-    s
+    getrandom::getrandom(&mut s).map_err(|e| format!("getrandom (nonce): {e}"))?;
+    Ok(s)
 }
 
 fn tmp_sibling(path: &std::path::Path) -> std::path::PathBuf {
-    let stem = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "vault.bin".into());
-    path.with_file_name(format!("{stem}.tmp"))
+    // Уникальное имя (PID+счётчик): параллельные save не делят один tmp.
+    crate::disk::unique_tmp_sibling(path, "tmp")
 }
 
 #[cfg(test)]
@@ -828,7 +841,7 @@ mod tests {
         let mut vault = Vault::new();
         let (sk, pk) = crate::kem::generate_pair().unwrap();
         vault.upsert_entry(
-            make_keypair_entry("ООО «Аура»", &sk, &pk, now(), true),
+            make_keypair_entry("ООО «Аура»", &sk, &pk, now(), true).unwrap(),
             now(),
         );
         vault.save_to_file(&path, "мастер-пароль").unwrap();
@@ -856,7 +869,7 @@ mod tests {
         let path = dir.path().join("vault.bin");
         let mut vault = Vault::new();
         let (sk, pk) = crate::kem::generate_pair().unwrap();
-        let entry = make_keypair_entry("ИП Сидоров", &sk, &pk, now(), true);
+        let entry = make_keypair_entry("ИП Сидоров", &sk, &pk, now(), true).unwrap();
         let fp = entry.fingerprint.clone();
         vault.upsert_entry(entry, now());
         let uid: String = "abcd".into();
@@ -922,7 +935,7 @@ mod tests {
     fn vault_remove_entry_drops_bindings() {
         let mut vault = Vault::new();
         let (sk, pk) = crate::kem::generate_pair().unwrap();
-        let entry = make_keypair_entry("A", &sk, &pk, now(), true);
+        let entry = make_keypair_entry("A", &sk, &pk, now(), true).unwrap();
         let fp = entry.fingerprint.clone();
         vault.upsert_entry(entry, now());
         let u1: String = "u1".into();

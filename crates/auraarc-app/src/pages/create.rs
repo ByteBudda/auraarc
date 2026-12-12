@@ -22,7 +22,7 @@ use auraarc_ui::widgets::{file_badge, glass_panel, page_title, section_title, se
 
 /// Человекочитаемый размер тома: «512 МиБ» / «1,25 ГиБ».
 fn vol_name(mib: u64) -> String {
-    if mib >= 1024 && mib % 1024 != 0 {
+    if mib >= 1024 && !mib.is_multiple_of(1024) {
         format!("{:.2} ГиБ", mib as f64 / 1024.0).replace('.', ",")
     } else if mib >= 1024 {
         format!("{} ГиБ", mib / 1024)
@@ -69,7 +69,7 @@ impl AuraApp {
                     ),
             );
         } else {
-            for (index, path) in self.sources.iter().enumerate() {
+            for path in self.sources.iter() {
                 let name = path.to_string_lossy().to_string();
                 let is_dir = path.is_dir();
                 let size = if is_dir {
@@ -79,7 +79,7 @@ impl AuraApp {
                         .map(|metadata| fmt_size(metadata.len()))
                         .unwrap_or_else(|_| "—".to_string())
                 };
-                sources_list = sources_list.child(source_row(index, name, is_dir, size));
+                sources_list = sources_list.child(source_row(name, is_dir, size));
             }
         }
 
@@ -198,7 +198,7 @@ impl AuraApp {
                             .child(
                                 v_flex().gap(px(3.0)).child(section_title("Итог")).child(
                                     div()
-                                        .font_family("Cascadia Code")
+                                        .font_family(auraarc_ui::theme::MONO_FONT)
                                         .text_size(px(10.0))
                                         .text_color(rgb_h(SUB))
                                         .truncate()
@@ -314,7 +314,7 @@ impl AuraApp {
                     .child(Slider::new(&self.level).w(px(220.0)))
                     .child(
                         div()
-                            .font_family("Cascadia Code")
+                            .font_family(auraarc_ui::theme::MONO_FONT)
                             .w(px(26.0))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -481,7 +481,7 @@ impl AuraApp {
             .child(
                 div()
                     .mt(px(1.0))
-                    .font_family("Cascadia Code")
+                    .font_family(auraarc_ui::theme::MONO_FONT)
                     .text_size(px(10.0))
                     .text_color(rgb_h(SUB))
                     .truncate()
@@ -622,14 +622,12 @@ fn panel_child_ml_kem_switch(
         .into_any_element()
 }
 
-pub(super) fn source_row(
-    index: usize,
-    name: String,
-    is_dir: bool,
-    size: String,
-) -> impl IntoElement {
+pub(super) fn source_row(name: String, is_dir: bool, size: String) -> impl IntoElement {
+    // Идентичность строки — по пути источника (name здесь полный путь),
+    // не по позиции: удаление из середины не перенумеровывает остальных.
+    let key = name.clone();
     h_flex()
-        .id(index)
+        .id(gpui::ElementId::Name(format!("source-{key}").into()))
         .w_full()
         .items_center()
         .gap(px(8.0))
@@ -651,7 +649,7 @@ pub(super) fn source_row(
         )
         .child(
             div()
-                .font_family("Cascadia Code")
+                .font_family(auraarc_ui::theme::MONO_FONT)
                 .min_w(px(60.0))
                 .text_align(gpui::TextAlign::Right)
                 .text_size(px(9.0))
@@ -660,7 +658,7 @@ pub(super) fn source_row(
         )
         .child(
             div()
-                .id(SharedString::from(format!("remove-source-{index}")))
+                .id(SharedString::from(format!("remove-source-{key}")))
                 .size(px(20.0))
                 .rounded(px(5.0))
                 .cursor_pointer()
@@ -675,7 +673,14 @@ pub(super) fn source_row(
                 .on_click(move |_, _, cx| {
                     if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                         if let Some(entity) = appref.0.upgrade() {
-                            entity.update(cx, |this, cx| this.remove_source(index, cx));
+                            entity.update(cx, |this, cx| {
+                                // Удаление по пути, не по позиции в списке.
+                                if let Some(i) =
+                                    this.sources.iter().position(|p| p.to_string_lossy() == key)
+                                {
+                                    this.remove_source(i, cx);
+                                }
+                            });
                         }
                     }
                 }),

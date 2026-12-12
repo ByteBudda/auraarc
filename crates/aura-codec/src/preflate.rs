@@ -72,7 +72,7 @@ impl BitSource for BitReader<'_> {
         // всё равно проверит, что реальные биты присутствуют.
         let byte_pos = self.pos >> 3;
         let bit_offset = (self.pos & 7) as u32;
-        let needed = ((bit_offset + n + 7) / 8) as usize;
+        let needed = (bit_offset + n).div_ceil(8) as usize;
         let available = self.data.len().saturating_sub(byte_pos).min(needed);
         let mut word = 0u64;
         for index in 0..available {
@@ -288,7 +288,7 @@ impl Huff {
                     return Err("deflate: неизвестный код".into());
                 }
                 if let Some(&sym) = self.long.get(&(len, code)) {
-                    return Ok(sym as u16);
+                    return Ok(sym);
                 }
             }
         }
@@ -304,7 +304,7 @@ impl Huff {
                 return Err("deflate: неизвестный код".into());
             }
             s.skip(l as u32)?;
-            return Ok(sym as u16);
+            return Ok(sym);
         }
         // длинные коды: первые ROOT_BITS бит (MSB-first) + дозор
         let raw = s.peek_bits(ROOT_BITS)?;
@@ -315,7 +315,7 @@ impl Huff {
         let (l0, sym) = self.root[w as usize];
         if l0 > 0 {
             s.skip(l0 as u32)?;
-            return Ok(sym as u16);
+            return Ok(sym);
         }
         // окно целиком — префикс какого-то длинного кода
         s.skip(ROOT_BITS)?;
@@ -325,7 +325,7 @@ impl Huff {
             code = (code << 1) | s.next_bit()? as u16;
             len += 1;
             if let Some(&sym) = self.long.get(&(len, code)) {
-                return Ok(sym as u16);
+                return Ok(sym);
             }
         }
         Err("deflate: неизвестный код".into())
@@ -342,7 +342,7 @@ impl Huff {
     }
 }
 
-fn fixed_lit() -> Huff {
+fn fixed_lit() -> Result<Huff, String> {
     let mut lens = vec![0u8; 288];
     for (i, l) in lens.iter_mut().enumerate() {
         *l = match i {
@@ -352,12 +352,12 @@ fn fixed_lit() -> Huff {
             _ => 8,
         };
     }
-    Huff::from_lengths(&lens, false).expect("фиксированная таблица корректна")
+    Huff::from_lengths(&lens, false)
 }
 
-fn fixed_dist() -> Huff {
+fn fixed_dist() -> Result<Huff, String> {
     let lens = vec![5u8; 30];
-    Huff::from_lengths(&lens, true).expect("фиксированная таблица дистанций корректна")
+    Huff::from_lengths(&lens, true)
 }
 
 // === Таблицы len/dist (RFC 1951, §3.2.5) ===
@@ -720,7 +720,7 @@ impl<'a> TokenCursor<'a> {
 
 /// Биты заголовка блока, упакованные в байты (LSB-first).
 fn pack_bits(bits: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; (bits.len() + 7) / 8];
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
     for (j, &b) in bits.iter().enumerate() {
         if b != 0 {
             out[j >> 3] |= 1 << (j & 7);
@@ -783,7 +783,7 @@ pub fn split(deflate: &[u8]) -> Result<Split, String> {
         let (toks, raw_len) = match btype {
             0 => {
                 // выравнивающие биты — verbatim
-                while r.consumed() % 8 != 0 {
+                while !r.consumed().is_multiple_of(8) {
                     hdr_bits.push(r.next_bit()? as u8);
                 }
                 let l1 = r.next_bits(16)? as usize;
@@ -810,8 +810,8 @@ pub fn split(deflate: &[u8]) -> Result<Split, String> {
                 (Vec::new(), l1 as u64)
             }
             1 => {
-                let lit = fixed_lit();
-                let dist = fixed_dist();
+                let lit = fixed_lit()?;
+                let dist = fixed_dist()?;
                 dtok(&lit, &dist, &mut r, &mut raw)?
             }
             _ => {
@@ -842,7 +842,7 @@ pub fn split(deflate: &[u8]) -> Result<Split, String> {
         }
     }
     let consumed = r.consumed();
-    if (consumed + 7) / 8 != deflate.len() {
+    if consumed.div_ceil(8) != deflate.len() {
         return Err("preflate: мусор после конца потока".into());
     }
     let pad = tail_bits(deflate, consumed);
@@ -959,7 +959,7 @@ pub fn recombine(raw: &[u8], rec: &[u8]) -> Result<Vec<u8>, String> {
                     w.bits(get(j), 1)?;
                 }
                 let (lit, dist) = if kind == 1 {
-                    (fixed_lit(), fixed_dist())
+                    (fixed_lit()?, fixed_dist()?)
                 } else {
                     // Пере-разбор таблиц из заголовка (те же биты).
                     let mut bits_vec = Vec::new();
@@ -1175,8 +1175,12 @@ pub fn unpack_aspl(blob: &[u8]) -> Result<(u8, u64, &[u8], &[u8]), String> {
         return Err("preflate: неверный ASPL".into());
     }
     let kind = blob[5];
-    let orig_len = u64::from_le_bytes(blob[6..14].try_into().unwrap());
-    let rec_len = usize::try_from(u64::from_le_bytes(blob[14..22].try_into().unwrap()))
+    let mut orig_len_bytes = [0u8; 8];
+    orig_len_bytes.copy_from_slice(&blob[6..14]);
+    let orig_len = u64::from_le_bytes(orig_len_bytes);
+    let mut rec_len_bytes = [0u8; 8];
+    rec_len_bytes.copy_from_slice(&blob[14..22]);
+    let rec_len = usize::try_from(u64::from_le_bytes(rec_len_bytes))
         .map_err(|_| "preflate: длина журнала ASPL вне адресного пространства")?;
     let rec_end = 22usize
         .checked_add(rec_len)
@@ -1208,8 +1212,12 @@ fn png_chunks(data: &[u8]) -> Result<Vec<PngChunkRef>, String> {
         if out.len() >= MAX_PREFLATE_BLOCKS {
             return Err("png: слишком много чанков".into());
         }
-        let len = usize::try_from(u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()))
-            .map_err(|_| "png: длина чанка вне адресного пространства")?;
+        let len = usize::try_from(u32::from_be_bytes(
+            data[pos..pos + 4]
+                .try_into()
+                .map_err(|_| "png: обрыв заголовка чанка")?,
+        ))
+        .map_err(|_| "png: длина чанка вне адресного пространства")?;
         let data_start = pos.checked_add(8).ok_or("png: позиция чанка переполнена")?;
         let data_end = data_start
             .checked_add(len)
@@ -1218,8 +1226,14 @@ fn png_chunks(data: &[u8]) -> Result<Vec<PngChunkRef>, String> {
             .checked_add(4)
             .filter(|&end| end <= data.len())
             .ok_or("png: обрыв чанка")?;
-        let kind: [u8; 4] = data[pos + 4..data_start].try_into().unwrap();
-        let crc = u32::from_be_bytes(data[data_end..chunk_end].try_into().unwrap());
+        let kind: [u8; 4] = data[pos + 4..data_start]
+            .try_into()
+            .map_err(|_| "png: обрыв типа чанка")?;
+        let crc = u32::from_be_bytes(
+            data[data_end..chunk_end]
+                .try_into()
+                .map_err(|_| "png: обрыв CRC чанка")?,
+        );
         if crc32(&data[pos + 4..data_end]) != crc {
             return Err("png: CRC чанка не совпал".into());
         }
@@ -1285,7 +1299,11 @@ pub fn png_split(file: &[u8]) -> Result<Split, String> {
         return Err("png: неподдерживаемый zlib".into());
     }
     let deflate = &z[2..z.len() - 4];
-    let stored_adler = u32::from_be_bytes(z[z.len() - 4..].try_into().unwrap());
+    let stored_adler = u32::from_be_bytes(
+        z[z.len() - 4..]
+            .try_into()
+            .map_err(|_| "png: обрыв adler32")?,
+    );
     let s = split(deflate)?;
     if adler32(&s.raw) != stored_adler {
         return Err("png: adler32 не совпал".into());
@@ -1353,7 +1371,11 @@ pub fn png_recombine(raw: &[u8], rec: &[u8]) -> Result<Vec<u8>, String> {
     let adler_end = pos
         .checked_add(4)
         .ok_or("preflate: позиция PNG переполнена")?;
-    let adler = u32::from_be_bytes(rec[pos..adler_end].try_into().unwrap());
+    let adler = u32::from_be_bytes(
+        rec[pos..adler_end]
+            .try_into()
+            .map_err(|_| "preflate: обрыв adler32 в PNG-журнале")?,
+    );
     pos = adler_end;
     let n_idat = usize::try_from(get_varint(rec, &mut pos)?)
         .map_err(|_| "preflate: число IDAT вне адресного пространства")?;
@@ -1456,7 +1478,9 @@ pub fn png_recombine(raw: &[u8], rec: &[u8]) -> Result<Vec<u8>, String> {
                 .checked_add(4)
                 .filter(|&end| end <= rec.len())
                 .ok_or("preflate: обрыв скелета")?;
-            let kind: [u8; 4] = rec[pos..kind_end].try_into().unwrap();
+            let kind: [u8; 4] = rec[pos..kind_end]
+                .try_into()
+                .map_err(|_| "preflate: обрыв типа PNG-чанка")?;
             pos = kind_end;
             let len = usize::try_from(get_varint(rec, &mut pos)?)
                 .map_err(|_| "preflate: длина PNG-чанка вне адресного пространства")?;
@@ -1516,11 +1540,15 @@ const ZIP64_EXTRA_ID: u16 = 0x0001;
 const MAX_ZIP_ENTRIES: usize = 1_000_000;
 
 fn u16le(d: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes(d[o..o + 2].try_into().unwrap())
+    let mut bytes = [0u8; 2];
+    bytes.copy_from_slice(&d[o..o + 2]);
+    u16::from_le_bytes(bytes)
 }
 
 fn u32le(d: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(d[o..o + 4].try_into().unwrap())
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(&d[o..o + 4]);
+    u32::from_le_bytes(bytes)
 }
 
 fn u64le_checked(data: &[u8], offset: usize) -> Result<u64, String> {
@@ -1528,7 +1556,9 @@ fn u64le_checked(data: &[u8], offset: usize) -> Result<u64, String> {
         .checked_add(8)
         .ok_or("zip: смещение u64 переполнено")?;
     let bytes = data.get(offset..end).ok_or("zip: обрыв поля u64")?;
-    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+    let mut bytes_array = [0u8; 8];
+    bytes_array.copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(bytes_array))
 }
 
 /// Найти EOCD (последние 64 КиБ + комментарий) и разобрать центральный
@@ -1553,7 +1583,7 @@ fn zip_entries(file: &[u8]) -> Result<Vec<ZipEntry>, String> {
             let full_end = base_end.checked_add(u16le(file, offset + 20) as usize)?;
             (full_end == file.len()).then_some(offset)
         })
-        .last()
+        .next_back()
         .ok_or("zip: EOCD не найден")?;
     let eocd_end = eocd
         .checked_add(22)

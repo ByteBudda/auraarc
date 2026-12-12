@@ -111,6 +111,14 @@ pub(crate) fn install_progress_journal(
     journal: Option<ExtractJournal>,
 ) -> ProgressGuard {
     let last = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    // Дедуп журнала по соседнему файлу: колбэки идут на каждый чанк,
+    // а запись меняется раз на файл (при параллельной распаковке соседний
+    // дедуп всё равно корректен — повторная вставка в HashSet идемпотентна).
+    let last_journal_file = Arc::new(Mutex::new(String::new()));
+    // Этап — смысловое событие: «Упаковка» → «Запись архива» → «Сброс на
+    // диск». Если смену этапа съест коалесинг, UI останется на старом этапе
+    // на всю тихую финальную фазу и будет выглядеть зависшим.
+    let last_stage = Arc::new(Mutex::new(String::new()));
     let cancel = cancel.clone();
     let pause = pause.clone();
     let cancel_check: aura_arc::progress::CancelCheck = Arc::new(move || {
@@ -131,9 +139,17 @@ pub(crate) fn install_progress_journal(
         // Раунд 58 (43): журналируем имя записи для очистки отмены
         if let Some(j) = &journal {
             if !info.file.is_empty() {
-                j.lock_recover().insert(info.file.replace('/', "\\"));
+                let mut lastf = last_journal_file.lock_recover();
+                if *lastf != info.file {
+                    *lastf = info.file.clone();
+                    j.lock_recover().insert(info.file.replace('/', "\\"));
+                }
             }
         }
+        // Коалесинг UI-событий: прогресс уходит не чаще ~10 Гц, даже если
+        // записей десятки тысяч (info.done на каждый файл перегружал канал).
+        // Журнал выше обновляется на каждую запись, а финальное состояние
+        // операции UI получает гарантированно через OpEvent::Done.
         let mut send = false;
         if let Ok(mut last_sent) = last.lock() {
             if last_sent.elapsed() >= Duration::from_millis(100) {
@@ -141,7 +157,13 @@ pub(crate) fn install_progress_journal(
                 send = true;
             }
         }
-        if send || info.done {
+        if let Ok(mut stage) = last_stage.lock() {
+            if *stage != info.stage {
+                *stage = info.stage.clone();
+                send = true;
+            }
+        }
+        if send {
             let _ = tx.send(OpEvent::Progress(ProgressMsg {
                 stage: info.stage.clone(),
                 file: info.file.clone(),
@@ -166,11 +188,20 @@ pub(crate) fn install_progress_journal(
 /// Точка повторной обработки (junction/symlink)? Обход по таким путям
 /// бесконечен на циклах (junction C:\loop → C:\).
 pub(crate) fn is_reparse(p: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    std::fs::symlink_metadata(p)
-        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
 }
 
 pub(crate) fn source_totals(
@@ -504,6 +535,113 @@ fn write_installer_stream_with_progress(
     Ok(())
 }
 
+/// Тоталы прогресса из уже загруженного листинга (без повторного парса).
+fn totals_of(entries: &[auraarc_core::archives::ArchiveEntry]) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    for e in entries {
+        if !e.is_dir {
+            bytes += e.size;
+            files += 1;
+        }
+    }
+    (bytes, files)
+}
+
+fn target_rel(p: &str, flat: bool) -> PathBuf {
+    let pb = PathBuf::from(p);
+    if flat {
+        pb.file_name().map(PathBuf::from).unwrap_or(pb)
+    } else {
+        pb
+    }
+}
+
+/// Целевые пути извлечения относительно каталога назначения. Выбранная
+/// папка разворачивается на всех потомков из листинга: в плоском режиме —
+/// под листом папки, иначе — по полному пути архива. Потомки нужны и для
+/// `keep` (предсуществующие файлы под папкой не должны удаляться при
+/// отмене), и для области очистки.
+fn extract_targets(
+    entries: &[auraarc_core::archives::ArchiveEntry],
+    selected: Option<&[u32]>,
+    flat: bool,
+) -> Vec<PathBuf> {
+    fn norm_path(p: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            out.push(c.as_os_str());
+        }
+        out
+    }
+    let norm_slash = |s: &str| s.replace('\\', "/");
+    let mut out: Vec<PathBuf> = Vec::new();
+    match selected {
+        None => {
+            for e in entries {
+                out.push(norm_path(&target_rel(&e.path, flat)));
+            }
+        }
+        Some(idx) => {
+            for &i in idx {
+                let Some(e) = entries.get(i as usize) else {
+                    continue;
+                };
+                out.push(norm_path(&target_rel(&e.path, flat)));
+                if !e.is_dir {
+                    continue;
+                }
+                let dir_path = norm_slash(&e.path);
+                let prefix = format!("{}/", dir_path.trim_end_matches('/'));
+                let leaf = Path::new(dir_path.trim_end_matches('/'))
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                for o in entries {
+                    let op = norm_slash(&o.path);
+                    let Some(under) = op.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    if under.is_empty() {
+                        continue;
+                    }
+                    if flat {
+                        out.push(norm_path(&Path::new(&leaf).join(under)));
+                    } else {
+                        out.push(norm_path(&target_rel(&o.path, flat)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `keep` и `targets` для Dest-очистки из листинга: один парс даёт и тоталы,
+/// и целевые пути (статы только по ним), вместо обхода всего дерева
+/// назначения. Листинг не прочитался — прежний фолбэк полным снапшотом
+/// (целей тогда нет — журнальный режим).
+fn extract_keep(
+    dir: &Path,
+    entries: &Option<Vec<auraarc_core::archives::ArchiveEntry>>,
+    selected: Option<&[u32]>,
+    flat: bool,
+) -> (
+    Arc<std::collections::HashSet<PathBuf>>,
+    Arc<std::collections::HashSet<PathBuf>>,
+) {
+    let Some(entries) = entries else {
+        return (
+            Arc::new(crate::cliwin::snapshot_dest(dir)),
+            Arc::new(std::collections::HashSet::new()),
+        );
+    };
+    let targets: Vec<PathBuf> = extract_targets(entries, selected, flat);
+    let keep = crate::cliwin::dest_keep(dir, &targets);
+    let target_set: std::collections::HashSet<PathBuf> = targets.into_iter().collect();
+    (Arc::new(keep), Arc::new(target_set))
+}
+
 fn run_extract_job(
     tx: &mpsc::Sender<OpEvent>,
     slot: &crate::cliwin::CancelSlot,
@@ -514,8 +652,10 @@ fn run_extract_job(
     password: Option<String>,
     done_text: String,
 ) {
-    // общий объём для процентов (если список читается без пароля — и с ним)
-    let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
+    // общий объём для процентов и целевые пути для keep — один парс листинга
+    let entries =
+        auraarc_core::archives::list_entries_with_password(&path, password.as_deref()).ok();
+    let totals = entries.as_ref().map(|es| totals_of(es));
     // Раунд 58 (43): аудит A-1 — журнал записей операции для очистки отмены
     let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let _guard = install_progress_journal(
@@ -527,10 +667,12 @@ fn run_extract_job(
         pause,
         Some(journal.clone()),
     );
-    // политика отмены: снапшот назначения — удаляем только созданное
+    // политика отмены: keep/targets по листингу — удаляем только созданное
+    let (keep, targets) = extract_keep(&dir, &entries, None, false);
     *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
         dir: dir.clone(),
-        keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+        keep,
+        targets,
         journal,
     };
     let res = run_tracked(cancel, slot, || {
@@ -551,15 +693,33 @@ pub fn run_extract_secret(
     sk: auraarc_core::kem::MlKemSecretKey,
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
-        let totals = auraarc_core::archives::list_totals(&path, None);
-        let _guard = install_progress(
+        // Листинг с секретом: запечатанный .aura без ключа не читается,
+        // прежний list_totals(None) давал прогресс без процентов.
+        let entries = auraarc_core::archives::list_entries_with_secret(
+            &path,
+            Some(&auraarc_core::aura::AuraSecret::MlKem(sk.clone())),
+        )
+        .ok();
+        let totals = entries.as_ref().map(|es| totals_of(es));
+        // Раунд 58 (43): аудит A-1 — журнал записей операции для очистки
+        // отмены (как в run_extract_job).
+        let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let _guard = install_progress_journal(
             tx.clone(),
             "Извлечение",
             totals.map(|t| t.0),
             totals.map(|t| t.1),
             cancel,
             pause,
+            Some(journal.clone()),
         );
+        let (keep, targets) = extract_keep(&dir, &entries, None, false);
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
+            dir: dir.clone(),
+            keep,
+            targets,
+            journal,
+        };
         let res = run_tracked(cancel, slot, || {
             auraarc_core::archives::extract_with_secret(&path, &dir, &sk)
                 .map(|_| "Готово".to_string())
@@ -578,7 +738,12 @@ pub fn run_extract_selected_secret_ex(
     overwrite: bool,
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
-        let totals = auraarc_core::archives::list_totals(&path, None);
+        let entries = auraarc_core::archives::list_entries_with_secret(
+            &path,
+            Some(&auraarc_core::aura::AuraSecret::MlKem(sk.clone())),
+        )
+        .ok();
+        let totals = entries.as_ref().map(|es| totals_of(es));
         // Раунд 58 (43): аудит A-1 — журнал записей операции
         let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let _guard = install_progress_journal(
@@ -591,9 +756,11 @@ pub fn run_extract_selected_secret_ex(
             Some(journal.clone()),
         );
         let n = indices.len();
+        let (keep, targets) = extract_keep(&dir, &entries, Some(&indices), flat);
         *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
-            keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+            keep,
+            targets,
             journal,
         };
         let res = run_tracked(cancel, slot, || {
@@ -633,10 +800,10 @@ pub fn run_test_secret(path: PathBuf, sk: auraarc_core::kem::MlKemSecretKey) -> 
 pub fn run_extract(path: PathBuf, dir: PathBuf) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         run_extract_job(
-            &tx,
-            &slot,
-            &cancel,
-            &pause,
+            tx,
+            slot,
+            cancel,
+            pause,
             path,
             dir,
             None,
@@ -649,10 +816,10 @@ pub fn run_extract(path: PathBuf, dir: PathBuf) -> OpHandle {
 pub fn run_extract_pw(path: PathBuf, dir: PathBuf, password: String) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         run_extract_job(
-            &tx,
-            &slot,
-            &cancel,
-            &pause,
+            tx,
+            slot,
+            cancel,
+            pause,
             path,
             dir,
             Some(password),
@@ -672,7 +839,9 @@ pub fn run_extract_selected_ex(
     overwrite: bool,
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
-        let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
+        let entries =
+            auraarc_core::archives::list_entries_with_password(&path, password.as_deref()).ok();
+        let totals = entries.as_ref().map(|es| totals_of(es));
         // Раунд 58 (43): аудит A-1 — журнал записей операции
         let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let _guard = install_progress_journal(
@@ -685,10 +854,12 @@ pub fn run_extract_selected_ex(
             Some(journal.clone()),
         );
         let n = indices.len();
-        // политика отмены: снапшот назначения — удаляем только созданное
+        // политика отмены: keep по целевым путям листинга — удаляем только созданное
+        let (keep, targets) = extract_keep(&dir, &entries, Some(&indices), flat);
         *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
-            keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+            keep,
+            targets,
             journal,
         };
         let res = run_tracked(cancel, slot, || {
@@ -742,7 +913,17 @@ pub fn run_extract_rename_ex(
     kem_key: Option<auraarc_core::kem::MlKemSecretKey>,
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
-        let totals = auraarc_core::archives::list_totals(&path, password.as_deref());
+        let entries = match &kem_key {
+            Some(sk) => auraarc_core::archives::list_entries_with_secret(
+                &path,
+                Some(&auraarc_core::aura::AuraSecret::MlKem(sk.clone())),
+            )
+            .ok(),
+            None => {
+                auraarc_core::archives::list_entries_with_password(&path, password.as_deref()).ok()
+            }
+        };
+        let totals = entries.as_ref().map(|es| totals_of(es));
         // Раунд 58 (43): аудит A-1 — журнал записей операции
         let journal: ExtractJournal = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let _guard = install_progress_journal(
@@ -755,10 +936,12 @@ pub fn run_extract_rename_ex(
             Some(journal.clone()),
         );
         let n = indices.len();
-        // политика отмены: снапшот назначения — удаляем только созданное
+        // политика отмены: keep по целевым путям листинга — удаляем только созданное
+        let (keep, targets) = extract_keep(&dir, &entries, Some(&indices), flat);
         *slot.lock_recover() = crate::cliwin::CancelCleanup::Dest {
             dir: dir.clone(),
-            keep: Arc::new(crate::cliwin::snapshot_dest(&dir)),
+            keep,
+            targets,
             journal,
         };
         let res = run_tracked(cancel, slot, || {
@@ -826,7 +1009,7 @@ fn run_test_job(
 }
 
 pub fn run_test(path: PathBuf) -> OpHandle {
-    spawn_job(move |tx, slot, cancel, pause| run_test_job(&tx, &slot, &cancel, &pause, path, None))
+    spawn_job(move |tx, slot, cancel, pause| run_test_job(tx, slot, cancel, pause, path, None))
 }
 
 /// Раунд 58 (41): GC tombstones — перепаковка архива без удалённых записей.
@@ -860,17 +1043,17 @@ fn run_gc_job(
 
 /// GC без секрета (незашифрованный архив).
 pub fn run_gc(path: PathBuf) -> OpHandle {
-    spawn_job(move |tx, slot, cancel, pause| run_gc_job(&tx, &slot, &cancel, &pause, path, None))
+    spawn_job(move |tx, slot, cancel, pause| run_gc_job(tx, slot, cancel, pause, path, None))
 }
 
 /// GC с паролем.
 pub fn run_gc_pw(path: PathBuf, password: String) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         run_gc_job(
-            &tx,
-            &slot,
-            &cancel,
-            &pause,
+            tx,
+            slot,
+            cancel,
+            pause,
             path,
             Some(auraarc_core::aura::AuraSecret::Password(password)),
         )
@@ -881,10 +1064,10 @@ pub fn run_gc_pw(path: PathBuf, password: String) -> OpHandle {
 pub fn run_gc_secret(path: PathBuf, sk: auraarc_core::kem::MlKemSecretKey) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         run_gc_job(
-            &tx,
-            &slot,
-            &cancel,
-            &pause,
+            tx,
+            slot,
+            cancel,
+            pause,
             path,
             Some(auraarc_core::aura::AuraSecret::MlKem(sk)),
         )
@@ -894,7 +1077,7 @@ pub fn run_gc_secret(path: PathBuf, sk: auraarc_core::kem::MlKemSecretKey) -> Op
 /// Проверка целостности с паролем.
 pub fn run_test_pw(path: PathBuf, password: String) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
-        run_test_job(&tx, &slot, &cancel, &pause, path, Some(password))
+        run_test_job(tx, slot, cancel, pause, path, Some(password))
     })
 }
 
@@ -965,7 +1148,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                     secret.as_ref(),
                     opts.method,
                     opts.dedup,
-                    opts.volume_size.unwrap(),
+                    opts.volume_size.ok_or("Не задан размер тома")?,
                 )?;
                 let writes = (1..=volume_count)
                     .map(|index| {
@@ -979,6 +1162,14 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                 if out.exists() {
                     old_outputs.push(out.clone());
                 }
+                // Замена набора томов — отдельная тихая фаза: старый набор
+                // уходит в бэкап, готовый встаёт на место.
+                aura_arc::progress::report_progress_partial(
+                    &progress_display_name(&out),
+                    crate::op_status::STAGE_VOLUME_COMMIT,
+                    None,
+                    0,
+                );
                 backups = commit_file_set(slot, vec![stage_dir.clone()], &writes, &old_outputs)?;
                 Ok(format!(
                     "Создан многотомный архив ({volume_count} томов): {}",
@@ -993,11 +1184,11 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                 // тома читает футер последнего, привязка переживает перенос
                 let mut uid = [0u8; 16];
                 let _ = getrandom::getrandom(&mut uid);
-                if let Err(e) = auraarc_core::aura::set_archive_uid(
-                    &volume_output_path(&out, volume_count),
-                    uid,
-                    uid_secret.as_ref(),
-                ) {
+                let last_volume = volume_output_path(&out, volume_count);
+                report_link_stage(&last_volume);
+                if let Err(e) =
+                    auraarc_core::aura::set_archive_uid(&last_volume, uid, uid_secret.as_ref())
+                {
                     // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
                     if let Ok(msg) = &res {
                         let mut note = msg.clone();
@@ -1053,6 +1244,7 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                 };
                 let mut uid = [0u8; 16];
                 let _ = getrandom::getrandom(&mut uid);
+                report_link_stage(&out);
                 if let Err(e) = auraarc_core::aura::set_archive_uid(&out, uid, uid_secret.as_ref())
                 {
                     // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
@@ -1068,6 +1260,27 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
         let _ = std::fs::remove_file(&temporary);
         let _ = tx.send(OpEvent::Done(res));
     })
+}
+
+/// Короткое имя файла для подписи прогресса (без длинного пути).
+fn progress_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Последняя запись операции: uid привязки в уже готовый архив.
+///
+/// Размер готового файла передаём, чтобы финальный экран «Готово» не
+/// показывал «Записано 0 Б» после смены этапа.
+fn report_link_stage(path: &Path) {
+    let size = path.metadata().ok().map(|meta| meta.len());
+    aura_arc::progress::report_progress_partial(
+        &progress_display_name(path),
+        crate::op_status::STAGE_AURA_LINK,
+        size,
+        size.unwrap_or(0),
+    );
 }
 
 fn is_cancelled_result(result: &Result<String, String>) -> bool {
@@ -1100,7 +1313,9 @@ pub fn run_edit_sfx_payload(
     edit: auraarc_core::sfx::PayloadEdit,
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, _pause| {
-        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(vec![path.clone()]);
+        // Атомарная замена (atomic_replace_from_temp) сама чистит временный файл
+        // при ошибке, поэтому cleanup не требуется — оригинальный файл не трогаем.
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::None;
         let res = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
             let _ = tx.send(OpEvent::Progress(ProgressMsg {
                 stage: "Правка содержимого".into(),
@@ -1130,7 +1345,9 @@ pub fn run_edit_sfx_payload(
 /// payload (sfx::write_installer_config): payload и dll не трогаются.
 pub fn run_update_sfx(path: PathBuf, cfg: auraarc_core::sfx::SfxConfig) -> OpHandle {
     spawn_job(move |tx, slot, _cancel, _pause| {
-        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(vec![path.clone()]);
+        // Атомарная замена (atomic_replace_from_temp) сама чистит временный файл
+        // при ошибке, поэтому cleanup не требуется — оригинальный файл не трогаем.
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::None;
         let _ = tx.send(OpEvent::Progress(ProgressMsg {
             stage: "Обновление конфига".into(),
             file: path.display().to_string(),
@@ -1227,19 +1444,28 @@ pub fn run_build_sfx(
                     let tmp_stub = tmp_stub_file.into_temp_path();
                     let tmp_stub_path = tmp_stub.to_path_buf();
                     let embedded = (|| -> Result<Vec<u8>, String> {
-                        std::fs::write(&tmp_stub_path, &stub).map_err(|e| {
-                            format!("{}: {e}", tmp_stub_path.display())
-                        })?;
-                        auraarc_sfx::embed::embed_icon_in_exe(&tmp_stub_path, &ico)?;
-                        std::fs::read(&tmp_stub_path)
-                            .map_err(|e| format!("{}: {e}", tmp_stub_path.display()))
+                        std::fs::write(&tmp_stub_path, &stub)
+                            .map_err(|e| format!("{}: {e}", tmp_stub_path.display()))?;
+                        // UpdateResourceW — только Windows; на прочих
+                        // платформах иконка не встраивается (сборка идёт без неё)
+                        #[cfg(windows)]
+                        {
+                            auraarc_sfx::embed::embed_icon_in_exe(&tmp_stub_path, &ico)?;
+                            std::fs::read(&tmp_stub_path)
+                                .map_err(|e| format!("{}: {e}", tmp_stub_path.display()))
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = &ico;
+                            Err("встраивание иконки в exe доступно только на Windows".into())
+                        }
                     })();
                     drop(tmp_stub); // файл-времянка удаляется сама
                     match embedded {
                         Ok(s) => s,
                         Err(e) => {
                             let msg = format!("иконка не вставлена ({e})");
-                            let _ = crate::startup::log(&format!("SFX-иконка: {msg}"));
+                            crate::startup::log(&format!("SFX-иконка: {msg}"));
                             note = format!(" ({msg})");
                             stub
                         }
@@ -1249,7 +1475,7 @@ pub fn run_build_sfx(
                 // архив читается из временного файла блоками, в памяти —
                 // только стаб (пара МиБ максимум)
                 write_installer_stream_with_progress(
-                    &tx, &temporary, &out_path, &stub, &temp_arc, arc_len, &cfg, cancel, pause,
+                    tx, &temporary, &out_path, &stub, &temp_arc, arc_len, &cfg, cancel, pause,
                 )?;
                 backups = commit_file_set(
                     slot,

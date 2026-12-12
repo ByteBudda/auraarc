@@ -71,7 +71,7 @@ unsafe fn current_user_sid() -> Result<String, String> {
     let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
         str_sid.0 as *mut _,
     ));
-    Ok(sid.map_err(|e| e.to_string())?)
+    sid.map_err(|e| e.to_string())
 }
 
 /// MD5 через CNG (как в Firefox). Возвращает 4 DWORD в little-endian.
@@ -108,7 +108,7 @@ unsafe fn cng_md5(data: &[u8]) -> Result<[u32; 4], String> {
 }
 
 fn word_swap(v: u32) -> u32 {
-    (v >> 16) | (v << 16)
+    v.rotate_left(16)
 }
 
 /// XPAD-скрэмбл (HashString из Firefox). Вход — UTF-16LE байты строки
@@ -204,7 +204,12 @@ fn base64_8(b: [u8; 8]) -> String {
 fn format_user_choice(ext: &str, sid: &str, prog_id: &str, ft: FILETIME) -> String {
     format!(
         "{}{}{}{:08x}{:08x}{}",
-        ext, sid, prog_id, ft.dwHighDateTime as u32, ft.dwLowDateTime as u32, USER_EXPERIENCE
+        ext,
+        sid,
+        prog_id,
+        { ft.dwHighDateTime },
+        { ft.dwLowDateTime },
+        USER_EXPERIENCE
     )
     .to_lowercase()
 }

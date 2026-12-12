@@ -5,10 +5,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use aura_arc::extractor::SafeDir;
+use aura_arc::extractor::{EntrySelection, SafeDir};
 use aura_arc::format::{default_format_detector, FormatDetector};
 use aura_arc::{ArchiveConfig, ExtractConfig};
 
+use crate::LockRecover as _;
 use crate::Result;
 
 // ---------------------------------------------------------------------------
@@ -76,7 +77,7 @@ impl Format {
 }
 
 /// Запись архива для таблицы «Обзор».
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ArchiveEntry {
     pub index: u32,
     /// Полный путь внутри архива, разделители всегда `/`.
@@ -177,16 +178,26 @@ pub fn entry_in_folder(path: &str, cur_folder: &str) -> bool {
     if cur_folder.is_empty() {
         !name_part.contains('/')
     } else {
-        let prefix = format!("{cur_folder}/");
-        name_part.starts_with(&prefix) && !name_part[prefix.len()..].contains('/')
+        // Эквивалент проверки префикса «{cur_folder}/» без аллокации на
+        // каждую запись (вызывается из горячего пути «Обзор»): cur_folder
+        // никогда не оканчивается на «/» (вызывающие обрезают).
+        match name_part
+            .strip_prefix(cur_folder)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            Some(tail) => !tail.contains('/'),
+            None => false,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::LockRecover as _;
+
     use super::{
         compress, entry_in_folder, extract, extract_selected, is_openable_archive, list_entries,
-        smart_root_dir, ArchiveEntry, CompressMethod, CompressOptions, Format,
+        safe_rel, smart_root_dir, ArchiveEntry, CompressMethod, CompressOptions, Format,
     };
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -200,6 +211,30 @@ mod tests {
             packed: 0,
             mtime_ft: None,
         }
+    }
+
+    #[test]
+    fn safe_rel_rejects_colon_and_reserved_names() {
+        use std::path::Path;
+        // Двоеточие: буква диска и NTFS ADS отклоняются, а не вырезаются
+        // молча (иначе «a:b» и «ab» схлопывались в один путь).
+        assert_eq!(safe_rel(Path::new("base"), "C:/evil.txt"), None);
+        assert_eq!(safe_rel(Path::new("base"), "a:b.txt"), None);
+        assert_eq!(safe_rel(Path::new("base"), "dir/file:stream"), None);
+        // Зарезервированные устройства Windows, включая обрезанные
+        // пробелом/точкой варианты.
+        assert_eq!(safe_rel(Path::new("base"), "CON.txt"), None);
+        assert_eq!(safe_rel(Path::new("base"), "CON .txt"), None);
+        assert_eq!(safe_rel(Path::new("base"), "NUL.tar.gz"), None);
+        assert_eq!(safe_rel(Path::new("base"), "COM1 .log"), None);
+        assert_eq!(safe_rel(Path::new("base"), "LPT9"), None);
+        // Обычные пути проходят без изменений.
+        assert!(safe_rel(Path::new("base"), "dir/sub/file.txt").is_some());
+        assert!(safe_rel(Path::new("base"), "COM10.txt").is_some());
+        assert!(safe_rel(Path::new("base"), "console.txt").is_some());
+        // Zip-slip по-прежнему нейтрализуется подъёмом, но не выше base.
+        let p = safe_rel(Path::new("base"), "../escape.txt").unwrap();
+        assert_eq!(p, Path::new("base/escape.txt"));
     }
 
     #[test]
@@ -229,7 +264,7 @@ mod tests {
     /// cwd-зависимые тесты не должны идти параллельно друг другу.
     fn cwd_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+        LOCK.get_or_init(|| Mutex::new(())).lock_recover()
     }
 
     #[test]
@@ -336,7 +371,7 @@ mod tests {
         let out = d.path().join("выбор.7z");
         let entries = list_entries(&out).unwrap_or_default(); // пусто до создания
         assert!(entries.is_empty());
-        compress(&[src.clone()], &out, &test_opts()).unwrap();
+        compress(std::slice::from_ref(&src), &out, &test_opts()).unwrap();
         let all = list_entries(&out).unwrap();
         let files: Vec<u32> = all.iter().filter(|e| !e.is_dir).map(|e| e.index).collect();
         assert_eq!(files.len(), 2);
@@ -355,6 +390,113 @@ mod tests {
         let _ = files;
     }
 
+    /// Выборочное извлечение не-.aura: zip — из 3 файлов только выбранный,
+    /// tar — выбранный каталог целиком. Проверяется и то, что невыбранные
+    /// записи не попадают на диск.
+    #[test]
+    fn extract_selected_non_aura_zip_and_tar() {
+        let _cwd = cwd_lock();
+        for (ext, fmt) in [("zip", Format::Zip), ("tar", Format::Tar)] {
+            let d = tempfile::tempdir().unwrap();
+            let src = d.path().join("Данные");
+            std::fs::create_dir_all(src.join("под")).unwrap();
+            std::fs::write(src.join("а.txt"), b"A").unwrap();
+            std::fs::write(src.join("б.txt"), b"B").unwrap();
+            std::fs::write(src.join("под").join("в.txt"), b"C").unwrap();
+            let out = d.path().join(format!("архив.{ext}"));
+            compress(
+                std::slice::from_ref(&src),
+                &out,
+                &CompressOptions {
+                    format: fmt,
+                    level: 5,
+                    password: None,
+                    auth: None,
+                    dedup: false,
+                    method: CompressMethod::Auto,
+                    volume_size: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{ext}: {e}"));
+            let all = list_entries(&out).unwrap();
+
+            // один файл из нескольких
+            let file = all
+                .iter()
+                .find(|e| !e.is_dir && e.path.ends_with("б.txt"))
+                .map(|e| e.index)
+                .unwrap();
+            let dest = d.path().join(format!("файл-{ext}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            extract_selected(&out, &dest, &[file]).unwrap_or_else(|e| panic!("{ext}: {e}"));
+            let got = walk_files(&dest);
+            assert_eq!(got.len(), 1, "{ext}: только б.txt: {got:?}");
+            assert!(got[0].ends_with("б.txt"));
+
+            // каталог вместе с выбранным содержимым — как это делает UI
+            // (индексы каталога и вложенных записей)
+            let dir = all
+                .iter()
+                .find(|e| e.is_dir && e.path.ends_with("Данные/"))
+                .map(|e| e.index)
+                .expect("запись каталога в списке");
+            let mut subtree: Vec<u32> = all
+                .iter()
+                .filter(|e| e.path.starts_with("Данные/"))
+                .map(|e| e.index)
+                .collect();
+            subtree.sort_unstable();
+            let dest = d.path().join(format!("каталог-{ext}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            extract_selected(&out, &dest, &subtree).unwrap_or_else(|e| panic!("{ext}: {e}"));
+            let got = walk_files(&dest);
+            assert_eq!(got.len(), 3, "{ext}: весь каталог: {got:?}");
+            assert_eq!(
+                std::fs::read(dest.join("Данные").join("под").join("в.txt")).unwrap(),
+                b"C"
+            );
+
+            // выбран ТОЛЬКО каталог: как и у .aura, создаётся сам каталог,
+            // файлы не копируются (выбор содержимого — отдельные индексы)
+            let dest = d.path().join(format!("только-каталог-{ext}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            extract_selected(&out, &dest, &[dir]).unwrap_or_else(|e| panic!("{ext}: {e}"));
+            assert!(walk_files(&dest).is_empty(), "{ext}: без выбранных файлов");
+            assert!(dest.join("Данные").is_dir(), "{ext}: каталог создан");
+
+            // несуществующий индекс — без паники
+            let dest = d.path().join(format!("пусто-{ext}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            extract_selected(&out, &dest, &[u32::MAX]).unwrap_or_else(|e| panic!("{ext}: {e}"));
+            assert!(walk_files(&dest).is_empty(), "{ext}: ничего не выбрано");
+        }
+    }
+
+    /// Формат без выборочного извлечения откатывается на полную распаковку
+    /// во временный каталог — результат тот же, что и раньше.
+    #[test]
+    fn extract_selected_non_aura_falls_back_for_unsupported_formats() {
+        let _cwd = cwd_lock();
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("пакет");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("один.txt"), b"1").unwrap();
+        std::fs::write(src.join("два.txt"), b"2").unwrap();
+        let out = d.path().join("откат.7z");
+        compress(std::slice::from_ref(&src), &out, &test_opts()).unwrap();
+        let all = list_entries(&out).unwrap();
+        let idx = all
+            .iter()
+            .find(|e| !e.is_dir && e.path.ends_with("два.txt"))
+            .map(|e| e.index)
+            .unwrap();
+        let dest = d.path().join("выход");
+        std::fs::create_dir_all(&dest).unwrap();
+        extract_selected(&out, &dest, &[idx]).unwrap();
+        let got = walk_files(&dest);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].ends_with("два.txt"));
+    }
     fn walk_files(dir: &std::path::Path) -> Vec<String> {
         let mut out = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
@@ -504,7 +646,7 @@ mod tests {
                 _ => Format::Tar,
             };
             compress(
-                &[src.clone()],
+                std::slice::from_ref(&src),
                 &out,
                 &CompressOptions {
                     format: fmt,
@@ -893,9 +1035,10 @@ fn extract_selected_with_auth(
     }
     let all = list_entries_with_password(path, pw_ref)?;
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    extract_with_auth(path, temp.path(), auth)?;
+    extract_only_selected(path, temp.path(), pw_ref, &all, indices)?;
     let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut errors = Vec::new();
+    let mut jobs: Vec<CopyJob> = Vec::new();
     for &i in indices {
         let Some(e) = all.get(i as usize) else {
             continue;
@@ -913,15 +1056,92 @@ fn extract_selected_with_auth(
             if let Err(err) = root.create_dir_all(&relative) {
                 errors.push(format!("{}: {err}", e.path));
             }
-        } else if let Err(err) = copy_file_into_safe(&src, &root, &relative) {
-            errors.push(format!("{}: {err}", e.path));
+        } else {
+            jobs.push(CopyJob::File {
+                src: src.clone(),
+                rel: relative.clone(),
+                display: e.path.clone(),
+            });
         }
     }
+    errors.extend(run_copy_jobs(&root, jobs, true));
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors.join("; "))
     }
+}
+
+/// Распаковать во временный каталог ТОЛЬКО выбранные записи не-.aura архива.
+///
+/// zip и tar (все сжатия) пишут лишь выбранные записи: для zip невыбранные
+/// вообще не читаются, для tar поток читается целиком, но на диск не пишется.
+/// Остальные форматы выборочно извлекать не умеют — [`aura_arc::extract_selected`]
+/// возвращает Unsupported ещё до записи, и мы откатываемся на полную
+/// распаковку (прежнее поведение).
+///
+/// Имена для выбора собираются из того же списка `entries`, по которому потом
+/// копируются файлы, поэтому выбор каталога разворачивается во всех его
+/// потомков (имена записей каталогов, синтезированные для 7z, тоже).
+/// Ошибка backend-а после начала записи не глотается: временный каталог
+/// всё равно одноразовый, но недописанные записи в него не попадут —
+/// выборочное извлечение отвергает дубликаты и опасные имена целиком.
+fn extract_only_selected(
+    path: &Path,
+    dest: &Path,
+    password: Option<&str>,
+    entries: &[ArchiveEntry],
+    indices: &[u32],
+) -> Result<()> {
+    let mut wanted: Vec<&str> = Vec::with_capacity(indices.len());
+    for &i in indices {
+        let Some(e) = entries.get(i as usize) else {
+            continue;
+        };
+        if safe_rel(Path::new(""), &e.path).is_none() {
+            // такую запись полная распаковка тоже пропускает, а выборочная
+            // вернула бы ошибку — пусть копирование само её отчитает
+            continue;
+        }
+        wanted.push(e.path.as_str());
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let selection =
+        EntrySelection::from_entries(&entry_index(entries), &wanted).map_err(err_str)?;
+    let config = |dest: &Path| {
+        let builder = ExtractConfig::builder()
+            .dest(dest.to_path_buf())
+            .overwrite(true);
+        if let Some(p) = password {
+            builder.password(Some(p.to_string())).build()
+        } else {
+            builder.build()
+        }
+    };
+    match aura_arc::extract_selected(path, &config(dest), &selection) {
+        Ok(()) => Ok(()),
+        // формат не умеет выборочно (rar/cab/cpio/ar/lha/7z): прежний путь —
+        // весь архив во временный каталог
+        Err(aura_arc::Error::UnsupportedFormat(_)) => {
+            aura_arc::extract(path, &config(dest)).map_err(err_str)
+        }
+        Err(e) => Err(err_str(e)),
+    }
+}
+
+/// Записи списка в виде, который понимает aura-arc (только имя важно для
+/// выбора: списка записей того же архива достаточно).
+fn entry_index(entries: &[ArchiveEntry]) -> Vec<aura_arc::extractor::Entry> {
+    entries
+        .iter()
+        .map(|e| {
+            aura_arc::extractor::Entry::builder()
+                .name(e.path.clone())
+                .build()
+        })
+        .collect()
 }
 
 /// Извлечь выбранные записи, НЕ трогая существующие файлы: при совпадении
@@ -1081,7 +1301,12 @@ fn extract_selected_flat_auth(
 ) -> Result<()> {
     let (pw, secret) = auth_parts(auth);
     let pw_ref = pw.as_deref();
-    let all = list_entries_with_password(path, pw_ref)?;
+    // KEM-ветка: листинг только с секретом — парольный путь на запечатанном
+    // архиве падает до извлечения с ключом ниже (аудит браузера).
+    let all = match &secret {
+        Some(s) => list_entries_with_secret(path, Some(s))?,
+        None => list_entries_with_password(path, pw_ref)?,
+    };
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     if is_aura(path) {
         // .aura: извлекаем ВСЕ выбранные записи ОДНИМ вызовом — иначе
@@ -1100,6 +1325,9 @@ fn extract_selected_flat_auth(
     let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut errors = Vec::new();
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Копии в назначение исполняются в конце параллельным пулом (run_copy_jobs):
+    // решения о именах/конфликтах ниже последовательны, исполнение — нет.
+    let mut jobs: Vec<CopyJob> = Vec::new();
     for &i in indices {
         let Some(e) = all.get(i as usize) else {
             continue;
@@ -1148,11 +1376,11 @@ fn extract_selected_flat_auth(
                     }
                 };
                 if file_type.is_dir() {
-                    if let Err(error) =
-                        copy_tree_into_safe(&child_source, &root, &child_target, overwrite)
-                    {
-                        errors.push(format!("{}: {error}", child_source.display()));
-                    }
+                    jobs.push(CopyJob::Tree {
+                        src: child_source.clone(),
+                        rel: child_target,
+                        display: child_source.display().to_string(),
+                    });
                 } else if file_type.is_file() {
                     match root.entry_exists(&child_target) {
                         Ok(true) if !overwrite => continue,
@@ -1162,9 +1390,11 @@ fn extract_selected_flat_auth(
                             continue;
                         }
                     }
-                    if let Err(error) = copy_file_into_safe(&child_source, &root, &child_target) {
-                        errors.push(format!("{}: {error}", child_source.display()));
-                    }
+                    jobs.push(CopyJob::File {
+                        src: child_source.clone(),
+                        rel: child_target,
+                        display: child_source.display().to_string(),
+                    });
                 }
                 // Symlinks and special files in the private staging tree are not copied.
             }
@@ -1205,10 +1435,13 @@ fn extract_selected_flat_auth(
                 continue;
             }
         }
-        if let Err(error) = copy_file_into_safe(&src, &root, Path::new(&candidate)) {
-            errors.push(format!("{}: {error}", e.path));
-        }
+        jobs.push(CopyJob::File {
+            src: src.clone(),
+            rel: PathBuf::from(&candidate),
+            display: e.path.clone(),
+        });
     }
+    errors.extend(run_copy_jobs(&root, jobs, overwrite));
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1330,8 +1563,7 @@ struct CwdGuard(PathBuf);
 fn cwd_process_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap()
+        .lock_recover()
 }
 
 impl CwdGuard {
@@ -1424,6 +1656,124 @@ fn prepare_targets(files: &[PathBuf]) -> Result<Stage> {
 /// opened and modified. Destination components are resolved relative to held
 /// directory handles (Unix `openat` with `O_NOFOLLOW`; Windows `NtCreateFile`
 /// with `FILE_OPEN_REPARSE_POINT`), rather than rechecked as ambient paths.
+/// Задание финальной копии staging → назначение. Решения о именах и
+/// конфликтах принимаются последовательно вызывающим кодом; здесь только
+/// исполнение, которое безопасно распараллелить: цели заданий различны,
+/// `SafeDir` потокобезопасен (Arc<File> + кэш под Mutex).
+enum CopyJob {
+    File {
+        src: PathBuf,
+        rel: PathBuf,
+        display: String,
+    },
+    Tree {
+        src: PathBuf,
+        rel: PathBuf,
+        display: String,
+    },
+}
+
+/// Исполнить задания копирования (до 4 потоков; малые наборы — последовательно).
+/// Прогресс частичной копии досылается здесь, на вызывающем потоке:
+/// репортёр прогресса aura-arc потоколокален и в воркерах отсутствует.
+/// Возвращает строки ошибок в исходных форматах вызывающих мест.
+fn run_copy_jobs(root: &SafeDir, jobs: Vec<CopyJob>, overwrite: bool) -> Vec<String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let partials: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    let exec = |job: &CopyJob| match job {
+        CopyJob::File { src, rel, display } => match copy_file_into_safe(src, root, rel) {
+            Ok(copied) => partials
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((display.clone(), copied)),
+            Err(e) => errors
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(format!("{display}: {e}")),
+        },
+        CopyJob::Tree { src, rel, display } => {
+            if let Err(e) = copy_tree_into_safe(src, root, rel, overwrite) {
+                errors
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(format!("{display}: {e}"));
+            }
+        }
+    };
+    // Перекрывающиеся цели (одинаковый путь или предок/потомок) исполняем
+    // последовательно: для дублей с перезаписью прежняя семантика —
+    // «последний в списке побеждает», параллельная запись одной цели дала
+    // бы гонку двух SafeFile по одному файлу.
+    let target_key = |rel: &Path| -> String {
+        let mut key = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if cfg!(windows) {
+            key = key.to_lowercase();
+        }
+        key
+    };
+    let has_conflict = {
+        let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut ancestors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut conflict = false;
+        for job in &jobs {
+            let rel = match job {
+                CopyJob::File { rel, .. } | CopyJob::Tree { rel, .. } => rel,
+            };
+            let key = target_key(rel);
+            if key.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = key.split('/').collect();
+            let job_ancestors: Vec<String> =
+                (1..parts.len()).map(|i| parts[..i].join("/")).collect();
+            if keys.contains(&key)
+                || ancestors.contains(&key)
+                || job_ancestors.iter().any(|a| keys.contains(a))
+            {
+                conflict = true;
+                break;
+            }
+            ancestors.extend(job_ancestors);
+            keys.insert(key);
+        }
+        conflict
+    };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(1);
+    if workers <= 1 || jobs.len() <= 8 || has_conflict {
+        for job in &jobs {
+            exec(job);
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next = &next;
+                let jobs = &jobs;
+                let exec = &exec;
+                s.spawn(move || loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= jobs.len() {
+                        break;
+                    }
+                    exec(&jobs[k]);
+                });
+            }
+        });
+    }
+    for (display, copied) in partials.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        aura_arc::progress::report_progress_partial(&display, "Подготовка", Some(copied), copied);
+    }
+    errors.into_inner().unwrap_or_else(|p| p.into_inner())
+}
+
 fn copy_file_into_safe(src: &Path, root: &SafeDir, relative: &Path) -> std::io::Result<u64> {
     let metadata = std::fs::symlink_metadata(src)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -1489,7 +1839,14 @@ fn unsafe_win_component(s: &str) -> bool {
     if s.ends_with('.') || s.ends_with(' ') {
         return true;
     }
-    let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+    // Windows обрежет хвостовые точки/пробелы ещё до первой точки имени:
+    // «COM1 .txt» и «CON .txt» — те же устройства, что COM1/CON.
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or(s)
+        .trim_end_matches(['.', ' '])
+        .to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
             && stem.len() == 4
@@ -1510,15 +1867,21 @@ pub fn safe_rel(base: &Path, rel: &str) -> Option<PathBuf> {
                 comps.pop();
             }
             _ => {
-                let cleaned: String = part.chars().filter(|&c| c != ':').collect();
-                if cleaned.is_empty() {
+                // Двоеточие в компоненте — буква диска («C:») или NTFS ADS
+                // («file:stream»). Раньше `:` молча вырезалось: «a:b» и «ab»
+                // схлопывались в один путь (коллизия записей). Теперь такая
+                // запись целиком отклоняется, а не переименовывается молча.
+                if part.contains(':') {
+                    return None;
+                }
+                if part.is_empty() {
                     continue;
                 }
                 // пустое/зарезервированное имя — не создаём такую запись
-                if unsafe_win_component(&cleaned) {
+                if unsafe_win_component(part) {
                     return None;
                 }
-                comps.push(cleaned);
+                comps.push(part);
             }
         }
     }
@@ -1577,11 +1940,20 @@ fn copy_tree_limited(src: &Path, dst: &Path, depth: u32) -> Result<()> {
 
 /// Раунд 58 (43): репарс-точка (junction/symlink/special link)?
 fn is_reparse_point(p: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    std::fs::symlink_metadata(p)
-        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
 }
 
 fn copy_staged_file(src: &Path, dst: &Path, display: &str) -> Result<u64> {

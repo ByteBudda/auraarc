@@ -1,5 +1,5 @@
 // GUI-подсистема: установщик не должен открывать консоль
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! AuraArc SFX — заглушка установщика.
 //!
 //! Формат файла: [PE-заглушка][7z/zip-архив][конфиг][трейлер 64Б]
@@ -7,18 +7,33 @@
 //! распаковывает через totebag (чистый Rust, без 7z.dll), выполняет
 //! RunProgram, создаёт ярлыки.
 
+#[cfg(windows)]
 use auraarc_sfx::common::*;
+#[cfg(windows)]
 use auraarc_sfx::config;
+#[cfg(windows)]
 use auraarc_sfx::installer_ui;
 
+#[cfg(windows)]
 use auraarc_core::sfx::Trailer;
+#[cfg(windows)]
 use std::path::PathBuf;
 
+/// Не-Windows: стаб установщика — Windows PE по построению, запускать
+/// его на прочих платформах бессмысленно.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("AuraArc SFX: установщик доступен только на Windows");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
 fn main() {
     let code = run();
     std::process::exit(code);
 }
 
+#[cfg(windows)]
 fn run() -> i32 {
     // DPI-aware: иначе система масштабирует отрисовку наших окон (размытие
     // и съехавшая раскладка на системах с DPI ≠ 96)
@@ -214,11 +229,11 @@ fn run() -> i32 {
     }
 
     // 5b. Лицензия (если задана): карточка «Принимаю/Отмена»
-    if !silent && !setup.license.is_empty() {
-        if !installer_ui::license_card(&setup.title, &setup.license, setup.light, &setup.image_bmp)
-        {
-            return 1602; // отмена установки пользователем
-        }
+    if !silent
+        && !setup.license.is_empty()
+        && !installer_ui::license_card(&setup.title, &setup.license, setup.light, &setup.image_bmp)
+    {
+        return 1602; // отмена установки пользователем
     }
 
     // 5c. Лицензионный ключ (раунд 56): сравнение BLAKE3-хэшей нормализо-
@@ -535,6 +550,7 @@ fn run() -> i32 {
     0
 }
 
+#[cfg(windows)]
 fn fail(title: &str, msg: &str) -> i32 {
     installer_ui::error_box(title, msg);
     1

@@ -2,8 +2,8 @@
 //! ~213,6 ГБ вскрыл гибель многочасовой упаковки на исходе места).
 //!
 //! - `free_disk_bytes` — свободное место на томе, где лежит путь
-//!   (Windows: GetDiskFreeSpaceExW; вне Windows — None, preflight
-//!   тихо пропускается).
+//!   (Windows: GetDiskFreeSpaceExW; Unix: statvfs; иначе None и
+//!   preflight тихо пропускается).
 //! - `preflight_disk_space` — отказ ДО начала многочасовой работы, если
 //!   по самой пессимистичной оценке (входные байты × коэффициент +
 //!   запас) места не хватит. Упаковка без дедупликации может хранить
@@ -32,7 +32,22 @@ pub fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
         };
         res.ok().map(|_| avail)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        // statvfs ближайшего существующего предка (путь может ещё не существовать)
+        let mut dir = path;
+        loop {
+            if let Ok(cpath) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) {
+                let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+                if unsafe { libc::statvfs(cpath.as_ptr(), stat.as_mut_ptr()) } == 0 {
+                    let stat = unsafe { stat.assume_init() };
+                    return Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64));
+                }
+            }
+            dir = dir.parent()?;
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = path;
         None
@@ -68,12 +83,24 @@ pub struct TmpGuard(pub std::path::PathBuf);
 
 impl TmpGuard {
     fn rescue_name(path: &std::path::Path) -> Option<std::path::PathBuf> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let s = path.to_string_lossy().into_owned();
         let pos = s.find(".tmp")?;
+        // Уникальный суффикс (PID + счётчик + время): параллельные падения
+        // не перезаписывают rescue-файлы друг друга (раньше целевое имя
+        // удалялось перед rename — терялся предыдущий спасённый файл).
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
         Some(std::path::PathBuf::from(format!(
-            "{}.tmprescue{}_rescue",
+            "{}.tmprescue{}_rescue_{}_{}_{}",
             &s[..pos + 4],
-            &s[pos + 4..]
+            &s[pos + 4..],
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            millis
         )))
     }
 }
@@ -85,9 +112,9 @@ impl Drop for TmpGuard {
             let _ = std::fs::remove_file(&self.0);
             return;
         }
-        // крупный временный файл — часы работы; не удаляем
+        // крупный временный файл — часы работы; не удаляем.
+        // Цель уникальна (см. rescue_name) — существующий файл не трогаем.
         if let Some(rescue) = Self::rescue_name(&self.0) {
-            let _ = std::fs::remove_file(&rescue);
             if std::fs::rename(&self.0, &rescue).is_ok() {
                 return;
             }
@@ -104,7 +131,6 @@ pub fn keep_or_remove(path: &std::path::Path) {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if size >= TMP_KEEP_THRESHOLD {
         if let Some(rescue) = TmpGuard::rescue_name(path) {
-            let _ = std::fs::remove_file(&rescue);
             if std::fs::rename(path, &rescue).is_ok() {
                 return;
             }
@@ -113,6 +139,129 @@ pub fn keep_or_remove(path: &std::path::Path) {
         return;
     }
     let _ = std::fs::remove_file(path);
+}
+
+/// Уникальный путь временного файла рядом с `target` (тот же том —
+/// rename/MoveFileEx не уйдёт через границу ФС).
+/// Уникальность: имя файла цели + `tag` + PID + монотонный счётчик —
+/// параллельные операции и несколько процессов не делят один tmp.
+pub fn unique_tmp_sibling(target: &std::path::Path, tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{file_name}.{tag}.{}.{}", std::process::id(), n))
+}
+
+/// Атомарная замена файла: записывает содержимое во временный файл рядом,
+/// fsync, затем атомарно заменяет целевой файл.
+/// На Windows использует MoveFileExW с MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+/// для гарантии атомарности и устойчивости к сбоям питания.
+/// На других платформах — временный файл + rename (стандартный паттерн).
+pub fn atomic_replace_file(target: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    if target.file_name().is_none() {
+        return Err("целевой путь не имеет имени файла".into());
+    }
+    let tmp_path = unique_tmp_sibling(target, "tmp");
+
+    // Пишем во временный файл
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("создание временного файла {}: {e}", tmp_path.display()))?;
+        f.write_all(contents)
+            .map_err(|e| format!("запись временного файла: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync временного файла: {e}"))?;
+    }
+
+    // Атомарная замена
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+        let to_wide = |p: &std::path::Path| -> Vec<u16> {
+            // Используем to_string_lossy() чтобы избежать необходимости импорта OsStrExt
+            p.as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let src_wide = to_wide(&tmp_path);
+        let dst_wide = to_wide(target);
+
+        // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
+        let flags = MOVE_FILE_FLAGS(0x1 | 0x8);
+
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR::from_raw(src_wide.as_ptr()),
+                PCWSTR::from_raw(dst_wide.as_ptr()),
+                flags,
+            )
+        };
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("атомарная замена файла: {e}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        // На Unix rename атомарен при замене в пределах одной ФС
+        std::fs::rename(&tmp_path, target).map_err(|e| format!("атомарная замена файла: {e}"))
+    }
+}
+
+/// Атомарная замена файла из временного файла (уже созданного и засинканного).
+/// Полезно когда временный файл создаётся отдельно (например, через File::create).
+pub fn atomic_replace_from_temp(
+    tmp_path: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+        let to_wide = |p: &std::path::Path| -> Vec<u16> {
+            p.as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let src_wide = to_wide(tmp_path);
+        let dst_wide = to_wide(target);
+
+        let flags = MOVE_FILE_FLAGS(0x1 | 0x8); // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR::from_raw(src_wide.as_ptr()),
+                PCWSTR::from_raw(dst_wide.as_ptr()),
+                flags,
+            )
+        };
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(format!("атомарная замена файла: {e}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, target).map_err(|e| format!("атомарная замена файла: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -130,12 +279,8 @@ mod tests {
     #[test]
     fn preflight_refuses_when_free_space_is_far_below_the_estimate() {
         // 8 эксабибайт заведомо больше любого диска — отказ обязателен
-        let err = preflight_disk_space(
-            &std::env::temp_dir(),
-            u64::MAX / 2,
-            "тестовой упаковки",
-        )
-        .unwrap_err();
+        let err = preflight_disk_space(&std::env::temp_dir(), u64::MAX / 2, "тестовой упаковки")
+            .unwrap_err();
         assert!(err.contains("Недостаточно места"));
     }
 
@@ -166,6 +311,53 @@ mod tests {
         for r in &rescues {
             let _ = std::fs::remove_file(d.join(r));
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn atomic_replace_file_creates_and_replaces() {
+        let d = std::env::temp_dir().join(format!("aura_atomic_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("file.txt");
+
+        // создание нового файла
+        atomic_replace_file(&target, b"new content").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new content");
+
+        // замена существующего
+        atomic_replace_file(&target, b"replaced").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"replaced");
+
+        // временных файлов не осталось
+        let leftovers: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "остались временные файлы: {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn atomic_replace_from_temp_replaces_existing() {
+        let d = std::env::temp_dir().join(format!("aura_atomic_from_tmp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("target.bin");
+        std::fs::write(&target, b"old").unwrap();
+
+        let tmp = d.join("target.bin.tmp");
+        std::fs::write(&tmp, b"brand new").unwrap();
+        atomic_replace_from_temp(&tmp, &target).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"brand new");
+        assert!(!tmp.exists(), "временный файл должен быть перемещён");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

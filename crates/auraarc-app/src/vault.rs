@@ -4,16 +4,21 @@
 //! запроса. Это поведение отключено: после обновления удаляем старые записи,
 //! а новые пароли остаются только в памяти на время открытого архива/операции.
 
+#[cfg(windows)]
 use std::ptr::null_mut;
+#[cfg(windows)]
 use std::slice;
 
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Security::Credentials::{
     CredDeleteW, CredEnumerateW, CredFree, CREDENTIALW, CRED_ENUMERATE_FLAGS,
 };
 
 /// Удалить только credentials, созданные прежней версией AuraArc.
 /// Остальные записи Windows Credential Manager не затрагиваются.
+#[cfg(windows)]
 pub fn clear_legacy_passwords() -> usize {
     let mut count = 0u32;
     let mut credentials: *mut *mut CREDENTIALW = null_mut();
@@ -57,4 +62,11 @@ pub fn clear_legacy_passwords() -> usize {
 
     unsafe { CredFree(credentials.cast()) };
     removed
+}
+
+/// Не-Windows: Windows Credential Manager нет, чистить нечего
+/// (пароли и так не сохраняются на диск).
+#[cfg(not(windows))]
+pub fn clear_legacy_passwords() -> usize {
+    0
 }

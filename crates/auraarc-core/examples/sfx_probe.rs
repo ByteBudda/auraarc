@@ -89,7 +89,8 @@ fn main() {
         readme: readme_text,
         license: license_text,
     };
-    let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None);
+    let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None)
+        .expect("сборка установщика");
     std::fs::create_dir_all(&target).expect("каталог");
     let out = PathBuf::from(&target).join("sfx-probe-installer.exe");
     std::fs::write(&out, &installer).expect("записать установщик");

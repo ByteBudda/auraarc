@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Read;
 use std::{
     fs::File,
@@ -8,7 +9,10 @@ use crate::{Error, Result};
 use lzma_rust2::XzReader;
 use tar::Archive;
 
-use crate::extractor::{Entries, Entry as ToteEntry, SafeDir, ToteExtractor, safe_relative};
+use crate::extractor::selected::{decide, duplicate_entry, open_root, unsafe_entry};
+use crate::extractor::{
+    Entries, Entry as ToteEntry, EntryAction, EntrySelection, SafeDir, ToteExtractor, safe_relative,
+};
 
 /// TAR format extractor implementation.
 pub(super) struct Extractor {}
@@ -24,13 +28,30 @@ pub(super) struct XzExtractor {}
 
 /// TAR+ZSTD format extractor implementation.
 pub(super) struct ZstdExtractor {}
-
 impl ToteExtractor for Extractor {
     fn list(&self, archive_file: PathBuf, _password: Option<&str>) -> Result<Entries> {
         open_tar_file(&archive_file, Ok).and_then(|archive| list_tar(archive, archive_file))
     }
+
     fn perform(&self, archive_file: PathBuf, base: PathBuf, _password: Option<&str>) -> Result<()> {
         open_tar_file(&archive_file, Ok).and_then(|archive| extract_tar(archive, base))
+    }
+
+    fn on_entry(&self, path: &str, selection: &EntrySelection) -> EntryAction {
+        decide(path, selection)
+    }
+
+    /// Поток читается последовательно (иначе нельзя), но на диск пишутся
+    /// только выбранные записи; данные невыбранных записей не записываются.
+    fn perform_selected(
+        &self,
+        archive_file: PathBuf,
+        base: PathBuf,
+        _password: Option<&str>,
+        selection: &EntrySelection,
+    ) -> Result<()> {
+        open_tar_file(&archive_file, Ok)
+            .and_then(|archive| extract_tar_selected(archive, base, selection))
     }
 }
 
@@ -39,9 +60,27 @@ impl ToteExtractor for GzExtractor {
         open_tar_file(&archive_file, |f| Ok(flate2::read::GzDecoder::new(f)))
             .and_then(|archive| list_tar(archive, archive_file))
     }
+
     fn perform(&self, archive_file: PathBuf, base: PathBuf, _password: Option<&str>) -> Result<()> {
         open_tar_file(&archive_file, |f| Ok(flate2::read::GzDecoder::new(f)))
             .and_then(|archive| extract_tar(archive, base))
+    }
+
+    fn on_entry(&self, path: &str, selection: &EntrySelection) -> EntryAction {
+        decide(path, selection)
+    }
+
+    /// Поток читается последовательно (иначе нельзя), но на диск пишутся
+    /// только выбранные записи; данные невыбранных записей не записываются.
+    fn perform_selected(
+        &self,
+        archive_file: PathBuf,
+        base: PathBuf,
+        _password: Option<&str>,
+        selection: &EntrySelection,
+    ) -> Result<()> {
+        open_tar_file(&archive_file, |f| Ok(flate2::read::GzDecoder::new(f)))
+            .and_then(|archive| extract_tar_selected(archive, base, selection))
     }
 }
 
@@ -55,6 +94,23 @@ impl ToteExtractor for Bz2Extractor {
         open_tar_file(&archive_file, |f| Ok(bzip2::read::BzDecoder::new(f)))
             .and_then(|archive| extract_tar(archive, base))
     }
+
+    fn on_entry(&self, path: &str, selection: &EntrySelection) -> EntryAction {
+        decide(path, selection)
+    }
+
+    /// Поток читается последовательно (иначе нельзя), но на диск пишутся
+    /// только выбранные записи; данные невыбранных записей не записываются.
+    fn perform_selected(
+        &self,
+        archive_file: PathBuf,
+        base: PathBuf,
+        _password: Option<&str>,
+        selection: &EntrySelection,
+    ) -> Result<()> {
+        open_tar_file(&archive_file, |f| Ok(bzip2::read::BzDecoder::new(f)))
+            .and_then(|archive| extract_tar_selected(archive, base, selection))
+    }
 }
 
 impl ToteExtractor for XzExtractor {
@@ -66,12 +122,23 @@ impl ToteExtractor for XzExtractor {
     fn perform(&self, archive_file: PathBuf, base: PathBuf, _password: Option<&str>) -> Result<()> {
         open_tar_file(&archive_file, new_xz_decoder).and_then(|archive| extract_tar(archive, base))
     }
-}
 
-/// `.tar.xz` files produced by `xz(1)` may hold several concatenated streams,
-/// so multi-stream input is allowed.
-fn new_xz_decoder(f: File) -> Result<XzReader<File>> {
-    Ok(XzReader::new(f, true))
+    fn on_entry(&self, path: &str, selection: &EntrySelection) -> EntryAction {
+        decide(path, selection)
+    }
+
+    /// Поток читается последовательно (иначе нельзя), но на диск пишутся
+    /// только выбранные записи; данные невыбранных записей не записываются.
+    fn perform_selected(
+        &self,
+        archive_file: PathBuf,
+        base: PathBuf,
+        _password: Option<&str>,
+        selection: &EntrySelection,
+    ) -> Result<()> {
+        open_tar_file(&archive_file, new_xz_decoder)
+            .and_then(|archive| extract_tar_selected(archive, base, selection))
+    }
 }
 
 impl ToteExtractor for ZstdExtractor {
@@ -79,10 +146,34 @@ impl ToteExtractor for ZstdExtractor {
         open_tar_file(&archive_file, zstd::new_decoder)
             .and_then(|archive| list_tar(archive, archive_file))
     }
+
     fn perform(&self, archive_file: PathBuf, base: PathBuf, _password: Option<&str>) -> Result<()> {
         open_tar_file(&archive_file, zstd::new_decoder)
             .and_then(|archive| extract_tar(archive, base))
     }
+
+    fn on_entry(&self, path: &str, selection: &EntrySelection) -> EntryAction {
+        decide(path, selection)
+    }
+
+    /// Поток читается последовательно (иначе нельзя), но на диск пишутся
+    /// только выбранные записи; данные невыбранных записей не записываются.
+    fn perform_selected(
+        &self,
+        archive_file: PathBuf,
+        base: PathBuf,
+        _password: Option<&str>,
+        selection: &EntrySelection,
+    ) -> Result<()> {
+        open_tar_file(&archive_file, zstd::new_decoder)
+            .and_then(|archive| extract_tar_selected(archive, base, selection))
+    }
+}
+
+/// `.tar.xz` files produced by `xz(1)` may hold several concatenated streams,
+/// so multi-stream input is allowed.
+fn new_xz_decoder(f: File) -> Result<XzReader<File>> {
+    Ok(XzReader::new(f, true))
 }
 
 /// The zstd decoder backend. `ruzstd` implements the whole decompression side of
@@ -143,6 +234,66 @@ fn extract_tar<R: Read>(mut archive: tar::Archive<R>, base: PathBuf) -> Result<(
         if entry.header().entry_type().is_dir() {
             // каталог без потока (в т.ч. пустой): создаём, иначе пустые
             // папки пропадают при извлечении
+            root.create_dir_all(&relative).map_err(Error::IO)?;
+            crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
+        } else if entry.header().entry_type().is_file() {
+            let mut output = root.create_file(&relative).map_err(Error::IO)?;
+            let mut progress_reader = crate::progress::ProgressReader::new(
+                &mut entry,
+                pdisplay.clone(),
+                "Извлечение",
+                Some(size),
+            );
+            std::io::copy(&mut progress_reader, &mut output).map_err(Error::IO)?;
+            output.commit().map_err(Error::IO)?;
+            crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
+        }
+    }
+    Ok(())
+}
+
+/// Выборочное извлечение tar: поток читается последовательно (иначе нельзя),
+/// но на диск попадают только выбранные записи. Невыбранные записи
+/// целиком пропускаются вместе с их данными.
+fn extract_tar_selected<R: Read>(
+    mut archive: tar::Archive<R>,
+    base: PathBuf,
+    selection: &EntrySelection,
+) -> Result<()> {
+    let root = open_root(&base)?;
+    let mut written: HashSet<String> = HashSet::new();
+    for entry in archive.entries().map_err(Error::IO)? {
+        let mut entry = entry.map_err(Error::IO)?;
+        let pdisplay = entry
+            .header()
+            .path()
+            .map_err(Error::IO)?
+            .to_string_lossy()
+            .into_owned();
+        let Some(relative) = safe_relative(&pdisplay) else {
+            if selection.contains(&pdisplay) {
+                return Err(unsafe_entry(&pdisplay));
+            }
+            continue;
+        };
+        match decide(&pdisplay, selection) {
+            EntryAction::Skip => {
+                // данные записи не читаются вовсе
+                continue;
+            }
+            EntryAction::Unsafe => return Err(unsafe_entry(&pdisplay)),
+            EntryAction::Extract => {}
+        }
+        // Две записи с одним именем пишутся в один путь: выборочно их не
+        // разнести, а последняя бы молча заменила первую.
+        let key = relative.to_string_lossy().to_lowercase();
+        if !written.insert(key) {
+            return Err(duplicate_entry(&pdisplay));
+        }
+        let size = entry.header().size().map_err(Error::IO)?;
+        log::info!("extracting {pdisplay} ({size} bytes)");
+        crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), false);
+        if entry.header().entry_type().is_dir() {
             root.create_dir_all(&relative).map_err(Error::IO)?;
             crate::progress::report_progress(&pdisplay, "Извлечение", Some(size), true);
         } else if entry.header().entry_type().is_file() {

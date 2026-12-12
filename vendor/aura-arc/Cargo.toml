@@ -94,7 +94,7 @@ version = "0.5.8"
 optional = true
 
 [dependencies.zip]
-version = "8.6.0"
+version = "9.0.5"
 features = [
     "aes-crypto",
     "bzip2",

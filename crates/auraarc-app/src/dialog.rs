@@ -14,21 +14,35 @@
 //! Диалоги открываются в отдельном потоке (STA + собственный цикл сообщений),
 //! поэтому GPU-рендер GPUI не блокируется; результат возвращается через
 //! std::sync::mpsc, а UI-поток дожидается его в `cx.spawn`.
+//!
+//! Не-Windows бэкенд — крейт `rfd` (GTK/Cocoa): те же публичные функции и
+//! тот же Receiver-канал `DialogResult<T>`, реализация — ниже в файле под
+//! `cfg(not(windows))`.
 
+#[cfg(not(windows))]
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 
+#[cfg(windows)]
 use windows::core::{GUID, PCWSTR, PWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{
     IFileOpenDialog, IFileSaveDialog, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM,
     FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// Результат диалога: `Ok(None)` — пользователь отменил,
@@ -36,15 +50,22 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 pub type DialogResult<T> = Result<Option<T>, String>;
 
 // Стабильные CLSID коклассов из shobjidl (отсутствуют в windows-0.58 как константы)
+#[cfg(windows)]
 const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xDC1C5A9C_E88A_4dde_A5A1_60F82A20AEF7);
+#[cfg(windows)]
 const CLSID_FILE_SAVE_DIALOG: GUID = GUID::from_u128(0xC0B4E2F3_0538_4d6f_8B35_2078D6ACD448);
+#[cfg(windows)]
 const CLSID_FILE_OPEN_DIALOG_STR: &str = "{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}";
+#[cfg(windows)]
 const CLSID_FILE_SAVE_DIALOG_STR: &str = "{C0B4E2F3-0538-4D6F-8B35-2078D6ACD448}";
 
+#[cfg(windows)]
 const HR_CLASS_NOT_REGISTERED: i32 = 0x8004_0154u32 as i32;
 /// Этот же сбой из comdlg32: �Требуемый класс отсутствует в ClassFactory�
+#[cfg(windows)]
 const HR_CLASS_NOT_AVAILABLE: i32 = 0x8004_0111u32 as i32;
 
+#[cfg(windows)]
 fn pw(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
@@ -52,13 +73,16 @@ fn pw(s: &str) -> Vec<u16> {
 }
 
 /// Превратить HRESULT-результат в читаемую ошибку (не терять молча).
+#[cfg(windows)]
 fn hr<T>(r: windows::core::Result<T>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e}"))
 }
 
 /// HRESULT отмены пользователем (0x800704C7) — НЕ ошибка:
 /// не триггерим классический фолбэк (иначе диалог открывается второй раз).
+#[cfg(windows)]
 const HR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+#[cfg(windows)]
 fn hr_show<T>(r: windows::core::Result<T>, what: &str) -> Result<Option<T>, String> {
     match r {
         Ok(v) => Ok(Some(v)),
@@ -67,6 +91,7 @@ fn hr_show<T>(r: windows::core::Result<T>, what: &str) -> Result<Option<T>, Stri
     }
 }
 
+#[cfg(windows)]
 unsafe fn take_pwstr(p: PWSTR) -> String {
     let ptr = p.as_ptr();
     let mut len = 0usize;
@@ -81,6 +106,7 @@ unsafe fn take_pwstr(p: PWSTR) -> String {
 }
 
 /// Запустить задачу в отдельном потоке с инициализацией COM (STA).
+#[cfg(windows)]
 fn com_thread<F, T>(job: F) -> Receiver<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -98,6 +124,7 @@ where
 }
 
 /// Окно-владелец диалога: то, что было в фокусе при клике по кнопке.
+#[cfg(windows)]
 fn owner_window() -> HWND {
     unsafe { GetForegroundWindow() }
 }
@@ -106,12 +133,15 @@ fn owner_window() -> HWND {
 // Самолечение реестра: кокласс диалога отсутствует в HKLM/HKCR
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 static OPEN_CLASS_FIXED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static SAVE_CLASS_FIXED: AtomicBool = AtomicBool::new(false);
 
 /// Зарегистрировать кокласс диалога в HKCU (перекрывает HKLM в мерж-view
 /// HKCR; права администратора не требуются). Возвращает true, если запись
 /// создана/уже есть.
+#[cfg(windows)]
 fn register_dialog_class_in_hkcu(clsid_str: &str, friendly: &str, done_flag: &AtomicBool) -> bool {
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
@@ -193,6 +223,7 @@ fn register_dialog_class_in_hkcu(clsid_str: &str, friendly: &str, done_flag: &At
 /// устаревшие HKCU-записи (в т.ч. мусор comdlg32 из старых версий),
 /// перекрывающие HKLM в мерж-view — иначе CoCreateInstance навсегда
 /// получает E_NOINTERFACE и фолбэк блокируется.
+#[cfg(windows)]
 fn create_dialog_instance<T: windows::core::Interface>(
     clsid: &GUID,
     clsid_str: &'static str,
@@ -247,6 +278,7 @@ fn create_dialog_instance<T: windows::core::Interface>(
 // Современные диалоги (IFileDialog)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn modern_open_archive(title: &str) -> DialogResult<PathBuf> {
     unsafe {
         let dialog = create_dialog_instance::<IFileOpenDialog>(
@@ -292,6 +324,7 @@ fn modern_open_archive(title: &str) -> DialogResult<PathBuf> {
     }
 }
 
+#[cfg(windows)]
 fn modern_open_files(title: &str) -> DialogResult<Vec<PathBuf>> {
     unsafe {
         let dialog = create_dialog_instance::<IFileOpenDialog>(
@@ -328,6 +361,7 @@ fn modern_open_files(title: &str) -> DialogResult<Vec<PathBuf>> {
     }
 }
 
+#[cfg(windows)]
 fn modern_pick_folder(title: &str) -> DialogResult<PathBuf> {
     unsafe {
         let dialog = create_dialog_instance::<IFileOpenDialog>(
@@ -355,6 +389,7 @@ fn modern_pick_folder(title: &str) -> DialogResult<PathBuf> {
     }
 }
 
+#[cfg(windows)]
 fn modern_save(title: &str, default_name: &str, ext: &str) -> DialogResult<PathBuf> {
     unsafe {
         let dialog = create_dialog_instance::<IFileSaveDialog>(
@@ -391,6 +426,7 @@ fn modern_save(title: &str, default_name: &str, ext: &str) -> DialogResult<PathB
 // ---------------------------------------------------------------------------
 
 /// Открыть файл(ы) через GetOpenFileNameW. `multi` — мультивыбор.
+#[cfg(windows)]
 unsafe fn classic_open_files(title: &str, filter: &str, multi: bool) -> DialogResult<Vec<PathBuf>> {
     use windows::Win32::UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
@@ -455,6 +491,7 @@ unsafe fn classic_open_files(title: &str, filter: &str, multi: bool) -> DialogRe
 }
 
 /// Сохранить файл через GetSaveFileNameW.
+#[cfg(windows)]
 unsafe fn classic_save(title: &str, default_name: &str, ext: &str) -> DialogResult<PathBuf> {
     use windows::Win32::UI::Controls::Dialogs::{
         CommDlgExtendedError, GetSaveFileNameW, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT,
@@ -499,6 +536,7 @@ unsafe fn classic_save(title: &str, default_name: &str, ext: &str) -> DialogResu
 }
 
 /// Выбрать папку через SHBrowseForFolderW (без IFileOpenDialog).
+#[cfg(windows)]
 unsafe fn classic_pick_folder(title: &str) -> DialogResult<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{
@@ -534,6 +572,7 @@ unsafe fn classic_pick_folder(title: &str) -> DialogResult<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Диалог открытия одного архива с фильтром *.7z;*.zip.
+#[cfg(windows)]
 pub fn open_archive_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
     let title = title.to_string();
     com_thread(move || match modern_open_archive(&title) {
@@ -555,6 +594,7 @@ pub fn open_archive_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
 }
 
 /// Диалог выбора нескольких файлов (Ctrl/Shift в диалоге Windows).
+#[cfg(windows)]
 pub fn open_files_dialog(title: &str) -> Receiver<DialogResult<Vec<PathBuf>>> {
     let title = title.to_string();
     com_thread(move || match modern_open_files(&title) {
@@ -569,6 +609,7 @@ pub fn open_files_dialog(title: &str) -> Receiver<DialogResult<Vec<PathBuf>>> {
 }
 
 /// Диалог выбора папки.
+#[cfg(windows)]
 pub fn pick_folder_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
     let title = title.to_string();
     com_thread(move || match modern_pick_folder(&title) {
@@ -583,6 +624,7 @@ pub fn pick_folder_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
 }
 
 /// Диалог сохранения файла (возвращает путь).
+#[cfg(windows)]
 pub fn save_dialog(title: &str, default_name: &str, ext: &str) -> Receiver<DialogResult<PathBuf>> {
     let title = title.to_string();
     let default_name = default_name.to_string();
@@ -620,6 +662,7 @@ pub async fn await_dialog<T: 'static>(
 
 /// Диалог открытия одного файла с произвольным фильтром
 /// `filters = [(название, "ф*;ф*"), ...]`.
+#[cfg(windows)]
 pub fn open_file_dialog_filtered(
     title: &str,
     filters: &[(&'static str, &'static str)],
@@ -678,5 +721,109 @@ pub fn open_file_dialog_filtered(
                 .map(|opt| opt.and_then(|paths| paths.into_iter().next()));
         }
         res
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Не-Windows бэкенд (rfd): та же публичная поверхность — Receiver-канал
+// с DialogResult, диалоги в отдельном потоке, UI-поток ждёт в await_dialog.
+// ---------------------------------------------------------------------------
+
+#[cfg(not(windows))]
+fn spawn_dialog<T: Send + 'static>(
+    job: impl FnOnce() -> DialogResult<T> + Send + 'static,
+) -> Receiver<DialogResult<T>> {
+    let (tx, rx) = channel::<DialogResult<T>>();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+    });
+    rx
+}
+
+#[cfg(not(windows))]
+pub fn open_archive_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
+    let title = title.to_string();
+    spawn_dialog(move || {
+        let dialog = rfd::FileDialog::new()
+            .set_title(&title)
+            .add_filter(
+                "Все поддерживаемые архивы",
+                &[
+                    "aura", "7z", "zip", "jar", "war", "ear", "tar", "tgz", "tbz2", "bz2", "txz",
+                    "xz", "zst", "tzst", "zstd", "rar", "cab", "cpio", "ar", "a", "lib", "lha",
+                    "lzh", "gz",
+                ],
+            )
+            .add_filter(".aura", &["aura"])
+            .add_filter("7z и zip", &["7z", "zip"]);
+        Ok(dialog.pick_file())
+    })
+}
+
+#[cfg(not(windows))]
+pub fn open_files_dialog(title: &str) -> Receiver<DialogResult<Vec<PathBuf>>> {
+    let title = title.to_string();
+    spawn_dialog(move || {
+        let paths = rfd::FileDialog::new()
+            .set_title(&title)
+            .pick_files()
+            .filter(|v| !v.is_empty());
+        Ok(paths)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn pick_folder_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
+    let title = title.to_string();
+    spawn_dialog(move || {
+        let folder = rfd::FileDialog::new().set_title(&title).pick_folder();
+        Ok(folder)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn save_dialog(title: &str, default_name: &str, _ext: &str) -> Receiver<DialogResult<PathBuf>> {
+    let title = title.to_string();
+    let default_name = default_name.to_string();
+    spawn_dialog(move || {
+        let path = rfd::FileDialog::new()
+            .set_title(&title)
+            .set_file_name(&default_name)
+            .save_file();
+        Ok(path)
+    })
+}
+
+/// Диалог открытия одного файла с произвольным фильтром
+/// `filters = [(название, "ф*;ф*"), ...]`.
+#[cfg(not(windows))]
+pub fn open_file_dialog_filtered(
+    title: &str,
+    filters: &[(&'static str, &'static str)],
+) -> Receiver<DialogResult<PathBuf>> {
+    let title = title.to_string();
+    let filters: Vec<(String, String)> = filters
+        .iter()
+        .map(|(n, s)| (n.to_string(), s.to_string()))
+        .collect();
+    spawn_dialog(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(&title);
+        for (name, spec) in &filters {
+            let exts: Vec<String> = spec
+                .split(';')
+                .map(|p| {
+                    p.trim()
+                        .trim_start_matches("*.")
+                        .trim_start_matches('.')
+                        .to_string()
+                })
+                .filter(|e| !e.is_empty() && e != "*")
+                .collect();
+            if !exts.is_empty() {
+                let refs: Vec<&str> = exts.iter().map(|e| e.as_str()).collect();
+                dialog = dialog.add_filter(name, &refs);
+            }
+        }
+        Ok(dialog.pick_file())
     })
 }

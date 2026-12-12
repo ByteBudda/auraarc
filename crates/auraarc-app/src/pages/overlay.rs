@@ -9,6 +9,7 @@ use gpui_component::{h_flex, scroll::ScrollableElement as _, v_flex, StyledExt a
 use auraarc_ui::theme::{rgb_h, tint, BG_DEEP, CYAN, TEXT, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::glass_panel;
 
+use crate::op_status::{BarMode, OpPhase};
 use crate::state::AuraApp;
 
 /// ETA опирается на общий прогресс, включая байты текущего файла.
@@ -49,6 +50,7 @@ impl AuraApp {
             crate::state::PwMode::Delete => "Удаление: введите пароль архива",
             crate::state::PwMode::Add => "Добавление: введите пароль архива",
             crate::state::PwMode::Gc => "Сжатие (GC): введите пароль архива",
+            crate::state::PwMode::Rename => "Переименование: введите пароль архива",
         };
         // текст шифрования — по формату архива (аудит: раньше был неверный
         // текст про 7z/zip даже для .aura и режимов Delete/Add)
@@ -75,10 +77,12 @@ impl AuraApp {
             crate::state::PwMode::Delete => "Удалить",
             crate::state::PwMode::Gc => "Сжать",
             crate::state::PwMode::Add => "Продолжить",
+            crate::state::PwMode::Rename => "Переименовать",
             crate::state::PwMode::Browse => "Открыть",
         };
         div()
             .id("pw-overlay")
+            .key_context("Overlay")
             .absolute()
             .inset_0()
             .block_mouse_except_scroll()
@@ -197,6 +201,7 @@ impl AuraApp {
         );
         div()
             .id("ow-overlay")
+            .key_context("Overlay")
             .absolute()
             .inset_0()
             .block_mouse_except_scroll()
@@ -262,6 +267,369 @@ impl AuraApp {
             .into_any_element()
     }
 
+    /// Оверлей переименования записи: новое имя листа в той же папке.
+    pub fn render_rename_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        use gpui_component::button::{Button, ButtonVariants};
+        use gpui_component::input::Input;
+        use gpui_component::Sizable as _;
+        let Some(idx) = self.rename_entry else {
+            return div().into_any_element();
+        };
+        let old_path = self
+            .entries
+            .get(idx as usize)
+            .map(|e| e.path.clone())
+            .unwrap_or_default();
+        div()
+            .id("rename-overlay")
+            .key_context("Overlay")
+            .absolute()
+            .inset_0()
+            .block_mouse_except_scroll()
+            .bg(gpui::rgba(0x00000073))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                glass_panel()
+                    .w(px(440.0))
+                    .p(px(22.0))
+                    .gap(px(12.0))
+                    .bg(tint(BG_DEEP, 0.97))
+                    .v_flex()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb_h(TEXT))
+                            .child("Переименовать запись"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb_h(TEXT_FAINT))
+                            .child(format!("Текущий путь: {old_path}")),
+                    )
+                    .child(Input::new(&self.rename_input))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb_h(TEXT_FAINT))
+                            .child(
+                            "Новое имя — внутри той же папки. Enter — подтвердить, Esc — отмена.",
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("rename-cancel")
+                                    .label("Отмена")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rename_cancel(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("rename-yes")
+                                    .label("Переименовать")
+                                    .primary()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.rename_submit(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Оверлей подтверждения удаления записей из архива.
+    pub fn render_delete_confirm_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        use gpui_component::button::{Button, ButtonVariants};
+        use gpui_component::Sizable as _;
+        let Some(indices) = &self.delete_confirm else {
+            return div().into_any_element();
+        };
+        let total_size: u64 = indices
+            .iter()
+            .filter_map(|i| self.entries.get(*i as usize))
+            .map(|e| e.size)
+            .sum();
+        let desc = format!(
+            "Выделено записей: {} ({} в распакованном виде).\nОни будут удалены из архива. Действие нельзя отменить из «Обзора» — восстановить записи можно только из резервной копии архива.",
+            indices.len(),
+            auraarc_ui::fmt::fmt_size(total_size)
+        );
+        div()
+            .id("delete-confirm-overlay")
+            .key_context("Overlay")
+            .absolute()
+            .inset_0()
+            .block_mouse_except_scroll()
+            .bg(gpui::rgba(0x00000073))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                glass_panel()
+                    .w(px(440.0))
+                    .p(px(22.0))
+                    .gap(px(12.0))
+                    .bg(tint(BG_DEEP, 0.97))
+                    .v_flex()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb_h(TEXT))
+                            .child("Удалить из архива?"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb_h(TEXT_FAINT))
+                            .child(desc),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("delete-cancel")
+                                    .label("Отмена")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.delete_confirm_no(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("delete-yes")
+                                    .label("Удалить")
+                                    .primary()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.delete_confirm_yes(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Карточка свойств записи архива.
+    pub fn render_props_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        use gpui_component::button::{Button, ButtonVariants};
+        use gpui_component::Sizable as _;
+        let Some(idx) = self.entry_props else {
+            return div().into_any_element();
+        };
+        let Some(entry) = self.entries.get(idx as usize) else {
+            return div().into_any_element();
+        };
+        let date = auraarc_core::archives::mtime_display(entry.mtime_ft)
+            .map(auraarc_ui::fmt::fmt_date)
+            .unwrap_or_else(|| "—".to_string());
+        let ratio = if !entry.is_dir && entry.size > 0 {
+            format!("{:.1}%", entry.packed as f64 * 100.0 / entry.size as f64)
+        } else {
+            "—".to_string()
+        };
+        let arc_line = match &self.arc_path {
+            Some(p) => format!(
+                "{} ({})",
+                p.display(),
+                if self.arc_method.is_empty() {
+                    "метод не определён"
+                } else {
+                    &self.arc_method
+                }
+            ),
+            None => "архив не открыт".to_string(),
+        };
+        let lines: [(&str, String); 7] = [
+            ("Путь в архиве", entry.path.clone()),
+            (
+                "Тип",
+                if entry.is_dir {
+                    "Папка"
+                } else {
+                    "Файл"
+                }
+                .to_string(),
+            ),
+            (
+                "Размер",
+                if entry.is_dir {
+                    "—".to_string()
+                } else {
+                    auraarc_ui::fmt::fmt_size(entry.size)
+                },
+            ),
+            (
+                "Сжатый размер",
+                if entry.is_dir {
+                    "—".to_string()
+                } else {
+                    auraarc_ui::fmt::fmt_size(entry.packed)
+                },
+            ),
+            ("Коэффициент", ratio),
+            ("Изменён", date),
+            ("Архив", arc_line),
+        ];
+        let mut body = v_flex().gap(px(6.0));
+        for (label, value) in lines {
+            body = body.child(
+                h_flex()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(130.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb_h(TEXT_FAINT))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(rgb_h(TEXT))
+                            .child(value),
+                    ),
+            );
+        }
+        div()
+            .id("props-overlay")
+            .key_context("Overlay")
+            .absolute()
+            .inset_0()
+            .block_mouse_except_scroll()
+            .bg(gpui::rgba(0x00000073))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                glass_panel()
+                    .w(px(520.0))
+                    .p(px(22.0))
+                    .gap(px(12.0))
+                    .bg(tint(BG_DEEP, 0.97))
+                    .v_flex()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb_h(TEXT))
+                            .child("Свойства записи"),
+                    )
+                    .child(body)
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("props-close")
+                                    .label("Закрыть")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.entry_props = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("props-extract")
+                                    .label("Извлечь эту запись")
+                                    .primary()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let Some(i) = this.entry_props.take() else {
+                                            return;
+                                        };
+                                        this.extract_flow(Some(vec![i]), window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Подтверждение открытия исполняемого файла из архива во внешней программе.
+    pub fn render_preview_confirm_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        use gpui_component::button::{Button, ButtonVariants};
+        use gpui_component::Sizable as _;
+        let Some(indices) = &self.preview_confirm else {
+            return div().into_any_element();
+        };
+        let mut sorted: Vec<u32> = indices.to_vec();
+        sorted.sort_unstable();
+        let name = sorted
+            .iter()
+            .filter_map(|i| self.entries.get(*i as usize))
+            .find(|e| !e.is_dir)
+            .map(|e| e.path.clone())
+            .unwrap_or_default();
+        let desc = format!(
+            "«{name}» — исполняемый файл. Просмотр извлечёт его во временный каталог и запустит связанную программу. Открывать только если содержимому архива доверяете."
+        );
+        div()
+            .id("preview-confirm-overlay")
+            .key_context("Overlay")
+            .absolute()
+            .inset_0()
+            .block_mouse_except_scroll()
+            .bg(gpui::rgba(0x00000073))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                glass_panel()
+                    .w(px(460.0))
+                    .p(px(22.0))
+                    .gap(px(12.0))
+                    .bg(tint(BG_DEEP, 0.97))
+                    .v_flex()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb_h(TEXT))
+                            .child("Исполняемый файл"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb_h(TEXT_FAINT))
+                            .child(desc),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("preview-cancel")
+                                    .label("Отмена")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview_confirm_no(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("preview-yes")
+                                    .label("Открыть всё равно")
+                                    .primary()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview_confirm_yes(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Оверлей подробностей операции. Для отдельного окна он открывается
     /// по нажатию на progress в статус-баре и может быть скрыт обратно.
     pub fn render_op_overlay(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
@@ -271,104 +639,116 @@ impl AuraApp {
         let Some(op) = self.operations.get(&id) else {
             return div().into_any_element();
         };
+        // Статус считает общий модуль: честная фаза, шкалы и подписи.
+        // Раньше оверлей сам выводил проценты из байтов и показывал 99% в
+        // «Сохранение архива» — теперь проценты только там, где они есть.
+        let status = op.status();
         let elapsed = op.started.elapsed().as_secs_f32();
-        let elapsed_text = if elapsed < 60.0 {
-            format!("{:.0} с", elapsed)
-        } else {
-            format!("{}:{:02}", (elapsed / 60.0) as u32, (elapsed % 60.0) as u32)
-        };
-        let has_total = op.bytes_total.is_some_and(|total| total > 0);
+        let activity_text = status.activity_text(std::time::Duration::from_secs_f32(elapsed));
         let current_bytes = op.file_bytes_done;
         let operation_partial = if op.done { 0 } else { current_bytes };
         let estimated_done = op.bytes_done.saturating_add(operation_partial);
-        let total_percent = if has_total {
-            Some(
-                (estimated_done.min(op.bytes_total.unwrap_or(1)) as f64 * 100.0
-                    / op.bytes_total.unwrap_or(1) as f64)
-                    .min(99.0) as f32,
-            )
-        } else {
-            op.entries_total
-                .filter(|total| *total > 0)
-                .map(|total| (op.index.min(total) as f32 * 100.0 / total as f32).min(99.0))
-        };
-        let file_percent = op.file_size.filter(|size| *size > 0).map(|size| {
-            if op.done {
-                100.0
-            } else {
-                (current_bytes.min(size) as f64 * 100.0 / size as f64).min(99.0) as f32
-            }
-        });
-
-        let speed = if elapsed > 0.5 {
+        let speed = if elapsed > 0.5 && !status.quiet && !status.paused {
             estimated_done as f64 / elapsed as f64
         } else {
             0.0
         };
-        let eta = estimate_eta_seconds(op.bytes_total, estimated_done, elapsed, op.done);
-        let eta_text = eta.map(|seconds| {
-            if seconds < 60.0 {
-                format!("~{:.0} с", seconds)
-            } else {
-                format!(
-                    "~{}:{:02}",
-                    (seconds / 60.0) as u32,
-                    (seconds % 60.0) as u32
-                )
-            }
-        });
+        let eta_text = if matches!(status.overall, BarMode::Fill(_))
+            && !status.quiet
+            && !status.paused
+        {
+            estimate_eta_seconds(op.bytes_total, estimated_done, elapsed, op.done).map(|seconds| {
+                if seconds < 60.0 {
+                    format!("~{:.0} с", seconds)
+                } else {
+                    format!(
+                        "~{}:{:02}",
+                        (seconds / 60.0) as u32,
+                        (seconds % 60.0) as u32
+                    )
+                }
+            })
+        } else {
+            None
+        };
 
-        let file_short = if op.file.is_empty() {
-            String::new()
+        let status_detail = if op.file.is_empty() {
+            status.headline.clone()
         } else {
-            format_file(&op.file, 46)
+            format!("{}: {}", status.headline, format_file(&op.file, 46))
         };
-        let detail = if op.stage.is_empty() {
-            file_short.clone()
-        } else if file_short.is_empty() {
-            op.stage.clone()
-        } else {
-            format!("{}: {}", op.stage, file_short)
+        let mut overall_text = match status.phase {
+            OpPhase::Writing
+            | OpPhase::Syncing
+            | OpPhase::Splitting
+            | OpPhase::Committing
+            | OpPhase::Linking
+            | OpPhase::Done => status.overall_label.clone(),
+            _ => match op.bytes_total.filter(|total| *total > 0) {
+                Some(total) => format!(
+                    "{} из {}",
+                    fmt_bytes(estimated_done.min(total)),
+                    fmt_bytes(total)
+                ),
+                None => op
+                    .entries_total
+                    .filter(|total| *total > 0)
+                    .map(|total| format!("{} / {} файлов", op.index.min(total), total))
+                    .unwrap_or_default(),
+            },
         };
-        let mut overall_text = match op.bytes_total.filter(|total| *total > 0) {
-            Some(total) => format!(
-                "{} из {}",
-                fmt_bytes(estimated_done.min(total)),
-                fmt_bytes(total)
-            ),
-            None => op
-                .entries_total
-                .filter(|total| *total > 0)
-                .map(|total| format!("{} / {} файлов", op.index.min(total), total))
-                .unwrap_or_default(),
-        };
-        if speed > 1.0 {
+        if matches!(status.overall, BarMode::Fill(_))
+            && !status.quiet
+            && !status.paused
+            && speed > 1.0
+        {
             overall_text.push_str(&format!(" · {:.1} МБ/с", speed / 1024.0 / 1024.0));
         }
         if let Some(eta) = eta_text {
             overall_text.push_str(&format!(" · осталось {}", eta));
         }
-        let file_text = match (file_percent, op.file_size) {
-            (Some(percent), Some(size)) => format!(
-                "Текущий файл · {}% · {} / {}",
-                percent.round() as u32,
-                fmt_bytes(current_bytes.min(size)),
-                fmt_bytes(size)
-            ),
-            _ => "Текущий файл · обработка…".to_string(),
+        let file_text = match status.detail {
+            Some(BarMode::Fill(_)) => match op.file_size.filter(|size| *size > 0) {
+                Some(size) => format!(
+                    "{} · {} / {}",
+                    status.detail_caption,
+                    fmt_bytes(current_bytes.min(size)),
+                    fmt_bytes(size)
+                ),
+                None => status.detail_caption.clone(),
+            },
+            Some(BarMode::Indeterminate) => {
+                if status.detail_label.is_empty() || status.detail_label == status.detail_caption {
+                    status.detail_caption.clone()
+                } else {
+                    format!("{} · {}", status.detail_caption, status.detail_label)
+                }
+            }
+            None => String::new(),
         };
-        let overall_progress = match total_percent {
-            Some(percent) if percent > 0.0 => {
+        // Замерший процент при молчащем ядре не рисуем: общая шкала
+        // становится бегущей, пока известные байты остаются в подписи.
+        let overall_mode = if status.quiet {
+            BarMode::Indeterminate
+        } else {
+            status.overall
+        };
+        let overall_progress = match overall_mode {
+            BarMode::Fill(percent) => {
                 gpui_component::progress::Progress::new("op-overall-progress").value(percent)
             }
-            _ => gpui_component::progress::Progress::new("op-overall-progress").loading(true),
+            BarMode::Indeterminate => {
+                gpui_component::progress::Progress::new("op-overall-progress").loading(true)
+            }
         };
-        let file_progress = match file_percent {
-            Some(percent) => {
+        let file_progress = status.detail.map(|mode| match mode {
+            BarMode::Fill(percent) => {
                 gpui_component::progress::Progress::new("op-file-progress").value(percent)
             }
-            None => gpui_component::progress::Progress::new("op-file-progress").loading(true),
-        };
+            BarMode::Indeterminate => {
+                gpui_component::progress::Progress::new("op-file-progress").loading(true)
+            }
+        });
         let paused = op.pause.load(std::sync::atomic::Ordering::SeqCst);
         let cancelling = op.cancel.load(std::sync::atomic::Ordering::SeqCst);
         let label = op.label.clone();
@@ -376,6 +756,7 @@ impl AuraApp {
 
         div()
             .id("op-overlay")
+            .key_context("Overlay")
             .absolute()
             .inset_0()
             .block_mouse_except_scroll()
@@ -411,7 +792,7 @@ impl AuraApp {
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(rgb_h(TEXT_FAINT))
-                                            .child(elapsed_text),
+                                            .child(activity_text),
                                     )
                                     .child(
                                         div()
@@ -428,17 +809,17 @@ impl AuraApp {
                                     ),
                             ),
                     )
-                    .child(
+                    .children(file_progress.map(|progress| {
                         v_flex()
                             .gap(px(4.0))
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(rgb_h(TEXT_FAINT))
-                                    .child(file_text),
+                                    .child(file_text.clone()),
                             )
-                            .child(file_progress),
-                    )
+                            .child(progress)
+                    }))
                     .child(
                         v_flex()
                             .gap(px(4.0))
@@ -453,11 +834,11 @@ impl AuraApp {
                     .child(
                         v_flex()
                             .gap(px(3.0))
-                            .children((!detail.is_empty()).then(|| {
+                            .children((!status_detail.is_empty()).then(|| {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb_h(TEXT_DIM))
-                                    .child(detail)
+                                    .child(status_detail.clone())
                             }))
                             .children((!overall_text.is_empty()).then(|| {
                                 div()

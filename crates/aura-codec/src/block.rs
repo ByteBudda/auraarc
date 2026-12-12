@@ -103,6 +103,27 @@ fn delta_encode(data: &[u8], stride: usize) -> Vec<u8> {
     out
 }
 
+#[inline]
+fn word_u16_le(data: &[u8], offset: usize) -> u16 {
+    let mut bytes = [0u8; 2];
+    bytes.copy_from_slice(&data[offset..offset + 2]);
+    u16::from_le_bytes(bytes)
+}
+
+#[inline]
+fn word_u32_le(data: &[u8], offset: usize) -> u32 {
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(&data[offset..offset + 4]);
+    u32::from_le_bytes(bytes)
+}
+
+#[inline]
+fn word_u64_le(data: &[u8], offset: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&data[offset..offset + 8]);
+    u64::from_le_bytes(bytes)
+}
+
 /// Раунд 58 (14): word-дельта (u32/u64 LE, арифметика цельных слов —
 /// перенос внутри слова не размывается по байтам). На 32-битных сэмплах
 /// (x-ray Silesia) плотнее байт-дельты на ~2.5%: байт-дельта-4 = две
@@ -112,22 +133,22 @@ fn delta_encode_word(data: &[u8], word: usize) -> Vec<u8> {
     if word == 2 {
         let words = out.len() / 2;
         for i in (1..words).rev() {
-            let a = u16::from_le_bytes(out[i * 2..][..2].try_into().unwrap());
-            let b = u16::from_le_bytes(data[(i - 1) * 2..][..2].try_into().unwrap());
+            let a = word_u16_le(&out, i * 2);
+            let b = word_u16_le(data, (i - 1) * 2);
             out[i * 2..][..2].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
         }
     } else if word == 4 {
         let words = out.len() / 4;
         for i in (1..words).rev() {
-            let a = u32::from_le_bytes(out[i * 4..][..4].try_into().unwrap());
-            let b = u32::from_le_bytes(data[(i - 1) * 4..][..4].try_into().unwrap());
+            let a = word_u32_le(&out, i * 4);
+            let b = word_u32_le(data, (i - 1) * 4);
             out[i * 4..][..4].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
         }
     } else {
         let words = out.len() / 8;
         for i in (1..words).rev() {
-            let a = u64::from_le_bytes(out[i * 8..][..8].try_into().unwrap());
-            let b = u64::from_le_bytes(data[(i - 1) * 8..][..8].try_into().unwrap());
+            let a = word_u64_le(&out, i * 8);
+            let b = word_u64_le(data, (i - 1) * 8);
             out[i * 8..][..8].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
         }
     }
@@ -139,24 +160,24 @@ fn delta_decode_word(mut out: Vec<u8>, word: usize) -> Vec<u8> {
         let words = out.len() / 2;
         for i in 1..words {
             let o = i * 2;
-            let a = u16::from_le_bytes(out[o..][..2].try_into().unwrap());
-            let b = u16::from_le_bytes(out[o - 2..][..2].try_into().unwrap());
+            let a = word_u16_le(&out, o);
+            let b = word_u16_le(&out, o - 2);
             out[o..][..2].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
         }
     } else if word == 4 {
         let words = out.len() / 4;
         for i in 1..words {
             let o = i * 4;
-            let a = u32::from_le_bytes(out[o..][..4].try_into().unwrap());
-            let b = u32::from_le_bytes(out[o - 4..][..4].try_into().unwrap());
+            let a = word_u32_le(&out, o);
+            let b = word_u32_le(&out, o - 4);
             out[o..][..4].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
         }
     } else {
         let words = out.len() / 8;
         for i in 1..words {
             let o = i * 8;
-            let a = u64::from_le_bytes(out[o..][..8].try_into().unwrap());
-            let b = u64::from_le_bytes(out[o - 8..][..8].try_into().unwrap());
+            let a = word_u64_le(&out, o);
+            let b = word_u64_le(&out, o - 8);
             out[o..][..8].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
         }
     }
@@ -695,7 +716,7 @@ fn best_delta_transform(data: &[u8]) -> Option<(usize, bool)> {
             delta_encode(sample, stride)
         };
         let z = crate::lz_split::sample_coded_len(&d);
-        if z * 100 < base * 97 && best.map_or(true, |(_, _, bs)| z < bs) {
+        if z * 100 < base * 97 && best.is_none_or(|(_, _, bs)| z < bs) {
             best = Some((stride, word, z));
         }
     }
@@ -921,11 +942,8 @@ fn pack_streams(
         // Раунд 58 (43): аудит C-3 — tANS сравнивать не только с rANS, но
         // и с сырым потоком: на несжимаемых Order-0 данных tANS+заголовок
         // раздувал блок (у rANS-ветки сравнение с p.len() уже было).
-        let tans_wins = tans_payload
-            .as_ref()
-            .is_some_and(|t| t.len() <= rans_payload.len() && t.len() < p.len());
-        if tans_wins {
-            let t = tans_payload.unwrap();
+        if let Some(t) = tans_payload.filter(|t| t.len() <= rans_payload.len() && t.len() < p.len())
+        {
             descs.push((CODEC_TANS, p.len() as u64, t.len() as u64));
             payloads.push(t);
         } else if rans_payload.len() < p.len() {
@@ -1149,7 +1167,7 @@ fn compress_block_hybr_unchecked(
     // BLAKE3. Не кратен — дельту не берём.
     let (transformed, transform) = if history_len > 0 {
         let decision = best_delta_transform(&data[history_len..])
-            .filter(|&(word, is_word)| !is_word || history_len % word == 0);
+            .filter(|&(word, is_word)| !is_word || history_len.is_multiple_of(word));
         apply_delta_with(data, decision)
     } else {
         transform_apply_hybr(data, hint)
@@ -1274,7 +1292,9 @@ pub fn container_history_len(buf: &[u8]) -> Result<usize, String> {
     if buf.len() < 12 || buf[..4] != MAGIC || buf[4] != FORMAT_VERSION {
         return Ok(0);
     }
-    Ok(u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize)
+    let mut history_len_bytes = [0u8; 4];
+    history_len_bytes.copy_from_slice(&buf[8..12]);
+    Ok(u32::from_le_bytes(history_len_bytes) as usize)
 }
 
 fn decompress_block_history_limited(
@@ -1336,7 +1356,9 @@ fn decompress_block_history_limited(
         if buf.len() < 12 {
             return Err("HYBR: обрыв в поле history_len".into());
         }
-        let h = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        let mut history_len_bytes = [0u8; 4];
+        history_len_bytes.copy_from_slice(&buf[8..12]);
+        let h = u32::from_le_bytes(history_len_bytes) as usize;
         if h > 0 && history.len() != h {
             return Err(format!(
                 "HYBR: история не совпала: нужно {h}, передано {}",
@@ -1364,10 +1386,14 @@ fn decompress_block_history_limited(
             .checked_add(17)
             .filter(|&end| end <= data_end)
             .ok_or("HYBR: обрыв в таблице потоков")?;
+        let mut orig_len_bytes = [0u8; 8];
+        orig_len_bytes.copy_from_slice(&buf[pos + 1..pos + 9]);
+        let mut comp_len_bytes = [0u8; 8];
+        comp_len_bytes.copy_from_slice(&buf[pos + 9..pos + 17]);
         descs.push(StreamDesc {
             codec: buf[pos],
-            orig_len: u64::from_le_bytes(buf[pos + 1..pos + 9].try_into().unwrap()),
-            comp_len: u64::from_le_bytes(buf[pos + 9..pos + 17].try_into().unwrap()),
+            orig_len: u64::from_le_bytes(orig_len_bytes),
+            comp_len: u64::from_le_bytes(comp_len_bytes),
         });
         pos = end;
     }
@@ -1441,7 +1467,7 @@ fn decompress_block_history_limited(
         };
         // Валидность боковых потоков (операнды abs32 — кратно 4).
         for k in 5..side_end {
-            if streams[k].len() % 4 != 0 {
+            if !streams[k].len().is_multiple_of(4) {
                 return Err(format!("HYBR: BCJ2 боковой поток {k} не кратен 4"));
             }
         }
@@ -1514,7 +1540,15 @@ fn decompress_block_history_limited(
 /// BLAKE3 хранится от ЧАНКА (без истории); для history_len > 0 сверяем
 /// только хвост объединённого буфера.
 fn verify_hash(buf: &[u8], history_len: usize, out: &[u8]) -> Result<(), String> {
-    let stored: &[u8; 32] = buf[buf.len() - 32..].try_into().unwrap();
+    let hash_start = buf
+        .len()
+        .checked_sub(32)
+        .ok_or("HYBR: обрыв в поле BLAKE3")?;
+    let mut stored = [0u8; 32];
+    stored.copy_from_slice(
+        buf.get(hash_start..hash_start + 32)
+            .ok_or("HYBR: обрыв в поле BLAKE3")?,
+    );
     let body = if history_len > 0 {
         if out.len() < history_len {
             return Err("HYBR: история против размера контейнера".into());
@@ -1524,7 +1558,7 @@ fn verify_hash(buf: &[u8], history_len: usize, out: &[u8]) -> Result<(), String>
     } else {
         out
     };
-    if blake3(body) != *stored {
+    if blake3(body) != stored {
         return Err("HYBR: BLAKE3 блока не совпал (повреждение)".into());
     }
     Ok(())
@@ -1583,7 +1617,7 @@ mod tests {
         let oversized_raw = v5_block(TRANSFORM_NONE, &[(CODEC_RAW, 101, &[])], &[0u8; 101]);
         assert!(decompress_block_limited(&oversized_raw, 100).is_err());
 
-        let literals = [b'a'];
+        let literals = *b"a";
         let tokens = [0x1F]; // один литерал, затем длинное совпадение
         let offset_slots = [0]; // расстояние 1
         let extra_lens = [0xC8, 0x01]; // LEB128 200
@@ -1678,8 +1712,8 @@ mod tests {
             let mut payloads = Vec::new();
             for _ in 0..stream_count {
                 let codec = (next() % 5) as u8;
-                let orig_len = (next() % 129) as u64;
-                let comp_len = (next() % 129) as u64;
+                let orig_len = next() % 129;
+                let comp_len = next() % 129;
                 block.push(codec);
                 block.extend_from_slice(&orig_len.to_le_bytes());
                 block.extend_from_slice(&comp_len.to_le_bytes());
@@ -1708,7 +1742,7 @@ mod tests {
             match rnd() % 8 {
                 0 | 1 => v.extend_from_slice(&[0xE8, 0, 0, 0, 0]),
                 2 => v.extend_from_slice(&[0xE9, 0, 0, 0, 0]),
-                _ => v.extend_from_slice(&(rnd() as u32).to_le_bytes()),
+                _ => v.extend_from_slice(&rnd().to_le_bytes()),
             }
         }
         v.truncate(len);

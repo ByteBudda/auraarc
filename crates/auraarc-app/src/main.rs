@@ -1,15 +1,19 @@
 //! AuraArc — архиватор: Rust + GPUI Kit + aura-arc (чистый Rust, без 7z.dll).
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod assoc;
+mod browse_state;
 mod cli;
 mod cliwin;
 mod dialog;
+#[cfg(windows)]
 mod dragimg;
+#[cfg(windows)]
 mod dragout;
 mod fmtchooser;
 mod keystore;
+mod op_status;
 mod ops;
 mod pages;
 mod progress_window;
@@ -17,8 +21,40 @@ mod rewrite;
 mod settings;
 mod startup;
 mod state;
+#[cfg(windows)]
 mod uchoice;
 mod vault;
+
+// Drag-out в Проводник (OLE) и ремонт UserChoice в реестре — Windows-фичи.
+// На прочих платформах тот же API — заглушки (drag просто не стартует).
+#[cfg(not(windows))]
+mod dragout {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+
+    pub static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub fn run_drag_out(
+        _paths: Vec<String>,
+        _indices: Vec<u32>,
+        _archive: PathBuf,
+        _password: Option<String>,
+        _kem_sk: Option<auraarc_core::kem::MlKemSecretKey>,
+    ) -> bool {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+mod uchoice {
+    pub fn cleanup_stale_old() -> usize {
+        0
+    }
+
+    pub fn repair_user_choice() -> usize {
+        0
+    }
+}
 
 use gpui::{prelude::*, px, size, App, Bounds, WindowBounds, WindowOptions};
 use gpui_component::{init as init_ui, Root, TitleBar};
@@ -35,6 +71,7 @@ fn main() {
         "аргументы: {}",
         std::env::args().skip(1).collect::<Vec<_>>().join(" ")
     ));
+    startup::log_rescue_files();
 
     // AuraArc.exe --diag — сводка совместимости без запуска интерфейса
     if std::env::args()
@@ -123,25 +160,19 @@ fn main() {
             }
         }
         if !skip("AURAARC_SKIP_MENU") {
-            match assoc::menu_state() {
-                (true, _) => {
-                    if let Err(e) = assoc::set_compress_verb() {
-                        startup::log(&format!("repair_menu: сжатие не обновлено: {e}"));
-                    } else {
-                        startup::log("repair_menu: команда «Сжать в архив» проверена");
-                    }
+            if let (true, _) = assoc::menu_state() {
+                if let Err(e) = assoc::set_compress_verb() {
+                    startup::log(&format!("repair_menu: сжатие не обновлено: {e}"));
+                } else {
+                    startup::log("repair_menu: команда «Сжать в архив» проверена");
                 }
-                _ => {}
             }
-            match assoc::menu_state() {
-                (_, true) => {
-                    if let Err(e) = assoc::set_extract_verbs() {
-                        startup::log(&format!("repair_menu: извлечение не обновлено: {e}"));
-                    } else {
-                        startup::log("repair_menu: команда «Извлечь здесь» проверена");
-                    }
+            if let (_, true) = assoc::menu_state() {
+                if let Err(e) = assoc::set_extract_verbs() {
+                    startup::log(&format!("repair_menu: извлечение не обновлено: {e}"));
+                } else {
+                    startup::log("repair_menu: команда «Извлечь здесь» проверена");
                 }
-                _ => {}
             }
         }
     } else {
@@ -161,12 +192,35 @@ fn main() {
         .with_assets(AllAssets)
         .run(move |cx: &mut App| {
             state::AuraApp::cleanup_previews();
+            // Клавиатура «Обзора» привязана к контексту "Browse" (корень
+            // страницы — track_focus/key_context в render_browse): вне
+            // страницы действия не срабатывают. Esc остаётся глобальным —
+            // цепочка оверлеев живёт на корне AuraApp.
             cx.bind_keys(vec![
-                gpui::KeyBinding::new("enter", state::BrowseEnter, None),
-                gpui::KeyBinding::new("backspace", state::BrowseBack, None),
-                gpui::KeyBinding::new("ctrl-a", state::BrowseSelectAll, None),
-                gpui::KeyBinding::new("delete", state::BrowseDelete, None),
+                gpui::KeyBinding::new("enter", state::BrowseEnter, Some("Browse")),
+                gpui::KeyBinding::new("backspace", state::BrowseBack, Some("Browse")),
+                gpui::KeyBinding::new("alt-left", state::BrowseBack, Some("Browse")),
+                gpui::KeyBinding::new("alt-right", state::BrowseForward, Some("Browse")),
+                gpui::KeyBinding::new("alt-up", state::BrowseUpLevel, Some("Browse")),
+                gpui::KeyBinding::new("ctrl-a", state::BrowseSelectAll, Some("Browse")),
+                gpui::KeyBinding::new("delete", state::BrowseDelete, Some("Browse")),
                 gpui::KeyBinding::new("escape", state::OverlayCancel, None),
+                // Tab в модальном оверлее с полем ввода не уходит в фон.
+                gpui::KeyBinding::new("tab", state::OverlayFocusNext, Some("Overlay")),
+                gpui::KeyBinding::new("shift-tab", state::OverlayFocusPrev, Some("Overlay")),
+                // Клавиатурный курсор «Обзора» (Shift — диапазон от якоря).
+                gpui::KeyBinding::new("up", state::BrowseCursorUp, Some("Browse")),
+                gpui::KeyBinding::new("down", state::BrowseCursorDown, Some("Browse")),
+                gpui::KeyBinding::new("shift-up", state::BrowseCursorUpExtend, Some("Browse")),
+                gpui::KeyBinding::new("shift-down", state::BrowseCursorDownExtend, Some("Browse")),
+                gpui::KeyBinding::new("home", state::BrowseHome, Some("Browse")),
+                gpui::KeyBinding::new("end", state::BrowseEnd, Some("Browse")),
+                gpui::KeyBinding::new("pageup", state::BrowsePageUp, Some("Browse")),
+                gpui::KeyBinding::new("pagedown", state::BrowsePageDown, Some("Browse")),
+                // Ранее объявленные, но ни к чему не привязанные действия.
+                gpui::KeyBinding::new("ctrl-enter", state::BrowsePreview, Some("Browse")),
+                gpui::KeyBinding::new("ctrl-e", state::BrowseExtractSel, Some("Browse")),
+                gpui::KeyBinding::new("f2", state::BrowseRename, Some("Browse")),
             ]);
             init_ui(cx);
             auraarc_ui::theme::apply_theme(settings.dark_theme, cx);
@@ -179,60 +233,65 @@ fn main() {
                 ..TitleBar::window_options()
             };
 
-            let window = cx
-                .open_window(options, |window, cx| {
-                    let app = cx.new(|cx| AuraApp::new(settings.clone(), window, cx));
-                    // Упаковка архива может продолжаться в своём окне прогресса
-                    // после закрытия главного; остальные операции по-прежнему
-                    // требуют оставить приложение открытым.
-                    window.on_window_should_close(cx, |window, cx| {
-                        let (can_close, background_operation_active) = cx
-                            .try_global::<state::AppRef>()
-                            .and_then(|appref| appref.0.upgrade())
-                            .map(|entity| {
-                                let state = entity.read(cx);
-                                let can_close = state.operations.is_empty()
-                                    || state.operations.values().all(|operation| {
-                                        operation.allow_main_close && operation.window.is_some()
-                                    });
-                                let background_operation_active = state
-                                    .operations
-                                    .values()
-                                    .any(|operation| operation.allow_main_close);
-                                (can_close, background_operation_active)
-                            })
-                            .unwrap_or((true, false));
-                        if !can_close {
-                            if let Some(appref) = cx.try_global::<state::AppRef>() {
-                                if let Some(entity) = appref.0.upgrade() {
-                                    entity.update(cx, |this, cx| {
-                                        this.toast_err("Дождитесь завершения операции", window, cx);
-                                    });
-                                }
+            let window = match cx.open_window(options, |window, cx| {
+                let app = cx.new(|cx| AuraApp::new(settings.clone(), window, cx));
+                // Упаковка архива может продолжаться в своём окне прогресса
+                // после закрытия главного; остальные операции по-прежнему
+                // требуют оставить приложение открытым.
+                window.on_window_should_close(cx, |window, cx| {
+                    let (can_close, background_operation_active) = cx
+                        .try_global::<state::AppRef>()
+                        .and_then(|appref| appref.0.upgrade())
+                        .map(|entity| {
+                            let state = entity.read(cx);
+                            let can_close = state.operations.is_empty()
+                                || state.operations.values().all(|operation| {
+                                    operation.allow_main_close && operation.window.is_some()
+                                });
+                            let background_operation_active = state
+                                .operations
+                                .values()
+                                .any(|operation| operation.allow_main_close);
+                            (can_close, background_operation_active)
+                        })
+                        .unwrap_or((true, false));
+                    if !can_close {
+                        if let Some(appref) = cx.try_global::<state::AppRef>() {
+                            if let Some(entity) = appref.0.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.toast_err("Дождитесь завершения операции", window, cx);
+                                });
                             }
-                            false
-                        } else {
-                            if background_operation_active {
-                                let app_entity = cx
-                                    .try_global::<state::AppRef>()
-                                    .and_then(|appref| appref.0.upgrade());
-                                if let Some(app_entity) = app_entity {
-                                    cx.set_global(state::AppRetainer {
-                                        app: Some(app_entity),
-                                        main_window_closed: true,
-                                    });
-                                }
-                            } else {
-                                // Не удаляем превью-каталоги, пока архив упаковывается:
-                                // источники могут находиться в таком каталоге.
-                                state::AuraApp::cleanup_own_previews();
-                            }
-                            true
                         }
-                    });
-                    cx.new(|cx| Root::new(app, window, cx))
-                })
-                .expect("не удалось открыть окно AuraArc");
+                        false
+                    } else {
+                        if background_operation_active {
+                            let app_entity = cx
+                                .try_global::<state::AppRef>()
+                                .and_then(|appref| appref.0.upgrade());
+                            if let Some(app_entity) = app_entity {
+                                cx.set_global(state::AppRetainer {
+                                    app: Some(app_entity),
+                                    main_window_closed: true,
+                                });
+                            }
+                        } else {
+                            // Не удаляем превью-каталоги, пока архив упаковывается:
+                            // источники могут находиться в таком каталоге.
+                            state::AuraApp::cleanup_own_previews();
+                        }
+                        true
+                    }
+                });
+                cx.new(|cx| Root::new(app, window, cx))
+            }) {
+                Ok(window) => window,
+                Err(error) => {
+                    startup::log(&format!("main: не удалось открыть окно AuraArc: {error}"));
+                    cx.quit();
+                    return;
+                }
+            };
 
             // Ассоциация файлов: AuraArc.exe путь\к\архиву.7z.
             // НЕ вызываем window.update по таймеру из асинхронного таска:

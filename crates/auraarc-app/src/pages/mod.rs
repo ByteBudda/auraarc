@@ -9,8 +9,8 @@ mod sfx;
 
 use gpui::{
     div, prelude::FluentBuilder as _, px, AnyElement, ClickEvent, Context, Div, DragMoveEvent,
-    ExternalPaths, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Stateful,
-    StatefulInteractiveElement, Styled,
+    ExternalPaths, Focusable as _, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, Stateful, StatefulInteractiveElement, Styled,
 };
 use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable, TitleBar};
 
@@ -30,6 +30,19 @@ impl Render for AuraApp {
             Page::Settings => self.render_settings(cx),
             Page::Keys => self.render_keys(window, cx),
         };
+
+        // Первичный фокус при открытии оверлея пароля и при входе на
+        // «Обзор»: сеттеры состояния окна не имеют, поэтому фокус ставится
+        // один раз здесь, где Window доступен (аудит UI: фокус-протокол).
+        if self.pw_focus_pending {
+            self.pw_focus_pending = false;
+            let handle = self.pw_entry.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        if self.browse_focus_pending && self.page == Page::Browse {
+            self.browse_focus_pending = false;
+            window.focus(&self.browse_focus, cx);
+        }
 
         v_flex()
             .id("aura-root")
@@ -74,6 +87,18 @@ impl Render for AuraApp {
                 d.child(self.render_password_overlay(cx))
             })
             .when(self.ow.is_some(), |d| d.child(self.render_ow_overlay(cx)))
+            .when(self.delete_confirm.is_some(), |d| {
+                d.child(self.render_delete_confirm_overlay(cx))
+            })
+            .when(self.preview_confirm.is_some(), |d| {
+                d.child(self.render_preview_confirm_overlay(cx))
+            })
+            .when(self.entry_props.is_some(), |d| {
+                d.child(self.render_props_overlay(cx))
+            })
+            .when(self.rename_entry.is_some(), |d| {
+                d.child(self.render_rename_overlay(cx))
+            })
             .when(self.op_details_open.is_some(), |d| {
                 d.child(self.render_op_overlay(cx))
             })
@@ -83,9 +108,30 @@ impl Render for AuraApp {
                 cx.listener(|this, _: &crate::state::OverlayCancel, _win, cx| {
                     if this.pw.is_some() {
                         this.password_cancel(cx);
+                    } else if this.delete_confirm.is_some() {
+                        this.delete_confirm_no(cx);
+                    } else if this.preview_confirm.is_some() {
+                        this.preview_confirm_no(cx);
+                    } else if this.entry_props.is_some() {
+                        this.entry_props = None;
+                        cx.notify();
+                    } else if this.rename_entry.is_some() {
+                        this.rename_cancel(cx);
                     } else if this.ow.is_some() {
                         this.ow_cancel(cx);
                     }
+                }),
+            )
+            // Tab внутри оверлея с полем ввода не уходит в фон: фокус
+            // возвращается в единственный контрол оверлея.
+            .on_action(
+                cx.listener(|this, _: &crate::state::OverlayFocusNext, win, cx| {
+                    this.focus_overlay_input(win, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::OverlayFocusPrev, win, cx| {
+                    this.focus_overlay_input(win, cx);
                 }),
             )
             // Отслеживание начала перетаскивания записи в Проводник.
@@ -112,16 +158,52 @@ impl Render for AuraApp {
                             }
                             // DoDragDrop выполняется вне диспетчера GPUI через
                             // окно-посредник, чтобы не re-enter-ить Root.
+                            // Секрет резолвится один раз при СТАРТЕ drag:
+                            // обычный клик по KEM-строке больше не уводит
+                            // на страницу ключей и не делает файловых проб.
+                            let (password, kem_sk) = if dp.need_kem {
+                                match this.kem_secret_for(&dp.archive) {
+                                    Some(sk) => {
+                                        this.remember_kem_key_for(&dp.archive);
+                                        (None, Some(sk))
+                                    }
+                                    None => {
+                                        this.drag_kem_missing = true;
+                                        cx.notify();
+                                        return;
+                                    }
+                                }
+                            } else if this.arc_path.as_deref() == Some(dp.archive.as_path())
+                                && this.arc_password_required
+                            {
+                                (this.last_password.clone(), None)
+                            } else {
+                                (None, None)
+                            };
                             this.drag_just_done = true;
                             cx.notify();
                             crate::dragout::run_drag_out(
                                 dp.paths,
                                 dp.indices,
                                 dp.archive,
-                                dp.password,
-                                dp.kem_sk,
+                                password,
+                                kem_sk,
                             );
                         });
+                        if entity.read(cx).drag_kem_missing {
+                            entity.update(cx, |this, _cx| this.drag_kem_missing = false);
+                            if let Some(win) = cx.active_window() {
+                                let _ = win.update(cx, |_, window, cx| {
+                                    use gpui_component::WindowExt as _;
+                                    window.push_notification(
+                                        gpui_component::notification::Notification::error(
+                                            "Для перетаскивания из ML-KEM-архива нужен ключ: выберите его в Менеджере ключей",
+                                        ),
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
                     }
                 }
             })
@@ -349,6 +431,14 @@ impl AuraApp {
                 false,
                 cx,
             ))
+            .child(self.browse_toolbar_button(
+                "browse-refresh",
+                IconName::RefreshCw,
+                "Обновить",
+                has_archive,
+                false,
+                cx,
+            ))
     }
 
     fn browse_toolbar_button(
@@ -373,6 +463,8 @@ impl AuraApp {
                 "browse-add" => this.add_to_archive_flow(window, cx),
                 // Раунд 58 (41): GC tombstones — физическая перепаковка
                 "browse-gc" => this.gc_flow(window, cx),
+                // Перечитать список открытого архива (внешние изменения).
+                "browse-refresh" => this.reload_after_edit(window, cx),
                 _ => {}
             }),
         )
@@ -385,12 +477,12 @@ impl AuraApp {
             Page::Browse => {
                 if self.arc_path.is_none() {
                     "Архив не открыт".to_string()
-                } else if self.selected.is_empty() {
+                } else if self.browse.selected.is_empty() {
                     format!("{} объектов", self.visible_indices().len())
                 } else {
                     format!(
                         "Выбрано {} · {}",
-                        self.selected.len(),
+                        self.browse.selected.len(),
                         auraarc_ui::fmt::fmt_size(self.selected_size())
                     )
                 }
@@ -438,16 +530,59 @@ impl AuraApp {
         let total_operations = self.operations.len();
         for op in self.operations.values().take(3) {
             let id = op.id;
-            let percent = operation_percent(op);
-            let stage = if op.stage.is_empty() {
-                op.label.clone()
+            let status = op.status();
+            // В тишине ядра — «работает…» и бегущий сегмент вместо
+            // застывшего процента, который выдавал бы заморозку.
+            let overall_mode = if status.quiet {
+                crate::op_status::BarMode::Indeterminate
             } else {
-                op.stage.clone()
+                status.overall
             };
-            let progress_text = percent
-                .map(|value| format!("{stage} · {value}%"))
-                .unwrap_or(stage);
-            let fill_width = percent.map(|value| value as f32 * 0.58).unwrap_or(10.0);
+            let progress_text = match overall_mode {
+                crate::op_status::BarMode::Fill(percent) => {
+                    format!("{} · {}%", status.headline, percent.round() as u32)
+                }
+                crate::op_status::BarMode::Indeterminate if status.quiet => {
+                    format!("{} · работает…", status.headline)
+                }
+                crate::op_status::BarMode::Indeterminate => status.headline.clone(),
+            };
+            // Шкала: точная доля или бегущий сегмент — активность видна и
+            // когда у ядра нет процентов (запись архива, сброс на диск).
+            let track = div()
+                .relative()
+                .w(px(58.0))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(rgb_h(LINE));
+            let track = match overall_mode {
+                crate::op_status::BarMode::Fill(percent) => track.child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .h_full()
+                        .w(px(percent.clamp(0.0, 100.0) * 0.58))
+                        .rounded_full()
+                        .bg(rgb_h(ACCENT)),
+                ),
+                crate::op_status::BarMode::Indeterminate => {
+                    let phase = op.started.elapsed().as_secs_f32();
+                    let (start, end) = crate::op_status::pulse_span(phase, 1.6);
+                    let width = (((end - start) / 100.0) * 58.0).clamp(8.0, 58.0);
+                    let left = ((start / 100.0) * (58.0 - width)).clamp(0.0, 58.0 - width);
+                    track.child(
+                        div()
+                            .absolute()
+                            .left(px(left))
+                            .top(px(0.0))
+                            .h_full()
+                            .w(px(width))
+                            .rounded_full()
+                            .bg(rgb_h(ACCENT)),
+                    )
+                }
+            };
             bar = bar.child(
                 h_flex()
                     .id(("status-operation-progress", id))
@@ -473,24 +608,7 @@ impl AuraApp {
                             .truncate()
                             .child(progress_text),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(58.0))
-                            .h(px(4.0))
-                            .rounded_full()
-                            .bg(rgb_h(LINE))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(0.0))
-                                    .top(px(0.0))
-                                    .h_full()
-                                    .w(px(fill_width))
-                                    .rounded_full()
-                                    .bg(rgb_h(ACCENT)),
-                            ),
-                    ),
+                    .child(track),
             );
         }
         if total_operations > 3 {
@@ -508,20 +626,6 @@ impl AuraApp {
                 .text_color(rgb_h(MUTED))
                 .child(format!("v{}", crate::state::APP_VERSION)),
         )
-    }
-}
-
-fn operation_percent(op: &crate::state::RunningOp) -> Option<u32> {
-    if let Some(total) = op.bytes_total.filter(|total| *total > 0) {
-        let partial = if op.done { 0 } else { op.file_bytes_done };
-        let done = op.bytes_done.saturating_add(partial).min(total);
-        // 100% зарезервировано до OpEvent::Done: запись/контейнер/индекс
-        // могут ещё закрываться после чтения последнего байта.
-        Some((done as f64 * 100.0 / total as f64).round().min(99.0) as u32)
-    } else if let Some(total) = op.entries_total.filter(|total| *total > 0) {
-        Some((u128::from(op.index.min(total)) * 100 / u128::from(total)).min(99) as u32)
-    } else {
-        None
     }
 }
 

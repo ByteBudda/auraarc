@@ -1,5 +1,5 @@
 // GUI-подсистема: заглушка не должна открывать консоль
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! AuraArc SFX-Lite — лёгкая заглушка распаковки (раунд 56 / L1).
 //!
 //! Стиль 7-Zip/WinRAR: диалог «Распаковать в…», окно прогресса с отменой,
@@ -8,17 +8,31 @@
 //! [PE-заглушка][архив .aura][конфиг][трейлер 64Б].
 //! Без установочных шагов (лицензии, ярлыки, RunProgram).
 
+#[cfg(windows)]
 use auraarc_core::sfx::Trailer;
+#[cfg(windows)]
 use auraarc_sfx::common::*;
+#[cfg(windows)]
 use auraarc_sfx::config;
+#[cfg(windows)]
 use auraarc_sfx::installer_ui;
+#[cfg(windows)]
 use std::path::PathBuf;
 
+/// Не-Windows: лёгкая заглушка — Windows PE по построению.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("AuraArc SFX-Lite: заглушка доступна только на Windows");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
 fn main() {
     let code = run();
     std::process::exit(code);
 }
 
+#[cfg(windows)]
 fn run() -> i32 {
     unsafe {
         use windows::Win32::UI::HiDpi::*;
@@ -380,6 +394,7 @@ fn run() -> i32 {
     0
 }
 
+#[cfg(windows)]
 fn fail(title: &str, msg: &str) -> i32 {
     installer_ui::error_box(title, msg);
     1

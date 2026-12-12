@@ -1,9 +1,13 @@
 //! Ассоциации файлов (HKCU\Software\Classes): AuraArc как обработчик форматов
 //! архивов. Права администратора не требуются — пишем только в HKCU.
 
+#[cfg(windows)]
 use std::path::PathBuf;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::ERROR_SUCCESS;
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_SZ,
@@ -11,6 +15,7 @@ use windows::Win32::System::Registry::{
 };
 
 // Иконки форматов (многоразмерные .ico), встроенные в бинарник.
+#[cfg(windows)]
 const FORMAT_ICONS: &[(&str, &[u8])] = &[
     ("aura", include_bytes!("../assets/icons/arch-aura.ico")),
     ("7z", include_bytes!("../assets/icons/arch-7z.ico")),
@@ -35,16 +40,17 @@ const FORMAT_ICONS: &[(&str, &[u8])] = &[
 ];
 
 /// Каталог извлечённых иконок форматов: %LOCALAPPDATA%\AuraArc\icons.
+#[cfg(windows)]
 fn icons_dir() -> Option<PathBuf> {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
-        .or_else(|_| std::env::var("TEMP").map(PathBuf::from))
-        .ok()?;
+        .unwrap_or_else(|_| std::env::temp_dir());
     Some(base.join("AuraArc").join("icons"))
 }
 
 /// Записать иконки форматов на диск (встроенные в exe). Возвращает
 /// число успешно записанных файлов.
+#[cfg(windows)]
 pub fn write_icon_files() -> usize {
     let Some(dir) = icons_dir() else { return 0 };
     let _ = std::fs::create_dir_all(&dir);
@@ -64,12 +70,14 @@ pub fn write_icon_files() -> usize {
 }
 
 /// Путь к иконке формата (после write_icon_files).
+#[cfg(windows)]
 fn icon_path(ext: &str) -> Option<PathBuf> {
     icons_dir().map(|d| d.join(format!("arch-{ext}.ico")))
 }
 
 /// Обновить DefaultIcon уже установленных ассоциаций на иконки форматов
 /// (иконки форматов появились позже самих ассоциаций).
+#[cfg(windows)]
 pub fn repair_icons() -> usize {
     write_icon_files();
     let mut updated = 0;
@@ -100,21 +108,25 @@ pub const ASSOC_EXTS: &[&str] = &[
     "tbz2", "xz", "txz", "zst", "tzst", "zstd", "jar",
 ];
 
+#[cfg(windows)]
 fn pw(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
     v
 }
 
+#[cfg(windows)]
 pub fn prog_id(ext: &str) -> String {
     format!("AuraArc.Archive{}", ext.to_uppercase())
 }
 
+#[cfg(windows)]
 fn current_exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
 /// Существует ли раздел реестра.
+#[cfg(windows)]
 fn key_exists(sub: &str) -> bool {
     let sub = pw(sub);
     let mut hk = HKEY::default();
@@ -138,6 +150,7 @@ fn key_exists(sub: &str) -> bool {
 }
 
 /// Установить строковое значение в разделе (создав раздел при необходимости).
+#[cfg(windows)]
 fn set_value(sub: &str, name: Option<&str>, value: &str) -> Result<(), String> {
     let sub_w = pw(sub);
     let mut hk = HKEY::default();
@@ -166,6 +179,7 @@ fn set_value(sub: &str, name: Option<&str>, value: &str) -> Result<(), String> {
 }
 
 /// Прочитать строковое значение раздела (None — нет значения/раздела).
+#[cfg(windows)]
 fn get_value(sub: &str, name: Option<&str>) -> Option<String> {
     let sub_w = pw(sub);
     let mut hk = HKEY::default();
@@ -225,6 +239,7 @@ fn get_value(sub: &str, name: Option<&str>) -> Option<String> {
 }
 
 /// Удалить раздел целиком (если есть).
+#[cfg(windows)]
 fn delete_tree(sub: &str) {
     if !key_exists(sub) {
         return;
@@ -236,6 +251,7 @@ fn delete_tree(sub: &str) {
 }
 
 /// Ассоциирован ли формат (проверка значения .ext).
+#[cfg(windows)]
 pub fn is_associated(ext: &str) -> bool {
     get_value(&format!("Software\\Classes\\.{ext}"), None)
         .map(|v| v == prog_id(ext))
@@ -244,6 +260,7 @@ pub fn is_associated(ext: &str) -> bool {
 
 /// Ассоциация ПОЛНАЯ: значение .ext = ProgID и у ProgID есть
 /// shell\open\command (без него двойной клик не работает).
+#[cfg(windows)]
 pub fn is_fully_associated(ext: &str) -> bool {
     is_associated(ext)
         && key_exists(&format!(
@@ -255,6 +272,7 @@ pub fn is_fully_associated(ext: &str) -> bool {
 /// Самопроверка ассоциаций: если .ext указывает на наш ProgID, но у ProgID
 /// нет команды запуска (старые/недописанные записи) — переустановить.
 /// Возвращает число починенных форматов.
+#[cfg(windows)]
 pub fn repair_associations() -> usize {
     write_icon_files();
     let mut n = 0;
@@ -275,6 +293,7 @@ pub fn repair_associations() -> usize {
 }
 
 /// Ассоциировать AuraArc с расширением (.7z / .zip).
+#[cfg(windows)]
 pub fn set_association(ext: &str) -> Result<(), String> {
     let exe = current_exe().ok_or("Не удалось определить путь AuraArc.exe")?;
     let exe_str = exe.to_string_lossy().to_string();
@@ -326,6 +345,7 @@ pub fn set_association(ext: &str) -> Result<(), String> {
 }
 
 /// Убрать ассоциацию AuraArc (наши ProgID и наше значение .ext).
+#[cfg(windows)]
 pub fn remove_association(ext: &str) -> Result<(), String> {
     let pid = prog_id(ext);
     delete_tree(&format!("Software\\Classes\\{pid}"));
@@ -371,9 +391,11 @@ pub fn remove_association(ext: &str) -> Result<(), String> {
 }
 
 /// SHChangeNotify(SHCNE_ASSOCCHANGED), чтобы Проводник обновил ассоциации.
+#[cfg(windows)]
 pub fn notify_shell_changed_public() {
     notify_shell_changed();
 }
+#[cfg(windows)]
 fn notify_shell_changed() {
     crate::startup::log("notify_shell_changed: SHCNE_ASSOCCHANGED отправлен");
     const SHCNE_ASSOCCHANGED: u32 = 0x0800_0000;
@@ -404,18 +426,22 @@ fn notify_shell_changed() {
 // ---------------------------------------------------------------------------
 
 /// Имя команды сжатия (для любых файлов и для папок).
+#[cfg(windows)]
 pub const MENU_COMPRESS_KEY: &str = "AuraArc.Compress";
 /// Имя команды извлечения (создаётся под каждым расширением).
+#[cfg(windows)]
 pub const MENU_EXTRACT_KEY: &str = "AuraArc.Extract";
 
 /// Расширения, для которых добавляется команда извлечения.
 /// Одиночные gz/bz2/xz/zst включены, потому что у «x.tar.gz» расширение — «gz»;
 /// CLI перепроверит архив детектором движка и откажет одиночному .gz.
+#[cfg(windows)]
 pub const MENU_EXTRACT_EXTS: &[&str] = &[
     "aura", "7z", "zip", "jar", "war", "ear", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
     "zst", "tzst", "zstd", "rar", "cab", "cpio", "lha", "lzh",
 ];
 
+#[cfg(windows)]
 fn exe_command_line() -> Result<String, String> {
     let exe = current_exe().ok_or("Не удалось определить путь AuraArc.exe")?;
     Ok(exe.to_string_lossy().to_string())
@@ -423,6 +449,7 @@ fn exe_command_line() -> Result<String, String> {
 
 /// Записать значение реестра только если оно отличается от текущего.
 /// Ok(true) — значение изменено, Ok(false) — уже верное.
+#[cfg(windows)]
 fn set_value_if_needed(sub: &str, name: Option<&str>, value: &str) -> Result<bool, String> {
     let old = get_value(sub, name);
     if old.as_deref() == Some(value) {
@@ -439,6 +466,7 @@ fn set_value_if_needed(sub: &str, name: Option<&str>, value: &str) -> Result<boo
     Ok(true)
 }
 
+#[cfg(windows)]
 fn write_verb(sub: &str, text: &str, command: &str) -> Result<bool, String> {
     let exe = exe_command_line()?;
     let mut changed = false;
@@ -457,11 +485,13 @@ fn write_verb(sub: &str, text: &str, command: &str) -> Result<bool, String> {
     Ok(changed)
 }
 
+#[cfg(windows)]
 fn compress_sub(class: &str) -> String {
     format!("Software\\Classes\\{class}\\shell\\{MENU_COMPRESS_KEY}")
 }
 
 /// AQS-фильтр для «Сжать в архив»: скрывает команду на файлах-архивах.
+#[cfg(windows)]
 fn compress_applies_to() -> String {
     let mut s = String::from("NOT (");
     for (i, ext) in MENU_EXTRACT_EXTS.iter().enumerate() {
@@ -474,6 +504,7 @@ fn compress_applies_to() -> String {
     s
 }
 
+#[cfg(windows)]
 fn extract_sub(ext: &str) -> String {
     format!("Software\\Classes\\.{ext}\\shell\\{MENU_EXTRACT_KEY}")
 }
@@ -482,6 +513,7 @@ fn extract_sub(ext: &str) -> String {
 /// `%1` — выбранный элемент; при мультивыборе (MultiSelectModel=Player)
 /// Проводник вызывает команду по разу на каждый элемент, и CLI
 /// собирает вызовы в один общий архив (см. cli::run_compress).
+#[cfg(windows)]
 pub fn set_compress_verb() -> Result<(), String> {
     let exe = exe_command_line()?;
     let mut changed = false;
@@ -514,6 +546,7 @@ pub fn set_compress_verb() -> Result<(), String> {
 }
 
 /// Удалить команду сжатия.
+#[cfg(windows)]
 pub fn remove_compress_verb() {
     delete_tree(&compress_sub("*"));
     delete_tree(&compress_sub("Directory"));
@@ -522,6 +555,7 @@ pub fn remove_compress_verb() {
 
 /// Установить команду «Извлечь здесь» для поддерживаемых расширений.
 /// `%1` — архив, команда вызывается Проводником для каждого выбранного.
+#[cfg(windows)]
 pub fn set_extract_verbs() -> Result<(), String> {
     let exe = exe_command_line()?;
     let mut changed = false;
@@ -535,17 +569,17 @@ pub fn set_extract_verbs() -> Result<(), String> {
         }
         // Эксплорер игнорирует verb'ы под расширением, когда у расширения
         // есть UserChoice ProgID — дублируем команду и под ProgID.
-        if is_associated(ext) {
-            if write_verb(
+        if is_associated(ext)
+            && write_verb(
                 &format!(
                     "Software\\Classes\\{}\\shell\\{MENU_EXTRACT_KEY}",
                     prog_id(ext)
                 ),
                 "Распаковать здесь (AuraArc)",
                 &format!("\"{exe}\" --extract \"%1\""),
-            )? {
-                changed = true;
-            }
+            )?
+        {
+            changed = true;
         }
     }
     if changed {
@@ -555,6 +589,7 @@ pub fn set_extract_verbs() -> Result<(), String> {
 }
 
 /// Удалить команды извлечения.
+#[cfg(windows)]
 pub fn remove_extract_verbs() {
     for ext in MENU_EXTRACT_EXTS {
         delete_tree(&extract_sub(ext));
@@ -567,6 +602,7 @@ pub fn remove_extract_verbs() {
 }
 
 /// Текущее состояние команд меню: (сжатие, извлечение).
+#[cfg(windows)]
 pub fn menu_state() -> (bool, bool) {
     let compress = key_exists(&compress_sub("*")) || key_exists(&compress_sub("Directory"));
     let extract = key_exists(&extract_sub("7z"));
@@ -574,6 +610,72 @@ pub fn menu_state() -> (bool, bool) {
 }
 
 /// Для --diag: значение по умолчанию ключа Software\Classes\.<ext>.
+#[cfg(windows)]
 pub fn debug_get_ext_value(ext: &str) -> Option<String> {
     get_value(&format!("Software\\Classes\\.{ext}"), None)
+}
+
+// ---------------------------------------------------------------------------
+// Не-Windows заглушки: реестр HKCU и ассоциации Проводника — Windows-фича.
+// Публичный API сохранён, чтобы вызывающие места не знали о платформе.
+// ---------------------------------------------------------------------------
+
+#[cfg(not(windows))]
+pub fn repair_icons() -> usize {
+    0
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn is_associated(_ext: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_fully_associated(_ext: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn repair_associations() -> usize {
+    0
+}
+
+#[cfg(not(windows))]
+pub fn set_association(_ext: &str) -> Result<(), String> {
+    Err("Ассоциации файлов поддерживаются только на Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn remove_association(_ext: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn notify_shell_changed_public() {}
+
+#[cfg(not(windows))]
+pub fn set_compress_verb() -> Result<(), String> {
+    Err("Контекстное меню поддерживается только на Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn remove_compress_verb() {}
+
+#[cfg(not(windows))]
+pub fn set_extract_verbs() -> Result<(), String> {
+    Err("Контекстное меню поддерживается только на Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn remove_extract_verbs() {}
+
+#[cfg(not(windows))]
+pub fn menu_state() -> (bool, bool) {
+    (false, false)
+}
+
+#[cfg(not(windows))]
+pub fn debug_get_ext_value(_ext: &str) -> Option<String> {
+    None
 }

@@ -53,10 +53,10 @@ impl<'a, T> OrderedExtractChunks<'a, T> {
     /// needed. `used_chunks` is sorted and unique; its positions, not numeric
     /// adjacency of chunk IDs, define progress (append may leave sparse IDs).
     pub(crate) fn get(&mut self, want: usize) -> Result<&T, String> {
-        if self.current.as_ref().map_or(false, |(ci, _)| *ci < want) {
+        if self.current.as_ref().is_some_and(|(ci, _)| *ci < want) {
             self.current = None;
         }
-        while self.current.as_ref().map_or(true, |(ci, _)| *ci < want) {
+        while self.current.as_ref().is_none_or(|(ci, _)| *ci < want) {
             let buffered = self
                 .used_chunks
                 .get(self.next_needed_pos)
@@ -84,7 +84,7 @@ impl<'a, T> OrderedExtractChunks<'a, T> {
                 self.ready.retain(|ci, _| {
                     used_chunks
                         .binary_search(ci)
-                        .map_or(false, |pos| pos >= next_needed_pos)
+                        .is_ok_and(|pos| pos >= next_needed_pos)
                 });
             } else if got_pos < self.next_needed_pos {
                 // Stale duplicate: dropping the payload releases its permit.
@@ -99,15 +99,17 @@ impl<'a, T> OrderedExtractChunks<'a, T> {
                 self.ready.insert(got, data);
             }
         }
-        if self.current.as_ref().map_or(true, |(ci, _)| *ci != want) {
-            return Err("Повреждённый индекс .aura (чанк не получен)".into());
+        match &self.current {
+            Some((ci, data)) if *ci == want => Ok(&data.0),
+            _ => Err("Повреждённый индекс .aura (чанк не получен)".into()),
         }
-        Ok(&self.current.as_ref().expect("проверен текущий чанк").1 .0)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::LockRecover as _;
+
     use super::*;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -132,7 +134,7 @@ mod tests {
                 let permit_tx = permit_tx.clone();
                 let result_tx = result_tx.clone();
                 scope.spawn(move || {
-                    if permit_rx.lock().unwrap().recv().is_err() {
+                    if permit_rx.lock_recover().recv().is_err() {
                         return;
                     }
                     let permit = ExtractChunkPermit::new(permit_tx);
@@ -208,7 +210,7 @@ mod tests {
 
             scope.spawn(move || {
                 let mut ordered = OrderedExtractChunks::new(ids.as_slice(), result_rx);
-                let result = ordered.get(12).map(|payload| payload.clone());
+                let result = ordered.get(12).cloned();
                 let _ = done_tx.send(result);
             });
 

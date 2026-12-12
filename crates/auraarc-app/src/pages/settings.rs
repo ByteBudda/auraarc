@@ -768,7 +768,7 @@ fn passwords_tab(
                         .flex_1()
                         .min_w_0()
                         .text_size(px(10.0))
-                        .font_family("Cascadia Code")
+                        .font_family(auraarc_ui::theme::MONO_FONT)
                         .text_color(rgb_h(TEXT_DIM))
                         .truncate()
                         .child(display),
@@ -776,7 +776,7 @@ fn passwords_tab(
                 .child(
                     div()
                         .text_size(px(10.0))
-                        .font_family("Cascadia Code")
+                        .font_family(auraarc_ui::theme::MONO_FONT)
                         .text_color(if empty {
                             rgb_h(TEXT_FAINT)
                         } else {
@@ -926,7 +926,7 @@ fn container_keys_list(
                         .child(
                             div()
                                 .text_size(px(10.0))
-                                .font_family("Cascadia Code")
+                                .font_family(auraarc_ui::theme::MONO_FONT)
                                 .text_color(rgb_h(TEXT_FAINT))
                                 .truncate()
                                 .child(fp_short),
@@ -963,18 +963,13 @@ fn container_keys_list(
         let label = this.kem_key_label(&key);
         let fp = this.kem_key_fingerprint(&key);
         let archives = this.kem_key_archives_count(&key);
-        let renaming = this
+        let rename_input = this
             .key_rename
             .as_ref()
-            .map(|(path, _)| path.as_str() == key.as_str())
-            .unwrap_or(false);
+            .and_then(|(path, input)| (path.as_str() == key.as_str()).then(|| input.clone()));
+        let renaming = rename_input.is_some();
         // левая часть строки: имя (или инлайн-поле переименования) + мета
-        let name_part = if renaming {
-            let input = this
-                .key_rename
-                .as_ref()
-                .map(|(_, input)| input.clone())
-                .unwrap();
+        let name_part = if let Some(input) = rename_input {
             h_flex()
                 .gap(px(6.0))
                 .min_w_0()
@@ -1027,7 +1022,7 @@ fn container_keys_list(
                 .child(
                     div()
                         .text_size(px(10.0))
-                        .font_family("Cascadia Code")
+                        .font_family(auraarc_ui::theme::MONO_FONT)
                         .text_color(rgb_h(TEXT_FAINT))
                         .truncate()
                         .child(match fp {
@@ -1121,7 +1116,7 @@ fn container_keys_list(
                                     .on_ok(move |_, _, app| {
                                         if let Some(r) = app.try_global::<crate::state::AppRef>() {
                                             if let Some(entity) = r.0.upgrade() {
-                                                let _ = entity.update(app, |this, cx| {
+                                                entity.update(app, |this, cx| {
                                                     this.remove_key_from_container(&keyfile, cx);
                                                 });
                                             }

@@ -165,17 +165,15 @@ fn run_drag_out_impl(
     kem_sk: Option<auraarc_core::kem::MlKemSecretKey>,
 ) -> bool {
     cleanup_old_drag_dirs();
-    let temp = std::env::temp_dir().join(format!(
-        "AuraArcDrag-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    if let Err(e) = std::fs::create_dir_all(&temp) {
-        startup::log(&format!("drag: не удалось создать {}: {e}", temp.display()));
-        return false;
-    }
+    // Случайный суффикс (tempfile) вместо предсказуемой метки времени;
+    // префикс сохраняет работу cleanup_old_drag_dirs по маске.
+    let temp = match tempfile::Builder::new().prefix("AuraArcDrag-").tempdir() {
+        Ok(d) => d.keep(),
+        Err(e) => {
+            startup::log(&format!("drag: не удалось создать temp-каталог: {e}"));
+            return false;
+        }
+    };
     startup::log(&format!(
         "drag: начинаю извлечение {} записей из {}",
         indices.len(),
@@ -556,7 +554,7 @@ impl IDataObject_Impl for FileDataObject_Impl {
         let mut fmts = vec![FORMATETC {
             cfFormat: CF_HDROP,
             ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0 as u32,
+            dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
             tymed: TYMED_HGLOBAL.0 as u32,
         }];

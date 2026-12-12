@@ -162,7 +162,7 @@ pub fn encode_with_rip(data: &[u8]) -> Bcj2RipStreams {
             continue;
         }
         if is_rip_relative_header(data, i) && i + 7 <= n {
-            let rel = u32::from_le_bytes(data[i + 3..i + 7].try_into().unwrap());
+            let rel = u32::from_le_bytes([data[i + 3], data[i + 4], data[i + 5], data[i + 6]]);
             let abs = rel.wrapping_add((i + 7) as u32);
             out.body.extend_from_slice(&data[i..i + 3]);
             out.rip.extend_from_slice(&abs.to_le_bytes());
@@ -245,7 +245,9 @@ fn decode_inner(
                 ib += 4;
                 s
             };
-            let abs = u32::from_le_bytes(src.try_into().unwrap());
+            let mut abs_bytes = [0u8; 4];
+            abs_bytes.copy_from_slice(src);
+            let abs = u32::from_le_bytes(abs_bytes);
             let rel = abs.wrapping_sub((opos + 5) as u32);
             out.push(b);
             out.extend_from_slice(&rel.to_le_bytes());
@@ -261,7 +263,9 @@ fn decode_inner(
             if ic + 4 > jcc.len() {
                 return Err("BCJ2: обрыв потока Jcc".into());
             }
-            let abs = u32::from_le_bytes(jcc[ic..ic + 4].try_into().unwrap());
+            let mut abs_bytes = [0u8; 4];
+            abs_bytes.copy_from_slice(&jcc[ic..ic + 4]);
+            let abs = u32::from_le_bytes(abs_bytes);
             ic += 4;
             let rel = abs.wrapping_sub((opos + 6) as u32);
             out.push(b);
@@ -284,7 +288,9 @@ fn decode_inner(
                     .checked_add(4)
                     .filter(|&end| end <= rip_stream.len())
                     .ok_or("BCJ2: обрыв RIP-relative потока")?;
-                let abs = u32::from_le_bytes(rip_stream[ir..side_end].try_into().unwrap());
+                let mut abs_bytes = [0u8; 4];
+                abs_bytes.copy_from_slice(&rip_stream[ir..side_end]);
+                let abs = u32::from_le_bytes(abs_bytes);
                 let rel = abs.wrapping_sub((opos + 7) as u32);
                 out.extend_from_slice(&body[i..i + 3]);
                 out.extend_from_slice(&rel.to_le_bytes());
@@ -329,7 +335,7 @@ mod tests {
         };
         while v.len() < len {
             match rnd() % 10 {
-                0 | 1 | 2 => {
+                0..=2 => {
                     // CALL rel32 на фиксированную функцию — abs32 повторится
                     v.push(OP_CALL);
                     let rel = 0x1234u32;
@@ -343,7 +349,7 @@ mod tests {
                     v.extend_from_slice(&[0x0F, 0x84]);
                     v.extend_from_slice(&0x456u32.to_le_bytes());
                 }
-                _ => v.extend_from_slice(&(rnd() as u32).to_le_bytes()),
+                _ => v.extend_from_slice(&rnd().to_le_bytes()),
             }
         }
         v.truncate(len);

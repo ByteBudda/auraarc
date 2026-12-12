@@ -192,7 +192,7 @@ pub fn run_delete(path: PathBuf, indices: Vec<u32>, password: Option<String>) ->
     run_delete_secret(
         path,
         indices,
-        password.map(|p| auraarc_core::aura::AuraSecret::Password(p)),
+        password.map(auraarc_core::aura::AuraSecret::Password),
     )
 }
 
@@ -307,11 +307,152 @@ pub fn run_delete_secret(
                 }
             }
             let (message, replacements) = rebuild(
-                &tx,
+                tx,
                 &path,
                 &tmp,
                 pw.as_deref(),
                 "Удалено",
+                temp_output
+                    .as_deref()
+                    .ok_or_else(|| "Не удалось определить формат архива".to_string())?,
+                slot,
+                cancel,
+                pause,
+            )?;
+            backups = replacements;
+            let _ = std::fs::remove_dir_all(&tmp);
+            Ok(message)
+        });
+        let cancelled = matches!(&result, Ok(message) if message == "Операция отменена");
+        if result.is_ok() && !cancelled {
+            crate::ops::remove_replacement_backups(&backups);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        if let Some(path) = &temp_output {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = tx.send(OpEvent::Done(result));
+    })
+}
+
+/// Переименовать запись (файл или папку целиком) с явным секретом.
+/// .aura — перепись только футера (без перепаковки); прочие форматы —
+/// извлечение во временный каталог, rename на месте, пересборка
+/// (тот же конвейер, что у удаления).
+pub fn run_rename_secret(
+    path: PathBuf,
+    old_name: String,
+    new_name: String,
+    secret: Option<auraarc_core::aura::AuraSecret>,
+) -> OpHandle {
+    spawn_job(move |tx, slot, cancel, pause| {
+        if auraarc_core::archives::is_aura(&path) {
+            let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
+                let _guard = install_progress(
+                    tx.clone(),
+                    "Переименование",
+                    Some(1),
+                    Some(1),
+                    cancel,
+                    pause,
+                );
+                auraarc_core::aura::rename_aura_secret_m(
+                    &path,
+                    &old_name,
+                    &new_name,
+                    secret.as_ref(),
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "Переименовано: {old_name} → {new_name} — {}",
+                    path.display()
+                ))
+            });
+            let _ = tx.send(OpEvent::Done(result));
+            return;
+        }
+        let tmp = rewrite_dir("ren");
+        let temp_output = auraarc_core::archives::detect_format(&path)
+            .map(|format| rebuild_temp_path(&path, format));
+        let mut cleanup = vec![tmp.clone()];
+        if let Some(path) = &temp_output {
+            cleanup.push(path.clone());
+        }
+        *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(cleanup);
+        let mut backups = Vec::new();
+
+        let result = crate::ops::run_tracked(cancel, slot, || -> Result<String, String> {
+            std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+            let pw = secret_password(secret.as_ref()).map(str::to_string);
+            let old_trimmed = old_name.trim_end_matches('/');
+            let new_trimmed = new_name.trim_end_matches('/');
+            if old_trimmed.is_empty() || new_trimmed.is_empty() || old_trimmed == new_trimmed {
+                return Err(if old_trimmed == new_trimmed {
+                    "Новое имя совпадает со старым".to_string()
+                } else {
+                    "Пустое имя записи".to_string()
+                });
+            }
+            // Источник существует, назначение свободно (та же семантика,
+            // что в rename .aura: совпадение имени или папки с таким префиксом).
+            let entries = entries_of(&path, pw.as_deref())?;
+            let exists_old = entries
+                .iter()
+                .any(|e| e.path.trim_end_matches('/') == old_trimmed);
+            if !exists_old {
+                return Err(format!("Запись «{old_name}» не найдена в архиве"));
+            }
+            let new_prefix = format!("{new_trimmed}/");
+            if entries.iter().any(|e| {
+                let p = e.path.trim_end_matches('/');
+                p == new_trimmed || e.path.starts_with(&new_prefix)
+            }) {
+                return Err(format!("Запись «{new_name}» уже есть в архиве"));
+            }
+            let totals = auraarc_core::archives::list_totals(&path, pw.as_deref());
+            {
+                let _guard = install_progress(
+                    tx.clone(),
+                    "Извлечение",
+                    totals.map(|t| t.0),
+                    totals.map(|t| t.1),
+                    cancel,
+                    pause,
+                );
+                auraarc_core::archives::extract_with_password(&path, &tmp, pw.as_deref())
+                    .map_err(|e| e.to_string())?;
+            }
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("Операция отменена".into());
+            }
+            let src = auraarc_core::archives::safe_rel(&tmp, &old_name)
+                .ok_or_else(|| format!("Недопустимое имя записи: {old_name}"))?;
+            let dst = auraarc_core::archives::safe_rel(&tmp, &new_name)
+                .ok_or_else(|| format!("Недопустимое новое имя: {new_name}"))?;
+            if !src.exists() {
+                return Err(format!("Запись «{old_name}» не найдена в архиве"));
+            }
+            if dst.exists()
+                && src.to_string_lossy().to_lowercase() != dst.to_string_lossy().to_lowercase()
+            {
+                // dst существует, но это не сам источник: коллизия
+                // (в т.ч. регистронезависимая на Windows ФС). Переименование
+                // только регистра того же файла — разрешено ниже.
+                return Err(format!("Запись «{new_name}» уже есть в архиве"));
+            }
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+            if let Some(parent) = src.parent() {
+                prune_empty_dirs(parent.to_path_buf(), &tmp);
+            }
+            let (message, replacements) = rebuild(
+                tx,
+                &path,
+                &tmp,
+                pw.as_deref(),
+                "Переименовано",
                 temp_output
                     .as_deref()
                     .ok_or_else(|| "Не удалось определить формат архива".to_string())?,
@@ -413,7 +554,7 @@ pub fn run_add_ex(
                         .unwrap_or_default(),
                 );
                 copy_tree_tracked(
-                    &tx,
+                    tx,
                     source,
                     &target,
                     cancel,
@@ -425,7 +566,7 @@ pub fn run_add_ex(
                 )?;
             }
             let (message, replacements) = rebuild(
-                &tx,
+                tx,
                 &path,
                 &tmp,
                 password.as_deref(),
@@ -623,6 +764,81 @@ mod tests {
         assert!(res2.is_ok(), "повторное удаление: {res2:?}");
         let entries3 = auraarc_core::archives::list_entries(&arc).unwrap();
         assert!(entries3.iter().all(|e| e.is_dir || e.path != "two.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Переименование записи внешнего формата: файл и папка целиком
+    /// (extract → rename → rebuild), коллизия — ошибка без изменения.
+    #[test]
+    fn rename_external_roundtrip() {
+        let base = std::env::temp_dir().join(format!("auraarc-rt-ren-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src1 = base.join("a.txt");
+        std::fs::write(&src1, b"hello-rename").unwrap();
+        let subdir = base.join("docs");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("inner.txt"), b"inner-data").unwrap();
+        let arc = base.join("t.7z");
+        let opts = auraarc_core::archives::CompressOptions {
+            format: auraarc_core::archives::Format::SevenZip,
+            level: 6,
+            password: None,
+            auth: None,
+            dedup: false,
+            method: auraarc_core::aura::CompressMethod::Auto,
+            volume_size: None,
+        };
+        auraarc_core::archives::compress(&[src1.clone(), subdir.clone()], &arc, &opts).unwrap();
+
+        let res = wait_done(run_rename_secret(
+            arc.clone(),
+            "a.txt".to_string(),
+            "renamed.txt".to_string(),
+            None,
+        ));
+        assert!(res.is_ok(), "rename файла: {res:?}");
+        let entries = auraarc_core::archives::list_entries(&arc).unwrap();
+        assert!(entries.iter().any(|e| e.path == "renamed.txt"));
+        assert!(!entries.iter().any(|e| e.path == "a.txt"));
+
+        let res = wait_done(run_rename_secret(
+            arc.clone(),
+            "docs".to_string(),
+            "papers".to_string(),
+            None,
+        ));
+        assert!(res.is_ok(), "rename папки: {res:?}");
+        let entries = auraarc_core::archives::list_entries(&arc).unwrap();
+        assert!(
+            entries.iter().any(|e| e.path == "papers/inner.txt"),
+            "вложенный файл переехал: {:?}",
+            entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+        assert!(!entries.iter().any(|e| e.path.starts_with("docs/")));
+
+        // коллизия: целевое имя занято — ошибка, архив не меняется
+        let res = wait_done(run_rename_secret(
+            arc.clone(),
+            "renamed.txt".to_string(),
+            "papers/inner.txt".to_string(),
+            None,
+        ));
+        assert!(res.is_err(), "коллизия обязана быть ошибкой: {res:?}");
+        let entries = auraarc_core::archives::list_entries(&arc).unwrap();
+        assert!(entries.iter().any(|e| e.path == "renamed.txt"));
+
+        // содержимое доступно по новым путям
+        let out = base.join("out");
+        auraarc_core::archives::extract(&arc, &out).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("renamed.txt")).unwrap(),
+            b"hello-rename"
+        );
+        assert_eq!(
+            std::fs::read(out.join("papers").join("inner.txt")).unwrap(),
+            b"inner-data"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

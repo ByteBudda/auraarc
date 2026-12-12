@@ -25,7 +25,7 @@ mod tests {
             match rnd() % 8 {
                 0 | 1 => v.extend_from_slice(&[0xE8, 0, 0, 0, 0]),
                 2 => v.extend_from_slice(&[0xE9, 0, 0, 0, 0]),
-                _ => v.extend_from_slice(&(rnd() as u32).to_le_bytes()),
+                _ => v.extend_from_slice(&rnd().to_le_bytes()),
             }
         }
         v.truncate(len);

@@ -34,6 +34,7 @@ use crate::cdc::Chunker;
 use crate::preflate::{
     get_varint, png_recombine, png_split_checked, put_varint, zip_recombine, zip_split_checked,
 };
+use crate::LockRecover as _;
 use blake3::Hasher;
 use std::collections::HashMap;
 use std::fs::File;
@@ -568,7 +569,7 @@ pub fn pack_dir_fec(
         .enumerate()
         .filter(|(_, sf)| {
             let sz = pf_size(sf);
-            pf_candidate(&sf.extension) && sz >= PF_MIN && sz <= PF_MAX
+            pf_candidate(&sf.extension) && (PF_MIN..=PF_MAX).contains(&sz)
         })
         .map(|(i, _)| i)
         .collect();
@@ -580,7 +581,7 @@ pub fn pack_dir_fec(
             let job_rx = job_rx.clone();
             let res_tx = res_tx.clone();
             s.spawn(move || loop {
-                let Ok((idx, data, hint)) = job_rx.lock().unwrap().recv() else {
+                let Ok((idx, data, hint)) = job_rx.lock_recover().recv() else {
                     break;
                 };
                 match if hybr {
@@ -697,7 +698,7 @@ pub fn pack_dir_fec(
                 .iter()
                 .map(|sf| {
                     let sz = std::fs::metadata(&sf.path).map(|m| m.len()).unwrap_or(0);
-                    pf_candidate(&sf.extension) && sz >= PF_MIN && sz <= PF_MAX
+                    pf_candidate(&sf.extension) && (PF_MIN..=PF_MAX).contains(&sz)
                 })
                 .collect();
             // результаты сканеров, пришедшие раньше очереди (буфер ≤ канала)
@@ -802,7 +803,7 @@ pub fn pack_dir_fec(
                             &mut current_block_hint,
                         )?;
                     }
-                    files_out.lock().unwrap().push(StandFile {
+                    files_out.lock_recover().push(StandFile {
                         name: scanned.relative_name.clone(),
                         size,
                         hash,
@@ -849,7 +850,7 @@ pub fn pack_dir_fec(
                     )?;
                 }
                 let hash: [u8; 32] = *hasher.finalize().as_bytes();
-                files_out.lock().unwrap().push(StandFile {
+                files_out.lock_recover().push(StandFile {
                     name: scanned.relative_name.clone(),
                     size,
                     hash,
@@ -911,7 +912,7 @@ pub fn pack_dir_fec(
 
     // метаданные файлов
     let stand_files = Arc::try_unwrap(stand_files).unwrap_or_default();
-    let stand_files = stand_files.into_inner().unwrap();
+    let stand_files = stand_files.into_inner().unwrap_or_else(|e| e.into_inner());
     if next as usize > MAX_VERIFY_BLOCKS || stand_files.len() > MAX_VERIFY_FILES {
         return Err("HYSD: итоговый архив превышает лимиты verify".into());
     }
@@ -969,7 +970,7 @@ pub fn pack_dir_fec(
             return Err("HYSD: неизвестный режим файла".into());
         }
     }
-    let total = next as u32;
+    let total = next;
     for f in &stand_files {
         let name = f.name.as_bytes();
         wbuf.write_all(&(name.len() as u16).to_le_bytes())
@@ -1092,7 +1093,9 @@ fn read_fec_section(
     f.read_exact(&mut hdr).map_err(|e| e.to_string())?;
     let k = hdr[0] as usize;
     let m = hdr[1] as usize;
-    let shard_len = usize::try_from(u32::from_le_bytes(hdr[2..6].try_into().unwrap()))
+    let mut shard_len_bytes = [0u8; 4];
+    shard_len_bytes.copy_from_slice(&hdr[2..6]);
+    let shard_len = usize::try_from(u32::from_le_bytes(shard_len_bytes))
         .map_err(|_| "HYSD: длина FEC-шарда вне адресного пространства")?;
     let total_shards = k
         .checked_add(m)
@@ -1203,10 +1206,14 @@ pub fn verify_file(
     if hdr[..4] != STAND_MAGIC {
         return Err("HYSD: неверная сигнатура".into());
     }
-    if u32::from_le_bytes(hdr[4..8].try_into().unwrap()) != STAND_VERSION {
+    let mut version_bytes = [0u8; 4];
+    version_bytes.copy_from_slice(&hdr[4..8]);
+    if u32::from_le_bytes(version_bytes) != STAND_VERSION {
         return Err("HYSD: версия не поддерживается".into());
     }
-    let file_count_u64 = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let mut file_count_bytes = [0u8; 8];
+    file_count_bytes.copy_from_slice(&hdr[8..16]);
+    let file_count_u64 = u64::from_le_bytes(file_count_bytes);
     if file_count_u64 == 0 || file_count_u64 > MAX_VERIFY_FILES as u64 {
         return Err("HYSD: некорректное число файлов".into());
     }
@@ -1327,7 +1334,9 @@ pub fn verify_file(
 
         let mut rest = [0u8; 8 + 32 + 1 + 4];
         f.read_exact(&mut rest).map_err(|e| e.to_string())?;
-        let size = u64::from_le_bytes(rest[..8].try_into().unwrap());
+        let mut size_bytes = [0u8; 8];
+        size_bytes.copy_from_slice(&rest[..8]);
+        let size = u64::from_le_bytes(size_bytes);
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&rest[8..40]);
         let mode = rest[40];
@@ -1337,7 +1346,9 @@ pub fn verify_file(
         if mode == MODE_PREFLATE && size > PF_MAX {
             return Err("HYSD: preflate-файл превышает лимит исходного размера".into());
         }
-        let range_count = usize::try_from(u32::from_le_bytes(rest[41..45].try_into().unwrap()))
+        let mut range_count_bytes = [0u8; 4];
+        range_count_bytes.copy_from_slice(&rest[41..45]);
+        let range_count = usize::try_from(u32::from_le_bytes(range_count_bytes))
             .map_err(|_| "HYSD: число диапазонов вне адресного пространства")?;
         let range_bytes = range_count
             .checked_mul(20)
@@ -1369,9 +1380,15 @@ pub fn verify_file(
         for _ in 0..range_count {
             let mut range = [0u8; 20];
             f.read_exact(&mut range).map_err(|e| e.to_string())?;
-            let block = u32::from_le_bytes(range[..4].try_into().unwrap());
-            let offset = u64::from_le_bytes(range[4..12].try_into().unwrap());
-            let len = u64::from_le_bytes(range[12..20].try_into().unwrap());
+            let mut block_bytes = [0u8; 4];
+            block_bytes.copy_from_slice(&range[..4]);
+            let block = u32::from_le_bytes(block_bytes);
+            let mut offset_bytes = [0u8; 8];
+            offset_bytes.copy_from_slice(&range[4..12]);
+            let offset = u64::from_le_bytes(offset_bytes);
+            let mut len_bytes = [0u8; 8];
+            len_bytes.copy_from_slice(&range[12..20]);
+            let len = u64::from_le_bytes(len_bytes);
             if block >= block_count || len == 0 {
                 return Err("HYSD: диапазон ссылается на отсутствующий блок или пуст".into());
             }
@@ -1637,27 +1654,24 @@ pub fn verify_file(
                         .checked_add(take as u64)
                         .ok_or("HYSD: смещение FEC payload переполнено")?;
                 }
-                match decompress_block_limited(&payload, MAX_VERIFY_RAW_BLOCK_BYTES) {
-                    Ok(raw) => {
-                        note_block(block_id, &raw, &mut chunk_hashes)?;
-                        let has_preflate_range = by_block.get(block_index).is_some_and(|entries| {
-                            entries.iter().any(|&(file_index, _)| {
-                                files
-                                    .get(file_index)
-                                    .is_some_and(|file| file.mode == MODE_PREFLATE)
-                            })
-                        });
-                        if has_preflate_range {
-                            let slot = repaired_payloads
-                                .get_mut(block_index)
-                                .ok_or("HYSD: индекс восстановленного блока вне таблицы")?;
-                            *slot = Some(payload);
-                        }
-                        repaired = repaired
-                            .checked_add(1)
-                            .ok_or("HYSD: число восстановленных блоков переполнено")?;
+                if let Ok(raw) = decompress_block_limited(&payload, MAX_VERIFY_RAW_BLOCK_BYTES) {
+                    note_block(block_id, &raw, &mut chunk_hashes)?;
+                    let has_preflate_range = by_block.get(block_index).is_some_and(|entries| {
+                        entries.iter().any(|&(file_index, _)| {
+                            files
+                                .get(file_index)
+                                .is_some_and(|file| file.mode == MODE_PREFLATE)
+                        })
+                    });
+                    if has_preflate_range {
+                        let slot = repaired_payloads
+                            .get_mut(block_index)
+                            .ok_or("HYSD: индекс восстановленного блока вне таблицы")?;
+                        *slot = Some(payload);
                     }
-                    Err(_) => {}
+                    repaired = repaired
+                        .checked_add(1)
+                        .ok_or("HYSD: число восстановленных блоков переполнено")?;
                 }
             }
         }

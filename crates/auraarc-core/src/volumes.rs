@@ -317,7 +317,9 @@ impl AuraReader {
                             .map_err(|e| format!("{}: {e}", vols[vi].0.display()))?;
                         *cur = Some((vi, f));
                     }
-                    let (_, f) = cur.as_mut().unwrap();
+                    let (_, f) = cur
+                        .as_mut()
+                        .ok_or("Внутренняя ошибка чтения томов (курсор не открыт)")?;
                     let vol_start = if vi == 0 { 0 } else { ends[vi - 1] };
                     let local = pos - vol_start;
                     f.seek(SeekFrom::Start(local)).map_err(|e| e.to_string())?;

@@ -9,6 +9,7 @@ use gpui::{
 use gpui_component::{h_flex, v_flex};
 
 use crate::cliwin::{Shared, UiState};
+use crate::op_status::{BarMode, OpHint, OpPhase, OperationStatus};
 use auraarc_ui::theme::{
     rgb_h, tint, ACCENT, BAD, BG, LINE, MUTED, PANEL, RAISED, SIDE, SUB, TEXT,
 };
@@ -83,12 +84,9 @@ impl ProgressView {
             ))
     }
 
-    fn render_route(
-        &self,
-        percent: Option<f32>,
-        finalizing: bool,
-        stage: &str,
-    ) -> impl IntoElement {
+    /// Строка маршрута: путь источника/назначения и честная подпись фазы.
+    /// Проценты показываются только там, где у ядра есть точная доля.
+    fn render_route(&self, status: &OperationStatus, animation: f32) -> impl IntoElement {
         let mut route = h_flex()
             .flex_1()
             .min_w_0()
@@ -107,6 +105,25 @@ impl ProgressView {
                 .child(path_token("progress-route-destination", destination));
         }
 
+        // Точка «жизни»: дышит, пока операция активна, и гаснет после итога.
+        if status.phase.is_active() {
+            let breath = triangle_wave(crate::op_status::progress_emblem_offset(animation, 1.6));
+            route = route.child(
+                div()
+                    .flex_none()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(rgb_h(ACCENT))
+                    .opacity(0.25 + 0.75 * breath),
+            );
+        }
+
+        let label = if status.overall_label.is_empty() {
+            "—".to_string()
+        } else {
+            status.overall_label.clone()
+        };
+        let wide = label.chars().count() > 6;
         h_flex()
             .w_full()
             .h(px(24.0))
@@ -116,30 +133,27 @@ impl ProgressView {
             .child(route)
             .child(
                 div()
-                    .w(px(if finalizing { 128.0 } else { 48.0 }))
-                    .text_size(px(if finalizing { 11.0 } else { 14.0 }))
+                    .flex_none()
+                    .w(px(if wide { 150.0 } else { 48.0 }))
+                    .truncate()
+                    .text_size(px(if wide { 11.0 } else { 14.0 }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb_h(ACCENT))
                     .text_right()
-                    .child(if finalizing {
-                        finalizing_label(stage).to_string()
-                    } else {
-                        percent
-                            .map(|value| format!("{value:.0}%"))
-                            .unwrap_or_else(|| "—".to_string())
-                    }),
+                    .child(label),
             )
     }
 
+    /// Карточка прогресса: общая шкала и (когда ядро даёт точные байты)
+    /// подробная шкала текущей записи. Ложных процентов здесь нет.
     fn render_progress_card(
         &self,
         snapshot: &UiState,
-        overall_percent: Option<f32>,
-        file_percent: Option<f32>,
-        finalizing: bool,
-        animation_elapsed: f32,
+        status: &OperationStatus,
+        animation: f32,
     ) -> impl IntoElement {
-        let files = if snapshot.entries_total > 0 {
+        let per_file_phase = matches!(status.phase, OpPhase::Packing | OpPhase::Preparing);
+        let files = if snapshot.entries_total > 0 && per_file_phase {
             format!(
                 " · {} / {} файлов",
                 snapshot.entries_done.min(snapshot.entries_total),
@@ -149,11 +163,7 @@ impl ProgressView {
             String::new()
         };
         let current_file = if snapshot.file.is_empty() {
-            if snapshot.stage.is_empty() {
-                "Ожидание файла".to_string()
-            } else {
-                snapshot.stage.clone()
-            }
+            status.headline.clone()
         } else {
             truncate_from_start(&snapshot.file, 48)
         };
@@ -162,46 +172,21 @@ impl ProgressView {
         } else {
             Some(snapshot.file.clone())
         };
-        let file_pct = if finalizing {
-            format!("{} МБ записано", format_mb(snapshot.file_bytes_done))
+
+        // Тишина ядра: не застывшая шкала со старым процентом, а бегущая
+        // полоса и известные байты/этап без выдуманных цифр.
+        let overall_mode = if status.quiet {
+            BarMode::Indeterminate
         } else {
-            file_percent
-                .map(|value| format!("{value:.0}%"))
-                .unwrap_or_else(|| "—".to_string())
+            status.overall
         };
-        let overall_bar = if finalizing {
-            progress_bar_indeterminate("progress-overall-bar", 5.0, animation_elapsed)
-                .into_any_element()
+        let overall_label = if status.quiet && matches!(status.overall, BarMode::Fill(_)) {
+            "…".to_string()
         } else {
-            progress_bar("progress-overall-bar", overall_percent.unwrap_or(0.0), 5.0)
-                .into_any_element()
-        };
-        let file_bar = if finalizing {
-            progress_bar_indeterminate("progress-current-file-bar", 4.0, animation_elapsed)
-                .into_any_element()
-        } else {
-            progress_bar(
-                "progress-current-file-bar",
-                file_percent.unwrap_or(0.0),
-                4.0,
-            )
-            .into_any_element()
+            status.overall_label.clone()
         };
 
-        let mut file_name = div()
-            .id("progress-current-file")
-            .min_w_0()
-            .flex_1()
-            .truncate()
-            .text_size(px(11.0))
-            .text_color(rgb_h(SUB));
-        if let Some(full_path) = current_full_path {
-            file_name = file_name
-                .tooltip(move |_, cx| cx.new(|_| FullPathTooltip(full_path.clone())).into());
-        }
-        file_name = file_name.child(current_file);
-
-        v_flex()
+        let mut card = v_flex()
             .id("progress-progress-card")
             .w_full()
             .p(px(9.0))
@@ -222,59 +207,124 @@ impl ProgressView {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb_h(SUB))
-                            .child(if finalizing {
-                                format!("{}{files}", finalizing_heading(&snapshot.stage))
-                            } else {
-                                format!("Общий прогресс{files}")
-                            }),
+                            .child(format!("{}{files}", status.headline)),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb_h(TEXT))
-                            .child(if finalizing {
-                                finalizing_label(&snapshot.stage).to_string()
+                            .child(if overall_label.is_empty() {
+                                "—".to_string()
                             } else {
-                                overall_percent
-                                    .map(|value| format!("{value:.0}%"))
-                                    .unwrap_or_else(|| "—".to_string())
+                                overall_label.clone()
                             }),
                     ),
             )
-            .child(overall_bar)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(10.0)).text_color(rgb_h(MUTED)).child(
-                        if finalizing {
-                            finalizing_detail(&snapshot.stage)
-                        } else {
-                            "Текущий файл"
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(rgb_h(SUB))
-                            .child(file_pct),
-                    ),
-            )
-            .child(file_name)
-            .child(file_bar)
+            .child(status_bar(
+                "progress-overall-bar",
+                overall_mode,
+                5.0,
+                animation,
+            ));
+
+        if let Some(detail) = status.detail {
+            let caption = if status.detail_caption.is_empty() {
+                "Работает…".to_string()
+            } else {
+                status.detail_caption.clone()
+            };
+            card = card
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.0))
+                                .text_color(rgb_h(MUTED))
+                                .child(caption),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb_h(SUB))
+                                .child(status.detail_label.clone()),
+                        ),
+                )
+                .child(status_bar(
+                    "progress-current-file-bar",
+                    detail,
+                    4.0,
+                    animation,
+                ));
+        } else if status.quiet {
+            card = card.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb_h(MUTED))
+                    .child("Работает…"),
+            );
+        }
+
+        if per_file_phase {
+            let mut file_name = div()
+                .id("progress-current-file")
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(rgb_h(SUB));
+            if let Some(full_path) = current_full_path {
+                file_name = file_name
+                    .tooltip(move |_, cx| cx.new(|_| FullPathTooltip(full_path.clone())).into());
+            }
+            card = card.child(file_name.child(current_file));
+        }
+
+        // Замена файла/привязка uid — короткая, но критичная фаза: честно
+        // предупреждаем, что закрывать окно в этот момент не стоит.
+        if status.hint == OpHint::KeepAppOpen {
+            card = card.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb_h(MUTED))
+                    .child("Не закрывайте приложение — идёт замена файла"),
+            );
+        }
+
+        card
     }
 
-    fn render_metrics(&self, snapshot: &UiState, finalizing: bool) -> impl IntoElement {
+    /// Нижние карточки: только известные величины. Во время записи архива,
+    /// нарезки и замены файла скорость/ETA скрываются — ядро их не считает.
+    fn render_metrics(&self, snapshot: &UiState, status: &OperationStatus) -> impl IntoElement {
+        let finalizing = matches!(
+            status.phase,
+            OpPhase::Writing
+                | OpPhase::Syncing
+                | OpPhase::Splitting
+                | OpPhase::Committing
+                | OpPhase::Linking
+        );
         let estimate = self.shared.estimate_bytes();
-        let elapsed = self.shared.elapsed().as_secs_f64();
-        let speed_mib = if elapsed > 0.5 {
-            estimate / 1_048_576.0 / elapsed
+        let elapsed_secs = self.shared.elapsed_secs();
+        let elapsed_secs_f = elapsed_secs as f64;
+        // Скорость и ETA — только при честной доле и живой связи с ядром:
+        // в записи архива, на паузе и в тихой фазе это были бы выдумки.
+        let speed_mib = if elapsed_secs_f > 0.5
+            && matches!(status.overall, BarMode::Fill(_))
+            && !status.quiet
+            && !status.paused
+        {
+            estimate / 1_048_576.0 / elapsed_secs_f
         } else {
             0.0
         };
-        let processed = if finalizing {
+        let processed = if finalizing || snapshot.done {
             format!("{} МБ", format_mb(snapshot.file_bytes_done))
         } else if snapshot.bytes_total > 0 {
             format!(
@@ -296,19 +346,26 @@ impl ProgressView {
         } else {
             format!("{} МБ/с", format_speed(speed_mib))
         };
-        let elapsed = format_duration(self.shared.elapsed_secs());
+        let elapsed = format_duration(elapsed_secs);
         let eta = if finalizing || snapshot.done {
             "—".to_string()
-        } else if speed_mib > 0.0
-            && snapshot.bytes_total > 0
-            && self.shared.percent() > 0.0
-            && self.shared.percent() < 100.0
-        {
-            let remain = (snapshot.bytes_total as f64 - estimate).max(0.0);
-            let seconds = (remain / (speed_mib * 1_048_576.0)).ceil() as u64;
-            format!("~{}", format_duration(seconds))
+        } else if let BarMode::Fill(percent) = status.overall {
+            if speed_mib > 0.0 && percent > 0.0 && percent < 100.0 {
+                let remain = (snapshot.bytes_total as f64 - estimate).max(0.0);
+                let seconds = (remain / (speed_mib * 1_048_576.0)).ceil() as u64;
+                format!("~{}", format_duration(seconds))
+            } else {
+                "—".to_string()
+            }
         } else {
             "—".to_string()
+        };
+        // Когда ядро молчит, вместо остановившегося ETA показывается честная
+        // подпись «Работает…», а часы «Прошло» продолжают идти.
+        let (tail_label, tail_value) = if status.quiet {
+            ("Статус", "Работает…".to_string())
+        } else {
+            ("Осталось", eta)
         };
 
         h_flex()
@@ -329,7 +386,7 @@ impl ProgressView {
             .child(metric_divider())
             .child(metric("Прошло", &elapsed))
             .child(metric_divider())
-            .child(metric("Осталось", &eta))
+            .child(metric(tail_label, &tail_value))
     }
 
     fn render_actions(&self, snapshot: &UiState, cx: &mut Context<Self>) -> impl IntoElement {
@@ -443,10 +500,13 @@ impl ProgressView {
                 .hover(|style| style.bg(tint(BAD, 0.18)))
                 .text_size(px(11.0))
                 .text_color(rgb_h(BAD))
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(cx.listener(|this, _, _, cx| {
+                    // Окно НЕ закрываем мгновенно: работник ещё выполняет
+                    // очистку cancelling-пути, и пользователь должен видеть
+                    // этап «Отмена…». Закроет окно refresh-цикл cliwin по
+                    // can_close() после done от воркера.
                     this.shared.request_cancel();
                     cx.notify();
-                    window.remove_window();
                 }))
                 .child("Отмена")
                 .into_any_element()
@@ -467,31 +527,13 @@ impl ProgressView {
 
 impl Render for ProgressView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.shared.is_cancelling() {
-            // GuiWindow::request_cancel can originate from the parent window;
-            // close this view on its next render while the worker unwinds.
-            window.remove_window();
-        }
+        // При cancelling окно не закрываем здесь: воркер ещё выполняет
+        // очистку. Закрытие — refresh-цикл cliwin по can_close() (done).
+        // Явное закрытие пользователем (крестик/×) по-прежнему работает
+        // через WindowControlArea::Close → on_window_should_close.
         let snapshot = self.shared.snapshot();
-        let has_overall = snapshot.done || snapshot.bytes_total > 0 || snapshot.entries_total > 0;
-        let finalizing = crate::cliwin::is_finalizing_snapshot(&snapshot);
-        let overall_percent = if snapshot.done {
-            100.0
-        } else {
-            self.shared.percent().clamp(0.0, 100.0)
-        };
-        let overall_label_percent = (has_overall && !finalizing).then_some(overall_percent);
-        let file_percent = if finalizing {
-            None
-        } else if snapshot.done || snapshot.file_done {
-            Some(100.0)
-        } else {
-            snapshot
-                .file_size
-                .filter(|size| *size > 0)
-                .map(|_| self.shared.file_percent().clamp(0.0, 100.0))
-        };
-        let animation_elapsed = self.shared.elapsed().as_secs_f32();
+        let status = self.shared.status();
+        let animation = self.shared.elapsed().as_secs_f32();
         let maximized = window.is_maximized();
 
         v_flex()
@@ -511,15 +553,9 @@ impl Render for ProgressView {
                     .px(px(14.0))
                     .py(px(8.0))
                     .gap(px(6.0))
-                    .child(self.render_route(overall_label_percent, finalizing, &snapshot.stage))
-                    .child(self.render_progress_card(
-                        &snapshot,
-                        overall_label_percent,
-                        file_percent,
-                        finalizing,
-                        animation_elapsed,
-                    ))
-                    .child(self.render_metrics(&snapshot, finalizing))
+                    .child(self.render_route(&status, animation))
+                    .child(self.render_progress_card(&snapshot, &status, animation))
+                    .child(self.render_metrics(&snapshot, &status))
                     .child(div().flex_1())
                     .child(self.render_actions(&snapshot, cx)),
             )
@@ -616,27 +652,30 @@ fn titlebar_maximize_control(maximized: bool) -> impl IntoElement {
         .child(icon)
 }
 
-fn finalizing_heading(stage: &str) -> &'static str {
-    match stage {
-        "Сохранение томов" => "Сохранение томов",
-        "Синхронизация с диском" => "Синхронизация архива",
-        _ => "Сохранение архива",
+/// Шкала по режиму: точная доля или «скачок» активности.
+fn status_bar(
+    id: &'static str,
+    mode: crate::op_status::BarMode,
+    height: f32,
+    animation: f32,
+) -> AnyElement {
+    match mode {
+        crate::op_status::BarMode::Fill(percent) => {
+            progress_bar(id, percent, height).into_any_element()
+        }
+        crate::op_status::BarMode::Indeterminate => {
+            progress_bar_pulse(id, height, animation).into_any_element()
+        }
     }
 }
 
-fn finalizing_label(stage: &str) -> &'static str {
-    match stage {
-        "Сохранение томов" => "Сохранение томов…",
-        "Синхронизация с диском" => "Синхронизация…",
-        _ => "Сохранение…",
-    }
-}
-
-fn finalizing_detail(stage: &str) -> &'static str {
-    if stage == "Сохранение томов" {
-        "Запись томов"
+/// Треугольная волна 0..=1 из позиции 0..=100: плавное «дыхание» без скачков.
+fn triangle_wave(offset: f32) -> f32 {
+    let t = (offset / 100.0).clamp(0.0, 1.0);
+    if t < 0.5 {
+        t * 2.0
     } else {
-        "Запись архива"
+        (1.0 - t) * 2.0
     }
 }
 
@@ -662,38 +701,31 @@ fn progress_bar(id: &'static str, percent: f32, height: f32) -> impl IntoElement
         )
 }
 
-fn progress_bar_indeterminate(
-    id: &'static str,
-    height: f32,
-    elapsed_secs: f32,
-) -> impl IntoElement {
-    let width = 0.28;
-    let cycle = elapsed_secs.rem_euclid(1.6) / 1.6;
-    let sweep = if cycle < 0.5 {
-        cycle * 2.0
-    } else {
-        (1.0 - cycle) * 2.0
-    };
-    let left = sweep * (1.0 - width);
-
-    div()
+/// «Скачок» indeterminate-полосы: положение считает общий op_status, поэтому
+/// анимация одинакова во всех представлениях и замирает после завершения.
+fn progress_bar_pulse(id: &'static str, height: f32, elapsed_secs: f32) -> impl IntoElement {
+    let mut bar = div()
         .id(id)
         .relative()
         .w_full()
         .h(px(height))
         .rounded_full()
         .overflow_hidden()
-        .bg(rgb_h(LINE))
-        .child(
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(relative(left))
-                .h_full()
-                .w(relative(width))
-                .rounded_full()
-                .bg(rgb_h(ACCENT)),
-        )
+        .bg(rgb_h(LINE));
+    let (start, end) = crate::op_status::pulse_span(elapsed_secs, 1.6);
+    let width = ((end - start) / 100.0).clamp(0.02, 1.0);
+    let left = (start / 100.0).clamp(0.0, 1.0 - width);
+    bar = bar.child(
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(relative(left))
+            .h_full()
+            .w(relative(width))
+            .rounded_full()
+            .bg(rgb_h(ACCENT)),
+    );
+    bar
 }
 
 fn metric(label: &str, value: &str) -> impl IntoElement {

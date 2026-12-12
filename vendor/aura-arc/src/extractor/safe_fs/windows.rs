@@ -183,6 +183,21 @@ pub(super) fn ensure_regular_or_absent(parent: &File, name: &OsStr) -> io::Resul
     Ok(())
 }
 
+/// Раунд 58 (81): создать конечный файл сразу. FILE_CREATE атомарно
+/// гарантирует отсутствие цели и не следует за репарсером; при AlreadyExists
+/// вызывающий откатывается на временный файл и атомарную замену.
+pub(super) fn create_new_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_relative(
+        parent,
+        name,
+        GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        0,
+        FILE_CREATE,
+        FILE_OPTIONS,
+        FILE_ATTRIBUTE_NORMAL,
+    )
+}
+
 pub(super) fn create_temp_file(parent: &File) -> io::Result<(OsString, File)> {
     for _ in 0..128 {
         let name = next_temp_name();
@@ -234,6 +249,13 @@ pub(super) fn backup_existing(parent: &File, name: &OsStr) -> io::Result<Option<
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        // Раунд 58 (81): эта же проверка теперь заменяет повторный
+        // ensure_regular_or_absent в commit. Каталог/репарсер не уводим в
+        // бэкап и не перезаписываем.
+        let metadata = existing.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file() {
+            return Err(invalid_target());
+        }
         match rename_no_replace(&existing, parent, &backup_name) {
             Ok(()) => return Ok(Some(backup_name)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -444,7 +466,7 @@ fn status_to_io_error(status: NTSTATUS, operation: &'static str) -> io::Error {
     super::with_io_context(io::Error::from_raw_os_error(code as i32), operation)
 }
 
-fn invalid_target() -> io::Error {
+pub(super) fn invalid_target() -> io::Error {
     invalid_path("output target is not a regular file")
 }
 

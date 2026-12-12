@@ -189,7 +189,11 @@ pub(crate) fn png_restore_limited(blob: &[u8], max_output: usize) -> Result<Vec<
         return Err("Повреждённый precomp-PNG (магия)".into());
     }
     let mut p = 8usize;
-    let n = u32::from_le_bytes(blob[p..p + 4].try_into().unwrap()) as usize;
+    let n = u32::from_le_bytes(
+        blob[p..p + 4]
+            .try_into()
+            .map_err(|_| "Повреждённый precomp-PNG (счётчик чанков)")?,
+    ) as usize;
     if n > MAX_SEGMENTS {
         return Err("Повреждённый precomp-PNG (счётчик чанков)".into());
     }
@@ -206,7 +210,11 @@ pub(crate) fn png_restore_limited(blob: &[u8], max_output: usize) -> Result<Vec<
             .filter(|&end| end <= blob.len())
             .ok_or("Повреждённый precomp-PNG (сегменты)")?;
         let kind = blob[p];
-        let len = u32::from_le_bytes(blob[p + 1..header_end].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(
+            blob[p + 1..header_end]
+                .try_into()
+                .map_err(|_| "Повреждённый precomp-PNG (сегменты)")?,
+        ) as usize;
         p = header_end;
         match kind {
             KIND_RAW | KIND_TRAIL => {
@@ -241,7 +249,11 @@ pub(crate) fn png_restore_limited(blob: &[u8], max_output: usize) -> Result<Vec<
         .checked_add(8)
         .filter(|&end| end <= blob.len())
         .ok_or("Повреждённый precomp-PNG (нет сырых данных)")?;
-    let raw_len_u64 = u64::from_le_bytes(blob[p..raw_header_end].try_into().unwrap());
+    let raw_len_u64 = u64::from_le_bytes(
+        blob[p..raw_header_end]
+            .try_into()
+            .map_err(|_| "Повреждённый precomp-PNG (нет сырых данных)")?,
+    );
     let raw_len = usize::try_from(raw_len_u64)
         .map_err(|_| "Повреждённый precomp-PNG (размер сырых данных вне адресного пространства)")?;
     p = raw_header_end;
@@ -280,6 +292,37 @@ pub(crate) fn png_restore_limited(blob: &[u8], max_output: usize) -> Result<Vec<
         .map_err(|_| "Повреждённый precomp-PNG (не удалось выделить IDAT в PNG)")?;
     out.splice(at..at, chunk);
     Ok(out)
+}
+
+/// Собрать минимальный валидный PNG (для тестов): сигнатура + IHDR + IDAT + IEND.
+#[cfg(test)]
+pub fn make_test_png(raw_scanlines: &[u8], width: u32, height: u32) -> Vec<u8> {
+    use crate::sfx::crc32;
+    let chunk = |ty: &[u8; 4], data: &[u8]| -> Vec<u8> {
+        let mut c = Vec::with_capacity(12 + data.len());
+        c.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        c.extend_from_slice(ty);
+        c.extend_from_slice(data);
+        let crc = crc32(&c[4..4 + data.len() + 4]);
+        c.extend_from_slice(&crc.to_be_bytes());
+        c
+    };
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8 бит, RGB
+    let idat = {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write as _;
+        enc.write_all(raw_scanlines).unwrap();
+        enc.finish().unwrap()
+    };
+    let mut png = Vec::new();
+    png.extend_from_slice(PNG_SIG);
+    png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&chunk(b"IDAT", &idat));
+    png.extend_from_slice(&chunk(b"IEND", &[]));
+    png
 }
 
 #[cfg(test)]
@@ -383,35 +426,4 @@ mod tests {
         let restored = png_restore(&blob).expect("restore");
         assert_eq!(restored, with_extra, "байт-в-байт");
     }
-}
-
-/// Собрать минимальный валидный PNG (для тестов): сигнатура + IHDR + IDAT + IEND.
-#[cfg(test)]
-pub fn make_test_png(raw_scanlines: &[u8], width: u32, height: u32) -> Vec<u8> {
-    use crate::sfx::crc32;
-    let chunk = |ty: &[u8; 4], data: &[u8]| -> Vec<u8> {
-        let mut c = Vec::with_capacity(12 + data.len());
-        c.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        c.extend_from_slice(ty);
-        c.extend_from_slice(data);
-        let crc = crc32(&c[4..4 + data.len() + 4]);
-        c.extend_from_slice(&crc.to_be_bytes());
-        c
-    };
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8 бит, RGB
-    let idat = {
-        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        use std::io::Write as _;
-        enc.write_all(raw_scanlines).unwrap();
-        enc.finish().unwrap()
-    };
-    let mut png = Vec::new();
-    png.extend_from_slice(PNG_SIG);
-    png.extend_from_slice(&chunk(b"IHDR", &ihdr));
-    png.extend_from_slice(&chunk(b"IDAT", &idat));
-    png.extend_from_slice(&chunk(b"IEND", &[]));
-    png
 }

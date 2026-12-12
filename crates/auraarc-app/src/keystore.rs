@@ -12,10 +12,7 @@ use std::path::PathBuf;
 
 /// Путь файла хранилища.
 pub fn vault_path() -> PathBuf {
-    let base = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    base.join("AuraArc").join("keystore.vault")
+    crate::settings::app_dir().join("keystore.vault")
 }
 
 /// Есть ли файл хранилища (создавался ли мастер-пароль).

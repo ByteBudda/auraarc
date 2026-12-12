@@ -494,7 +494,7 @@ mod tests {
             title: "Тест".into(),
             ..SfxConfig::default()
         };
-        let expected = build_installer(&stub, &archive, &cfg, None);
+        let expected = build_installer(&stub, &archive, &cfg, None).unwrap();
         let mut streamed = Vec::new();
         let len = build_installer_to_writer(
             &mut streamed,
@@ -521,7 +521,7 @@ mod tests {
         let archive: Vec<u8> = (0..80_000u32).map(|i| (i % 97) as u8).collect();
         let mut cfg = SfxConfig::default();
         cfg.title = "Версия 1".into();
-        let installer = build_installer(&stub, &archive, &cfg, None);
+        let installer = build_installer(&stub, &archive, &cfg, None).unwrap();
         let trailer = Trailer::parse(&installer).expect("трейлер исходного");
         let dir = std::env::temp_dir().join(format!("aura_sfx_edit_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -549,7 +549,7 @@ mod tests {
         let back = read_installer_sfx_config(&path).unwrap();
         assert_eq!(back.title, new_cfg.title);
         assert_eq!(back.module, "classic");
-        assert_eq!(back.light, true);
+        assert!(back.light);
         assert_eq!(back.install_path, new_cfg.install_path);
         // CRC согласован (как в стабе: dll+arc+cfg)
         let mut state = crc32_begin();
@@ -591,7 +591,7 @@ mod tests {
         let archive = std::fs::read(&payload).unwrap();
 
         let cfg = SfxConfig::default();
-        let installer = build_installer(&stub, &archive, &cfg, None);
+        let installer = build_installer(&stub, &archive, &cfg, None).unwrap();
         let dir = std::env::temp_dir().join(format!("aura_sfx_pl_edit_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1032,7 +1032,7 @@ pub fn build_installer(
     archive: &[u8],
     cfg: &SfxConfig,
     embed_dll: Option<&[u8]>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     build_installer_to_writer(
         &mut out,
@@ -1041,9 +1041,8 @@ pub fn build_installer(
         archive.len() as u64,
         cfg,
         embed_dll,
-    )
-    .expect("запись установщика в память не падает");
-    out
+    )?;
+    Ok(out)
 }
 
 /// Раунд 58 (44): аудит K-9/A-4 — сборка установщика БЕЗ удержания всего
@@ -1180,14 +1179,25 @@ pub fn write_installer_config(path: &std::path::Path, cfg: &SfxConfig) -> Result
     bytes.truncate(cfg_off);
     bytes.extend_from_slice(&cfg_text);
     bytes.extend_from_slice(&new_trailer.to_bytes());
-    // атомарная запись: tmp рядом → rename (Windows rename поверх
-    // существующего падает — сначала remove)
-    let tmp = path.with_extension("aura-edit.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("запись tmp: {e}"))?;
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|e| format!("удаление старого: {e}"))?;
+    // Атомарная замена через MoveFileExW (Windows) / rename (Unix):
+    // уникальный tmp рядом → запись → fsync → атомарная замена.
+    // Оригинал не трогаем до успешной замены: сбой питания/процесса
+    // оставляет либо старый, либо новый установщик, но не отсутствие файла.
+    let tmp = crate::disk::unique_tmp_sibling(path, "aura-edit.tmp");
+    let write_tmp = (|| -> Result<(), String> {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("запись tmp: {e}"))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("запись tmp: {e}"))?;
+        f.sync_all().map_err(|e| format!("fsync tmp: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_tmp {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("замена установщика: {e}"))?;
+    crate::disk::atomic_replace_from_temp(&tmp, path)
+        .map_err(|e| format!("замена установщика: {e}"))?;
     Ok(())
 }
 
@@ -1311,15 +1321,25 @@ pub fn edit_installer_payload(
     let arc_len = trailer.arc_len;
     let dll_len = trailer.dll_len;
 
+    // Временный каталог уникален не только по времени (миллисекунды
+    // коллидируют у параллельных правок в одном процессе), но и по PID+счётчику.
+    static WORK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let work = std::env::temp_dir().join(format!(
-        "aura_sfx_payload_edit_{}",
+        "aura_sfx_payload_edit_{}_{}_{}",
+        std::process::id(),
+        WORK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0)
     ));
     std::fs::create_dir_all(&work).map_err(|e| format!("временный каталог: {e}"))?;
-    let result = (|| -> Result<(), String> {
+    let work_cleanup = work.clone();
+    // Временный .exe рядом с установщиком: уникальное имя (не фиксированное
+    // `*.aura-edit.exe`), чтобы параллельные правки не делили один файл.
+    let tmp_exe = crate::disk::unique_tmp_sibling(path, "aura-edit.exe");
+    let tmp_exe_cleanup = tmp_exe.clone();
+    let result = (move || -> Result<(), String> {
         // 1) payload → временный .aura (поток, без копии в RAM)
         let tmp_aura = work.join("payload.aura");
         {
@@ -1405,7 +1425,6 @@ pub fn edit_installer_payload(
             dll.try_reserve_exact(dll_len as usize).ok();
             copy_range(&mut f, trailer.dll_offset, dll_len, &mut dll).map_err(|e| e.to_string())?;
         }
-        let tmp_exe = path.with_extension("aura-edit.exe");
         {
             let mut out = std::fs::File::create(&tmp_exe).map_err(|e| e.to_string())?;
             let mut payload = std::fs::File::open(&tmp_aura).map_err(|e| e.to_string())?;
@@ -1419,14 +1438,21 @@ pub fn edit_installer_payload(
             })?;
             out.sync_all().map_err(|e| e.to_string())?;
         }
-        // 5) атомарная замена установщика
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|e| format!("замена установщика: {e}"))?;
-        }
-        std::fs::rename(&tmp_exe, path).map_err(|e| format!("замена установщика: {e}"))?;
+        // 5) атомарная замена установщика.
+        // Важно: исходный файл f ещё открыт — на Windows MoveFileEx(REPLACE_EXISTING)
+        // для открытого назначения возвращает ERROR_ACCESS_DENIED, поэтому
+        // закрываем дескриптор до замены (stub/dll уже в памяти, payload — в tmp_aura).
+        drop(f);
+        crate::disk::atomic_replace_from_temp(&tmp_exe, path)
+            .map_err(|e| format!("замена установщика: {e}"))?;
         Ok(())
     })();
-    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(&work_cleanup);
+    if result.is_err() {
+        // Неудавшаяся пересборка не должна оставлять собранный наполовину
+        // временный установщик рядом с оригиналом (оригинал не тронут).
+        let _ = std::fs::remove_file(&tmp_exe_cleanup);
+    }
     result
 }
 
@@ -1440,8 +1466,11 @@ mod key_tests {
         let hash = license_key_hash("ABCD-1234-efgh");
         assert_eq!(hash, license_key_hash("abcd 1234 EFGH"));
         assert_eq!(hash, license_key_hash("abcd_1234_efgh"));
-        assert!(license_key_ok(&[hash.clone()], "ABCD-1234-EFGH"));
-        assert!(license_key_ok(&[hash.clone()], "abcd1234efgh"));
+        assert!(license_key_ok(
+            std::slice::from_ref(&hash),
+            "ABCD-1234-EFGH"
+        ));
+        assert!(license_key_ok(std::slice::from_ref(&hash), "abcd1234efgh"));
         assert!(!license_key_ok(&[hash], "wrong-key"));
         assert!(!license_key_ok(&[license_key_hash("k1")], ""));
         // пустой список ключей — проверка не требуется

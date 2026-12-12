@@ -27,6 +27,7 @@ use aura_arc::progress::{report_progress, report_progress_partial, ProgressRepor
 use crate::archives::safe_rel;
 use crate::extract_cache::FifoChunkCache;
 use crate::extract_order::{ExtractChunkPermit, OrderedExtractChunks};
+use crate::LockRecover as _;
 
 /// Магия трейлера в конце файла.
 pub const MAGIC: &[u8; 8] = b"AURAARC1";
@@ -104,7 +105,9 @@ fn new_in_flight_window(
     let capacity = capacity.max(1);
     let (release, available) = std::sync::mpsc::sync_channel(capacity);
     for _ in 0..capacity {
-        release.send(()).expect("in-flight credit channel is open");
+        // Приёмник ещё жив (локальная переменная) и буфер ровно на capacity:
+        // send не может заблокироваться или отказать на этом этапе.
+        let _ = release.send(());
     }
     (release, available)
 }
@@ -170,8 +173,10 @@ fn push_ordered_result<T>(
     Ok(written)
 }
 
+const AURA_INDEX_STAGE: &str = "Сборка индекса";
 const AURA_SAVE_STAGE: &str = "Сохранение архива";
 const AURA_SYNC_STAGE: &str = "Синхронизация с диском";
+const AURA_FINALIZE_STAGE: &str = "Завершение";
 const WRITE_PROGRESS_CHUNK: usize = 1024 * 1024;
 const READ_PROGRESS_CHUNK: u64 = 1024 * 1024;
 
@@ -390,20 +395,25 @@ fn put_u64(v: &mut Vec<u8>, x: u64) {
     v.extend_from_slice(&x.to_le_bytes());
 }
 
+// Контракт вызывающих (parse_footer и др.): границы проверены ДО чтения
+// (need!/checked_add) — срезы ниже фиксированной длины по построению.
 fn read_u16(b: &[u8], p: &mut usize) -> u16 {
-    let v = u16::from_le_bytes(b[*p..*p + 2].try_into().unwrap());
+    let mut buf = [0u8; 2];
+    buf.copy_from_slice(&b[*p..*p + 2]);
     *p += 2;
-    v
+    u16::from_le_bytes(buf)
 }
 fn read_u32(b: &[u8], p: &mut usize) -> u32 {
-    let v = u32::from_le_bytes(b[*p..*p + 4].try_into().unwrap());
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(&b[*p..*p + 4]);
     *p += 4;
-    v
+    u32::from_le_bytes(buf)
 }
 fn read_u64(b: &[u8], p: &mut usize) -> u64 {
-    let v = u64::from_le_bytes(b[*p..*p + 8].try_into().unwrap());
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&b[*p..*p + 8]);
     *p += 8;
-    v
+    u64::from_le_bytes(buf)
 }
 
 fn total_original_size(files: &[AuraFileRef]) -> Result<u64, String> {
@@ -663,14 +673,24 @@ pub fn read_crypto_mode(path: &Path) -> Option<CryptoMode> {
 
 /// Раунд 58 (50): записать uid архива (16 байт) в футер .aura.
 /// Существующая секция uid заменяется (идемпотентно), остальные секции
-/// (tombstones, crypto-envelope) переносятся как есть. Футер и трейлер
-/// перезаписываются на месте — файл растёт на размер секции.
+/// (tombstones, crypto-envelope) переносятся как есть.
+///
+/// Запись — APPEND в конец файла (последнего тома для многотомника),
+/// НЕ перезапись футера на месте: прежние футер+трейлер остаются целы,
+/// новый трейлер — в самом хвосте. Обрыв/питание посреди записи
+/// оставляет хвост невалидным, и `open_index` находит предыдущий
+/// трейлер обратным сканом (backscan) — архив читается как до записи
+/// uid. При ошибке записи в живом процессе файл обрезается обратно
+/// до исходного EOF. Для многотомника прежняя реализация искала
+/// локальный файл по ГЛОБАЛЬНОМУ смещению футера (писала не туда);
+/// теперь смещение нового футера — глобальный EOF объединённого
+/// представления, а запись идёт в физический хвост последнего тома.
 pub fn set_archive_uid(
     path: &Path,
     uid: [u8; 16],
     secret: Option<&AuraSecret>,
 ) -> Result<(), String> {
-    let (index, footer_offset, old_footer_len) = open_index_secret(path, secret)?;
+    let (index, _old_footer_offset, _old_footer_len) = open_index_secret(path, secret)?;
     let mut sections: Vec<FooterSection> = index
         .sections
         .iter()
@@ -682,44 +702,59 @@ pub fn set_archive_uid(
         payload: uid.to_vec(),
     });
     let footer = build_footer(&index.files, &index.chunks, &index.tombstones, &sections)?;
-    let hash: [u8; 32] = footer_mac(&footer, index.crypto_key.as_ref()).into();
+    let hash: [u8; 32] = footer_mac(&footer, index.crypto_key.as_ref());
+
+    // Куда дописываем и какое глобальное смещение у нового футера:
+    // - обычный файл: локальный EOF;
+    // - настоящий многотомник: хвост ПОСЛЕДНЕГО тома, глобальный EOF =
+    //   суммарная длина всех томов;
+    // - самостоятельный архив с именем вида `x-2.aura` (трейлер целиком
+    //   внутри этого файла): локальный EOF, как у обычного файла.
+    let target = crate::volumes::resolve_archive_file(path)?;
+    let local_eof = std::fs::metadata(&target)
+        .map_err(|e| format!("Не удалось прочитать .aura для записи uid: {e}"))?
+        .len();
+    let global_eof = if crate::volumes::parse_volume_name(&target).is_some() {
+        let standalone = read_trailer_file(&target)
+            .is_some_and(|tr| tr.0.checked_add(tr.1).is_some_and(|end| end <= local_eof));
+        if standalone {
+            local_eof
+        } else {
+            let (vols, _) = crate::volumes::find_volumes(&target)?;
+            if !vols.last().is_some_and(|(p, _)| p == &target) {
+                return Err("uid: целевой файл не является последним томом".into());
+            }
+            vols.iter().map(|(_, l)| *l).sum()
+        }
+    } else {
+        local_eof
+    };
     let trailer = build_trailer(
         footer.len() as u64,
-        footer_offset,
+        global_eof,
         index.total_orig,
         &hash,
         index.flags,
     )?;
+
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(path)
+        .open(&target)
         .map_err(|e| format!("Не удалось открыть .aura для записи uid: {e}"))?;
-    // Раунд 58 (52), аудит K-5: обрыв записи (диск полон, питание) не
-    // должен оставлять архив нечитаемым — старые футер+трейлер держим
-    // в памяти и восстанавливаем при любой ошибке записи
-    let old_len = old_footer_len as usize + TRAILER_SIZE;
-    f.seek(SeekFrom::Start(footer_offset))
-        .map_err(|e| format!("seek футера .aura: {e}"))?;
-    let mut old_tail = Vec::with_capacity(old_len);
-    {
-        use std::io::Read as _;
-        f.read_to_end(&mut old_tail)
-            .map_err(|e| format!("чтение старого футера .aura: {e}"))?;
-    }
-    let write_new = |f: &mut File| -> Result<(), String> {
-        f.seek(SeekFrom::Start(footer_offset))
-            .map_err(|e| format!("seek футера .aura: {e}"))?;
+    let appended = (|| -> Result<(), String> {
+        f.seek(SeekFrom::End(0))
+            .map_err(|e| format!("seek конца .aura: {e}"))?;
         f.write_all(&footer)
             .map_err(|e| format!("запись футера .aura: {e}"))?;
         f.write_all(&trailer)
             .map_err(|e| format!("запись трейлера .aura: {e}"))?;
         f.sync_all().map_err(|e| format!("sync .aura: {e}"))
-    };
-    if let Err(e) = write_new(&mut f) {
-        // восстановление: старый хвост поверх испорченного
-        let _ = f.seek(SeekFrom::Start(footer_offset));
-        let _ = f.write_all(&old_tail);
+    })();
+    if let Err(e) = appended {
+        // Живой откат: обрезать всё дописанное — прежний трейлер снова
+        // в хвосте файла байт-в-байт.
+        let _ = f.set_len(local_eof);
         let _ = f.sync_all();
         return Err(e);
     }
@@ -742,7 +777,7 @@ pub fn read_archive_uid(path: &Path) -> Option<String> {
     let total_len = r.total_len().ok()?;
     let footer_len = usize::try_from(footer_len).ok()?;
     let footer_end = footer_offset.checked_add(footer_len as u64)?;
-    if footer_len < 20 || footer_len > MAX_AURA_FOOTER_BYTES || footer_end > total_len {
+    if !(20..=MAX_AURA_FOOTER_BYTES).contains(&footer_len) || footer_end > total_len {
         return None;
     }
     let mut footer = vec![0u8; footer_len];
@@ -1261,8 +1296,12 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
             if payload.len() < 4 {
                 return Err("Повреждённая секция tombstones .aura".into());
             }
-            let cnt = usize::try_from(u32::from_le_bytes(payload[..4].try_into().unwrap()))
-                .map_err(|_| "Слишком много tombstones .aura")?;
+            let cnt = usize::try_from(u32::from_le_bytes(
+                payload[..4]
+                    .try_into()
+                    .map_err(|_| "Повреждённая секция tombstones .aura")?,
+            ))
+            .map_err(|_| "Слишком много tombstones .aura")?;
             if cnt > MAX_AURA_TOMBSTONES {
                 return Err("Слишком много tombstones .aura".into());
             }
@@ -1272,7 +1311,11 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
                 if q.checked_add(2).is_none_or(|end| end > payload.len()) {
                     return Err("Повреждённая секция tombstones .aura".into());
                 }
-                let nl = u16::from_le_bytes(payload[q..q + 2].try_into().unwrap()) as usize;
+                let nl = u16::from_le_bytes(
+                    payload[q..q + 2]
+                        .try_into()
+                        .map_err(|_| "Повреждённая секция tombstones .aura")?,
+                ) as usize;
                 q += 2;
                 if q.checked_add(nl).is_none_or(|end| end > payload.len()) {
                     return Err("Повреждённая секция tombstones .aura".into());
@@ -1384,7 +1427,7 @@ fn read_u8(b: &[u8], p: &mut usize) -> u8 {
 fn zstd_level(user_level: u32) -> i32 {
     // 1..22 — уровень zstd напрямую (20–22 = ultra; окно задаётся явно,
     // по размеру чанка — это заменяет флаг --ultra); 0 — чанки без сжатия
-    user_level.max(1).min(22) as i32
+    user_level.clamp(1, 22) as i32
 }
 
 // --- мультикодек (v3): zstd + LZMA2, лучший на чанк ----------------
@@ -1710,7 +1753,7 @@ fn best_delta_stride(data: &[u8]) -> Option<usize> {
         // энтропия считаем по выровненному сэмплу (кратно stride)
         let aligned = sample.len() - sample.len() % stride;
         let e = byte_entropy(&delta_encode(&sample[..aligned], stride));
-        if raw - e >= DELTA_ENTROPY_GAIN && best.map_or(true, |(_, be)| e < be) {
+        if raw - e >= DELTA_ENTROPY_GAIN && best.is_none_or(|(_, be)| e < be) {
             best = Some((stride, e));
         }
     }
@@ -1751,7 +1794,7 @@ fn compress_chunk_plain(data: &[u8], cfg: &CodecCfg) -> Result<(Vec<u8>, u8), St
         .next_power_of_two()
         .trailing_zeros())
     .clamp(17, cfg.wlog_max);
-    let _ = enc.set_parameter(zstd::zstd_safe::CParameter::WindowLog(wlog as u32));
+    let _ = enc.set_parameter(zstd::zstd_safe::CParameter::WindowLog(wlog));
     let z = enc.compress(data).map_err(|e| format!("zstd: {e}"))?;
     // raw-чанк: даже лучший кодек не дал 97% — LZMA2 точно не спасёт
     // дорогой пробой, отдаём сырые данные (решение принимает вызывающий
@@ -2099,7 +2142,9 @@ fn fec_recover_comp(
         }
         // шарды группы: данные (паддированные) + parity из блока
         let parity_pos = parity_all
-            .chunks_exact(FEC_SUB_SIZE)
+            .as_chunks::<FEC_SUB_SIZE>()
+            .0
+            .iter()
             .skip(g * FEC_PARITY)
             .take(FEC_PARITY);
         let mut shards: Vec<(Vec<u8>, bool)> = Vec::with_capacity(ds + FEC_PARITY);
@@ -2380,7 +2425,9 @@ fn envelope_first_entry(payload: &[u8]) -> Result<&[u8], String> {
 /// Nonce чанка: базовый nonce, первые 8 байт — счётчик BE (+ index).
 fn chunk_nonce(base: &[u8; 24], ci: u64) -> [u8; 24] {
     let mut n = *base;
-    let ctr = u64::from_be_bytes(n[0..8].try_into().unwrap()).wrapping_add(ci);
+    let mut ctr_bytes = [0u8; 8];
+    ctr_bytes.copy_from_slice(&n[0..8]);
+    let ctr = u64::from_be_bytes(ctr_bytes).wrapping_add(ci);
     n[0..8].copy_from_slice(&ctr.to_be_bytes());
     n
 }
@@ -2459,10 +2506,15 @@ fn entry_meta(path: &Path) -> Result<(std::fs::Metadata, bool), String> {
     Ok((m, is_link))
 }
 
+/// Запись входного обхода: (имя в индексе, каталог, путь-источник,
+/// mtime, размер файла). Размер снимается ОДИН раз при обходе, чтобы
+/// упаковка не делала повторный stat на каждый файл.
+type AuraEntry = (String, bool, PathBuf, Option<u64>, Option<u64>);
+
 fn push_aura_input(
-    entries: &mut Vec<(String, bool, PathBuf, Option<u64>)>,
+    entries: &mut Vec<AuraEntry>,
     name_bytes_total: &mut usize,
-    entry: (String, bool, PathBuf, Option<u64>),
+    entry: AuraEntry,
 ) -> Result<(), String> {
     if entries.len() >= MAX_AURA_FILES || entry.0.len() > u16::MAX as usize {
         return Err("Число записей или длина имени превышает лимит .aura".into());
@@ -2480,7 +2532,7 @@ fn push_aura_input(
 }
 
 /// Собрать список записей (файлы и каталоги, пути через '/').
-fn collect_entries(files: &[PathBuf]) -> Result<Vec<(String, bool, PathBuf, Option<u64>)>, String> {
+fn collect_entries(files: &[PathBuf]) -> Result<Vec<AuraEntry>, String> {
     let mut out = Vec::new();
     let mut name_bytes_total = 0usize;
     let mut push_path = |rel: String, path: PathBuf| -> Result<(), String> {
@@ -2504,6 +2556,7 @@ fn collect_entries(files: &[PathBuf]) -> Result<Vec<(String, bool, PathBuf, Opti
                     true,
                     path.clone(),
                     Some(filetime_now_or_meta(&meta)),
+                    None,
                 ),
             )?;
             walk_dir(&path, &rel, &mut out, &mut name_bytes_total)?;
@@ -2511,7 +2564,13 @@ fn collect_entries(files: &[PathBuf]) -> Result<Vec<(String, bool, PathBuf, Opti
             push_aura_input(
                 &mut out,
                 &mut name_bytes_total,
-                (rel, false, path, Some(filetime_now_or_meta(&meta))),
+                (
+                    rel,
+                    false,
+                    path,
+                    Some(filetime_now_or_meta(&meta)),
+                    Some(meta.len()),
+                ),
             )?;
         }
         Ok(())
@@ -2608,7 +2667,7 @@ fn dir_walk_frame(
 fn walk_dir(
     dir: &Path,
     rel_prefix: &str,
-    out: &mut Vec<(String, bool, PathBuf, Option<u64>)>,
+    out: &mut Vec<AuraEntry>,
     name_bytes_total: &mut usize,
 ) -> Result<(), String> {
     // Explicit DFS avoids overflowing the process stack for a deeply nested
@@ -2657,6 +2716,7 @@ fn walk_dir(
                     true,
                     path.clone(),
                     Some(filetime_now_or_meta(&meta)),
+                    None,
                 ),
             )?;
             let pending_budget =
@@ -2670,7 +2730,13 @@ fn walk_dir(
             push_aura_input(
                 out,
                 name_bytes_total,
-                (rel, false, path, Some(filetime_now_or_meta(&meta))),
+                (
+                    rel,
+                    false,
+                    path,
+                    Some(filetime_now_or_meta(&meta)),
+                    Some(meta.len()),
+                ),
             )?;
         }
     }
@@ -2857,13 +2923,14 @@ pub fn compress_aura_volumes_secret(
         monolith.saturating_add(64 * 1024 * 1024),
         "нарезки на тома (монолит уже собран)",
     )?;
-    let vols = crate::volumes::split_aura(&tmp, out_base, vol_size);
-    if vols.is_err() {
-        // тома не собраны — монолит остаётся (переименовывается в rescue)
-        crate::disk::keep_or_remove(&tmp);
-        return Err(vols.unwrap_err());
-    }
-    let vols = vols?;
+    let vols = match crate::volumes::split_aura(&tmp, out_base, vol_size) {
+        Ok(vols) => vols,
+        Err(e) => {
+            // тома не собраны — монолит остаётся (переименовывается в rescue)
+            crate::disk::keep_or_remove(&tmp);
+            return Err(e);
+        }
+    };
     let _ = std::fs::remove_file(&tmp);
     Ok(vols.len() as u32)
 }
@@ -2897,11 +2964,13 @@ fn tmp_aura_path(out: &Path) -> PathBuf {
 
 /// Раунд 58 (77): пессимистичная оценка выхода = суммарный размер входных
 /// файлов (худший случай — raw-хранение без сжатия; FEC добавляет ~3 %).
-fn entries_input_bytes(entries: &[(String, bool, PathBuf, Option<u64>)]) -> u64 {
+fn entries_input_bytes(entries: &[AuraEntry]) -> u64 {
     entries
         .iter()
-        .filter(|(_, is_dir, _, _)| !is_dir)
-        .filter_map(|(_, _, path, _)| std::fs::metadata(path).ok().map(|m| m.len()))
+        .filter(|(_, is_dir, _, _, _)| !is_dir)
+        .filter_map(|(_, _, path, _, size)| {
+            (*size).or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))
+        })
         .sum()
 }
 
@@ -2915,7 +2984,7 @@ fn worst_case_output(input_bytes: u64) -> u64 {
 }
 
 /// Раунд 58 (77): preflight диска назначения перед многочасовой работой.
-fn preflight_single(out: &Path, entries: &[(String, bool, PathBuf, Option<u64>)]) -> Result<(), String> {
+fn preflight_single(out: &Path, entries: &[AuraEntry]) -> Result<(), String> {
     let need = worst_case_output(entries_input_bytes(entries));
     crate::disk::preflight_disk_space(out, need, "упаковки (с запасом на FEC и метаданные)")
 }
@@ -2950,7 +3019,7 @@ struct DedupPacked {
 /// `dedup` — карта hash→(pack_id, offset, len): при append сюда входят
 /// сегменты исходного архива (паки читаются и повторно нарезаются).
 fn pack_dedup(
-    entries: &[(String, bool, PathBuf, Option<u64>)],
+    entries: &[AuraEntry],
     codec_cfg: CodecCfg,
     crypto: Option<(AuraKey, [u8; 24])>,
     base_chunk: usize,
@@ -3070,7 +3139,7 @@ fn pack_dedup(
                                                 )
                                                 .map_err(|e| e.to_string())?;
                                             }
-                                            let mut chunks = infos.lock().unwrap();
+                                            let mut chunks = infos.lock_recover();
                                             let index =
                                                 seq.checked_sub(base_chunk).ok_or_else(|| {
                                                     "Внутренняя ошибка порядка чанков".to_string()
@@ -3084,7 +3153,7 @@ fn pack_dedup(
                                             // append-only: сохраняем действующий
                                             // трейлер в пределах окна recovery-scan.
                                             if let Some(tr) = &trailer_copy {
-                                                if written % 32 == 0
+                                                if written.is_multiple_of(32)
                                                     || pos.saturating_sub(last_copy)
                                                         >= 16 * 1024 * 1024
                                                 {
@@ -3119,7 +3188,7 @@ fn pack_dedup(
                 .unwrap_or_else(|_| Err("Поток записи прерван".into()));
                 if let Err(error) = &result {
                     failed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let mut slot = err.lock().unwrap();
+                    let mut slot = err.lock_recover();
                     if slot.is_none() {
                         *slot = Some(error.clone());
                     }
@@ -3141,7 +3210,7 @@ fn pack_dedup(
             s.spawn(move || {
                 let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
-                        let job = job_rx.lock().unwrap().recv();
+                        let job = job_rx.lock_recover().recv();
                         let Ok((id, data, history)) = job else { break };
                         if failed.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
@@ -3252,7 +3321,7 @@ fn pack_dedup(
                 return Err("Внутренняя ошибка окна упаковки".into());
             }
             let seq = {
-                let mut g = infos.lock().unwrap();
+                let mut g = infos.lock_recover();
                 g.push(AuraChunkInfo {
                     comp_len: 0,
                     orig_len: pack.len() as u32,
@@ -3268,12 +3337,12 @@ fn pack_dedup(
             pack.reserve(PACK_TARGET + CDC_MAX);
             // Раунд 58 (20): нечётные seq ссылаются на хвост предыдущего чанка
             let history = if seq % 2 == 1 { prev_slot.take() } else { None };
-            let snapshot = std::sync::Arc::new(data.clone());
+            let snapshot = solid_chunk_snapshot(seq, &data);
             job_tx.send((seq, data, history)).map_err(|_| {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 "Пул сжатия остановлен".to_string()
             })?;
-            *prev_slot = Some(snapshot);
+            *prev_slot = snapshot;
             *permit_held = false;
             Ok(())
         }
@@ -3282,7 +3351,7 @@ fn pack_dedup(
         let mut pack: Vec<u8> = Vec::with_capacity(PACK_TARGET + CDC_MAX);
         let mut pack_permit_held = false;
         let mut prev_slot: Option<std::sync::Arc<Vec<u8>>> = None;
-        for (rel, is_dir, path, mtime) in entries {
+        for (rel, is_dir, path, mtime, size) in entries {
             if progress_reporter.is_cancelled() {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err("Операция отменена".into());
@@ -3290,7 +3359,7 @@ fn pack_dedup(
             if failed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("Упаковка остановлена".into());
             }
-            if rel.as_bytes().len() > 65535 {
+            if rel.len() > 65535 {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err(format!("Слишком длинное имя записи: {rel}"));
             }
@@ -3308,7 +3377,13 @@ fn pack_dedup(
             }
             // этап 7: precomp-PNG — CDC-нарезка идёт по перепакованному блобу
             let src = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let mut display_size = src.metadata().map_err(|e| e.to_string())?.len();
+            // Размер уже снят при обходе; stat — только для записей GC,
+            // где его нет. Файл мог измениться после обхода — это то же
+            // допущение, что и в pack_dedup (known_size).
+            let mut display_size = match *size {
+                Some(size) => size,
+                None => src.metadata().map_err(|e| e.to_string())?.len(),
+            };
             let mut processing_size = display_size;
             report_progress_partial(rel, "Упаковка", Some(display_size), 0);
             let mut precomp = false;
@@ -3388,12 +3463,12 @@ fn pack_dedup(
                 // (одинаковые сегменты внутри одного пака тоже дедуплицируются)
                 let h = *blake3::hash(&chunk).as_bytes();
                 let slot = {
-                    let mut g = dedup.lock().unwrap();
+                    let mut g = dedup.lock_recover();
                     if let Some(&v) = g.get(&h) {
                         v
                     } else {
                         let seq = {
-                            let g = infos.lock().unwrap();
+                            let g = infos.lock_recover();
                             base_chunk + g.len()
                         };
                         if pack.is_empty() {
@@ -3464,7 +3539,7 @@ fn pack_dedup(
     }) {
         Ok(pos) => pos,
         Err(error) => {
-            return Err(err.lock().unwrap().take().unwrap_or(error));
+            return Err(err.lock_recover().take().unwrap_or(error));
         }
     };
 
@@ -3474,7 +3549,7 @@ fn pack_dedup(
         None,
         save_bytes.load(std::sync::atomic::Ordering::Relaxed),
     );
-    if let Some(e) = err.lock().unwrap().take() {
+    if let Some(e) = err.lock_recover().take() {
         return Err(e);
     }
     if failed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3483,7 +3558,7 @@ fn pack_dedup(
     Ok(DedupPacked {
         files: files_out,
         chunks: {
-            let mut g = infos.lock().unwrap();
+            let mut g = infos.lock_recover();
             std::mem::take(&mut *g)
         },
         has_raw: has_raw.load(std::sync::atomic::Ordering::SeqCst),
@@ -3596,7 +3671,7 @@ fn plan_from_secret(secret: Option<&AuraSecret>) -> Result<Option<CryptoPlan>, S
             Ok(Some(plan_kem(&[pk])?))
         }
         // Раунд 58 (57), аудит K-8: архив для чужого публичного ключа
-        Some(AuraSecret::MlKemPk(pk)) => Ok(Some(plan_kem(&[pk.clone()])?)),
+        Some(AuraSecret::MlKemPk(pk)) => Ok(Some(plan_kem(std::slice::from_ref(pk))?)),
     }
 }
 
@@ -3675,6 +3750,15 @@ fn compress_aura_dedup_impl(
 
     let progress_reporter = ProgressReporter::capture();
     let output_name = aura_progress_name(out);
+    // build_footer собирает в памяти индекс и футер: байтов записи ещё нет,
+    // честной доли нет. Раньше здесь молча висели «99%» на всё время сборки.
+    progress_reporter.report_partial(&output_name, AURA_INDEX_STAGE, None, packed.end_pos);
+    // Раунд 58 (33): конверт ML-KEM переносится в футер как секция kind 2
+    let carried_env = kem_envelope.as_ref().map(|payload| FooterSection {
+        kind: FOOTER_SEC_CRYPTO_ENVELOPE,
+        payload: payload.clone(),
+    });
+    let footer = build_footer(&packed.files, &packed.chunks, &[], carried_env.as_slice())?;
     let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(packed.end_pos));
     let mut save_progress = SaveProgress::new(
@@ -3683,18 +3767,12 @@ fn compress_aura_dedup_impl(
         save_bytes,
         output_name.clone(),
     );
-    progress_reporter.report_partial(&output_name, AURA_SAVE_STAGE, None, packed.end_pos);
     let mut output_pos = packed.end_pos;
-    // Раунд 58 (33): конверт ML-KEM переносится в футер как секция kind 2
-    let carried_env = kem_envelope.as_ref().map(|payload| FooterSection {
-        kind: FOOTER_SEC_CRYPTO_ENVELOPE,
-        payload: payload.clone(),
-    });
-    let footer = build_footer(&packed.files, &packed.chunks, &[], carried_env.as_slice())?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
         .map_err(|e| format!("{}: {e}", guard.0.display()))?;
+    progress_reporter.report_partial(&output_name, AURA_SAVE_STAGE, None, packed.end_pos);
     let footer_offset = packed.end_pos;
     profiled_write_with_progress(&mut out_f, &footer, &mut output_pos, 0, &mut save_progress)
         .map_err(|e| e.to_string())?;
@@ -3711,6 +3789,7 @@ fn compress_aura_dedup_impl(
     progress_reporter.report_partial(&output_name, AURA_SYNC_STAGE, None, output_pos);
     archive_sync_all(&out_f).map_err(|e| e.to_string())?;
     drop(out_f);
+    progress_reporter.report_partial(&output_name, AURA_FINALIZE_STAGE, None, output_pos);
     let renamed = std::fs::rename(&guard.0, out)
         .map_err(|e| format!("{} → {}: {e}", tmp.display(), out.display()));
     if renamed.is_ok() {
@@ -3718,6 +3797,13 @@ fn compress_aura_dedup_impl(
     }
     renamed?;
     Ok(())
+}
+
+/// Snapshot для истории solid-чанков: следующий нечётный чанк ссылается
+/// только на чётный, поэтому для нечётного seq копия 32 МиБ не нужна.
+fn solid_chunk_snapshot(seq: usize, data: &[u8]) -> Option<std::sync::Arc<Vec<u8>>> {
+    seq.is_multiple_of(2)
+        .then(|| std::sync::Arc::new(data.to_vec()))
 }
 
 /// Упаковать с шифрованием (этап 3): Some(пароль) — чанки зашифрованы
@@ -3737,7 +3823,7 @@ struct PackedOut {
 /// `sink_start` (этап 4: тот же конвейер дописывает чанки в существующий
 /// архив — append-only).
 fn pack_entries(
-    entries: &[(String, bool, PathBuf, Option<u64>)],
+    entries: &[AuraEntry],
     codec_cfg: CodecCfg,
     crypto: Option<(AuraKey, [u8; 24])>,
     base_chunk: usize,
@@ -3863,7 +3949,7 @@ fn pack_entries(
                                                 )
                                                 .map_err(|e| e.to_string())?;
                                             }
-                                            let mut chunks = infos.lock().unwrap();
+                                            let mut chunks = infos.lock_recover();
                                             let slot = chunks.get_mut(seq).ok_or_else(|| {
                                                 "Отсутствует метадата записанного чанка".to_string()
                                             })?;
@@ -3873,7 +3959,7 @@ fn pack_entries(
                                             // append-only: после записи чанка
                                             // сохраняем валидный trailer для recovery.
                                             if let Some(tr) = &trailer_copy {
-                                                if written % 32 == 0
+                                                if written.is_multiple_of(32)
                                                     || pos.saturating_sub(last_copy)
                                                         >= 16 * 1024 * 1024
                                                 {
@@ -3908,7 +3994,7 @@ fn pack_entries(
                 .unwrap_or_else(|_| Err("Поток записи прерван".into()));
                 if let Err(error) = &result {
                     failed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let mut slot = err.lock().unwrap();
+                    let mut slot = err.lock_recover();
                     if slot.is_none() {
                         *slot = Some(error.clone());
                     }
@@ -3929,7 +4015,7 @@ fn pack_entries(
             s.spawn(move || {
                 let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
-                        let job = job_rx.lock().unwrap().recv();
+                        let job = job_rx.lock_recover().recv();
                         let Ok((seq, data, history)) = job else { break };
                         if failed.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
@@ -4023,7 +4109,7 @@ fn pack_entries(
 
         report_progress("", "Упаковка", None, false);
         // (записи добавляются в files_out с уже готовыми ссылками)
-        for (rel, is_dir, path, mtime) in entries {
+        for (rel, is_dir, path, mtime, known_size) in entries {
             if progress_reporter.is_cancelled() {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err("Операция отменена".into());
@@ -4032,7 +4118,7 @@ fn pack_entries(
                 return Err("Упаковка остановлена".into());
             }
             // имя записи в индексе — u16-длина: сверхдлинные пути отбраковываем
-            if rel.as_bytes().len() > 65535 {
+            if rel.len() > 65535 {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err(format!("Слишком длинное имя записи: {rel}"));
             }
@@ -4049,7 +4135,13 @@ fn pack_entries(
                 continue;
             }
             let mut src = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let mut size = src.metadata().map_err(|e| e.to_string())?.len();
+            // Размер уже снят обходом collect_entries: повторный stat на
+            // каждый файл (20k+ записей) не нужен. None — fallback для
+            // записей, собранных не обходом (например, GC из индекса).
+            let mut size = match *known_size {
+                Some(size) => size,
+                None => src.metadata().map_err(|e| e.to_string())?.len(),
+            };
             let mut orig_size = size;
             let mut processing_size = size;
             report_progress_partial(rel, "Упаковка", Some(orig_size), 0);
@@ -4097,7 +4189,7 @@ fn pack_entries(
                         buf[buf_offset as usize..].to_vec()
                     };
                     let seq = {
-                        let mut g = infos.lock().unwrap();
+                        let mut g = infos.lock_recover();
                         g.push(AuraChunkInfo {
                             comp_len: 0,
                             orig_len: take as u32,
@@ -4115,12 +4207,12 @@ fn pack_entries(
                     } else {
                         None
                     };
-                    let snapshot = std::sync::Arc::new(data.clone());
+                    let snapshot = solid_chunk_snapshot(seq, &data);
                     job_tx.send((seq, data, history)).map_err(|_| {
                         failed.store(true, std::sync::atomic::Ordering::SeqCst);
                         "Пул сжатия остановлен".to_string()
                     })?;
-                    prev_slot2 = Some(snapshot);
+                    prev_slot2 = snapshot;
                     read_permit_held = false;
                     if can_move {
                         buf_offset = 0;
@@ -4159,7 +4251,7 @@ fn pack_entries(
                     );
                     last_report = done;
                 }
-                let chunk_idx = (base_chunk + infos.lock().unwrap().len()) as u32;
+                let chunk_idx = (base_chunk + infos.lock_recover().len()) as u32;
                 refs.push(ChunkRef {
                     chunk: chunk_idx,
                     offset: start as u64 - buf_offset,
@@ -4188,7 +4280,7 @@ fn pack_entries(
                 return Err("Внутренняя ошибка окна упаковки".into());
             }
             let seq = {
-                let mut g = infos.lock().unwrap();
+                let mut g = infos.lock_recover();
                 g.push(AuraChunkInfo {
                     comp_len: 0,
                     orig_len: take as u32,
@@ -4205,15 +4297,13 @@ fn pack_entries(
             } else {
                 None
             };
-            let snapshot = std::sync::Arc::new(data.clone());
+            // Последний чанк: следующего нет, snapshot истории не нужен
+            // (history.take() выше уже освободил предыдущий).
+            debug_assert!(prev_slot2.is_none());
             job_tx.send((seq, data, history)).map_err(|_| {
                 failed.store(true, std::sync::atomic::Ordering::SeqCst);
                 "Пул сжатия остановлен".to_string()
             })?;
-            // Раунд 58 (44): аудит T-2 — снапшот не используется пулом
-            // (решение принято в раунде 58 (40)); явный drop вместо мёртвой
-            // переменной
-            drop(snapshot);
             read_permit_held = false;
         }
         // воркеры завершают оставшиеся чанки, писатель дописывает всё
@@ -4232,7 +4322,7 @@ fn pack_entries(
     }) {
         Ok(pos) => pos,
         Err(error) => {
-            return Err(err.lock().unwrap().take().unwrap_or(error));
+            return Err(err.lock_recover().take().unwrap_or(error));
         }
     };
 
@@ -4242,11 +4332,11 @@ fn pack_entries(
         None,
         save_bytes.load(std::sync::atomic::Ordering::Relaxed),
     );
-    if let Some(e) = err.lock().unwrap().take() {
+    if let Some(e) = err.lock_recover().take() {
         return Err(e);
     }
     let chunks_out = std::sync::Arc::try_unwrap(infos)
-        .map(|m| m.into_inner().unwrap())
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
         .unwrap_or_default();
     if chunks_out.iter().any(|c| c.comp_len == 0) {
         return Err("Внутренняя ошибка упаковки (чанк не сжат)".into());
@@ -4359,6 +4449,15 @@ fn compress_aura_pw_m(
 
     let progress_reporter = ProgressReporter::capture();
     let output_name = aura_progress_name(out);
+    // build_footer собирает в памяти индекс и футер: байтов записи ещё нет,
+    // честной доли нет. Раньше здесь молча висели «99%» на всё время сборки.
+    progress_reporter.report_partial(&output_name, AURA_INDEX_STAGE, None, packed.end_pos);
+    // Раунд 58 (33): конверт ML-KEM переносится в футер как секция kind 2
+    let carried_env = kem_envelope.as_ref().map(|payload| FooterSection {
+        kind: FOOTER_SEC_CRYPTO_ENVELOPE,
+        payload: payload.clone(),
+    });
+    let footer = build_footer(&packed.files, &packed.chunks, &[], carried_env.as_slice())?;
     let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(packed.end_pos));
     let mut save_progress = SaveProgress::new(
@@ -4367,18 +4466,12 @@ fn compress_aura_pw_m(
         save_bytes,
         output_name.clone(),
     );
-    progress_reporter.report_partial(&output_name, AURA_SAVE_STAGE, None, packed.end_pos);
     let mut output_pos = packed.end_pos;
-    // Раунд 58 (33): конверт ML-KEM переносится в футер как секция kind 2
-    let carried_env = kem_envelope.as_ref().map(|payload| FooterSection {
-        kind: FOOTER_SEC_CRYPTO_ENVELOPE,
-        payload: payload.clone(),
-    });
-    let footer = build_footer(&packed.files, &packed.chunks, &[], carried_env.as_slice())?;
     let mut out_f = File::options()
         .append(true)
         .open(&guard.0)
         .map_err(|e| format!("{}: {e}", guard.0.display()))?;
+    progress_reporter.report_partial(&output_name, AURA_SAVE_STAGE, None, packed.end_pos);
     let footer_offset = packed.end_pos;
     profiled_write_with_progress(&mut out_f, &footer, &mut output_pos, 0, &mut save_progress)
         .map_err(|e| e.to_string())?;
@@ -4395,6 +4488,7 @@ fn compress_aura_pw_m(
     progress_reporter.report_partial(&output_name, AURA_SYNC_STAGE, None, output_pos);
     archive_sync_all(&out_f).map_err(|e| e.to_string())?;
     drop(out_f);
+    progress_reporter.report_partial(&output_name, AURA_FINALIZE_STAGE, None, output_pos);
     // успех — атомарно подменяем целевой файл; guard гасим до rename
     let renamed = std::fs::rename(&guard.0, out)
         .map_err(|e| format!("{} → {}: {e}", tmp.display(), out.display()));
@@ -4402,7 +4496,8 @@ fn compress_aura_pw_m(
         std::mem::forget(guard);
     }
     renamed?;
-    report_progress(&output_name, "Упаковка", None, true);
+    // После подмены файла прогресс больше не шлём: операция уже завершена,
+    // а событие «Упаковка» откатывало бы подпись с «Завершения» назад.
     Ok(())
 }
 
@@ -4788,6 +4883,94 @@ pub fn append_aura_m_with_removals(
     append_aura_secret_m_with_removals(path, files, level, secret.as_ref(), method, remove)
 }
 
+/// Переименование записи .aura переписью только футера (чанки не трогаются):
+/// имена в индексе заменяются с учётом префикса папки, tombstones для новых
+/// имён снимаются (как при повторном добавлении в append). Секрет — как у
+/// delete-only append: футер подписывается MAC-ключом открытого индекса.
+pub fn rename_aura_secret_m(
+    path: &Path,
+    old_name: &str,
+    new_name: &str,
+    secret: Option<&AuraSecret>,
+) -> Result<(), String> {
+    fn normalize(raw: &str) -> Result<String, String> {
+        let mut normalized = normalize_tombstone_names(&[raw.to_string()])?;
+        let name = normalized.pop().unwrap_or_default();
+        let trimmed = name.trim_end_matches('/').to_string();
+        if trimmed.is_empty() || trimmed == "." {
+            return Err("Пустое имя записи".into());
+        }
+        for part in trimmed.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err("Недопустимое имя записи".into());
+            }
+        }
+        Ok(trimmed)
+    }
+    // Совпадение по префиксу компонента пути (ASCII-без регистра: имена
+    // в индексе хранятся в исходном регистре, срез по длине префикса
+    // безопасен — совпадающие не-ASCII байты обязаны совпасть точно).
+    fn prefix_matches(trimmed: &str, prefix: &str) -> bool {
+        trimmed.len() >= prefix.len()
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && (trimmed.len() == prefix.len() || trimmed[prefix.len()..].starts_with('/'))
+    }
+
+    let old = normalize(old_name)?;
+    let new = normalize(new_name)?;
+    if old == new {
+        return Ok(());
+    }
+    if prefix_matches(&new, &old) && new.len() > old.len() {
+        return Err("Нельзя переименовать запись внутрь себя".into());
+    }
+    let (index, fo, fl) = open_index_secret(path, secret)?;
+    validate_secret_mode(&index, secret)?;
+    let mut matched_any = false;
+    let mut merged_files: Vec<AuraFileRef> = Vec::with_capacity(index.files.len());
+    let mut added_names: Vec<String> = Vec::new();
+    for f in &index.files {
+        let trimmed = f.name.trim_end_matches('/');
+        if prefix_matches(trimmed, &old) {
+            matched_any = true;
+            let renamed_trimmed = format!("{}{}", new, &trimmed[old.len()..]);
+            let renamed = if f.is_dir || f.name.ends_with('/') {
+                format!("{renamed_trimmed}/")
+            } else {
+                renamed_trimmed
+            };
+            if !f.is_dir {
+                added_names.push(renamed.clone());
+            }
+            merged_files.push(AuraFileRef {
+                name: renamed,
+                ..f.clone()
+            });
+        } else {
+            if prefix_matches(trimmed, &new) {
+                return Err(format!("Запись «{new}» уже есть в архиве"));
+            }
+            merged_files.push(f.clone());
+        }
+    }
+    if !matched_any {
+        return Err(format!("Запись «{old}» не найдена в архиве"));
+    }
+    let added_refs: Vec<&str> = added_names.iter().map(|s| s.as_str()).collect();
+    let tombstones = merge_tombstones(&index.tombstones, &[], &added_refs);
+    let (_, _, sink_start) = prepare_append(path, &index, (fo, fl), index.crypto_key.as_ref())?;
+    finish_footer_only_append(
+        path,
+        &index,
+        merged_files,
+        index.chunks.clone(),
+        tombstones,
+        &index.sections,
+        sink_start,
+        index.crypto_key.as_ref(),
+    )
+}
+
 /// Раунд 58 (33): то же с явным секретом (пароль или ML-KEM-ключ).
 pub fn append_aura_secret_m_with_removals(
     path: &Path,
@@ -4991,9 +5174,17 @@ pub fn gc_aura_secret(
     // BLAKE3 чанков, precomp-PNG восстановится, mtime сохранится
     let exdir = tempfile::tempdir().map_err(|e| format!("GC: tempdir: {e}"))?;
     extract_selected_aura_secret(path, exdir.path(), &index, &indices, secret)?;
-    let entries: Vec<(String, bool, PathBuf, Option<u64>)> = live
+    let entries: Vec<AuraEntry> = live
         .iter()
-        .map(|(f, rel)| (f.name.clone(), f.is_dir, exdir.path().join(rel), f.mtime_ft))
+        .map(|(f, rel)| {
+            (
+                f.name.clone(),
+                f.is_dir,
+                exdir.path().join(rel),
+                f.mtime_ft,
+                None,
+            )
+        })
         .collect();
 
     // 3) криптоплан нового архива: тот же режим защиты; свежая соль/DEK
@@ -5007,7 +5198,7 @@ pub fn gc_aura_secret(
             Some(plan_kem(&[pk])?)
         }
         // Раунд 58 (57), аудит K-8: перепаковка под чужой публичный ключ
-        Some(AuraSecret::MlKemPk(pk)) => Some(plan_kem(&[pk.clone()])?),
+        Some(AuraSecret::MlKemPk(pk)) => Some(plan_kem(std::slice::from_ref(pk))?),
     };
     let crypto_params = plan.as_ref().map(|p| p.params.clone());
     let crypto_flags = if crypto_params.is_some() {
@@ -5245,14 +5436,13 @@ fn resolve_index_key(
 /// Раунд 58 (33): только ВАЛИДАЦИЯ секрета (без резолва ключа) — для
 /// операций, не требующих доступа к чанкам (удаление-only append).
 fn validate_secret_mode(index: &AuraIndex, secret: Option<&AuraSecret>) -> Result<(), String> {
-    if index.crypto.is_none() {
+    let Some(crypto) = &index.crypto else {
         if secret.is_some() {
             return Err("Архив не зашифрован — пароль/ключ не применяются".into());
         }
         return Ok(());
-    }
-    let mode = &index.crypto.as_ref().unwrap().mode;
-    match (mode, secret) {
+    };
+    match (&crypto.mode, secret) {
         (CryptoMode::Argon2, Some(AuraSecret::Password(_)))
         | (CryptoMode::MlKem768, Some(AuraSecret::MlKem(_))) => Ok(()),
         (_, Some(_)) => Err("Секрет не соответствует режиму защиты архива".into()),
@@ -5563,7 +5753,7 @@ pub fn extract_aura_secret(
         // buffer is written/dropped. A bounded result channel alone is not
         // enough because the receiver can move results into `ready` and free
         // the channel while an earlier chunk is still running.
-        let worker_count = workers_extract().min(MAX_EXTRACT_WINDOW).max(1);
+        let worker_count = workers_extract().clamp(1, MAX_EXTRACT_WINDOW);
         let cap = worker_count;
         let (tx, rx) = std::sync::mpsc::sync_channel::<(
             usize,
@@ -5571,7 +5761,8 @@ pub fn extract_aura_secret(
         )>(cap);
         let (permit_tx, permit_rx) = std::sync::mpsc::sync_channel::<()>(cap);
         for _ in 0..cap {
-            permit_tx.send(()).expect("permit receiver is alive");
+            // Приёмник ещё жив (локальная переменная), буфер ровно на cap.
+            let _ = permit_tx.send(());
         }
         let permit_rx = std::sync::Arc::new(std::sync::Mutex::new(permit_rx));
         for _ in 0..worker_count {
@@ -5592,7 +5783,7 @@ pub fn extract_aura_secret(
             let offsets = offsets.clone();
             let crypto = crypto.clone();
             s.spawn(move || loop {
-                if permit_rx.lock().unwrap().recv().is_err() {
+                if permit_rx.lock_recover().recv().is_err() {
                     break;
                 }
                 let permit = ExtractChunkPermit::new(permit_tx.clone());
@@ -5654,10 +5845,10 @@ pub fn extract_aura_secret(
                 if precomp {
                     append_precomp_blob(&mut blob, &data[lo..hi])?;
                 } else {
-                    out_f
+                    let out = out_f
                         .as_mut()
-                        .unwrap()
-                        .write_all(&data[lo..hi])
+                        .ok_or_else(|| format!("Внутренняя ошибка извлечения ({})", f.name))?;
+                    out.write_all(&data[lo..hi])
                         .map_err(|e| format!("{}: {e}", f.name))?;
                 }
             }
@@ -5683,11 +5874,11 @@ pub fn extract_aura_secret(
         drop(fin_tx);
         // Ошибки финализации (rename/время) важны не меньше ошибок записи:
         // ждём осушения очереди и объединяем результаты.
-        let fin_res = match finisher.join() {
+
+        match finisher.join() {
             Ok(res) => res,
             Err(_) => Err("Поток финализации прерван".to_string()),
-        };
-        fin_res
+        }
     })
 }
 
@@ -5766,10 +5957,10 @@ fn extract_aura_dedup(
             if precomp {
                 append_precomp_blob(&mut blob, &data[lo..hi])?;
             } else {
-                out_f
+                let out = out_f
                     .as_mut()
-                    .unwrap()
-                    .write_all(&data[lo..hi])
+                    .ok_or_else(|| format!("Внутренняя ошибка извлечения ({})", f.name))?;
+                out.write_all(&data[lo..hi])
                     .map_err(|e| format!("{}: {e}", f.name))?;
             }
         }
@@ -5875,83 +6066,378 @@ pub fn extract_selected_aura_secret(
                 .map_err(|e| format!("{}: {e}", f.name))?;
         }
     }
-    // Decode selected chunks on demand into a byte-capped FIFO cache. The old
-    // implementation joined all workers into a HashMap before writing any
-    // output, so memory scaled with the entire selected archive.
+    // Декодирование выбранных чанков — параллельный префетч: воркеры
+    // разбирают уникальные чанки из списка первого использования, писатель
+    // идёт по файлам последовательно и берёт чанки из кэша. Память ограничена
+    // бюджетом байт (как прежний FIFO-кэш): резерв до декодирования,
+    // освобождение при вытеснении из кэша писателем. Вытесненный чанк,
+    // понадобившийся снова, писатель декодирует синхронно сам.
     let file_len = crate::volumes::AuraReader::open(path)?.total_len()?;
-    let offsets = prepare_chunks(index, file_len)?;
-    let crypto = resolve_index_key(index, secret)?;
-    let mut fh = super::volumes::AuraReader::open(path)?;
-    const CACHE_CAP: usize = 160 * 1024 * 1024;
-    let mut cache = FifoChunkCache::new(CACHE_CAP);
-    for f in &need {
-        if f.is_dir {
-            continue;
-        }
-        if safe_rel(Path::new(""), &f.name).is_none() {
-            eprintln!("aura: пропускаю запись с недопустимым именем: {}", f.name);
-            continue;
-        }
-        // этап 7: precomp-PNG — собираем блоб, затем восстанавливаем PNG
-        let precomp = f.precomp_png;
-        let mut blob = Vec::new();
-        let mut out_f: Option<OutFile> = if precomp {
-            None
-        } else {
-            Some(new_out_file(&root, &f.name, f.mtime_ft)?)
-        };
-        for r in &f.refs {
-            if r.len == 0 {
-                continue;
-            }
-            let ci = r.chunk as usize;
-            if cache.get(ci).is_none() {
-                let expected = index
-                    .chunks
-                    .get(ci)
-                    .ok_or_else(|| {
-                        format!("Повреждённый индекс .aura (чанк {} отсутствует)", r.chunk)
-                    })?
-                    .orig_len as usize;
-                cache.reserve_for(expected);
-                let decoded = read_chunk_fh(&mut fh, index, ci, &offsets, crypto.as_ref())?;
-                let decoded_bytes = decoded.len();
-                cache.insert(ci, decoded, decoded_bytes);
-            }
-            let d = cache
-                .get(ci)
-                .ok_or_else(|| format!("Чанк {} не прочитан", r.chunk))?;
-            let lo = r.offset as usize;
-            let hi = (r.offset + r.len as u64) as usize;
-            if hi > d.len() {
-                return Err(format!(
-                    "Повреждённый индекс .aura (границы записи {})",
-                    f.name
-                ));
-            }
-            if precomp {
-                append_precomp_blob(&mut blob, &d[lo..hi])?;
-            } else {
-                out_f
-                    .as_mut()
-                    .unwrap()
-                    .write_all(&d[lo..hi])
-                    .map_err(|e| format!("{}: {e}", f.name))?;
+    let offsets = std::sync::Arc::new(prepare_chunks(index, file_len)?);
+    let crypto = std::sync::Arc::new(resolve_index_key(index, secret)?);
+    let mut need_chunks: Vec<usize> = Vec::new();
+    {
+        let mut seen = std::collections::HashSet::new();
+        for f in &need {
+            for r in &f.refs {
+                let ci = r.chunk as usize;
+                if seen.insert(ci) {
+                    if ci >= index.chunks.len() {
+                        return Err(format!(
+                            "Повреждённый индекс .aura (чанк {} отсутствует)",
+                            r.chunk
+                        ));
+                    }
+                    need_chunks.push(ci);
+                }
             }
         }
-        if precomp {
-            let png = restore_precomp_png(&blob, f.size).map_err(|e| format!("{}: {e}", f.name))?;
-            let mut of = new_out_file(&root, &f.name, f.mtime_ft)?;
-            of.write_all(&png).map_err(|e| format!("{}: {e}", f.name))?;
-            of.finish().map_err(|e| format!("{}: {e}", f.name))?;
-        }
-        if let Some(out) = out_f {
-            out.finish().map_err(|e| format!("{}: {e}", f.name))?;
-        }
-        // CORE-04: без sync_all на каждый файл
-        report_progress(&f.name, "Извлечение", Some(f.size), true);
     }
-    Ok(())
+    const DECODE_BUDGET: usize = 160 * 1024 * 1024;
+    struct ByteBudget {
+        used: std::sync::Mutex<usize>,
+        cv: std::sync::Condvar,
+    }
+    impl ByteBudget {
+        fn reserve(&self, n: usize, stop: &std::sync::atomic::AtomicBool) -> bool {
+            let mut u = self.used.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                if *u + n <= DECODE_BUDGET || *u == 0 {
+                    *u += n;
+                    return true;
+                }
+                u = self.cv.wait(u).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        fn release(&self, n: usize) {
+            let mut u = self.used.lock().unwrap_or_else(|p| p.into_inner());
+            *u = u.saturating_sub(n);
+            self.cv.notify_all();
+        }
+        fn wake_all(&self) {
+            self.cv.notify_all();
+        }
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let budget = ByteBudget {
+        used: std::sync::Mutex::new(0),
+        cv: std::sync::Condvar::new(),
+    };
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let worker_count = workers_extract()
+        .clamp(1, MAX_EXTRACT_WINDOW)
+        .min(need_chunks.len().max(1));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(
+        usize,
+        Result<zeroize::Zeroizing<Vec<u8>>, String>,
+    )>(worker_count * 2);
+    let mut fh = crate::volumes::AuraReader::open(path)?;
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let next_chunk = &next_chunk;
+            let need_chunks = &need_chunks;
+            let budget = &budget;
+            let stop = &stop;
+            let first_error = &first_error;
+            let offsets = &offsets;
+            let crypto = &crypto;
+            s.spawn(move || {
+                let mut fh = match crate::volumes::AuraReader::open(path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut fe = first_error.lock().unwrap_or_else(|p| p.into_inner());
+                        if fe.is_none() {
+                            *fe = Some(e);
+                        }
+                        return;
+                    }
+                };
+                loop {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let k = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&ci) = need_chunks.get(k) else {
+                        break;
+                    };
+                    let orig = index.chunks[ci].orig_len as usize;
+                    if !budget.reserve(orig, stop) {
+                        break;
+                    }
+                    match read_chunk_fh(
+                        &mut fh,
+                        index,
+                        ci,
+                        offsets,
+                        match &**crypto {
+                            Some(v) => Some(v),
+                            None => None,
+                        },
+                    ) {
+                        Ok(bytes) => {
+                            if tx.send((ci, Ok(bytes))).is_err() {
+                                budget.release(orig);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            budget.release(orig);
+                            {
+                                let mut fe = first_error.lock().unwrap_or_else(|p| p.into_inner());
+                                if fe.is_none() {
+                                    *fe = Some(e.clone());
+                                }
+                            }
+                            let _ = tx.send((ci, Err(e)));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut writer = || -> Result<(), String> {
+            struct Cache {
+                map: std::collections::HashMap<usize, zeroize::Zeroizing<Vec<u8>>>,
+                order: std::collections::VecDeque<usize>,
+                reserved: std::collections::HashSet<usize>,
+                bytes: usize,
+            }
+            impl Cache {
+                fn insert(
+                    &mut self,
+                    ci: usize,
+                    data: zeroize::Zeroizing<Vec<u8>>,
+                    is_reserved: bool,
+                    budget: &ByteBudget,
+                    index: &AuraIndex,
+                ) {
+                    if self.map.contains_key(&ci) {
+                        if is_reserved {
+                            budget.release(index.chunks[ci].orig_len as usize);
+                        }
+                        return;
+                    }
+                    self.bytes += data.len();
+                    self.order.push_back(ci);
+                    if is_reserved {
+                        self.reserved.insert(ci);
+                    }
+                    self.map.insert(ci, data);
+                }
+                fn remove_one(
+                    &mut self,
+                    ci: usize,
+                    budget: &ByteBudget,
+                    index: &AuraIndex,
+                ) -> bool {
+                    let Some(data) = self.map.remove(&ci) else {
+                        return false;
+                    };
+                    self.bytes = self.bytes.saturating_sub(data.len());
+                    self.order.retain(|&x| x != ci);
+                    if self.reserved.remove(&ci) {
+                        budget.release(index.chunks[ci].orig_len as usize);
+                    }
+                    true
+                }
+                fn evict(
+                    &mut self,
+                    budget: &ByteBudget,
+                    index: &AuraIndex,
+                    guard: &std::collections::HashSet<usize>,
+                ) {
+                    while self.bytes > DECODE_BUDGET {
+                        let victim = self.order.iter().copied().find(|ci| !guard.contains(ci));
+                        match victim {
+                            Some(ci) => {
+                                self.remove_one(ci, budget, index);
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                fn evict_any_except(
+                    &mut self,
+                    budget: &ByteBudget,
+                    index: &AuraIndex,
+                    except: usize,
+                ) -> bool {
+                    let victim = self.order.iter().copied().find(|&ci| ci != except);
+                    match victim {
+                        Some(ci) => self.remove_one(ci, budget, index),
+                        None => false,
+                    }
+                }
+                /// Освободить место под чанк `except` размером `need`:
+                /// вытеснять старейшие, кроме защищаемого. Нужно, чтобы
+                /// воркеры, ждущие резерв бюджета, могли двинуться дальше.
+                fn make_room(
+                    &mut self,
+                    budget: &ByteBudget,
+                    index: &AuraIndex,
+                    except: usize,
+                    need: usize,
+                ) {
+                    while self.bytes + need > DECODE_BUDGET {
+                        if !self.evict_any_except(budget, index, except) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut cache = Cache {
+                map: std::collections::HashMap::new(),
+                order: std::collections::VecDeque::new(),
+                reserved: std::collections::HashSet::new(),
+                bytes: 0,
+            };
+            let mut pending: std::collections::HashSet<usize> =
+                need_chunks.iter().copied().collect();
+            for f in &need {
+                if f.is_dir {
+                    continue;
+                }
+                if safe_rel(Path::new(""), &f.name).is_none() {
+                    eprintln!("aura: пропускаю запись с недопустимым именем: {}", f.name);
+                    continue;
+                }
+                // этап 7: precomp-PNG — собираем блоб, затем восстанавливаем PNG
+                let precomp = f.precomp_png;
+                let mut blob = Vec::new();
+                let mut out_f: Option<OutFile> = if precomp {
+                    None
+                } else {
+                    Some(new_out_file(&root, &f.name, f.mtime_ft)?)
+                };
+                for r in &f.refs {
+                    if r.len == 0 {
+                        continue;
+                    }
+                    let ci = r.chunk as usize;
+                    if !cache.map.contains_key(&ci) {
+                        let orig_len = index
+                            .chunks
+                            .get(ci)
+                            .ok_or_else(|| {
+                                format!("Повреждённый индекс .aura (чанк {} отсутствует)", r.chunk)
+                            })?
+                            .orig_len as usize;
+                        // Сначала освободить бюджет воркерам, затем разобрать уже
+                        // готовые результаты и дождаться именно этот чанк.
+                        cache.make_room(&budget, index, ci, orig_len);
+                        while let Ok((rci, res)) = rx.try_recv() {
+                            pending.remove(&rci);
+                            match res {
+                                Ok(data) => {
+                                    cache.insert(rci, data, true, &budget, index);
+                                    cache.evict(
+                                        &budget,
+                                        index,
+                                        &std::collections::HashSet::from([ci]),
+                                    );
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            if cache.map.contains_key(&ci) {
+                                break;
+                            }
+                        }
+                        while !cache.map.contains_key(&ci) {
+                            match rx.recv() {
+                                Ok((rci, res)) => {
+                                    pending.remove(&rci);
+                                    match res {
+                                        Ok(data) => {
+                                            cache.insert(rci, data, true, &budget, index);
+                                            cache.evict(
+                                                &budget,
+                                                index,
+                                                &std::collections::HashSet::from([ci]),
+                                            );
+                                            cache.make_room(&budget, index, ci, orig_len);
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if !cache.map.contains_key(&ci) {
+                            // Воркеры недоступны/завершились (или результат потерян):
+                            // синхронно читаем сами. Дубль воркера позже придёт в
+                            // канал и будет отброшен writer-дренажом с release резерва.
+                            let decoded = read_chunk_fh(
+                                &mut fh,
+                                index,
+                                ci,
+                                &offsets,
+                                match &*crypto {
+                                    Some(v) => Some(v),
+                                    None => None,
+                                },
+                            )?;
+                            cache.insert(ci, decoded, false, &budget, index);
+                            cache.evict(&budget, index, &std::collections::HashSet::from([ci]));
+                        }
+                    }
+                    let d = cache
+                        .map
+                        .get(&ci)
+                        .ok_or_else(|| format!("Чанк {} не прочитан", r.chunk))?;
+                    let lo = r.offset as usize;
+                    let hi = (r.offset + r.len as u64) as usize;
+                    if hi > d.len() {
+                        return Err(format!(
+                            "Повреждённый индекс .aura (границы записи {})",
+                            f.name
+                        ));
+                    }
+                    if precomp {
+                        append_precomp_blob(&mut blob, &d[lo..hi])?;
+                    } else {
+                        let out = out_f
+                            .as_mut()
+                            .ok_or_else(|| format!("Внутренняя ошибка извлечения ({})", f.name))?;
+                        out.write_all(&d[lo..hi])
+                            .map_err(|e| format!("{}: {e}", f.name))?;
+                    }
+                }
+                if precomp {
+                    let png = restore_precomp_png(&blob, f.size)
+                        .map_err(|e| format!("{}: {e}", f.name))?;
+                    let mut of = new_out_file(&root, &f.name, f.mtime_ft)?;
+                    of.write_all(&png).map_err(|e| format!("{}: {e}", f.name))?;
+                    of.finish().map_err(|e| format!("{}: {e}", f.name))?;
+                }
+                if let Some(out) = out_f {
+                    out.finish().map_err(|e| format!("{}: {e}", f.name))?;
+                }
+                // CORE-04: без sync_all на каждый файл
+                report_progress(&f.name, "Извлечение", Some(f.size), true);
+            }
+            Ok(())
+        };
+        let result = writer();
+        // Остановить префетч и разбудить ждущих резерв воркеров, затем
+        // дренировать канал: воркеры, заблокированные на отправке в полный
+        // sync_channel, смогут завершиться, а scope — их дождаться.
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        budget.wake_all();
+        while let Ok((ci, res)) = rx.recv() {
+            if res.is_ok() {
+                if let Some(chunk) = index.chunks.get(ci) {
+                    budget.release(chunk.orig_len as usize);
+                }
+            }
+        }
+        result
+    })
 }
 
 /// Проверка целостности: BLAKE3 всех чанков (параллельно, гигабайты/с).
@@ -6084,6 +6570,59 @@ mod tests {
     }
 
     #[test]
+    fn archive_save_reports_final_phases_in_order_and_stops_after_replace() {
+        use std::sync::{Arc, Mutex};
+
+        let d = tmp_dir("final_phases");
+        let src = d.join("data.bin");
+        std::fs::write(&src, vec![0xC7_u8; 400 * 1024]).unwrap();
+        let out = d.join("phases.aura");
+
+        let stages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let handler_stages = stages.clone();
+        let session = aura_arc::progress::ProgressSession::new(Arc::new(move |info| {
+            handler_stages.lock_recover().push(info.stage.clone());
+        }));
+        let scope = session.enter();
+        compress_aura(std::slice::from_ref(&src), &out, 3).unwrap();
+        drop(scope);
+
+        let stages = stages.lock_recover().clone();
+        let position = |stage: &str| {
+            stages
+                .iter()
+                .position(|seen| seen == stage)
+                .unwrap_or_else(|| panic!("этап {stage} не отправлен: {stages:?}"))
+        };
+        let index = position(AURA_INDEX_STAGE);
+        let sync = position(AURA_SYNC_STAGE);
+        let finalize = position(AURA_FINALIZE_STAGE);
+        // «Сохранение архива» законно идёт раньше индекса: писатель ещё
+        // дописывает очередь чанков, пока чтение уже завершено.
+        assert!(
+            stages[..index].iter().any(|seen| seen == AURA_SAVE_STAGE),
+            "запись архива не показана до индекса: {stages:?}"
+        );
+        assert!(
+            index < sync && sync < finalize,
+            "финальные этапы перепутаны: {stages:?}"
+        );
+        // После атомарной замены файла прогресс не шлётся: иначе окно
+        // откатилось бы с «Завершения» назад к «Упаковке» перед «Готово».
+        assert_eq!(
+            stages.last().map(String::as_str),
+            Some(AURA_FINALIZE_STAGE),
+            "лишнее событие после замены файла: {stages:?}"
+        );
+        assert!(
+            !stages[finalize..].contains(&"Упаковка".to_string()),
+            "«Упаковка» после завершения: {stages:?}"
+        );
+        assert!(out.is_file());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn reorder_window_backpressures_until_results_are_written_in_order() {
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc::TryRecvError;
@@ -6127,6 +6666,32 @@ mod tests {
     }
 
     #[test]
+    fn solid_chunk_snapshot_keeps_history_for_odd_chunks_only() {
+        let mut prev: Option<std::sync::Arc<Vec<u8>>> = None;
+        for seq in 0..6usize {
+            let data = vec![seq as u8; 8];
+            let history = if seq % 2 == 1 { prev.take() } else { None };
+            let snapshot = solid_chunk_snapshot(seq, &data);
+            if seq % 2 == 1 {
+                let history = history.expect("нечётный чанк должен видеть предыдущий чётный");
+                assert_eq!(history.as_slice(), &[seq as u8 - 1; 8]);
+                assert!(snapshot.is_none(), "нечётный snapshot не нужен");
+            } else {
+                assert!(history.is_none());
+                assert_eq!(
+                    snapshot.as_deref().map(Vec::as_slice),
+                    Some(data.as_slice())
+                );
+            }
+            prev = snapshot;
+        }
+        assert!(
+            prev.is_none(),
+            "последний чанк не должен удерживать snapshot"
+        );
+    }
+
+    #[test]
     fn waiting_reader_stops_promptly_when_cancellation_is_signalled() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
@@ -6160,7 +6725,7 @@ mod tests {
             }
         }));
         let _scope = session.enter();
-        let entries = vec![("large.bin".to_string(), false, src, None)];
+        let entries = vec![("large.bin".to_string(), false, src, None, None)];
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pack_entries(
                 &entries,
@@ -6223,7 +6788,7 @@ mod tests {
             Some(Arc::new(move || check_cancelled.load(Ordering::SeqCst))),
         );
         let _scope = session.enter();
-        let entries = vec![("large.bin".to_string(), false, src, None)];
+        let entries = vec![("large.bin".to_string(), false, src, None, None)];
         let result = pack_entries(
             &entries,
             CodecCfg {
@@ -6277,7 +6842,7 @@ mod tests {
             }
         }));
         let scope = session.enter();
-        let entries = vec![("large.bin".to_string(), false, src, None)];
+        let entries = vec![("large.bin".to_string(), false, src, None, None)];
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pack_dedup(
                 &entries,
@@ -6332,7 +6897,7 @@ mod tests {
         std::fs::write(src.join("empty.txt"), "").unwrap();
 
         let arc = d.join("test.aura");
-        compress_aura(&[src.clone()], &arc, 6).expect("сжатие");
+        compress_aura(std::slice::from_ref(&src), &arc, 6).expect("сжатие");
 
         // открытие: O(1), список совпадает
         let (index, _, _) = open_index(&arc).expect("индекс");
@@ -6405,7 +6970,7 @@ mod hostile_tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("ok.txt"), "данные").unwrap();
         let arc = d.join("good.aura");
-        compress_aura(&[src.clone()], &arc, 4).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 4).unwrap();
 
         // 1. фантастические счётчики (OOM/overflow без клампов)
         let mut f = Vec::new();
@@ -6658,7 +7223,7 @@ mod hostile_tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("ok.txt"), "данные").unwrap();
         let arc = d.join("good.aura");
-        compress_aura(&[src.clone()], &arc, 4).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 4).unwrap();
 
         // нормальный футер + запись «../жертва.txt»
         let mut f = Vec::new();
@@ -6744,7 +7309,7 @@ mod hostile_tests {
         std::fs::write(src.join("payload.txt"), b"inside archive").unwrap();
 
         let arc = temp.path().join("normal.aura");
-        compress_aura(&[src.clone()], &arc, 4).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 4).unwrap();
         let (index, _, _) = open_index(&arc).unwrap();
         let file_index = index
             .files
@@ -6775,7 +7340,7 @@ mod hostile_tests {
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not change");
 
         let dedup_arc = temp.path().join("dedup.aura");
-        compress_aura_dedup_pw(&[src.clone()], &dedup_arc, 4, None).unwrap();
+        compress_aura_dedup_pw(std::slice::from_ref(&src), &dedup_arc, 4, None).unwrap();
         let (dedup_index, _, _) = open_index(&dedup_arc).unwrap();
         let dedup_file_index = dedup_index
             .files
@@ -6866,7 +7431,7 @@ mod hostile_tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("ok.txt"), "данные").unwrap();
         let arc = d.join("good.aura");
-        compress_aura(&[src.clone()], &arc, 4).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 4).unwrap();
         // побить один байт в футере
         let mut bytes = std::fs::read(&arc).unwrap();
         let (foff, _flen, _tot, _h, _fl) = read_trailer(&bytes).unwrap();
@@ -6927,7 +7492,7 @@ mod crypto_tests {
         let src = d.join("secret.txt");
         std::fs::write(&src, b"top secret payload ".repeat(40000)).unwrap();
         let arc = d.join("enc.aura");
-        compress_aura_pw(&[src.clone()], &arc, 5, Some("пароль123")).unwrap();
+        compress_aura_pw(std::slice::from_ref(&src), &arc, 5, Some("пароль123")).unwrap();
 
         // флаг трейлера установлен
         let (_, _, _, _, flags) = read_trailer(&std::fs::read(&arc).unwrap()).unwrap();
@@ -6963,7 +7528,7 @@ mod crypto_tests {
         let a = d.join("a.txt");
         std::fs::write(&a, b"selected secret ".repeat(20000)).unwrap();
         let arc = d.join("s.aura");
-        compress_aura_pw(&[a.clone()], &arc, 4, Some("верный")).unwrap();
+        compress_aura_pw(std::slice::from_ref(&a), &arc, 4, Some("верный")).unwrap();
         let (index, _, _) =
             open_index_secret(&arc, Some(&AuraSecret::Password("верный".into()))).unwrap();
         let r = extract_selected_aura(&arc, &d.join("out"), &index, &[0], Some("неверный"));
@@ -6983,7 +7548,7 @@ mod crypto_tests {
         let src = d.join("media.bin");
         std::fs::write(&src, vec![0u8; 64 * 1024]).unwrap();
         let arc = d.join("enc0.aura");
-        compress_aura_pw(&[src.clone()], &arc, 0, Some("pw")).unwrap();
+        compress_aura_pw(std::slice::from_ref(&src), &arc, 0, Some("pw")).unwrap();
         let (index, _, _) =
             open_index_secret(&arc, Some(&AuraSecret::Password("pw".into()))).unwrap();
         extract_aura(&arc, &d.join("out"), &index, Some("pw")).unwrap();
@@ -7011,10 +7576,10 @@ mod append_tests {
         std::fs::write(&a, b"AAA".repeat(50000)).unwrap();
         std::fs::write(&b, b"BBB".repeat(50000)).unwrap();
         let arc = d.join("app.aura");
-        compress_aura(&[a.clone()], &arc, 4).unwrap();
+        compress_aura(std::slice::from_ref(&a), &arc, 4).unwrap();
 
         // добавляем второй файл
-        append_aura(&arc, &[b.clone()], 4, None).unwrap();
+        append_aura(&arc, std::slice::from_ref(&b), 4, None).unwrap();
         let (index, _, _) = open_index(&arc).unwrap();
         let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
         assert!(
@@ -7037,7 +7602,7 @@ mod append_tests {
 
         // замена по имени: добавляем a.txt заново — старая запись уходит
         std::fs::write(&a, b"CCC-new").unwrap();
-        append_aura(&arc, &[a.clone()], 4, None).unwrap();
+        append_aura(&arc, std::slice::from_ref(&a), 4, None).unwrap();
         let (index2, _, _) = open_index(&arc).unwrap();
         assert_eq!(index2.totals().1, 2, "дубликат заменён");
         extract_aura(&arc, &d.join("out2"), &index2, None).unwrap();
@@ -7091,7 +7656,7 @@ mod append_tests {
         // tombstone переживает следующий append (b.txt всё ещё удалён)
         let c = d.join("c.txt");
         std::fs::write(&c, b"CCC".repeat(1000)).unwrap();
-        append_aura(&arc, &[c.clone()], 4, None).unwrap();
+        append_aura(&arc, std::slice::from_ref(&c), 4, None).unwrap();
         let (index2, _, _) = open_index(&arc).unwrap();
         assert!(index2.tombstones.contains(&"b.txt".to_string()));
         let names2: Vec<&str> = index2.files.iter().map(|f| f.name.as_str()).collect();
@@ -7100,7 +7665,7 @@ mod append_tests {
 
         // повторное добавление b.txt: запись оживает (tombstone гасится)
         std::fs::write(&b, b"BBB-new".repeat(10)).unwrap();
-        append_aura(&arc, &[b.clone()], 4, None).unwrap();
+        append_aura(&arc, std::slice::from_ref(&b), 4, None).unwrap();
         let (index3, _, _) = open_index(&arc).unwrap();
         let names3: Vec<&str> = index3.files.iter().map(|f| f.name.as_str()).collect();
         assert!(
@@ -7167,7 +7732,7 @@ mod append_tests {
         let len_before = std::fs::metadata(&arc).unwrap().len();
         let c = d.join("dup2.txt");
         std::fs::write(&c, b"AAA".repeat(60_000)).unwrap();
-        append_aura(&arc, &[c.clone()], 4, None).unwrap();
+        append_aura(&arc, std::slice::from_ref(&c), 4, None).unwrap();
         let len_after = std::fs::metadata(&arc).unwrap().len();
         assert!(
             len_after - len_before < 4096,
@@ -7176,6 +7741,94 @@ mod append_tests {
         let (index2, _, _) = open_index(&arc).unwrap();
         let names2: Vec<&str> = index2.files.iter().map(|f| f.name.as_str()).collect();
         assert!(names2.contains(&"dup2.txt") && !names2.contains(&"dup.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_footer_only_roundtrip() {
+        // Переименование записью только футера: файл, папка целиком,
+        // коллизия запрещена, переименование на tombstone-имя оживляет его.
+        let d = std::env::temp_dir().join(format!("aura_rename_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("docs").join("sub")).unwrap();
+        std::fs::write(d.join("a.txt"), b"AAA".repeat(10_000)).unwrap();
+        std::fs::write(d.join("gone.txt"), b"GGG".repeat(10_000)).unwrap();
+        std::fs::write(d.join("docs").join("inner.txt"), b"III".repeat(10_000)).unwrap();
+        std::fs::write(
+            d.join("docs").join("sub").join("deep.txt"),
+            b"DDD".repeat(10_000),
+        )
+        .unwrap();
+        let arc = d.join("ren.aura");
+        compress_aura(
+            &[d.join("a.txt"), d.join("gone.txt"), d.join("docs")],
+            &arc,
+            4,
+        )
+        .unwrap();
+
+        // файл во вложенной папке
+        rename_aura_secret_m(&arc, "docs/inner.txt", "docs/renamed.txt", None).unwrap();
+        let (index, _, _) = open_index(&arc).unwrap();
+        let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(
+            names.contains(&"docs/renamed.txt"),
+            "файл переименован: {names:?}"
+        );
+        assert!(!names.contains(&"docs/inner.txt"));
+        verify_aura(&arc, &index, None).expect("целостность после rename файла");
+
+        // коллизия с существующей записью — ошибка, архив не изменён
+        assert!(rename_aura_secret_m(&arc, "a.txt", "docs/renamed.txt", None).is_err());
+        let (index, _, _) = open_index(&arc).unwrap();
+        assert!(index.files.iter().any(|f| f.name == "a.txt"));
+        assert!(index.files.iter().any(|f| f.name == "docs/renamed.txt"));
+
+        // папка целиком: все вложенные записи переезжают префиксом
+        rename_aura_secret_m(&arc, "docs", "papers", None).unwrap();
+        let (index, _, _) = open_index(&arc).unwrap();
+        let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"papers/renamed.txt"), "{names:?}");
+        assert!(names.contains(&"papers/sub/deep.txt"), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("docs/")), "{names:?}");
+        extract_aura(&arc, &d.join("out1"), &index, None).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("out1").join("papers").join("renamed.txt")).unwrap(),
+            b"III".repeat(10_000)
+        );
+        verify_aura(&arc, &index, None).expect("целостность после rename папки");
+
+        // переименование НЕсуществующей записи — ошибка
+        assert!(rename_aura_secret_m(&arc, "no-such.txt", "x.txt", None).is_err());
+
+        // tombstone: удаляем gone.txt, затем переименовываем a.txt на это имя —
+        // запись обязана остаться видимой (tombstone снят слиянием)
+        append_aura_m_with_removals(
+            &arc,
+            &[],
+            4,
+            None,
+            CompressMethod::Hybr,
+            &["gone.txt".to_string()],
+        )
+        .unwrap();
+        rename_aura_secret_m(&arc, "a.txt", "gone.txt", None).unwrap();
+        let (index, _, _) = open_index(&arc).unwrap();
+        let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(
+            names.contains(&"gone.txt"),
+            "переименованная видна: {names:?}"
+        );
+        assert!(
+            !index.tombstones.contains(&"gone.txt".to_string()),
+            "tombstone снят для нового имени"
+        );
+        extract_aura(&arc, &d.join("out2"), &index, None).unwrap();
+        assert_eq!(
+            std::fs::read(d.join("out2").join("gone.txt")).unwrap(),
+            b"AAA".repeat(10_000)
+        );
+        verify_aura(&arc, &index, None).expect("целостность после rename на tombstone");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -7264,8 +7917,13 @@ mod append_tests {
             kind: FOOTER_SEC_CRYPTO_ENVELOPE,
             payload: env_payload.clone(),
         };
-        let footer =
-            build_footer(&[file0.clone()], &[], &["gone.txt".to_string()], &[env]).unwrap();
+        let footer = build_footer(
+            std::slice::from_ref(&file0),
+            &[],
+            &["gone.txt".to_string()],
+            &[env],
+        )
+        .unwrap();
         let index = parse_footer(&footer, 0, 0).expect("парсер v5");
         assert!(index.files.is_empty(), "tombstoned запись вычеркнута");
         assert_eq!(index.tombstones, vec!["gone.txt".to_string()]);
@@ -7277,7 +7935,7 @@ mod append_tests {
             kind: FOOTER_SEC_CRYPTO_ENVELOPE,
             payload: vec![0xAA, 0xBB, 0xCC, 0xDD],
         };
-        let footer_bad = build_footer(&[file0.clone()], &[], &[], &[bad]).unwrap();
+        let footer_bad = build_footer(std::slice::from_ref(&file0), &[], &[], &[bad]).unwrap();
         assert!(parse_footer(&footer_bad, 0, 0).is_err());
 
         // обратная совместимость: футер без секций с версией 4 читается
@@ -7307,7 +7965,7 @@ mod append_tests {
         std::fs::write(&a, b"AAA".repeat(50_000)).unwrap();
         let arc = d.join("kem.aura");
         compress_aura_kem(
-            &[a.clone()],
+            std::slice::from_ref(&a),
             &arc,
             4,
             CompressMethod::Hybr,
@@ -7361,7 +8019,7 @@ mod append_tests {
         std::fs::write(&b, b"BBB".repeat(1000)).unwrap();
         append_aura_secret_m_with_removals(
             &arc,
-            &[b.clone()],
+            std::slice::from_ref(&b),
             4,
             Some(&AuraSecret::MlKem(sk.clone())),
             CompressMethod::Hybr,
@@ -7411,11 +8069,11 @@ mod append_tests {
         std::fs::write(&a, b"secret-A".repeat(30000)).unwrap();
         std::fs::write(&b, b"secret-B".repeat(30000)).unwrap();
         let arc = d.join("app.aura");
-        compress_aura_pw(&[a.clone()], &arc, 5, Some("пароль")).unwrap();
+        compress_aura_pw(std::slice::from_ref(&a), &arc, 5, Some("пароль")).unwrap();
 
         // без пароля append невозможен; на незашифрованный — пароль не применяется
-        assert!(append_aura(&arc, &[b.clone()], 5, None).is_err());
-        append_aura(&arc, &[b.clone()], 5, Some("пароль")).unwrap();
+        assert!(append_aura(&arc, std::slice::from_ref(&b), 5, None).is_err());
+        append_aura(&arc, std::slice::from_ref(&b), 5, Some("пароль")).unwrap();
 
         let (index, _, _) =
             open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
@@ -7476,7 +8134,7 @@ mod append_tests {
         let (recovered, _, _) =
             open_index(&arc).expect("old index recovered after interrupted append");
         assert_eq!(recovered.chunks.len(), index.chunks.len());
-        append_aura(&arc, &[next.clone()], 5, Some("pw")).unwrap();
+        append_aura(&arc, std::slice::from_ref(&next), 5, Some("pw")).unwrap();
 
         let (retried, _, _) = open_index(&arc).unwrap();
         let retried_nonce = retried
@@ -7558,7 +8216,7 @@ mod append_tests {
                 "{label}: original entry missing"
             );
 
-            append_aura(&arc, &[next.clone()], 4, None)
+            append_aura(&arc, std::slice::from_ref(&next), 4, None)
                 .unwrap_or_else(|error| panic!("{label}: retry append failed: {error}"));
             let (retried, _, _) = open_index(&arc)
                 .unwrap_or_else(|error| panic!("{label}: retried index failed: {error}"));
@@ -7584,7 +8242,7 @@ mod append_tests {
         std::fs::write(&failed_append, b"uncommitted append payload".repeat(1024)).unwrap();
         std::fs::write(&retry, b"retry append payload".repeat(1024)).unwrap();
         let committed = d.join("committed.aura");
-        compress_aura_pw(&[original.clone()], &committed, 5, Some("pw")).unwrap();
+        compress_aura_pw(std::slice::from_ref(&original), &committed, 5, Some("pw")).unwrap();
         let (before, _, _) =
             open_index_secret(&committed, Some(&AuraSecret::Password("pw".into()))).unwrap();
         append_aura(&committed, &[failed_append], 5, Some("pw")).unwrap();
@@ -7630,7 +8288,7 @@ mod append_tests {
                 "{label}: uncommitted file became visible"
             );
 
-            append_aura(&arc, &[retry.clone()], 5, Some("pw"))
+            append_aura(&arc, std::slice::from_ref(&retry), 5, Some("pw"))
                 .unwrap_or_else(|error| panic!("{label}: retry failed: {error}"));
             let (retried, _, _) = open_index_secret(&arc, Some(&AuraSecret::Password("pw".into())))
                 .unwrap_or_else(|error| panic!("{label}: index after retry failed: {error}"));
@@ -7670,7 +8328,7 @@ mod append_tests {
         std::fs::write(&a, b"AAA".repeat(50000)).unwrap();
         std::fs::write(&b, b"BBB".repeat(50000)).unwrap();
         let arc = d.join("crash.aura");
-        compress_aura(&[a.clone()], &arc, 4).unwrap();
+        compress_aura(std::slice::from_ref(&a), &arc, 4).unwrap();
         let orig_len = std::fs::metadata(&arc).unwrap().len();
 
         // шаг 1: резервная копия (как в append_aura)
@@ -7724,7 +8382,7 @@ mod append_tests {
         let payload = b"SEC".repeat(60000);
         std::fs::write(&a, &payload).unwrap();
         let arc = d.join("crash.aura");
-        compress_aura_pw(&[a.clone()], &arc, 4, Some("пароль")).unwrap();
+        compress_aura_pw(std::slice::from_ref(&a), &arc, 4, Some("пароль")).unwrap();
 
         // шаг 1: резервная копия футера+трейлера (как в append_aura)
         let (fo, fl, _tot, _h, _fl) = read_trailer_file(&arc).unwrap();
@@ -7813,7 +8471,7 @@ mod fec_tests {
         let payload = semi_payload(8, 0x12345678);
         std::fs::write(&src, &payload).unwrap();
         let arc = d.join("fec.aura");
-        compress_aura(&[src.clone()], &arc, 4).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 4).unwrap();
         let (index0, _, _) = open_index(&arc).unwrap();
         assert!(index0.flags & FLAG_HAS_FEC != 0, "флаг FEC установлен");
 
@@ -7837,8 +8495,15 @@ mod fec_tests {
         let payload = super::semi_payload(272, 0x5A17_3C91);
         std::fs::write(&src, &payload).unwrap();
         let arc = d.join("streamed.aura");
-        compress_aura_m(&[src.clone()], &arc, 1, None, CompressMethod::Zstd, false)
-            .expect("streamed pack with FEC");
+        compress_aura_m(
+            std::slice::from_ref(&src),
+            &arc,
+            1,
+            None,
+            CompressMethod::Zstd,
+            false,
+        )
+        .expect("streamed pack with FEC");
 
         let (index, _, _) = open_index(&arc).unwrap();
         assert!(
@@ -7873,7 +8538,7 @@ mod fec_tests {
         let data = semi_payload(10, 0xabcdef01);
         std::fs::write(&src, &data).unwrap();
         let arc = d.join("fec.aura");
-        compress_aura(&[src.clone()], &arc, 4).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 4).unwrap();
 
         // порча трёх субблоков одной группы (> запаса 2) — не восстановится
         corrupt_subblocks(&arc, 0, &[0, 1, 2]);
@@ -7899,8 +8564,8 @@ mod fec_tests {
         std::fs::write(&a, semi_payload(8, 0x22223333)).unwrap();
         std::fs::write(&b, semi_payload(8, 0x44556677)).unwrap();
         let arc = d.join("fec.aura");
-        compress_aura(&[a.clone()], &arc, 4).unwrap();
-        append_aura(&arc, &[b.clone()], 4, None).unwrap();
+        compress_aura(std::slice::from_ref(&a), &arc, 4).unwrap();
+        append_aura(&arc, std::slice::from_ref(&b), 4, None).unwrap();
         let (index, _, _) = open_index(&arc).unwrap();
         assert!(index.flags & FLAG_HAS_FEC != 0);
         // все чанки имеют FEC-блоки
@@ -7927,7 +8592,7 @@ mod fec_tests {
         let payload = rnd_payload(2_000_000, 0xC0FFEE);
         std::fs::write(&src, &payload).unwrap();
         let arc = d.join("rnd.aura");
-        compress_aura(&[src.clone()], &arc, 9).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 9).unwrap();
         let (index, _, _) = open_index(&arc).unwrap();
         assert_eq!(
             index.flags & FLAG_HAS_FEC,
@@ -8045,7 +8710,7 @@ mod dedup_tests {
         let a = d.join("a.bin");
         std::fs::write(&a, &payload).unwrap();
         let arc = d.join("dd.aura");
-        compress_aura_dedup_pw(&[a.clone()], &arc, 4, None).unwrap();
+        compress_aura_dedup_pw(std::slice::from_ref(&a), &arc, 4, None).unwrap();
 
         // выборочное извлечение (порядок чанков произвольный)
         let (index, _, _) = open_index(&arc).unwrap();
@@ -8056,7 +8721,7 @@ mod dedup_tests {
         let b = d.join("b.bin");
         std::fs::write(&b, &payload).unwrap();
         let before = index.chunks.len();
-        append_aura(&arc, &[b.clone()], 4, None).unwrap();
+        append_aura(&arc, std::slice::from_ref(&b), 4, None).unwrap();
         let (index2, _, _) = open_index(&arc).unwrap();
         assert_eq!(
             index2.chunks.len(),
@@ -8086,12 +8751,12 @@ mod dedup_tests {
         std::fs::write(&a, &first).unwrap();
         std::fs::write(&b, &second).unwrap();
         let arc = d.join("dd.aura");
-        compress_aura_dedup_pw(&[a.clone()], &arc, 4, Some("пароль")).unwrap();
+        compress_aura_dedup_pw(std::slice::from_ref(&a), &arc, 4, Some("пароль")).unwrap();
         let (index, _, _) =
             open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         assert!(index.flags & FLAG_ENCRYPTED != 0);
 
-        append_aura(&arc, &[b.clone()], 4, Some("пароль")).unwrap();
+        append_aura(&arc, std::slice::from_ref(&b), 4, Some("пароль")).unwrap();
         let (index2, _, _) =
             open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         assert!(
@@ -8115,7 +8780,7 @@ mod dedup_tests {
         let a = d.join("a.bin");
         std::fs::write(&a, &payload).unwrap();
         let arc = d.join("dd.aura");
-        compress_aura_dedup_pw(&[a.clone()], &arc, 4, Some("пароль")).unwrap();
+        compress_aura_dedup_pw(std::slice::from_ref(&a), &arc, 4, Some("пароль")).unwrap();
         let (index, _, _) =
             open_index_secret(&arc, Some(&AuraSecret::Password("пароль".into()))).unwrap();
         assert!(index.flags & FLAG_ENCRYPTED != 0);
@@ -8153,7 +8818,7 @@ mod dedup_tests {
         let a = d.join("a.bin");
         std::fs::write(&a, &payload).unwrap();
         let arc = d.join("du.aura");
-        compress_aura_dedup_pw(&[a.clone()], &arc, 4, Some("пароль")).unwrap();
+        compress_aura_dedup_pw(std::slice::from_ref(&a), &arc, 4, Some("пароль")).unwrap();
         let uid = [0x5Au8; 16];
         let secret = AuraSecret::Password("пароль".into());
         set_archive_uid(&arc, uid, Some(&secret)).expect("uid с секретом");
@@ -8275,7 +8940,7 @@ mod precomp_png_tests {
         // дельта-сигнал на сканлайнах должен открыть блоб, пока его гасит
         // энтропийный bypass. Порог ослаблен до 100/100, регрессия плотности
         // зафиксирована в DevLog раунда 58 (23).
-        let stored: u64 = index.chunks.iter().map(|c| c.comp_len as u64).sum();
+        let stored: u64 = index.chunks.iter().map(|c| c.comp_len).sum();
         assert!(stored <= png.len() as u64 + 13, "stored={stored}");
         assert!(
             index.files.iter().any(|f| f.precomp_png),
@@ -8295,7 +8960,7 @@ mod precomp_png_tests {
         std::fs::write(&src, &png).unwrap();
         let arc = d.join("s.aura");
         // solid-путь с шифрованием
-        compress_aura_pw(&[src.clone()], &arc, 6, Some("pw")).unwrap();
+        compress_aura_pw(std::slice::from_ref(&src), &arc, 6, Some("pw")).unwrap();
         let (index, _, _) =
             open_index_secret(&arc, Some(&AuraSecret::Password("pw".into()))).unwrap();
         assert!(index.files.iter().any(|f| f.precomp_png));
@@ -8342,7 +9007,15 @@ mod v3_codec_tests {
         let src = d.join("log.txt");
         std::fs::write(&src, &payload).unwrap();
         let arc = d.join("v3.aura");
-        compress_aura_m(&[src.clone()], &arc, 9, None, CompressMethod::Auto, false).unwrap();
+        compress_aura_m(
+            std::slice::from_ref(&src),
+            &arc,
+            9,
+            None,
+            CompressMethod::Auto,
+            false,
+        )
+        .unwrap();
         let (index, _, _) = open_index(&arc).unwrap();
         assert!(!index.chunks.is_empty());
         assert!(
@@ -8358,7 +9031,14 @@ mod v3_codec_tests {
         // append на уровне 9 — кодек применяется и к новым чанкам
         let extra = d.join("extra.txt");
         std::fs::write(&extra, &payload[..1024 * 1024]).unwrap();
-        append_aura_m(&arc, &[extra.clone()], 9, None, CompressMethod::Auto).unwrap();
+        append_aura_m(
+            &arc,
+            std::slice::from_ref(&extra),
+            9,
+            None,
+            CompressMethod::Auto,
+        )
+        .unwrap();
         let (index2, _, _) = open_index(&arc).unwrap();
         extract_aura(&arc, &d.join("out2"), &index2, None).unwrap();
         assert_eq!(
@@ -8491,7 +9171,15 @@ mod v3_codec_tests {
         let src = d.join("data.txt");
         std::fs::write(&src, &payload).unwrap();
         let arc = d.join("h.aura");
-        compress_aura_m(&[src.clone()], &arc, 12, None, CompressMethod::Hybr, false).unwrap();
+        compress_aura_m(
+            std::slice::from_ref(&src),
+            &arc,
+            12,
+            None,
+            CompressMethod::Hybr,
+            false,
+        )
+        .unwrap();
         let (index, _, _) = open_index(&arc).unwrap();
         assert!(
             index.chunks.iter().any(|c| c.codec == CODEC_HYBR),
@@ -8593,7 +9281,7 @@ mod ultra_level_tests {
         let src = d.join("data.txt");
         std::fs::write(&src, &payload).unwrap();
         let arc = d.join("u.aura");
-        compress_aura(&[src.clone()], &arc, 22).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 22).unwrap();
         let (index, _, _) = open_index(&arc).unwrap();
         extract_aura(&arc, &d.join("out"), &index, None).unwrap();
         assert_eq!(
@@ -8617,7 +9305,15 @@ mod ultra_level_tests {
         let src = d.join("data.txt");
         std::fs::write(&src, &payload).unwrap();
         let arc = d.join("l.aura");
-        compress_aura_m(&[src.clone()], &arc, 12, None, CompressMethod::Lzma2, false).unwrap();
+        compress_aura_m(
+            std::slice::from_ref(&src),
+            &arc,
+            12,
+            None,
+            CompressMethod::Lzma2,
+            false,
+        )
+        .unwrap();
         let (index, _, _) = open_index(&arc).unwrap();
         assert!(
             index
@@ -8754,7 +9450,7 @@ mod bcj_tests {
         let extra_data = synthetic_code(1024 * 1024);
         let extra = d.join("extra.exe");
         std::fs::write(&extra, &extra_data).unwrap();
-        append_aura(&arc, &[extra.clone()], 9, None).unwrap();
+        append_aura(&arc, std::slice::from_ref(&extra), 9, None).unwrap();
         let (index2, _, _) = open_index(&arc).unwrap();
         extract_aura(&arc, &d.join("out2"), &index2, None).unwrap();
         assert_eq!(
@@ -8893,7 +9589,7 @@ mod delta_tests {
         let (sk_recipient, pk_recipient) = crate::kem::generate_pair().unwrap();
         let arc = d.join("foreign.aura");
         compress_aura_secret(
-            &[src.clone()],
+            std::slice::from_ref(&src),
             &arc,
             6,
             Some(&AuraSecret::MlKemPk(pk_recipient)),
@@ -8931,9 +9627,9 @@ mod delta_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let src = d.join("data.bin");
-        std::fs::write(&src, b"hello aura archive uid".to_vec()).unwrap();
+        std::fs::write(&src, b"hello aura archive uid").unwrap();
         let arc = d.join("a.aura");
-        compress_aura(&[src.clone()], &arc, 6).unwrap();
+        compress_aura(std::slice::from_ref(&src), &arc, 6).unwrap();
         assert!(read_archive_uid(&arc).is_none(), "свежий архив без uid");
 
         let uid: [u8; 16] = {
@@ -8973,6 +9669,62 @@ mod delta_tests {
             read_archive_uid(&arc).as_deref(),
             Some(crate::vault::hex_bytes(&uid).as_str())
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// uid в многотомнике: запись идёт в хвост ПОСЛЕДНЕГО тома с глобальным
+    /// смещением футера; чтение с любого тома находит uid, индекс и
+    /// извлечение остаются рабочими (регрессия append-записи uid).
+    #[test]
+    fn archive_uid_in_volume_set() {
+        let d = std::env::temp_dir().join(format!("aura_uid_vol_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("data.bin");
+        // Несжимаемые данные (xorshift): моноархив заведомо больше тома.
+        let payload: Vec<u8> = {
+            let mut s: u32 = 0x2545_F491;
+            (0..200_000)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s >> 24) as u8
+                })
+                .collect()
+        };
+        std::fs::write(&src, &payload).unwrap();
+        let monolith = d.join("mono.aura");
+        compress_aura(std::slice::from_ref(&src), &monolith, 6).unwrap();
+
+        // Нарезать на тома по 16 КиБ — футер точно не в первом томе.
+        let vols = crate::volumes::split_aura(&monolith, &d.join("vol"), 16 * 1024).unwrap();
+        assert!(vols.len() >= 2, "нужно минимум два тома: {}", vols.len());
+        let last = vols.last().unwrap().0.clone();
+        let first = vols.first().unwrap().0.clone();
+
+        let uid: [u8; 16] = {
+            let mut b = [0u8; 16];
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = 0xA0 + i as u8;
+            }
+            b
+        };
+        set_archive_uid(&last, uid, None).expect("запись uid в многотомник");
+        let expect = crate::vault::hex_bytes(&uid);
+        assert_eq!(read_archive_uid(&last).as_deref(), Some(expect.as_str()));
+        assert_eq!(read_archive_uid(&first).as_deref(), Some(expect.as_str()));
+
+        // Индекс открывается и данные извлекаются через тома как раньше.
+        let (index, _, _) = open_index(&first).unwrap();
+        let dst = d.join("out");
+        std::fs::create_dir_all(&dst).unwrap();
+        extract_aura(&first, &dst, &index, None).unwrap();
+        assert_eq!(std::fs::read(dst.join("data.bin")).unwrap(), payload);
+
+        // Повторная запись тем же uid — идемпотентна.
+        set_archive_uid(&first, uid, None).unwrap();
+        assert_eq!(read_archive_uid(&first).as_deref(), Some(expect.as_str()));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

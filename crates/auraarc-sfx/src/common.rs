@@ -124,7 +124,7 @@ pub fn sfx_progress_scope(
             );
         });
     let cancel_check: aura_arc::progress::CancelCheck =
-        std::sync::Arc::new(|| installer_ui::progress_cancelled());
+        std::sync::Arc::new(installer_ui::progress_cancelled);
     aura_arc::progress::ProgressSession::with_cancel_check(handler, Some(cancel_check)).enter()
 }
 
@@ -208,10 +208,10 @@ pub fn extract_with_progress_ui(
                 .map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
             let totals = auraarc_core::aura::open_index_secret(&arc2, progress_secret.as_ref())
                 .ok()
-                .and_then(|(idx, _, _)| {
+                .map(|(idx, _, _)| {
                     let files = idx.files.iter().filter(|f| !f.is_dir);
                     let bytes: u64 = files.clone().map(|f| f.size).sum();
-                    Some((bytes, files.count() as u64))
+                    (bytes, files.count() as u64)
                 });
             let (bytes_total, entries_total) = totals.unwrap_or((0, 0));
             // страж сессии держит scoped-обработчик до конца распаковки

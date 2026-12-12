@@ -151,7 +151,7 @@ impl FormatChooser {
                             this.select_format(format, cx);
                         });
                         let id = SharedString::from(format!("format-chip-{index}"));
-                        chip(id, *label, selected, on_click)
+                        chip(id, label, selected, on_click)
                     }),
             )
     }

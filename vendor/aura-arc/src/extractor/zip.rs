@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::copy;
 use std::path::PathBuf;
@@ -5,7 +6,10 @@ use std::path::PathBuf;
 use chrono::NaiveDateTime;
 use zip::read::ZipFile;
 
-use crate::extractor::{Entries, Entry, SafeDir, ToteExtractor, safe_relative};
+use crate::extractor::selected::{decide, duplicate_entry, open_root, unsafe_entry};
+use crate::extractor::{
+    Entries, Entry, EntryAction, EntrySelection, SafeDir, ToteExtractor, safe_relative,
+};
 use crate::{Error, Result};
 
 /// The unix mode recorded for entries whose archive does not carry one
@@ -55,7 +59,12 @@ impl ToteExtractor for Extractor {
                     f
                 }
             };
-            let Some(relative) = safe_relative(file.name()) else {
+            // zip 9: name() fallible (невалидная кодировка имени записи) —
+            // такую запись пропускаем, как и небезопасный путь ниже.
+            let Ok(entry_name) = file.name() else {
+                continue;
+            };
+            let Some(relative) = safe_relative(&entry_name) else {
                 continue;
             };
             if !file.is_file() {
@@ -64,7 +73,7 @@ impl ToteExtractor for Extractor {
                 root.create_dir_all(&relative).map_err(Error::IO)?;
                 continue;
             }
-            let name = file.name().to_string();
+            let name = entry_name.into_owned();
             let size = file.size();
             log::info!("extracting {} ({} bytes)", name, size);
             crate::progress::report_progress(&name, "Извлечение", Some(size), false);
@@ -78,6 +87,95 @@ impl ToteExtractor for Extractor {
             copy(&mut progress_reader, &mut out).map_err(Error::IO)?;
             out.commit().map_err(Error::IO)?;
             crate::progress::report_progress(&name, "Извлечение", Some(size), true);
+        }
+        Ok(())
+    }
+
+    fn on_entry(&self, path: &str, selection: &EntrySelection) -> EntryAction {
+        decide(path, selection)
+    }
+
+    /// Выборочное извлечение zip: невыбранные записи пропускаются ДО
+    /// чтения их данных (by_index_decrypt не вызывается), выбранные пишутся
+    /// через SafeDir — как в `perform`.
+    fn perform_selected(
+        &self,
+        archive_file: PathBuf,
+        base: PathBuf,
+        password: Option<&str>,
+        selection: &EntrySelection,
+    ) -> Result<()> {
+        let root = open_root(&base)?;
+        let mut zip = open(&archive_file)?;
+        let mut written: HashSet<String> = HashSet::new();
+        for i in 0..zip.len() {
+            // имя доступно без расшифровки данных записи
+            let (raw_name, is_dir) = {
+                let entry = zip
+                    .by_index_raw(i)
+                    .map_err(|e| Error::Extractor(e.to_string()))?;
+                // zip 9: невалидное имя нельзя сопоставить с выбором —
+                // пропускаем запись (как perform пропускает небезопасные).
+                match entry.name() {
+                    Ok(n) => (n.into_owned(), entry.is_dir()),
+                    Err(_) => continue,
+                }
+            };
+            let Some(relative) = safe_relative(&raw_name) else {
+                // ветка perform такую запись молча пропускает; выбранную —
+                // извлечь безопасно нельзя, поэтому ошибка, а не тишина
+                if selection.contains(&raw_name) {
+                    return Err(unsafe_entry(&raw_name));
+                }
+                continue;
+            };
+            match decide(&raw_name, selection) {
+                EntryAction::Skip => {}
+                EntryAction::Unsafe => return Err(unsafe_entry(&raw_name)),
+                EntryAction::Extract => {
+                    // Два каталога не сливаются: повтор имени — дубликат,
+                    // который `perform` перезаписал бы в тот же файл
+                    let key = relative.to_string_lossy().to_lowercase();
+                    if !written.insert(key) {
+                        return Err(duplicate_entry(&raw_name));
+                    }
+                    if is_dir {
+                        // каталог без потока (в т.ч. пустой)
+                        root.create_dir_all(&relative).map_err(Error::IO)?;
+                        continue;
+                    }
+                    let pass = password.map(|p| p.as_bytes().to_vec());
+                    let mut file = match &pass {
+                        Some(p) => zip.by_index_decrypt(i, p).map_err(zip_err)?,
+                        None => {
+                            let f = zip
+                                .by_index(i)
+                                .map_err(|e| Error::Extractor(e.to_string()))?;
+                            if f.encrypted() {
+                                return Err(Error::PasswordRequired);
+                            }
+                            f
+                        }
+                    };
+                    let name = file
+                        .name()
+                        .map(|n| n.into_owned())
+                        .unwrap_or_else(|_| raw_name.clone());
+                    let size = file.size();
+                    log::info!("extracting {name} ({size} bytes)");
+                    crate::progress::report_progress(&name, "Извлечение", Some(size), false);
+                    let mut out = root.create_file(&relative).map_err(Error::IO)?;
+                    let mut progress_reader = crate::progress::ProgressReader::new(
+                        &mut file,
+                        name.clone(),
+                        "Извлечение",
+                        Some(size),
+                    );
+                    copy(&mut progress_reader, &mut out).map_err(Error::IO)?;
+                    out.commit().map_err(Error::IO)?;
+                    crate::progress::report_progress(&name, "Извлечение", Some(size), true);
+                }
+            }
         }
         Ok(())
     }
@@ -107,7 +205,14 @@ fn zip_err(e: zip::result::ZipError) -> Error {
 
 fn convert<R: std::io::Read>(zfile: ZipFile<R>) -> Entry {
     Entry::builder()
-        .name(zfile.name().to_string())
+        // zip 9: name() fallible — в листинге показываем заглушку, а не
+        // падаем всем архивом из-за одной записи с невалидным именем.
+        .name(
+            zfile
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_else(|_| "<invalid UTF-8 name>".to_string()),
+        )
         .compressed_size(zfile.compressed_size())
         .original_size(zfile.size())
         .unix_mode(zfile.unix_mode().unwrap_or(DEFAULT_UNIX_MODE))

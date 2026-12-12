@@ -14,11 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // Минимальный FFI без крейта windows (независимо от набора его features)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
     fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> isize;
@@ -26,6 +28,7 @@ extern "system" {
 }
 
 #[repr(C)]
+#[cfg(windows)]
 struct OsVersionInfoW {
     size: u32,
     major: u32,
@@ -35,23 +38,37 @@ struct OsVersionInfoW {
     csd: [u16; 128],
 }
 
+#[cfg(windows)]
 #[link(name = "ntdll")]
 extern "system" {
     fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
     v
 }
 
+#[cfg(windows)]
 const MB_ICONERROR: u32 = 0x10;
+#[cfg(windows)]
 const MB_ICONWARNING: u32 = 0x30;
+#[cfg(windows)]
 const MB_SETFOREGROUND: u32 = 0x1_0000;
+#[cfg(windows)]
 const MB_TOPMOST: u32 = 0x4_0000;
 
+/// Не-Windows: MessageBox нет — ошибка пишется в stderr и журнал.
+#[cfg(not(windows))]
+pub fn fatal(title: &str, text: &str) {
+    eprintln!("{title}: {text}");
+    log(&format!("{title}: {text}"));
+}
+
 /// Видимое сообщение об ошибке (работает и до создания окна).
+#[cfg(windows)]
 pub fn fatal(title: &str, text: &str) {
     unsafe {
         MessageBoxW(
@@ -70,8 +87,7 @@ pub fn fatal(title: &str, text: &str) {
 fn log_file() -> Option<PathBuf> {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
-        .or_else(|_| std::env::var("TEMP").map(PathBuf::from))
-        .ok()?;
+        .unwrap_or_else(|_| std::env::temp_dir());
     let dir = base.join("AuraArc").join("logs");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("startup.log"))
@@ -95,6 +111,39 @@ pub fn log(msg: &str) {
     }
 }
 
+/// Найти в %TEMP% файлы, спасённые TmpGuard после падений/ошибок крупных
+/// упаковок (`*.tmprescue*`), и записать их в журнал: раньше спасённые
+/// файлы обнаруживались только ручным поиском по диску. Сканируется
+/// только %TEMP% (верхний уровень) — rescue-файлы рядом с назначением
+/// архива пользователь увидит по расширению имени сам.
+pub fn log_rescue_files() {
+    let dir = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut found: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmprescue"))
+        .map(|e| e.path().display().to_string())
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    found.sort();
+    let shown = found.len().min(20);
+    log(&format!(
+        "Обнаружено спасённых временных файлов ({}): {}",
+        found.len(),
+        found[..shown].join("; ")
+    ));
+}
+
+#[cfg(not(windows))]
+fn windows_version() -> String {
+    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[cfg(windows)]
 fn windows_version() -> String {
     let mut vi = OsVersionInfoW {
         size: std::mem::size_of::<OsVersionInfoW>() as u32,
@@ -147,6 +196,7 @@ pub fn install_panic_hook() {
 
 /// DLL из таблицы импортов AuraArc.exe, которых может не быть
 /// на части систем (все остальное — базовые системные библиотеки).
+#[cfg(windows)]
 const CRITICAL_DLLS: &[&str] = &[
     "icuuc.dll",
     "d3dcompiler_47.dll",
@@ -165,6 +215,7 @@ const CRITICAL_DLLS: &[&str] = &[
     "api-ms-win-crt-runtime-l1-1-0.dll",
 ];
 
+#[cfg(windows)]
 fn dll_probe() -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
     let mut ok = Vec::new();
     let mut missing = Vec::new();
@@ -182,8 +233,16 @@ fn dll_probe() -> (Vec<(&'static str, u32)>, Vec<&'static str>) {
     (ok, missing)
 }
 
+/// Не-Windows: проверки DLL-набора Windows нет — зависимостями рулит
+/// линкер/загрузчик платформы.
+#[cfg(not(windows))]
+pub fn preflight() -> Result<(), String> {
+    Ok(())
+}
+
 /// Проверить зависимости до инициализации gpui.
 /// Ok — всё загрузилось; Err — текст для пользователя.
+#[cfg(windows)]
 pub fn preflight() -> Result<(), String> {
     let (_detail, missing) = dll_probe();
     if missing.is_empty() {
@@ -213,7 +272,10 @@ pub fn run_diag() {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "?".into())
     ));
+    #[cfg(windows)]
     let (detail, missing) = dll_probe();
+    #[cfg(not(windows))]
+    let (detail, missing): (Vec<(&'static str, u32)>, Vec<&'static str>) = (Vec::new(), Vec::new());
     report.push_str("Проверка DLL:\n");
     for (name, err) in &detail {
         let status = if *err == 0 {
@@ -244,6 +306,7 @@ pub fn run_diag() {
 
     log("---- AuraArc --diag ----");
     log(&report);
+    #[cfg(windows)]
     unsafe {
         MessageBoxW(
             0,
@@ -256,6 +319,8 @@ pub fn run_diag() {
             },
         );
     }
+    #[cfg(not(windows))]
+    eprintln!("{report}");
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +332,7 @@ pub fn run_diag() {
 /// на части систем: загрузчик молча убивает процесс ещё до main().
 /// Определяем символ локально — тривиальная длина UTF-16 строки.
 #[no_mangle]
+#[cfg(windows)]
 unsafe extern "C" fn u_strlen(s: *const u16) -> i32 {
     let mut n = 0i32;
     while *s.add(n as usize) != 0 {
@@ -278,4 +344,5 @@ unsafe extern "C" fn u_strlen(s: *const u16) -> i32 {
 /// Windows-вызовы через dllimport идут по указателю __imp_u_strlen:
 /// даём линкеру локальный IAT-эквивалент, чтобы импорт исчез совсем.
 #[no_mangle]
+#[cfg(windows)]
 static __imp_u_strlen: unsafe extern "C" fn(*const u16) -> i32 = u_strlen;

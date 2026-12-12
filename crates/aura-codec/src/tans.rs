@@ -253,7 +253,7 @@ pub fn encode(data: &[u8]) -> Option<Vec<u8>> {
         let packed = stack[j];
         let i = data.len() - 1 - j;
         let k = i % K;
-        let nb = (packed >> 16) as u32;
+        let nb = packed >> 16;
         let v = (packed & 0xFFFF) as u64;
         wacc[k] |= v << wnbits[k];
         wnbits[k] += nb;
@@ -318,7 +318,9 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
             if pos + 2 > payload.len() {
                 return Err("tANS: обрыв таблицы частот".into());
             }
-            norm[s] = u16::from_le_bytes(payload[pos..pos + 2].try_into().unwrap());
+            let mut freq_bytes = [0u8; 2];
+            freq_bytes.copy_from_slice(&payload[pos..pos + 2]);
+            norm[s] = u16::from_le_bytes(freq_bytes);
             pos += 2;
         }
     }
@@ -331,13 +333,17 @@ pub fn decode(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, String> {
     }
     let mut states = [0u32; 4];
     for st in states.iter_mut() {
-        let v = u16::from_le_bytes(payload[pos..pos + 2].try_into().unwrap());
+        let mut state_bytes = [0u8; 2];
+        state_bytes.copy_from_slice(&payload[pos..pos + 2]);
+        let v = u16::from_le_bytes(state_bytes);
         pos += 2;
         *st = TANS_M as u32 + v as u32;
     }
     let mut sub_lens = [0usize; 4];
     for l in sub_lens.iter_mut() {
-        let v = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        let mut len_bytes = [0u8; 4];
+        len_bytes.copy_from_slice(&payload[pos..pos + 4]);
+        let v = u32::from_le_bytes(len_bytes) as usize;
         *l = v;
         pos += 4;
     }
@@ -644,8 +650,10 @@ mod tests {
         let mut data = Vec::new();
         for i in 0..(MIN_LEN + 64) {
             let r = lcg(&mut seed) as usize;
-            data.push(if r % 8 == 0 {
-                200 + (i % 250) as u8 // редкий «хвост» распределения
+            data.push(if r.is_multiple_of(8) {
+                // wrapping: 200..450 в u8 даёт ~250 различных символов
+                // (в debug обычное `200 + x` паниковало на overflow)
+                200u8.wrapping_add((i % 250) as u8) // редкий «хвост» распределения
             } else {
                 7
             });

@@ -1,5 +1,6 @@
 //! Диалоги, прогресс-окно, ярлыки и запуск программ установщика.
 
+use crate::LockRecover as _;
 use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 
@@ -48,7 +49,7 @@ pub fn post_finished(hwnd: windows::Win32::Foundation::HWND) {
 pub fn post_progress(hwnd: windows::Win32::Foundation::HWND, permille: u32, text: &str) {
     unsafe {
         if windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() {
-            *PROG_TEXT.lock().unwrap() = text.to_string();
+            *PROG_TEXT.lock_recover() = text.to_string();
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 hwnd,
                 WM_APP_PROGRESS,
@@ -433,7 +434,7 @@ static WIN_ICON_HICON: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(N
 
 /// Задать байты иконки окон (вызывается стабом после разбора конфига).
 pub fn set_window_icon_bytes(bytes: &[u8]) {
-    *WIN_ICON_BYTES.lock().unwrap() = bytes.to_vec();
+    *WIN_ICON_BYTES.lock_recover() = bytes.to_vec();
 }
 
 /// HICON из байтов конфига: PNG — как есть (CreateIconFromResourceEx
@@ -442,10 +443,10 @@ unsafe fn window_hicon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICO
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, HICON, LR_DEFAULTCOLOR,
     };
-    if let Some(h) = *WIN_ICON_HICON.lock().unwrap() {
+    if let Some(h) = *WIN_ICON_HICON.lock_recover() {
         return Some(HICON(h as *mut core::ffi::c_void));
     }
-    let bytes = WIN_ICON_BYTES.lock().unwrap().clone();
+    let bytes = WIN_ICON_BYTES.lock_recover().clone();
     if bytes.is_empty() {
         return None;
     }
@@ -457,7 +458,7 @@ unsafe fn window_hicon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICO
     };
     // dwVer 0x00030000 — формат ресурсов; размер 0 — натуральный размер картинки
     let hicon = CreateIconFromResourceEx(&data, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR).ok()?;
-    *WIN_ICON_HICON.lock().unwrap() = Some(hicon.0 as isize);
+    *WIN_ICON_HICON.lock_recover() = Some(hicon.0 as isize);
     Some(hicon)
 }
 
@@ -517,7 +518,7 @@ unsafe extern "system" fn prog_wnd_proc(
         }
         // кнопка «Отмена» (id 101)
         windows::Win32::UI::WindowsAndMessaging::WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as usize; // LOWORD: идентификатор контрола
+            let id = wparam.0 & 0xFFFF; // LOWORD: идентификатор контрола
             if id == PROG_BTN_CANCEL {
                 PROG_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
                 disable_cancel_button();
@@ -528,12 +529,12 @@ unsafe extern "system" fn prog_wnd_proc(
         // раунд 54: подпись текущего файла/процента в метке
         WM_APP_PROGRESS => {
             let pos = wparam.0 as i32;
-            let bar = *PROG_BAR.lock().unwrap();
+            let bar = *PROG_BAR.lock_recover();
             if let Some(p) = bar {
                 use windows::Win32::UI::Controls::PBM_SETPOS;
                 let _ = SendMessageW(
                     windows::Win32::Foundation::HWND(p as *mut core::ffi::c_void),
-                    PBM_SETPOS as u32,
+                    PBM_SETPOS,
                     WPARAM(pos as usize),
                     LPARAM(0),
                 );
@@ -542,8 +543,8 @@ unsafe extern "system" fn prog_wnd_proc(
             // Раунд 58 (44): аудит S-1 — кортеж-паттерн вычислял второй
             // элемент всегда: label.unwrap() паниковал при None внутри
             // оконной процедуры (abort). Проверяем по шагам.
-            let label = *PROG_LABEL.lock().unwrap();
-            let text = PROG_TEXT.lock().unwrap().clone();
+            let label = *PROG_LABEL.lock_recover();
+            let text = PROG_TEXT.lock_recover().clone();
             if let Some(l) = label {
                 if IsWindow(HWND(l as *mut core::ffi::c_void)).as_bool() {
                     let _ = SetWindowTextW(
@@ -592,9 +593,9 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
     // новая установка — сброс флага отмены прошлой (процесс одноразовый,
     // но на всякий случай держим сброс у создания окна)
     PROG_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
-    *PROG_CANCEL_BTN.lock().unwrap() = None;
-    *PROG_TEXT.lock().unwrap() = String::new();
-    *PROG_LABEL.lock().unwrap() = None;
+    *PROG_CANCEL_BTN.lock_recover() = None;
+    *PROG_TEXT.lock_recover() = String::new();
+    *PROG_LABEL.lock_recover() = None;
     // раунд 56: тема окна прогресса
     PROG_LIGHT.store(light, std::sync::atomic::Ordering::SeqCst);
     unsafe {
@@ -612,8 +613,9 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             };
             let _ = InitCommonControlsEx(&icc);
         });
-        let hinstance: windows::Win32::Foundation::HINSTANCE =
-            GetModuleHandleW(PCWSTR::null()).unwrap().into();
+        let hinstance: windows::Win32::Foundation::HINSTANCE = GetModuleHandleW(PCWSTR::null())
+            .map(|h| h.into())
+            .unwrap_or_default();
         let class_name: Vec<u16> = "AuraArcSfxProgress\0".encode_utf16().collect();
         let wc = WNDCLASSW {
             style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0),
@@ -688,7 +690,7 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             // Раунд 58 (44): аудит S-3 — без кнопки «Отмена» работаем,
             // но окно остаётся; отмена доступна закрытием окна
             if !cancel.is_invalid() {
-                *PROG_CANCEL_BTN.lock().unwrap() = Some(cancel.0 as isize);
+                *PROG_CANCEL_BTN.lock_recover() = Some(cancel.0 as isize);
             }
         }
 
@@ -727,7 +729,7 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
         // заголовок окна (SetWindowTextW по hwnd в post_progress и так
         // дублирует file+процент)
         if !label_hwnd.is_invalid() {
-            *PROG_LABEL.lock().unwrap() = Some(label_hwnd.0 as isize);
+            *PROG_LABEL.lock_recover() = Some(label_hwnd.0 as isize);
         }
 
         let prog = CreateWindowExW(
@@ -751,7 +753,7 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
             let _ = ShowWindow(hwnd, SW_SHOW);
             return (hwnd, HWND::default());
         }
-        SendMessageW(prog, PBM_SETRANGE32 as u32, WPARAM(0), LPARAM(1000));
+        SendMessageW(prog, PBM_SETRANGE32, WPARAM(0), LPARAM(1000));
         // фирменная полоса: цвета по теме (цвета — в BBGGRR)
         let (bar, track) = if light {
             (0xD77800, 0xFFFFFF) // классический синий 0x0078D7, белый трек
@@ -760,7 +762,7 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
         };
         SendMessageW(
             prog,
-            0x0409 as u32, /* PBM_SETBARCOLOR */
+            0x0409_u32, /* PBM_SETBARCOLOR */
             WPARAM(0),
             LPARAM(bar),
         );
@@ -768,13 +770,13 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
         // цвет трека никогда не применялся; PBM_SETBKCOLOR = 0x0401
         SendMessageW(
             prog,
-            0x0401 as u32, /* PBM_SETBKCOLOR */
+            0x0401_u32, /* PBM_SETBKCOLOR */
             WPARAM(0),
             LPARAM(track),
         );
         // запоминаем HWND полосы: WM_APP_PROGRESS из worker-потока
         // обновляет её через proc-обработчик
-        *PROG_BAR.lock().unwrap() = Some(prog.0 as isize);
+        *PROG_BAR.lock_recover() = Some(prog.0 as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
         (hwnd, prog)
     }
@@ -782,7 +784,7 @@ pub fn create_progress_window(title: &str, label: &str, light: bool) -> (HWND, H
 
 /// Погасить кнопку «Отмена» (повторные нажатия игнорируются).
 fn disable_cancel_button() {
-    let h = *PROG_CANCEL_BTN.lock().unwrap();
+    let h = *PROG_CANCEL_BTN.lock_recover();
     if let Some(h) = h {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -836,7 +838,7 @@ pub fn set_progress(prog: HWND, done: u64, total: u64) {
         } else {
             0
         };
-        SendMessageW(prog, PBM_SETPOS as u32, WPARAM(pos), LPARAM(0));
+        SendMessageW(prog, PBM_SETPOS, WPARAM(pos), LPARAM(0));
     }
 }
 
@@ -871,11 +873,11 @@ pub fn pump_until_finished() {
 // (пост-обёртки post_finished/post_progress определены в шапке файла)
 pub fn close_window(hwnd: HWND) {
     unsafe {
-        *PROG_BAR.lock().unwrap() = None;
-        *PROG_CANCEL_BTN.lock().unwrap() = None;
+        *PROG_BAR.lock_recover() = None;
+        *PROG_CANCEL_BTN.lock_recover() = None;
         // Раунд 58 (44): аудит S-1 — метка окна прогресса тоже сбрасывается,
         // иначе следующая установка может отправить текст в мёртвый HWND
-        *PROG_LABEL.lock().unwrap() = None;
+        *PROG_LABEL.lock_recover() = None;
         let _ = DestroyWindow(hwnd);
     }
 }
@@ -1140,7 +1142,7 @@ unsafe fn draw_image_bg(
             // BMP → краш установщика)
             && (off as u64) + (width as u64) * (height_raw.unsigned_abs() as u64) * 4
                 <= bmp.len() as u64
-            && (off as usize) < bmp.len()
+            && off < bmp.len()
         {
             let h = height_raw.unsigned_abs();
             let mut info = BITMAPINFO::default();
@@ -1221,10 +1223,7 @@ unsafe fn elide_path(hdc: windows::Win32::Graphics::Gdi::HDC, path: &str, max_w:
         return path.to_string();
     }
     let sep_ch: char = if path.contains('\\') { '\\' } else { '/' };
-    let parts: Vec<&str> = path
-        .split(|c| c == '\\' || c == '/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
     if parts.len() < 3 {
         // нет середины — просто обрезаем конец
         let mut s = path.to_string();
@@ -1837,8 +1836,9 @@ fn card_dialog(
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
     unsafe {
-        let hinstance: windows::Win32::Foundation::HINSTANCE =
-            GetModuleHandleW(PCWSTR::null()).unwrap().into();
+        let hinstance: windows::Win32::Foundation::HINSTANCE = GetModuleHandleW(PCWSTR::null())
+            .map(|h| h.into())
+            .unwrap_or_default();
         let dpi = GetDpiForSystem();
         let pal: &'static Palette = if light { &PAL_CLASSIC } else { &PAL_GLASS };
 
@@ -2251,7 +2251,7 @@ unsafe extern "system" fn input_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             let bgb = CreateSolidBrush(col(bg));
             FillRect(hdc, &rc, bgb);
             let _ = DeleteObject(HGDIOBJ(bgb.0));
-            let label = IC_LABEL.lock().unwrap().clone();
+            let label = IC_LABEL.lock_recover().clone();
             if !label.is_empty() {
                 let f = font(windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd), 12, false);
                 let old: HGDIOBJ = SelectObject(hdc, HGDIOBJ(f.0));
@@ -2304,7 +2304,7 @@ unsafe extern "system" fn input_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                             windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(edit);
                         let mut buf = vec![0u16; len as usize + 1];
                         windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(edit, &mut buf);
-                        *IC_TEXT.lock().unwrap() =
+                        *IC_TEXT.lock_recover() =
                             Some(String::from_utf16_lossy(&buf[..len as usize]));
                         IC_OK.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -2337,11 +2337,13 @@ pub fn input_card(title: &str, prompt: &str, password: bool, light: bool) -> Opt
     unsafe {
         IC_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
         IC_OK.store(false, std::sync::atomic::Ordering::SeqCst);
-        IC_TEXT.lock().unwrap().take();
-        *IC_LABEL.lock().unwrap() = prompt.to_string();
+        IC_TEXT.lock_recover().take();
+        *IC_LABEL.lock_recover() = prompt.to_string();
         IC_LIGHT.store(light, std::sync::atomic::Ordering::SeqCst);
 
-        let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null()).unwrap().into();
+        let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null())
+            .map(|h| h.into())
+            .unwrap_or_default();
         let class_name: Vec<u16> = "AuraArcSfxInput\0".encode_utf16().collect();
         static REGISTER: std::sync::Once = std::sync::Once::new();
         REGISTER.call_once(|| {
@@ -2464,14 +2466,14 @@ pub fn input_card(title: &str, prompt: &str, password: bool, light: bool) -> Opt
             if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 break;
             }
-            if IsDialogMessageW(hwnd, &mut msg).as_bool() {
+            if IsDialogMessageW(hwnd, &msg).as_bool() {
                 continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         if IC_OK.load(std::sync::atomic::Ordering::SeqCst) {
-            IC_TEXT.lock().unwrap().take()
+            IC_TEXT.lock_recover().take()
         } else {
             None
         }

@@ -88,7 +88,8 @@ fn main() {
     };
 
     let stub = std::fs::read(&stub_path).expect("заглушка auraarc-sfx.exe");
-    let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None);
+    let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None)
+        .expect("сборка установщика");
     let out = work.join("AuraArc_Setup.exe");
     std::fs::write(&out, &installer).expect("запись установщика");
     println!("установщик: {}", out.display());

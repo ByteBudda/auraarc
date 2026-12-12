@@ -411,7 +411,7 @@ impl AuraApp {
                     .child(Slider::new(&self.sfx_level).w(px(220.0)))
                     .child(
                         div()
-                            .font_family("Cascadia Code")
+                            .font_family(auraarc_ui::theme::MONO_FONT)
                             .w(px(26.0))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -927,7 +927,7 @@ fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(px(10.0))
-                                .font_family("Cascadia Code")
+                                .font_family(auraarc_ui::theme::MONO_FONT)
                                 .text_color(if removed {
                                     rgb_h(TEXT_FAINT)
                                 } else if replaced {
@@ -990,7 +990,7 @@ fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(px(10.0))
-                                .font_family("Cascadia Code")
+                                .font_family(auraarc_ui::theme::MONO_FONT)
                                 .text_color(tint(ACCENT, 0.9))
                                 .truncate()
                                 .child(format!("{bn}  → добавлен")),

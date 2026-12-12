@@ -31,6 +31,8 @@ impl AuraApp {
     pub fn render_browse(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_archive = self.arc_path.is_some();
         v_flex()
+            .track_focus(&self.browse_focus)
+            .key_context("Browse")
             .size_full()
             .items_stretch()
             .p(px(12.0))
@@ -51,8 +53,30 @@ impl AuraApp {
                             .overflow_hidden()
                             .child(self.render_crumbs(cx)),
                     )
-                    .child(Input::new(&self.search).cleanable(true).w(px(215.0))),
+                    .child(Input::new(&self.search).cleanable(true).w(px(215.0)))
+                    .child(
+                        Button::new("search-scope")
+                            .label(if self.browse.search_global {
+                                "Весь архив"
+                            } else {
+                                "В папке"
+                            })
+                            .small()
+                            .when(self.browse.search_global, |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.browse.search_global = !this.browse.search_global;
+                                this.settings.browse_search_global = this.browse.search_global;
+                                this.settings.save();
+                                this.browse.cursor = None;
+                                this.browse.anchor = None;
+                                this.recompute_browse_view();
+                                cx.notify();
+                            })),
+                    ),
             )
+            .when(self.browse.loading, |d| {
+                d.child(overlay_note("Чтение списка архива…"))
+            })
             // --- сайдбар + таблица ---
             .child(
                 h_flex()
@@ -96,7 +120,7 @@ impl AuraApp {
             )
             .on_action(
                 cx.listener(|this, _: &crate::state::BrowsePreview, _win, cx| {
-                    let indices: Vec<u32> = this.selected.iter().copied().collect();
+                    let indices: Vec<u32> = this.browse.selected.iter().copied().collect();
                     if !indices.is_empty() {
                         this.preview_entries(indices, cx);
                     }
@@ -104,7 +128,7 @@ impl AuraApp {
             )
             .on_action(
                 cx.listener(|this, _: &crate::state::BrowseExtractSel, window, cx| {
-                    let indices: Vec<u32> = this.selected.iter().copied().collect();
+                    let indices: Vec<u32> = this.browse.selected.iter().copied().collect();
                     if !indices.is_empty() {
                         this.extract_flow(Some(indices), window, cx);
                     }
@@ -115,32 +139,110 @@ impl AuraApp {
                     this.delete_selected_flow(window, cx);
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseForward, _win, cx| {
+                    this.nav_forward(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseCursorUp, _win, cx| {
+                    this.move_cursor(-1, false, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseCursorDown, _win, cx| {
+                    this.move_cursor(1, false, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseCursorUpExtend, _win, cx| {
+                    this.move_cursor(-1, true, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseCursorDownExtend, _win, cx| {
+                    this.move_cursor(1, true, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::state::BrowseHome, _win, cx| {
+                this.cursor_home_end(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::state::BrowseEnd, _win, cx| {
+                this.cursor_home_end(true, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowsePageUp, _win, cx| {
+                    this.move_cursor(-10, false, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowsePageDown, _win, cx| {
+                    this.move_cursor(10, false, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::state::BrowseRename, window, cx| {
+                    this.rename_from_keyboard(window, cx);
+                }),
+            )
             .into_any_element()
     }
 
-    /// Контекстная навигация по архиву: только «Вверх», disabled в корне.
+    /// Контекстная навигация по архиву: «Назад», «Вперёд», «Вверх»;
+    /// недоступные кнопки приглушены и не кликабельны.
     fn render_nav_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_up = !self.cur_folder.is_empty();
-        let base = h_flex()
-            .id("nav-up")
-            .size(px(29.0))
-            .items_center()
-            .justify_center()
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(rgb_h(LINE))
-            .bg(rgb_h(PANEL))
-            .text_size(px(14.0))
-            .text_color(if can_up { rgb_h(SUB) } else { rgb_h(MUTED) })
-            .child("↑");
-
-        if can_up {
-            base.cursor_pointer()
-                .hover(|style| style.bg(rgb_h(RAISED)).text_color(rgb_h(ACCENT)))
-                .on_click(cx.listener(|this, _, _, cx| this.nav_up(cx)))
-        } else {
-            base
+        fn nav_button(
+            id: &'static str,
+            glyph: &'static str,
+            enabled: bool,
+            cx: &mut Context<AuraApp>,
+            on_click: impl Fn(&mut AuraApp, &mut Context<AuraApp>) + 'static,
+        ) -> impl IntoElement {
+            let base = h_flex()
+                .id(id)
+                .size(px(29.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(rgb_h(LINE))
+                .bg(rgb_h(PANEL))
+                .text_size(px(14.0))
+                .text_color(if enabled { rgb_h(SUB) } else { rgb_h(MUTED) })
+                .child(glyph);
+            if enabled {
+                base.cursor_pointer()
+                    .hover(|style| style.bg(rgb_h(RAISED)).text_color(rgb_h(ACCENT)))
+                    .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            } else {
+                base
+            }
         }
+        h_flex()
+            .gap(px(4.0))
+            .child(nav_button(
+                "nav-back",
+                "←",
+                self.browse.nav.can_back(),
+                cx,
+                |this, cx| {
+                    this.nav_back(cx);
+                },
+            ))
+            .child(nav_button(
+                "nav-forward",
+                "→",
+                self.browse.nav.can_forward(),
+                cx,
+                |this, cx| this.nav_forward(cx),
+            ))
+            .child(nav_button(
+                "nav-up",
+                "↑",
+                !self.browse.cur_folder.is_empty(),
+                cx,
+                |this, cx| this.nav_up(cx),
+            ))
     }
 
     fn render_crumbs(&self, cx: &mut Context<Self>) -> Div {
@@ -170,10 +272,24 @@ impl AuraApp {
                             }),
                     ),
             );
-        if !self.cur_folder.is_empty() {
-            for (i, part) in self.cur_folder.split('/').enumerate() {
-                let level = i + 1;
-                let owned = part.to_string();
+        if !self.browse.cur_folder.is_empty() {
+            let parts: Vec<&str> = self.browse.cur_folder.split('/').collect();
+            // Глубокий путь сворачиваем в «первый / … / последние два»:
+            // иначе хвостовые крошки уезжали за обрезку контейнера.
+            // «…» ведёт на уровень перед двумя последними сегментами.
+            let mut shown: Vec<(String, usize)> = Vec::new();
+            if parts.len() > 4 {
+                shown.push((parts[0].to_string(), 1));
+                shown.push(("…".to_string(), parts.len() - 2));
+                for (i, part) in parts.iter().enumerate().skip(parts.len() - 2) {
+                    shown.push((part.to_string(), i + 1));
+                }
+            } else {
+                for (i, part) in parts.iter().enumerate() {
+                    shown.push((part.to_string(), i + 1));
+                }
+            }
+            for (owned, level) in shown {
                 row = row
                     .child(
                         div()
@@ -212,7 +328,7 @@ impl AuraApp {
         let mut list = v_flex().gap(px(3.0));
         for (filter, icon, label) in items {
             let count = self.category_count(filter);
-            let active = self.filter == filter;
+            let active = self.browse.filter == filter;
             let fid = match filter {
                 Filter::All => "cat-all",
                 Filter::Dirs => "cat-dirs",
@@ -233,8 +349,11 @@ impl AuraApp {
                 .border_color(glass(0.0))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.filter = filter;
-                    this.anchor = None;
+                    this.browse.filter = filter;
+                    this.browse.anchor = None;
+                    this.browse.cursor = None;
+                    this.recompute_browse_view();
+                    this.persist_browse_view_prefs();
                     cx.notify();
                 }))
                 .child(
@@ -291,9 +410,9 @@ impl AuraApp {
             .overflow_hidden()
             .v_flex();
         let mk_hdr = |cx: &mut Context<Self>, label: &'static str, key: SortKey, right: bool| {
-            let active = self.sort_key == key;
+            let active = self.browse.sort_key == key;
             let arrow = if active {
-                if self.sort_asc {
+                if self.browse.sort_asc {
                     " ▲"
                 } else {
                     " ▼"
@@ -349,26 +468,69 @@ impl AuraApp {
         );
 
         if count == 0 {
-            let (title, hint) = if self.arc_path.is_some() {
-                ("Пусто", "В этой папке/категории нет записей")
-            } else {
+            let has_search = !self.browse.search_text.is_empty();
+            let has_filter = self.browse.filter != Filter::All;
+            let (title, hint): (&str, String) = if self.arc_path.is_none() {
                 (
                     "Откройте архив",
-                    "Архивы открываются из тулбара или перетаскиванием",
+                    "Архивы открываются из тулбара или перетаскиванием".to_string(),
                 )
+            } else if has_search {
+                (
+                    "Ничего не найдено",
+                    format!(
+                        "Нет записей, содержащих «{}»{}",
+                        self.browse.search_text,
+                        if self.browse.search_global || has_filter {
+                            ""
+                        } else {
+                            " в этой папке"
+                        }
+                    ),
+                )
+            } else if has_filter {
+                (
+                    "В этой категории пусто",
+                    "Попробуйте другую категорию слева".to_string(),
+                )
+            } else {
+                ("Пусто", "В этой папке нет записей".to_string())
             };
-            panel = panel.child(empty_state(IconName::FolderClosed, title, hint));
+            let mut empty =
+                v_flex()
+                    .items_center()
+                    .child(empty_state(IconName::FolderClosed, title, &hint));
+            if has_search || has_filter {
+                empty = empty.child(
+                    Button::new("browse-reset-filters")
+                        .label("Сбросить поиск и фильтр")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse.search_text.clear();
+                            this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.browse.filter = Filter::All;
+                            this.browse.cursor = None;
+                            this.browse.anchor = None;
+                            this.recompute_browse_view();
+                            this.persist_browse_view_prefs();
+                            cx.notify();
+                        })),
+                );
+            }
+            panel = panel.child(empty);
         } else {
             let weak = cx.entity().downgrade();
             panel = panel.child(
                 uniform_list("rows", count, move |range, _window, cx| {
                     render_rows(&weak, range, cx)
                 })
+                .track_scroll(&self.browse.rows_scroll)
                 .flex_1(),
             );
         }
-        if !self.selected.is_empty() {
-            let selected_count = self.selected.len();
+        if !self.browse.selected.is_empty() {
+            let selected_count = self.browse.selected.len();
             let selected_size = fmt_size(self.selected_size());
             panel = panel.child(
                 h_flex()
@@ -399,7 +561,7 @@ impl AuraApp {
                                     .primary()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let indices: Vec<u32> =
-                                            this.selected.iter().copied().collect();
+                                            this.browse.selected.iter().copied().collect();
                                         if !indices.is_empty() {
                                             this.extract_flow(Some(indices), window, cx);
                                         }
@@ -411,8 +573,8 @@ impl AuraApp {
                                     .small()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.selected.clear();
-                                        this.anchor = None;
+                                        this.browse.selected.clear();
+                                        this.browse.anchor = None;
                                         cx.notify();
                                     })),
                             ),
@@ -435,7 +597,7 @@ fn render_rows(
         let vis = this.visible_indices();
         range
             .filter(|i| *i < vis.len())
-            .map(|pos| row_element(this, pos, vis[pos as usize]))
+            .map(|pos| row_element(this, pos, vis[pos]))
             .collect::<Vec<AnyElement>>()
     })
 }
@@ -444,8 +606,18 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
     let Some(entry) = this.entries.get(entry_idx as usize) else {
         return div().into_any_element();
     };
-    let selected = this.selected.contains(&entry.index);
-    let name = entry.name.clone();
+    let selected = this.browse.selected.contains(&entry.index);
+    let is_cursor = this.browse.cursor == Some(pos);
+    // В глобальной области (фильтр категории или глобальный поиск)
+    // показываем полный путь — иначе соседние одноимённые файлы
+    // из разных папок неотличимы.
+    let name = if this.browse.filter != Filter::All
+        || (this.browse.search_global && !this.browse.search_text.is_empty())
+    {
+        entry.path.clone()
+    } else {
+        entry.name.clone()
+    };
     let size = if entry.is_dir {
         "—".to_string()
     } else {
@@ -463,7 +635,9 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
     let is_dir = entry.is_dir;
 
     let mut row = h_flex()
-        .id(pos)
+        // Стабильная идентичность по доменному индексу записи, не по позиции:
+        // сортировка/фильтр не должны переиспользовать элемент другой записи.
+        .id(gpui::ElementId::Name(format!("row-{entry_idx}").into()))
         // строки uniform_list выкладываются как root: без явной ширины
         // строка сжимается до контента и колонки не совпадают с заголовками
         .w_full()
@@ -484,38 +658,17 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             let start = event.position;
             if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                 if let Some(entity) = appref.0.upgrade() {
-                    entity.update(cx, |this, cx| {
+                    entity.update(cx, |this, _cx| {
                         if let Some((archive, indices, paths)) = this.drag_data(pos) {
-                            // Раунд 58 (49): аудит K5 — KEM-архив драгался
-                            // без ключа (тихий провал); ключ берём из
-                            // привязки/активного и передаём в drag-out
-                            let is_kem = auraarc_core::archives::aura_is_kem(&archive);
-                            let password =
-                                if auraarc_core::archives::password_required(&archive) && !is_kem {
-                                    this.last_password.clone()
-                                } else {
-                                    None
-                                };
-                            let kem_sk = if is_kem {
-                                // Раунд 58 (62): гейт и без окна — при
-                                // блокировке хранилища переводит в
-                                // Менеджер ключей вместо крипто-ошибки
-                                let sk = this.kem_gate_nowin(&archive, cx);
-                                // Раунд 58 (54), аудит K-18: drag-out тоже
-                                // запоминает привязку «архив → ключ»
-                                if sk.is_some() {
-                                    this.remember_kem_key_for(&archive);
-                                }
-                                sk
-                            } else {
-                                None
-                            };
+                            // Секрет НЕ резолвим здесь: mousedown бывает
+                            // обычным кликом выделения. Пароль/ключ
+                            // подтянутся один раз при старте drag (>8px) —
+                            // без гейта с переходом на страницу ключей.
                             this.drag_pending = Some(crate::state::DragPending {
                                 archive,
                                 indices,
                                 paths,
-                                password,
-                                kem_sk,
+                                need_kem: this.arc_is_kem,
                                 start_x: start.x.as_f32(),
                                 start_y: start.y.as_f32(),
                             });
@@ -562,7 +715,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                 if let Some(entity) = appref.0.upgrade() {
                     entity.update(cx, |this, cx| {
-                        if !this.selected.contains(&entry_idx) {
+                        if !this.browse.selected.contains(&entry_idx) {
                             this.click_row(pos, false, false, cx);
                         }
                     });
@@ -590,6 +743,10 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
 
     if selected {
         row = row.bg(tint(CYAN, 0.10)).border_color(tint(CYAN, 0.65));
+    } else if is_cursor {
+        // Строка клавиатурного курсора (стрелки/Home/End): рамка без заливки
+        // выделения, чтобы не путать с выбранными записями.
+        row = row.bg(glass(0.08)).border_color(tint(CYAN, 0.65));
     } else {
         row = row.hover(|s| s.bg(glass(0.06)));
     }
@@ -610,9 +767,9 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                 if let Some(entity) = appref.0.upgrade() {
                     entity.update(cx, |this, cx| {
-                        this.selected.clear();
-                        this.selected.insert(entry_index);
-                        this.anchor = Some(pos);
+                        this.browse.selected.clear();
+                        this.browse.selected.insert(entry_index);
+                        this.browse.anchor = Some(pos);
                         cx.notify();
                     });
                 }
@@ -626,7 +783,8 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                     if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                         if let Some(entity) = appref.0.upgrade() {
                             entity.update(cx, |this, cx| {
-                                let indices: Vec<u32> = this.selected.iter().copied().collect();
+                                let indices: Vec<u32> =
+                                    this.browse.selected.iter().copied().collect();
                                 if !indices.is_empty() {
                                     this.preview_entries(indices, cx);
                                 }
@@ -640,7 +798,8 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             PopupMenuItem::new("Извлечь выделенные…").on_click(move |_, window, cx| {
                 if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                     if let Some(entity) = appref.0.upgrade() {
-                        let indices: Vec<u32> = entity.read(cx).selected.iter().copied().collect();
+                        let indices: Vec<u32> =
+                            entity.read(cx).browse.selected.iter().copied().collect();
                         if !indices.is_empty() {
                             entity.update(cx, |this, cx| {
                                 this.extract_flow(Some(indices), window, cx);
@@ -663,6 +822,37 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             }),
         )
         .separator()
+        .item(
+            PopupMenuItem::new("Копировать путь").on_click(|_, _window, cx| {
+                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        let text = entity.read(cx).copied_paths_text();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                }
+            }),
+        )
+        .item(
+            PopupMenuItem::new("Переименовать…").on_click(move |_, window, cx| {
+                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.open_rename(entry_index, window, cx);
+                        });
+                    }
+                }
+            }),
+        )
+        .item(PopupMenuItem::new("Свойства").on_click(move |_, _, cx| {
+            if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                if let Some(entity) = appref.0.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.entry_props = Some(entry_index);
+                        cx.notify();
+                    });
+                }
+            }
+        }))
         .item(PopupMenuItem::new("Выделить всё").on_click(|_, _, cx| {
             if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                 if let Some(entity) = appref.0.upgrade() {
@@ -682,6 +872,15 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                 }
             }
         }))
+        .item(PopupMenuItem::new("Вперёд").on_click(|_, _, cx| {
+            if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                if let Some(entity) = appref.0.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.nav_forward(cx);
+                    });
+                }
+            }
+        }))
     });
     row.into_any_element()
 }
@@ -689,7 +888,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
 fn col_cell(text: &str, w: f32, right: bool) -> Div {
     let mut d = div()
         .w(px(w))
-        .font_family("Cascadia Code")
+        .font_family(auraarc_ui::theme::MONO_FONT)
         .text_size(px(10.0))
         .text_color(rgb_h(TEXT_DIM))
         .whitespace_nowrap()
