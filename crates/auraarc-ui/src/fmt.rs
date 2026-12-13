@@ -2,7 +2,7 @@
 
 use auraarc_core::archives::Format;
 
-use crate::i18n::{current_lang, tr, trf, Lang};
+use crate::i18n::{lang_code, tr, trf};
 
 // ---------------------------------------------------------------------------
 // Единый список форматов и шкала уровня сжатия (аудит UI, раунд 49).
@@ -51,12 +51,17 @@ pub fn password_hint(fmt: Format) -> &'static str {
 }
 
 /// Форматирование размера («12,4 КБ», «4,2 МБ»).
-/// Десятичный разделитель — по языку интерфейса: ru — запятая, en — точка.
+/// Десятичный разделитель — по языку интерфейса: запятая в ru/uk/de/es/pt/it/
+/// nl/pl/tr/id/vi, точка в остальных (en/ar/hi/ja/ko/zh).
 pub fn fmt_size(v: u64) -> String {
     let v = v as f64;
+    let comma_decimal = matches!(
+        lang_code(),
+        "ru" | "uk" | "de" | "es" | "pt" | "it" | "nl" | "pl" | "tr" | "id" | "vi"
+    );
     let one_decimal = |x: f64| {
         let s = format!("{:.1}", x);
-        if current_lang() == Lang::Ru {
+        if comma_decimal {
             s.replace('.', ",")
         } else {
             s

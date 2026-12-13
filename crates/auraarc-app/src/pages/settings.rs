@@ -92,21 +92,21 @@ impl AuraApp {
                                                     this.set_language("", cx)
                                                 }),
                                             ))
-                                            .child(seg_button(
-                                                "set-lang-ru",
-                                                tr("lang_ru"),
-                                                self.settings.language == "ru",
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.set_language("ru", cx)
-                                                }),
-                                            ))
-                                            .child(seg_button(
-                                                "set-lang-en",
-                                                tr("lang_en"),
-                                                self.settings.language == "en",
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.set_language("en", cx)
-                                                }),
+                                            .children(auraarc_ui::i18n::LANG_OPTIONS.iter().map(
+                                                |(code, name)| {
+                                                    let code = *code;
+                                                    let id = SharedString::from(format!(
+                                                        "set-lang-{code}"
+                                                    ));
+                                                    seg_button(
+                                                        id,
+                                                        *name,
+                                                        self.settings.language == code,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.set_language(code, cx)
+                                                        }),
+                                                    )
+                                                },
                                             )),
                                     ),
                             ),
