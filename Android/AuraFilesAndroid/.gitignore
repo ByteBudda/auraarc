@@ -15,6 +15,7 @@ keystore.properties
 
 # Rust JNI outputs (built by scripts/build_rust_android.sh / buildRustJni)
 app/src/main/jniLibs/
+rust/target/
 
 # IDE
 *.iml
