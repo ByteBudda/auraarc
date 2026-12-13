@@ -18,3 +18,11 @@ test_ws.log
 
 # устаревшая корневая копия preflate (актуальная — crates/aura-codec/src/preflate.rs)
 /preflate.rs
+
+# локальный каталог релизных сборок (окна/linux/android пакеты)
+/release/
+
+# ключи подписи и секреты сборки — никогда не коммитить
+*.keystore
+*.jks
+keystore.properties

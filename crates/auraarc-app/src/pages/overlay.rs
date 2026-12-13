@@ -11,6 +11,7 @@ use auraarc_ui::widgets::glass_panel;
 
 use crate::op_status::{BarMode, OpPhase};
 use crate::state::AuraApp;
+use auraarc_ui::i18n::{tr, trf};
 
 /// ETA опирается на общий прогресс, включая байты текущего файла.
 /// Если формат ещё не сообщил ни одного байта или общий размер неизвестен,
@@ -44,13 +45,13 @@ impl AuraApp {
         };
         let busy = self.pw_busy;
         let title = match pw.mode {
-            crate::state::PwMode::Extract => "Архив защищён паролем",
-            crate::state::PwMode::Test => "Тест: архив защищён паролем",
-            crate::state::PwMode::Browse => "Введите пароль архива",
-            crate::state::PwMode::Delete => "Удаление: введите пароль архива",
-            crate::state::PwMode::Add => "Добавление: введите пароль архива",
-            crate::state::PwMode::Gc => "Сжатие (GC): введите пароль архива",
-            crate::state::PwMode::Rename => "Переименование: введите пароль архива",
+            crate::state::PwMode::Extract => tr("overlay_pw_browse_title"),
+            crate::state::PwMode::Test => tr("overlay_pw_test_title"),
+            crate::state::PwMode::Browse => tr("overlay_pw_generic_prompt"),
+            crate::state::PwMode::Delete => tr("overlay_pw_delete_title"),
+            crate::state::PwMode::Add => tr("overlay_pw_add_title"),
+            crate::state::PwMode::Gc => tr("overlay_pw_gc_title"),
+            crate::state::PwMode::Rename => tr("overlay_pw_rename_title"),
         };
         // текст шифрования — по формату архива (аудит: раньше был неверный
         // текст про 7z/zip даже для .aura и режимов Delete/Add)
@@ -60,25 +61,25 @@ impl AuraApp {
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         let method_line = match ext.as_str() {
-            "aura" => "Шифрование .aura — XChaCha20-Poly1305.",
-            "7z" => "Шифрование 7z — AES-256.",
-            "zip" | "jar" | "war" | "ear" => "Шифрование zip — ZipCrypto/AES-256.",
+            "aura" => tr("overlay_pw_aura_hint"),
+            "7z" => tr("overlay_pw_7z_hint"),
+            "zip" | "jar" | "war" | "ear" => tr("overlay_pw_zip_hint"),
             _ => "",
         };
         let note = if method_line.is_empty() {
-            "Введите пароль:".to_string()
+            tr("overlay_pw_prompt").to_string()
         } else {
-            format!("{method_line} Введите пароль:")
+            trf("overlay_pw_method_prompt", &[&(method_line).to_string()])
         };
         // подпись кнопки — по режиму (аудит: всегда была «Открыть»)
         let submit_label = match pw.mode {
-            crate::state::PwMode::Extract => "Извлечь",
-            crate::state::PwMode::Test => "Проверить",
-            crate::state::PwMode::Delete => "Удалить",
-            crate::state::PwMode::Gc => "Сжать",
-            crate::state::PwMode::Add => "Продолжить",
-            crate::state::PwMode::Rename => "Переименовать",
-            crate::state::PwMode::Browse => "Открыть",
+            crate::state::PwMode::Extract => tr("act_extract"),
+            crate::state::PwMode::Test => tr("overlay_pw_test_btn"),
+            crate::state::PwMode::Delete => tr("act_delete"),
+            crate::state::PwMode::Gc => tr("act_compress"),
+            crate::state::PwMode::Add => tr("btn_continue"),
+            crate::state::PwMode::Rename => tr("act_rename"),
+            crate::state::PwMode::Browse => tr("act_open"),
         };
         div()
             .id("pw-overlay")
@@ -120,7 +121,7 @@ impl AuraApp {
                             .gap(px(4.0))
                             .child(
                                 Button::new("pw-candidates-toggle")
-                                    .label(format!("Использовать сохранённое ({n})"))
+                                    .label(trf("overlay_use_saved", &[&(n).to_string()]))
                                     .small()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -159,7 +160,7 @@ impl AuraApp {
                             .gap(px(8.0))
                             .child(
                                 Button::new("pw-cancel")
-                                    .label("Отмена")
+                                    .label(tr("btn_cancel"))
                                     .small()
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -168,7 +169,7 @@ impl AuraApp {
                             )
                             .child(if busy {
                                 Button::new("pw-submit")
-                                    .label("Проверка…")
+                                    .label(tr("overlay_checking"))
                                     .primary()
                                     .small()
                                     .disabled(true)
@@ -193,11 +194,13 @@ impl AuraApp {
         let Some(ow) = &self.ow else {
             return div().into_any_element();
         };
-        let desc = format!(
-            "В каталоге\n{}\nуже есть {} из {} распаковываемых файлов.\nЗаменить их, пропустить, извлечь новые рядом с номером «(2)» или отменить?",
-            ow.dir.display(),
-            ow.conflicts,
-            ow.total
+        let desc = trf(
+            "overlay_ow_desc",
+            &[
+                &(ow.dir.display()).to_string(),
+                &(ow.conflicts).to_string(),
+                &(ow.total).to_string(),
+            ],
         );
         div()
             .id("ow-overlay")
@@ -221,7 +224,7 @@ impl AuraApp {
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb_h(TEXT))
-                            .child("Файлы уже существуют"),
+                            .child(tr("overlay_files_exist_title")),
                     )
                     .child(
                         div()
@@ -235,19 +238,25 @@ impl AuraApp {
                             .justify_end()
                             .flex_wrap()
                             .gap(px(8.0))
-                            .child(Button::new("ow-cancel").label("Отмена").small().on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.ow_cancel(cx);
-                                }),
-                            ))
-                            .child(Button::new("ow-skip").label("Пропустить").small().on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.ow_skip(cx);
-                                }),
-                            ))
+                            .child(
+                                Button::new("ow-cancel")
+                                    .label(tr("btn_cancel"))
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ow_cancel(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ow-skip")
+                                    .label(tr("overlay_skip"))
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ow_skip(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("ow-rename")
-                                    .label("Переименовать")
+                                    .label(tr("act_rename"))
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ow_rename(cx);
@@ -255,7 +264,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("ow-replace")
-                                    .label("Заменить всё")
+                                    .label(tr("overlay_replace_all"))
                                     .primary()
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -302,22 +311,20 @@ impl AuraApp {
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb_h(TEXT))
-                            .child("Переименовать запись"),
+                            .child(tr("overlay_rename_entry_title")),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb_h(TEXT_FAINT))
-                            .child(format!("Текущий путь: {old_path}")),
+                            .child(trf("overlay_current_path", &[&(old_path).to_string()])),
                     )
                     .child(Input::new(&self.rename_input))
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb_h(TEXT_FAINT))
-                            .child(
-                            "Новое имя — внутри той же папки. Enter — подтвердить, Esc — отмена.",
-                        ),
+                            .child(tr("overlay_rename_hint")),
                     )
                     .child(
                         h_flex()
@@ -325,7 +332,7 @@ impl AuraApp {
                             .gap(px(8.0))
                             .child(
                                 Button::new("rename-cancel")
-                                    .label("Отмена")
+                                    .label(tr("btn_cancel"))
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.rename_cancel(cx);
@@ -333,7 +340,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("rename-yes")
-                                    .label("Переименовать")
+                                    .label(tr("act_rename"))
                                     .primary()
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -357,10 +364,12 @@ impl AuraApp {
             .filter_map(|i| self.entries.get(*i as usize))
             .map(|e| e.size)
             .sum();
-        let desc = format!(
-            "Выделено записей: {} ({} в распакованном виде).\nОни будут удалены из архива. Действие нельзя отменить из «Обзора» — восстановить записи можно только из резервной копии архива.",
-            indices.len(),
-            auraarc_ui::fmt::fmt_size(total_size)
+        let desc = trf(
+            "overlay_delete_desc",
+            &[
+                &(indices.len()).to_string(),
+                &(auraarc_ui::fmt::fmt_size(total_size)).to_string(),
+            ],
         );
         div()
             .id("delete-confirm-overlay")
@@ -384,7 +393,7 @@ impl AuraApp {
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb_h(TEXT))
-                            .child("Удалить из архива?"),
+                            .child(tr("overlay_delete_title")),
                     )
                     .child(
                         div()
@@ -398,7 +407,7 @@ impl AuraApp {
                             .gap(px(8.0))
                             .child(
                                 Button::new("delete-cancel")
-                                    .label("Отмена")
+                                    .label(tr("btn_cancel"))
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.delete_confirm_no(cx);
@@ -406,7 +415,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("delete-yes")
-                                    .label("Удалить")
+                                    .label(tr("act_delete"))
                                     .primary()
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -441,26 +450,26 @@ impl AuraApp {
                 "{} ({})",
                 p.display(),
                 if self.arc_method.is_empty() {
-                    "метод не определён"
+                    tr("overlay_method_unknown")
                 } else {
                     &self.arc_method
                 }
             ),
-            None => "архив не открыт".to_string(),
+            None => tr("overlay_archive_not_open").to_string(),
         };
         let lines: [(&str, String); 7] = [
-            ("Путь в архиве", entry.path.clone()),
+            (tr("overlay_prop_path"), entry.path.clone()),
             (
-                "Тип",
+                tr("overlay_prop_type"),
                 if entry.is_dir {
-                    "Папка"
+                    tr("act_folder")
                 } else {
-                    "Файл"
+                    tr("overlay_prop_file")
                 }
                 .to_string(),
             ),
             (
-                "Размер",
+                tr("col_size"),
                 if entry.is_dir {
                     "—".to_string()
                 } else {
@@ -468,16 +477,16 @@ impl AuraApp {
                 },
             ),
             (
-                "Сжатый размер",
+                tr("overlay_prop_packed_size"),
                 if entry.is_dir {
                     "—".to_string()
                 } else {
                     auraarc_ui::fmt::fmt_size(entry.packed)
                 },
             ),
-            ("Коэффициент", ratio),
-            ("Изменён", date),
-            ("Архив", arc_line),
+            (tr("overlay_prop_ratio"), ratio),
+            (tr("col_modified"), date),
+            (tr("overlay_prop_archive"), arc_line),
         ];
         let mut body = v_flex().gap(px(6.0));
         for (label, value) in lines {
@@ -523,7 +532,7 @@ impl AuraApp {
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb_h(TEXT))
-                            .child("Свойства записи"),
+                            .child(tr("overlay_entry_properties")),
                     )
                     .child(body)
                     .child(
@@ -532,7 +541,7 @@ impl AuraApp {
                             .gap(px(8.0))
                             .child(
                                 Button::new("props-close")
-                                    .label("Закрыть")
+                                    .label(tr("act_close"))
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.entry_props = None;
@@ -541,7 +550,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("props-extract")
-                                    .label("Извлечь эту запись")
+                                    .label(tr("overlay_extract_this"))
                                     .primary()
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -571,9 +580,7 @@ impl AuraApp {
             .find(|e| !e.is_dir)
             .map(|e| e.path.clone())
             .unwrap_or_default();
-        let desc = format!(
-            "«{name}» — исполняемый файл. Просмотр извлечёт его во временный каталог и запустит связанную программу. Открывать только если содержимому архива доверяете."
-        );
+        let desc = trf("overlay_executable_desc", &[&(name).to_string()]);
         div()
             .id("preview-confirm-overlay")
             .key_context("Overlay")
@@ -596,7 +603,7 @@ impl AuraApp {
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb_h(TEXT))
-                            .child("Исполняемый файл"),
+                            .child(tr("overlay_executable_title")),
                     )
                     .child(
                         div()
@@ -610,7 +617,7 @@ impl AuraApp {
                             .gap(px(8.0))
                             .child(
                                 Button::new("preview-cancel")
-                                    .label("Отмена")
+                                    .label(tr("btn_cancel"))
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.preview_confirm_no(cx);
@@ -618,7 +625,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("preview-yes")
-                                    .label("Открыть всё равно")
+                                    .label(tr("overlay_open_anyway"))
                                     .primary()
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -659,7 +666,7 @@ impl AuraApp {
         {
             estimate_eta_seconds(op.bytes_total, estimated_done, elapsed, op.done).map(|seconds| {
                 if seconds < 60.0 {
-                    format!("~{:.0} с", seconds)
+                    trf("overlay_eta_seconds", &[&format!("{:.0}", seconds)])
                 } else {
                     format!(
                         "~{}:{:02}",
@@ -685,15 +692,22 @@ impl AuraApp {
             | OpPhase::Linking
             | OpPhase::Done => status.overall_label.clone(),
             _ => match op.bytes_total.filter(|total| *total > 0) {
-                Some(total) => format!(
-                    "{} из {}",
-                    fmt_bytes(estimated_done.min(total)),
-                    fmt_bytes(total)
+                Some(total) => trf(
+                    "overlay_of_count",
+                    &[
+                        &(fmt_bytes(estimated_done.min(total))).to_string(),
+                        &(fmt_bytes(total)).to_string(),
+                    ],
                 ),
                 None => op
                     .entries_total
                     .filter(|total| *total > 0)
-                    .map(|total| format!("{} / {} файлов", op.index.min(total), total))
+                    .map(|total| {
+                        trf(
+                            "overlay_files_of",
+                            &[&(op.index.min(total)).to_string(), &(total).to_string()],
+                        )
+                    })
                     .unwrap_or_default(),
             },
         };
@@ -702,10 +716,13 @@ impl AuraApp {
             && !status.paused
             && speed > 1.0
         {
-            overall_text.push_str(&format!(" · {:.1} МБ/с", speed / 1024.0 / 1024.0));
+            overall_text.push_str(&trf(
+                "overlay_speed_suffix",
+                &[&format!("{:.1}", speed / 1024.0 / 1024.0)],
+            ));
         }
         if let Some(eta) = eta_text {
-            overall_text.push_str(&format!(" · осталось {}", eta));
+            overall_text.push_str(&trf("overlay_remaining_suffix", &[&(eta).to_string()]));
         }
         let file_text = match status.detail {
             Some(BarMode::Fill(_)) => match op.file_size.filter(|size| *size > 0) {
@@ -801,7 +818,7 @@ impl AuraApp {
                                             .text_size(px(11.0))
                                             .text_color(rgb_h(CYAN))
                                             .hover(|style| style.text_color(rgb_h(TEXT)))
-                                            .child("Скрыть")
+                                            .child(tr("overlay_hide"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.op_details_open = None;
                                                 cx.notify();
@@ -827,7 +844,7 @@ impl AuraApp {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(rgb_h(TEXT_FAINT))
-                                    .child("Операция целиком"),
+                                    .child(tr("overlay_whole_operation")),
                             )
                             .child(overall_progress),
                     )
@@ -862,9 +879,9 @@ impl AuraApp {
                                     .text_size(px(11.0))
                                     .text_color(rgb_h(CYAN))
                                     .child(if paused {
-                                        "Продолжить"
+                                        tr("btn_continue")
                                     } else {
-                                        "Пауза"
+                                        tr("act_pause")
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if can_pause {
@@ -883,9 +900,9 @@ impl AuraApp {
                                     .text_size(px(11.0))
                                     .text_color(rgb_h(CYAN))
                                     .child(if cancelling {
-                                        "Отмена…"
+                                        tr("btn_cancelling")
                                     } else {
-                                        "Отменить операцию"
+                                        tr("overlay_cancel_operation")
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.cancel_operation(id, cx);
@@ -899,7 +916,7 @@ impl AuraApp {
                     .bottom(px(14.0))
                     .text_size(px(11.5))
                     .text_color(rgb_h(TEXT_FAINT))
-                    .child("Операция выполняется отдельно — окно можно скрыть"),
+                    .child(tr("overlay_background_note")),
             )
             .into_any_element()
     }
@@ -919,11 +936,14 @@ fn format_file(path: &str, max: usize) -> String {
 fn fmt_bytes(b: u64) -> String {
     let kib = b as f64 / 1024.0;
     if kib < 1024.0 {
-        format!("{:.0} КБ", kib)
+        trf("overlay_size_kb", &[&format!("{:.0}", kib)])
     } else if kib / 1024.0 < 1024.0 {
-        format!("{:.1} МБ", kib / 1024.0)
+        trf("overlay_size_mb", &[&format!("{:.1}", kib / 1024.0)])
     } else {
-        format!("{:.2} ГБ", kib / 1024.0 / 1024.0)
+        trf(
+            "overlay_size_gb",
+            &[&format!("{:.2}", kib / 1024.0 / 1024.0)],
+        )
     }
 }
 
@@ -956,7 +976,7 @@ pub fn drop_overlay() -> AnyElement {
                         .text_size(px(15.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb_h(TEXT))
-                        .child("Отпустите, чтобы открыть или добавить"),
+                        .child(tr("overlay_drop_release_hint")),
                 )
                 .child(
                     div()
@@ -965,7 +985,7 @@ pub fn drop_overlay() -> AnyElement {
                         // текст соответствует handle_dropped (state.rs):
                         // один архив — обзор; остальное — источники «Создать»;
                         // при открытом архиве на «Обзоре» — добавление в архив
-                        .child("архив — откроется в обзоре; файлы и папки — в источники «Создать»; на странице «Обзор» — добавление в открытый архив"),
+                        .child(tr("overlay_drop_hint_text")),
                 ),
         )
         .into_any_element()

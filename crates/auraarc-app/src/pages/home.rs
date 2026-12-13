@@ -13,6 +13,7 @@ use gpui_component::{
 
 use crate::state::{AuraApp, Page, RecentArchiveInfo};
 use auraarc_ui::fmt::fmt_size;
+use auraarc_ui::i18n::tr;
 use auraarc_ui::theme::{
     glass, rgb_h, tint, ACCENT, ACCENT_WASH, LINE, MUTED, PANEL, SUB, TEXT, WARN,
 };
@@ -25,8 +26,8 @@ impl AuraApp {
         let recent_list = if recent.is_empty() {
             v_flex().child(glass_panel().child(empty_state(
                 IconName::FolderClosed,
-                "Нет недавних архивов",
-                "Откройте архив с диска или перетащите его в окно",
+                tr("home_no_recent"),
+                tr("home_no_recent_hint"),
             )))
         } else {
             let rows = v_flex()
@@ -87,7 +88,7 @@ impl AuraApp {
                                     .text_size(px(19.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb_h(TEXT))
-                                    .child("Перетащите архив или файлы сюда"),
+                                    .child(tr("home_drop_title")),
                             )
                             .child(
                                 div()
@@ -95,7 +96,7 @@ impl AuraApp {
                                     .text_size(px(12.0))
                                     .text_color(rgb_h(SUB))
                                     .text_align(gpui::TextAlign::Center)
-                                    .child("Архив откроется в обзоре, а обычные файлы и папки станут источниками нового архива."),
+                                    .child(tr("home_drop_hint")),
                             )
                             .child(
                                 h_flex()
@@ -105,7 +106,7 @@ impl AuraApp {
                                     .mt(px(4.0))
                                     .child(
                                         Button::new("home-open-archive")
-                                            .label("Открыть архив с диска…")
+                                            .label(tr("home_open_disk"))
                                             .icon(IconName::FolderOpen)
                                             .small()
                                             .primary()
@@ -115,7 +116,7 @@ impl AuraApp {
                                     )
                                     .child(
                                         Button::new("home-choose-files")
-                                            .label("Выбрать файлы для упаковки…")
+                                            .label(tr("home_pick_files"))
                                             .icon(IconName::Plus)
                                             .small()
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -123,13 +124,13 @@ impl AuraApp {
                                                 this.add_files_flow(window, cx);
                                             })),
                                     ),
-                            )
+                            ),
                     )
                     .child(
                         v_flex()
                             .w_full()
                             .gap(px(8.0))
-                            .child(section_title("Недавние архивы"))
+                            .child(section_title(tr("home_recent")))
                             .child(recent_list),
                     ),
             )
@@ -156,9 +157,9 @@ fn recent_row(
     let open_path = path.to_string();
     let action_path = open_path.clone();
     let action_label = match archive_info {
-        None => "Открыть",
-        Some(info) if info.needs_unlock => "Разблокировать",
-        Some(_) => "Извлечь",
+        None => tr("act_open"),
+        Some(info) if info.needs_unlock => tr("act_unlock_btn"),
+        Some(_) => tr("act_extract"),
     };
     let archive_badge = if needs_unlock {
         Icon::new(gpui_kit_assets::IconName::Lock)

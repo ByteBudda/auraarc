@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AuraArc — бесплатный архиватор для Windows на Rust</title>
-<meta name="description" content="AuraArc — бесплатный архиватор для Windows с открытым кодом на Rust. Открывает все форматы архивов — 7z, zip, rar, tar.gz, cab, cpio, lha и другие; создаёт .aura, 7z, zip, tar. Без внешних DLL, без установщика.">
+<title>AuraArc — бесплатный архиватор на Rust для Windows, Linux и Android</title>
+<meta name="description" content="AuraArc — бесплатный архиватор с открытым кодом на Rust. Сборки для Windows, Linux (Flatpak/DEB/RPM/AppImage) и Android. Открывает 18+ форматов — 7z, zip, rar, tar.gz, cab, cpio, lha и другие; создаёт .aura, 7z, zip, tar. Без внешних DLL, без установщика.">
 <meta name="author" content="AuraArc">
 <meta name="theme-color" content="#0d111c" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f4f6fb" media="(prefers-color-scheme: light)">
@@ -129,7 +129,7 @@
     <div class="hero-orb orb-3" aria-hidden="true"></div>
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="dot"></span> Бесплатный · открытый код · Rust + GPUI · Windows 10/11 x64 · v0.3.0</p>
+        <p class="eyebrow"><span class="dot"></span> Бесплатный · открытый код · Rust + GPUI · Windows · Linux · Android · v0.3.0</p>
         <h1>Открывает любой архив.<br>Бесплатно, <span class="grad">открытый код</span>.</h1>
         <p class="lede">AuraArc — бесплатный архиватор для Windows: <b>открытый код</b>, полностью на <b>Rust</b>. Открывает <b>18+ форматов</b> — 7z, zip, rar, tar и другие; создаёт .aura, 7z, zip и tar, многотомные архивы и SFX-установщики. Один exe, без внешних DLL.</p>
         <div class="cta-row">
@@ -390,7 +390,7 @@
           <p>Уровни 1–22 сводятся к девяти профилям HYBR — от быстрого L1 до L9 с DP-разбором и LDM. Уровень 0 — без сжатия.</p>
         </div>
       </div>
-      <p class="codec-audit reveal">Замеры и известные ограничения описаны в <a href="https://github.com/ByteBudda/auraarc/blob/main/CODEC_AUDIT_2026-12-02.md" target="_blank" rel="noopener">аудите кодека</a>.</p>
+
     </div>
   </section>
 
@@ -407,7 +407,7 @@
             <div class="stack-head"><b>Что значит «на Rust»</b><span class="badge">0.3.0</span></div>
             <div class="layer">
               <span class="layer-num">1</span>
-              <div><b>Один exe · ≈ 66 МБ</b><small>портативная сборка: без установщика, без внешних DLL и рантаймов</small></div>
+              <div><b>Один exe / Flatpak / DEB / RPM / AppImage / APK</b><small>портативные сборки: без установщика, без внешних DLL и рантаймов</small></div>
               <svg class="i" aria-hidden="true"><use href="#i-box"></use></svg>
             </div>
             <div class="layer">
@@ -467,7 +467,7 @@
       <div class="section-head reveal">
         <p class="eyebrow"><span class="dot"></span> Форматы</p>
         <h2>Открывает больше, чем создаёт</h2>
-        <p class="lede">Перетащите архив в окно — AuraArc откроет его сам: 7z, zip, rar, tar-семейство и ещё 18+ форматов. Для обмена создаёт 7z, zip или tar — их прочитает любой архиватор; <code>.aura</code> — собственный формат.</p>
+        <p class="lede">Перетащите архив в окно — AuraArc откроет его сам: 7z, zip, rar, tar-семейство и ещё 18+ форматов. Для обмена создаёт 7z, zip или tar — их прочитает любой архиватор; <code>.aura</code> — собственный формат. На Android — открытие и извлечение через системный share; на Linux — интеграция с файловыми менеджерами (Flatpak-порталы).</p>
       </div>
       <div class="formats-grid">
         <article class="card formats-card reveal">
@@ -575,7 +575,7 @@ AuraArc.exe C:\Photos.aura</pre>
             </a>
           </div>
           <div class="dl-meta">
-            <span>Бесплатно · 0 ₽</span><span>Открытый код</span><span>Rust · GPUI</span><span>Windows 10/11 x64</span><span>≈ 66 МБ</span><span>Без .NET · офлайн</span>
+            <span>Бесплатно · 0 ₽</span><span>Открытый код</span><span>Rust · GPUI</span><span>Windows · Linux · Android</span><span>Flatpak · DEB · RPM · AppImage · APK</span><span>Без .NET · офлайн</span>
           </div>
         </div>
         <div class="req">
@@ -614,7 +614,7 @@ AuraArc.exe C:\Photos.aura</pre>
         </details>
         <details class="reveal">
           <summary>Работает ли AuraArc на Linux или macOS?</summary>
-          <div class="faq-body">Сейчас приложение поддерживает только Windows 10/11 x64: интерфейс построен на GPUI с Win32-интеграцией. Но весь проект — ядро, кодек, CLI и интерфейс — написан на чистом Rust, без .NET и сторонних рантаймов. Перенос возможен, в текущем релизе его нет.</div>
+          <div class="faq-body">Сейчас приложение поддерживает Windows 10/11 x64, Linux (Flatpak/DEB/RPM/AppImage) и Android (APK). Интерфейс на GPUI с Win32-интеграцией для Windows; на Linux и Android — нативные сборки того же Rust-ядра. macOS — в дорожной карте.</div>
         </details>
         <details class="reveal">
           <summary>Нужен ли интернет или аккаунт?</summary>
@@ -657,11 +657,6 @@ AuraArc.exe C:\Photos.aura</pre>
       <div class="footer-col">
         <h4>Ресурсы</h4>
         <ul>
-          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/README.md" target="_blank" rel="noopener">README <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
-          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/DevLog.md" target="_blank" rel="noopener">DevLog <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
-          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/ROADMAP.md" target="_blank" rel="noopener">Roadmap <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
-          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/SECURITY_AUDIT_2026-12-02.md" target="_blank" rel="noopener">Аудит безопасности <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
-          <li><a href="https://github.com/ByteBudda/auraarc/blob/main/CODEC_AUDIT_2026-12-02.md" target="_blank" rel="noopener">Аудит кодека <svg class="i" aria-hidden="true"><use href="#i-external"></use></svg></a></li>
         </ul>
       </div>
       <div class="footer-col">

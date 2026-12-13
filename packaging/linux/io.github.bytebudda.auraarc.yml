@@ -1,0 +1,28 @@
+# Flatpak manifest for AuraArc.
+# Staging sources (binary/desktop/icon/metainfo) are prepared by
+# build_linux_packages.sh into packaging/linux/flatpak-src/ (not in VCS).
+app-id: io.github.bytebudda.auraarc
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: auraarc
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --talk-name=org.freedesktop.portal.FileChooser
+  # Archive manager: needs the user's files (archives live in $HOME /mnt)
+  - --filesystem=home
+  - --filesystem=/mnt
+modules:
+  - name: auraarc
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 auraarc /app/bin/auraarc
+      - install -Dm644 auraarc.desktop /app/share/applications/io.github.bytebudda.auraarc.desktop
+      - install -Dm644 auraarc.png /app/share/icons/hicolor/256x256/apps/io.github.bytebudda.auraarc.png
+      - install -Dm644 io.github.bytebudda.auraarc.metainfo.xml /app/share/metainfo/io.github.bytebudda.auraarc.metainfo.xml
+    sources:
+      - type: dir
+        path: flatpak-src

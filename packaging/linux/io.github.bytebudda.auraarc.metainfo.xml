@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.bytebudda.auraarc</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-AuraArc</project_license>
+  <name>AuraArc</name>
+  <summary>Archive manager for .aura, 7z, zip, tar and more</summary>
+  <description>
+    <p>AuraArc is a fast archive manager built around the .aura format (HYBR
+    codec, optional ML-KEM-768 post-quantum encryption and deduplication),
+    with read/write support for 7z, zip and the tar family.</p>
+  </description>
+  <developer>
+    <name>Bytebudda</name>
+  </developer>
+  <launchable type="desktop-id">io.github.bytebudda.auraarc.desktop</launchable>
+  <provides>
+    <binary>auraarc</binary>
+  </provides>
+  <categories>
+    <category>Utility</category>
+    <category>Archiving</category>
+  </categories>
+  <keywords>
+    <keyword>archive</keyword>
+    <keyword>extract</keyword>
+    <keyword>compress</keyword>
+    <keyword>aura</keyword>
+  </keywords>
+  <releases>
+    <release version="0.3.1" date="2026-12-13">
+      <description>
+        <p>Multi-volume SFX installers, ready-.aura payloads, English UI.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+  <url type="homepage">https://github.com/ByteBudda/auraarc</url>
+</component>

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=AuraArc
+GenericName=Archive Manager
+Comment=Create, browse and extract .aura and other archives
+Exec=auraarc %F
+Icon=auraarc
+Terminal=false
+Categories=Utility;Archiving;
+Keywords=archive;extract;compress;aura;7z;zip;tar;
+StartupNotify=true
+StartupWMClass=AuraArc
+MimeType=application/x-aura;application/zip;application/x-7z-compressed;application/x-tar;application/gzip;application/x-bzip2;application/x-xz;application/zstd;application/vnd.rar;application/x-cabinet;application/x-cpio;application/x-lha;application/x-compress;

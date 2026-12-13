@@ -10,6 +10,7 @@ use gpui_component::{h_flex, v_flex};
 
 use crate::cliwin::{Shared, UiState};
 use crate::op_status::{BarMode, OpHint, OpPhase, OperationStatus};
+use auraarc_ui::i18n::{tr, trf};
 use auraarc_ui::theme::{
     rgb_h, tint, ACCENT, BAD, BG, LINE, MUTED, PANEL, RAISED, SIDE, SUB, TEXT,
 };
@@ -154,10 +155,12 @@ impl ProgressView {
     ) -> impl IntoElement {
         let per_file_phase = matches!(status.phase, OpPhase::Packing | OpPhase::Preparing);
         let files = if snapshot.entries_total > 0 && per_file_phase {
-            format!(
-                " · {} / {} файлов",
-                snapshot.entries_done.min(snapshot.entries_total),
-                snapshot.entries_total
+            trf(
+                "prog_files_suffix",
+                &[
+                    &(snapshot.entries_done.min(snapshot.entries_total)).to_string(),
+                    &(snapshot.entries_total).to_string(),
+                ],
             )
         } else {
             String::new()
@@ -230,7 +233,7 @@ impl ProgressView {
 
         if let Some(detail) = status.detail {
             let caption = if status.detail_caption.is_empty() {
-                "Работает…".to_string()
+                tr("prog_working").to_string()
             } else {
                 status.detail_caption.clone()
             };
@@ -266,7 +269,7 @@ impl ProgressView {
                 div()
                     .text_size(px(10.0))
                     .text_color(rgb_h(MUTED))
-                    .child("Работает…"),
+                    .child(tr("prog_working")),
             );
         }
 
@@ -292,7 +295,7 @@ impl ProgressView {
                 div()
                     .text_size(px(9.5))
                     .text_color(rgb_h(MUTED))
-                    .child("Не закрывайте приложение — идёт замена файла"),
+                    .child(tr("prog_do_not_close")),
             );
         }
 
@@ -325,12 +328,17 @@ impl ProgressView {
             0.0
         };
         let processed = if finalizing || snapshot.done {
-            format!("{} МБ", format_mb(snapshot.file_bytes_done))
+            trf(
+                "prog_mb",
+                &[&(format_mb(snapshot.file_bytes_done)).to_string()],
+            )
         } else if snapshot.bytes_total > 0 {
-            format!(
-                "{} / {} МБ",
-                format_mb(estimate as u64),
-                format_mb(snapshot.bytes_total)
+            trf(
+                "prog_mb_of",
+                &[
+                    &(format_mb(estimate as u64)).to_string(),
+                    &(format_mb(snapshot.bytes_total)).to_string(),
+                ],
             )
         } else if snapshot.entries_total > 0 {
             format!(
@@ -344,7 +352,7 @@ impl ProgressView {
         let speed = if finalizing || snapshot.done || speed_mib <= 0.0 {
             "—".to_string()
         } else {
-            format!("{} МБ/с", format_speed(speed_mib))
+            trf("prog_mb_s", &[&(format_speed(speed_mib)).to_string()])
         };
         let elapsed = format_duration(elapsed_secs);
         let eta = if finalizing || snapshot.done {
@@ -363,9 +371,9 @@ impl ProgressView {
         // Когда ядро молчит, вместо остановившегося ETA показывается честная
         // подпись «Работает…», а часы «Прошло» продолжают идти.
         let (tail_label, tail_value) = if status.quiet {
-            ("Статус", "Работает…".to_string())
+            (tr("prog_status_label"), tr("prog_working").to_string())
         } else {
-            ("Осталось", eta)
+            (tr("prog_remaining_label"), eta)
         };
 
         h_flex()
@@ -375,16 +383,16 @@ impl ProgressView {
             .items_center()
             .child(metric(
                 if finalizing {
-                    "Записано"
+                    tr("prog_written_label")
                 } else {
-                    "Обработано"
+                    tr("prog_processed_label")
                 },
                 &processed,
             ))
             .child(metric_divider())
-            .child(metric("Скорость", &speed))
+            .child(metric(tr("prof_speed"), &speed))
             .child(metric_divider())
-            .child(metric("Прошло", &elapsed))
+            .child(metric(tr("prog_elapsed_label"), &elapsed))
             .child(metric_divider())
             .child(metric(tail_label, &tail_value))
     }
@@ -413,7 +421,7 @@ impl ProgressView {
                 this.shared.mark_hidden();
                 window.minimize_window();
             }))
-            .child("В фон");
+            .child(tr("prog_to_background"));
 
         let pause_button = if done || cancelling {
             div()
@@ -430,9 +438,9 @@ impl ProgressView {
                 .text_size(px(11.0))
                 .text_color(rgb_h(MUTED))
                 .child(if paused {
-                    "Продолжить"
+                    tr("btn_continue")
                 } else {
-                    "Пауза"
+                    tr("act_pause")
                 })
                 .into_any_element()
         } else {
@@ -457,9 +465,9 @@ impl ProgressView {
                     cx.notify();
                 }))
                 .child(if paused {
-                    "Продолжить"
+                    tr("btn_continue")
                 } else {
-                    "Пауза"
+                    tr("act_pause")
                 })
                 .into_any_element()
         };
@@ -479,9 +487,9 @@ impl ProgressView {
                 .text_size(px(11.0))
                 .text_color(if done { rgb_h(MUTED) } else { rgb_h(BAD) })
                 .child(if cancelling {
-                    "Отмена…"
+                    tr("btn_cancelling")
                 } else {
-                    "Отмена"
+                    tr("btn_cancel")
                 })
                 .into_any_element()
         } else {
@@ -508,7 +516,7 @@ impl ProgressView {
                     this.shared.request_cancel();
                     cx.notify();
                 }))
-                .child("Отмена")
+                .child(tr("btn_cancel"))
                 .into_any_element()
         };
 
@@ -783,6 +791,9 @@ fn split_route(subtitle: &str) -> (String, Option<String>) {
 
 fn path_leaf(value: &str) -> String {
     let value = value.trim();
+    // Протокол с продюсерами subtitle вне фазы 2 (state/cli пока пишут
+    // по-русски): разделитель разреза остаётся русским литералом, а
+    // собранный обратно текст уже идёт через trf (prog_and_more).
     let (path, extra) = value
         .split_once(" и ещё ")
         .map(|(path, extra)| (path, Some(extra)))
@@ -794,7 +805,10 @@ fn path_leaf(value: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(path);
     match extra {
-        Some(extra) => format!("{leaf} и ещё {extra}"),
+        Some(extra) => trf(
+            "prog_and_more",
+            &[&(leaf).to_string(), &(extra).to_string()],
+        ),
         None => leaf.to_string(),
     }
 }

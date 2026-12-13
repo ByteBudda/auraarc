@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AuraFiles</string>
+    <string name="tab_home">Przegląd</string>
+    <string name="tab_files">Pliki</string>
+    <string name="tab_vault">Sejf</string>
+    <string name="tab_settings">Ustawienia</string>
+</resources>

@@ -16,6 +16,7 @@ use gpui_component::{
 use crate::state::{AuraApp, Filter, SortKey};
 use auraarc_core::archives::mtime_display;
 use auraarc_ui::fmt::{fmt_date, fmt_size};
+use auraarc_ui::i18n::{tr, trf};
 use auraarc_ui::theme::{
     glass, rgb_h, tint, ACCENT, CYAN, LINE, MUTED, PANEL, RAISED, SIDE, SUB, TEXT, TEXT_DIM,
     TEXT_FAINT,
@@ -57,9 +58,9 @@ impl AuraApp {
                     .child(
                         Button::new("search-scope")
                             .label(if self.browse.search_global {
-                                "Весь архив"
+                                tr("browse_scope_all")
                             } else {
-                                "В папке"
+                                tr("browse_scope_folder")
                             })
                             .small()
                             .when(self.browse.search_global, |b| b.primary())
@@ -75,7 +76,7 @@ impl AuraApp {
                     ),
             )
             .when(self.browse.loading, |d| {
-                d.child(overlay_note("Чтение списка архива…"))
+                d.child(overlay_note(tr("browse_reading")))
             })
             // --- сайдбар + таблица ---
             .child(
@@ -93,9 +94,7 @@ impl AuraApp {
                     .child(self.render_table(cx)),
             )
             .when(!has_archive, |d| {
-                d.child(overlay_note(
-                    "Архив не открыт — воспользуйтесь кнопкой «Открыть»",
-                ))
+                d.child(overlay_note(tr("browse_not_open_hint")))
             })
             // клавиатура: Enter — открыть/войти, Backspace — назад,
             // Ctrl+A — выделить всё; плюс пункты контекстного меню
@@ -266,7 +265,7 @@ impl AuraApp {
                             .truncate()
                             .max_w(px(220.0))
                             .child(if self.arc_title.is_empty() {
-                                "Архив не открыт".to_string()
+                                tr("browse_not_open").to_string()
                             } else {
                                 self.arc_title.clone()
                             }),
@@ -319,11 +318,23 @@ impl AuraApp {
 
     fn render_filter_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let items: [(Filter, IconName, &'static str); 5] = [
-            (Filter::All, IconName::LayoutDashboard, "Все файлы"),
-            (Filter::Dirs, IconName::FolderClosed, "Папки"),
-            (Filter::Docs, IconName::FileText, "Документы"),
-            (Filter::Media, IconName::Star, "Медиа"),
-            (Filter::Archives, IconName::HardDrive, "Архивы"),
+            (
+                Filter::All,
+                IconName::LayoutDashboard,
+                tr("browse_filter_all"),
+            ),
+            (
+                Filter::Dirs,
+                IconName::FolderClosed,
+                tr("browse_filter_folders"),
+            ),
+            (Filter::Docs, IconName::FileText, tr("browse_filter_docs")),
+            (Filter::Media, IconName::Star, tr("browse_filter_media")),
+            (
+                Filter::Archives,
+                IconName::HardDrive,
+                tr("browse_filter_archives"),
+            ),
         ];
         let mut list = v_flex().gap(px(3.0));
         for (filter, icon, label) in items {
@@ -401,7 +412,12 @@ impl AuraApp {
     fn render_table(&self, cx: &mut Context<Self>) -> Div {
         let vis = self.visible_indices();
         let count = vis.len();
-        let headers = ["Имя", "Размер", "Сжатый", "Изменён"];
+        let headers = [
+            tr("col_name"),
+            tr("col_size"),
+            tr("col_packed"),
+            tr("col_modified"),
+        ];
 
         let mut panel = glass_panel()
             .flex_1()
@@ -472,29 +488,35 @@ impl AuraApp {
             let has_filter = self.browse.filter != Filter::All;
             let (title, hint): (&str, String) = if self.arc_path.is_none() {
                 (
-                    "Откройте архив",
-                    "Архивы открываются из тулбара или перетаскиванием".to_string(),
+                    tr("browse_empty_title"),
+                    tr("browse_empty_hint").to_string(),
                 )
             } else if has_search {
                 (
-                    "Ничего не найдено",
-                    format!(
-                        "Нет записей, содержащих «{}»{}",
-                        self.browse.search_text,
-                        if self.browse.search_global || has_filter {
-                            ""
-                        } else {
-                            " в этой папке"
-                        }
+                    tr("browse_not_found"),
+                    trf(
+                        "browse_no_search_results",
+                        &[
+                            &(self.browse.search_text).to_string(),
+                            &(if self.browse.search_global || has_filter {
+                                ""
+                            } else {
+                                tr("browse_in_folder_suffix")
+                            })
+                            .to_string(),
+                        ],
                     ),
                 )
             } else if has_filter {
                 (
-                    "В этой категории пусто",
-                    "Попробуйте другую категорию слева".to_string(),
+                    tr("browse_cat_empty"),
+                    tr("browse_cat_empty_hint").to_string(),
                 )
             } else {
-                ("Пусто", "В этой папке нет записей".to_string())
+                (
+                    tr("browse_empty_short"),
+                    tr("browse_folder_empty").to_string(),
+                )
             };
             let mut empty =
                 v_flex()
@@ -503,7 +525,7 @@ impl AuraApp {
             if has_search || has_filter {
                 empty = empty.child(
                     Button::new("browse-reset-filters")
-                        .label("Сбросить поиск и фильтр")
+                        .label(tr("browse_reset_search"))
                         .small()
                         .ghost()
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -548,7 +570,10 @@ impl AuraApp {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb_h(SUB))
-                            .child(format!("Выбрано {selected_count} · {selected_size}")),
+                            .child(trf(
+                                "browse_selected_status",
+                                &[&(selected_count).to_string(), &(selected_size).to_string()],
+                            )),
                     )
                     .child(
                         h_flex()
@@ -556,7 +581,7 @@ impl AuraApp {
                             .items_center()
                             .child(
                                 Button::new("selection-extract")
-                                    .label("Извлечь выбранное")
+                                    .label(tr("browse_extract_selected"))
                                     .small()
                                     .primary()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -569,7 +594,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("selection-clear")
-                                    .label("Снять выбор")
+                                    .label(tr("browse_clear_selection"))
                                     .small()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -779,7 +804,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             menu
         } else {
             menu.item(
-                PopupMenuItem::new("Просмотреть").on_click(move |_, _window, cx| {
+                PopupMenuItem::new(tr("browse_preview")).on_click(move |_, _window, cx| {
                     if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                         if let Some(entity) = appref.0.upgrade() {
                             entity.update(cx, |this, cx| {
@@ -794,8 +819,8 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                 }),
             )
         };
-        menu.item(
-            PopupMenuItem::new("Извлечь выделенные…").on_click(move |_, window, cx| {
+        menu.item(PopupMenuItem::new(tr("browse_extract_sel_menu")).on_click(
+            move |_, window, cx| {
                 if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                     if let Some(entity) = appref.0.upgrade() {
                         let indices: Vec<u32> =
@@ -807,11 +832,11 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                         }
                     }
                 }
-            }),
-        )
+            },
+        ))
         .separator()
         .item(
-            PopupMenuItem::new("Удалить из архива").on_click(move |_, window, cx| {
+            PopupMenuItem::new(tr("browse_delete_from_archive")).on_click(move |_, window, cx| {
                 if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                     if let Some(entity) = appref.0.upgrade() {
                         entity.update(cx, |this, cx| {
@@ -823,7 +848,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
         )
         .separator()
         .item(
-            PopupMenuItem::new("Копировать путь").on_click(|_, _window, cx| {
+            PopupMenuItem::new(tr("browse_copy_path")).on_click(|_, _window, cx| {
                 if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                     if let Some(entity) = appref.0.upgrade() {
                         let text = entity.read(cx).copied_paths_text();
@@ -833,7 +858,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
             }),
         )
         .item(
-            PopupMenuItem::new("Переименовать…").on_click(move |_, window, cx| {
+            PopupMenuItem::new(tr("browse_rename")).on_click(move |_, window, cx| {
                 if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                     if let Some(entity) = appref.0.upgrade() {
                         entity.update(cx, |this, cx| {
@@ -843,27 +868,31 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                 }
             }),
         )
-        .item(PopupMenuItem::new("Свойства").on_click(move |_, _, cx| {
-            if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
-                if let Some(entity) = appref.0.upgrade() {
-                    entity.update(cx, |this, cx| {
-                        this.entry_props = Some(entry_index);
-                        cx.notify();
-                    });
+        .item(
+            PopupMenuItem::new(tr("act_properties")).on_click(move |_, _, cx| {
+                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.entry_props = Some(entry_index);
+                            cx.notify();
+                        });
+                    }
                 }
-            }
-        }))
-        .item(PopupMenuItem::new("Выделить всё").on_click(|_, _, cx| {
-            if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
-                if let Some(entity) = appref.0.upgrade() {
-                    entity.update(cx, |this, cx| {
-                        this.select_all_visible();
-                        cx.notify();
-                    });
+            }),
+        )
+        .item(
+            PopupMenuItem::new(tr("browse_select_all")).on_click(|_, _, cx| {
+                if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
+                    if let Some(entity) = appref.0.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.select_all_visible();
+                            cx.notify();
+                        });
+                    }
                 }
-            }
-        }))
-        .item(PopupMenuItem::new("Назад").on_click(|_, _, cx| {
+            }),
+        )
+        .item(PopupMenuItem::new(tr("nav_back")).on_click(|_, _, cx| {
             if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                 if let Some(entity) = appref.0.upgrade() {
                     entity.update(cx, |this, cx| {
@@ -872,7 +901,7 @@ fn row_element(this: &AuraApp, pos: usize, entry_idx: u32) -> AnyElement {
                 }
             }
         }))
-        .item(PopupMenuItem::new("Вперёд").on_click(|_, _, cx| {
+        .item(PopupMenuItem::new(tr("nav_forward")).on_click(|_, _, cx| {
             if let Some(appref) = cx.try_global::<crate::state::AppRef>() {
                 if let Some(entity) = appref.0.upgrade() {
                     entity.update(cx, |this, cx| {

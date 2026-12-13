@@ -380,12 +380,22 @@ fn ask_dir(
         image: decode_card_image(image),
         reply,
     });
+    ask_dir_reply(reply, initial_path)
+}
+
+/// Разбор ответа карточки каталога (`roundtrip`):
+/// `Some(Some(p))` — подтверждение кнопкой (p может быть пустым, если поле
+/// очистили: прежняя карточка в этом случае возвращала исходный путь);
+/// `Some(None)` — пользователь нажал «Отмена»/Esc/крестик окна
+/// (`answer_cancel`): это ОТКАЗ, а не пустое поле. Раньше обе ветки падали
+/// в `Some(_) => исходный путь`, и установка продолжалась вопреки отмене
+/// (жалоба пользователя: «нажал отмена — он распаковался»).
+/// `None` — UI недоступен: тоже отказ (семантика `roundtrip`).
+fn ask_dir_reply(reply: Option<Option<String>>, initial_path: &str) -> Option<String> {
     match reply {
         Some(Some(p)) if !p.trim().is_empty() => Some(p),
-        // Поле пусто / «Обзор» не использовался: прежняя карточка в этом
-        // случае возвращала исходный путь из конфига.
-        Some(_) => Some(initial_path.to_string()),
-        None => None,
+        Some(Some(_)) => Some(initial_path.to_string()),
+        _ => None,
     }
 }
 
@@ -2115,7 +2125,7 @@ fn register_dialog_class_in_hkcu() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_env, split_cmdline};
+    use super::{ask_dir_reply, expand_env, split_cmdline};
 
     #[test]
     fn expand_env_replaces_known_and_keeps_unknown() {
@@ -2129,6 +2139,29 @@ mod tests {
         assert_eq!(expand_env("100%"), "100%");
         assert_eq!(expand_env("%%"), "%%");
         std::env::remove_var("AURAARC_SFX_TEST_VAR");
+    }
+
+    /// Регрессия жалобы «нажал отмена — он распаковался»: ответ `Some(None)`
+    /// (кнопка «Отмена» / Esc / крестик карточки каталога) обязан быть
+    /// отказом, а не подстановкой исходного пути.
+    #[test]
+    fn ask_dir_reply_cancel_is_refusal_not_initial_path() {
+        assert_eq!(ask_dir_reply(Some(None), "C:\\init"), None);
+        assert_eq!(ask_dir_reply(None, "C:\\init"), None);
+        // подтверждение с путём — путь как есть
+        assert_eq!(
+            ask_dir_reply(Some(Some("C:\\chosen".into())), "C:\\init"),
+            Some("C:\\chosen".to_string())
+        );
+        // подтверждение с пустым полем — прежнее поведение: исходный путь
+        assert_eq!(
+            ask_dir_reply(Some(Some(String::new())), "C:\\init"),
+            Some("C:\\init".to_string())
+        );
+        assert_eq!(
+            ask_dir_reply(Some(Some("   ".into())), "C:\\init"),
+            Some("C:\\init".to_string())
+        );
     }
 
     #[test]

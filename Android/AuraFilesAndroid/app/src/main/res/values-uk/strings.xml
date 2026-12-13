@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AuraFiles</string>
+    <string name="tab_home">Огляд</string>
+    <string name="tab_files">Файли</string>
+    <string name="tab_vault">Ключі</string>
+    <string name="tab_settings">Налаштування</string>
+</resources>

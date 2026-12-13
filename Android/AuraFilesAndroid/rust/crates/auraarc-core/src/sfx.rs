@@ -1,0 +1,1486 @@
+//! Собственный SFX-модуль AuraArc: конфигурация установщика, трейлер
+//! и сборка самораспаковывающегося установщика.
+//!
+//! Формат файла установщика (после PE-кода заглушки):
+//!   [7z.dll blob (опционально)] [7z-архив] [конфиг UTF-8] [трейлер 64 байта]
+//!
+//! Трейлер:
+//!   0..8   magic "AArcSFX1"
+//!   8..16  dll_offset   (0 = не встроена)
+//!   16..24 dll_len
+//!   24..32 arc_offset
+//!   32..40 arc_len
+//!   40..48 cfg_offset
+//!   48..56 cfg_len
+//!   56..60 flags (bit0 = встроена 7z.dll)
+//!   60..64 crc32 (по dll+arc+cfg)
+//!
+//! Конфиг — UTF-8, строки `Key="Value"` с экранированием `\` и `"`,
+//! между маркерами ;;!@AuraArcInstall@!UTF-8! и ;;!@AuraArcInstallEnd@!.
+
+pub const SFX_MAGIC: [u8; 8] = *b"AArcSFX1";
+pub const TRAILER_SIZE: usize = 64;
+pub const FLAG_EMBED_DLL: u32 = 0x1;
+
+pub const CFG_BEGIN: &str = ";;!@AuraArcInstall@!UTF-8!";
+pub const CFG_END: &str = ";;!@AuraArcInstallEnd@!";
+
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShortcutSpec {
+    /// "desktop" | "startmenu"
+    pub loc: String,
+    pub name: String,
+    pub target: String,
+    pub args: String,
+    /// Раунд 57: иконка ярлыка — "путь[,индекс]" (переменные окружения
+    /// и %TARGET% поддерживаются; "" — иконка берётся от target).
+    pub icon: String,
+}
+
+/// Модель конфигурации установщика AuraArc.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SfxConfig {
+    pub title: String,
+    pub begin_prompt: String,      // "" — без вопроса
+    pub extract_title: String,     // заголовок окна прогресса
+    pub install_path: String,      // с переменными окружения; "*" в конце — спросить пользователя
+    pub run_programs: Vec<String>, // относительно каталога установки; %TARGET% — путь установки
+    pub run_wait: bool,            // ждать завершения RunProgram
+    pub shortcuts: Vec<ShortcutSpec>,
+    pub finish_message: String, // "" — без сообщения
+    pub auto_start: bool,       // запустить RunProgram после закрытия
+    pub silent: bool,           // без диалогов
+    pub overwrite: u32,         // 0 — спрашивать, 1 — перезаписывать, 2 — пропускать
+    pub delete_temp: bool,
+    pub elevation: bool, // запуск с правами администратора
+    pub progress: bool,  // показывать окно прогресса
+    pub module: String,  // SFX-модуль: "glass" | "classic"
+    /// Раунд 55: тема установщика (светлая/тёмная) — фиксируется в конфиге
+    /// при сборке (по settings.dark_theme); старые конфиги — как модуль.
+    pub light: bool,
+    pub image: String, // фоновая картинка карточки: base64 BMP ("" — нет)
+    /// Раунд 57: иконка окон установщика — base64 PNG или ICO ("" — нет).
+    /// Стаб делает HICON через CreateIconFromResourceEx → WM_SETICON.
+    pub icon: String,
+    pub readme: String,  // README-текст ("" — нет)
+    pub license: String, // текст лицензии ("" — нет)
+    /// Раунд 56: пароль payload (подсказка/подпись диалога; "" — без пароля,
+    /// "1" — пароль есть, стандартный текст вопроса)
+    pub password_hint: String,
+    /// Раунд 56: лицензионные ключи — BLAKE3-хэши нормализованного ввода
+    /// (hex, lowercase); пусто — ключ не требуется
+    pub license_keys: Vec<String>,
+}
+
+impl Default for SfxConfig {
+    fn default() -> Self {
+        Self {
+            title: "AuraArc Установщик".into(),
+            begin_prompt: "Установить приложение?".into(),
+            extract_title: "Установка…".into(),
+            install_path: "%LocalAppData%\\AuraArc*".into(),
+            run_programs: Vec::new(),
+            run_wait: true,
+            shortcuts: Vec::new(),
+            finish_message: String::new(),
+            auto_start: true,
+            silent: false,
+            overwrite: 1,
+            delete_temp: false,
+            elevation: false,
+            progress: true,
+            module: "glass".into(),
+            light: false,
+            image: String::new(),
+            icon: String::new(),
+            readme: String::new(),
+            license: String::new(),
+            password_hint: String::new(),
+            license_keys: Vec::new(),
+        }
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        // запятая — разделитель полей Shortcut, экранируем её же
+        .replace(',', "\\,")
+        // управляющие переносы — иначе реальный \r\n разорвёт строку конфига
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+fn add_line(s: &mut String, k: &str, v: &str) {
+    if !v.is_empty() {
+        s.push_str(&format!("{k}=\"{}\"\r\n", escape(v)));
+    }
+}
+
+impl SfxConfig {
+    /// Сериализация конфигурации в текстовый блок.
+    pub fn serialize(&self) -> String {
+        let mut s = String::new();
+        s.push_str(CFG_BEGIN);
+        s.push_str("\r\n");
+        add_line(&mut s, "Title", &self.title);
+        add_line(&mut s, "BeginPrompt", &self.begin_prompt);
+        add_line(&mut s, "ExtractTitle", &self.extract_title);
+        add_line(&mut s, "InstallPath", &self.install_path);
+        for (i, rp) in self.run_programs.iter().enumerate() {
+            let key = if i == 0 {
+                "RunProgram".to_string()
+            } else {
+                format!("RunProgram{}", i + 1)
+            };
+            add_line(&mut s, &key, rp);
+        }
+        if self.run_wait {
+            s.push_str("RunProgramWait=\"1\"\r\n");
+        }
+        for sc in &self.shortcuts {
+            // каждое поле экранируется отдельно: запятые внутри поля
+            // превращаются в \, и не ломают разбор loc,name,target,args
+            // Раунд 57: пятое поле (иконка ярлыка) — только если задано,
+            // старые конфиги/стабы остаются совместимы
+            let mut v = format!(
+                "{},{},{},{}",
+                escape(&sc.loc),
+                escape(&sc.name),
+                escape(&sc.target),
+                escape(&sc.args)
+            );
+            if !sc.icon.is_empty() {
+                v.push(',');
+                v.push_str(&escape(&sc.icon));
+            }
+            s.push_str(&format!("Shortcut=\"{v}\"\r\n"));
+        }
+        add_line(&mut s, "FinishMessage", &self.finish_message);
+        if self.auto_start {
+            s.push_str("AutoStart=\"1\"\r\n");
+        }
+        if self.silent {
+            s.push_str("Silent=\"1\"\r\n");
+        }
+        s.push_str(&format!("Overwrite=\"{}\"\r\n", self.overwrite));
+        if self.delete_temp {
+            s.push_str("DeleteTemp=\"1\"\r\n");
+        }
+        if self.elevation {
+            s.push_str("Elevation=\"1\"\r\n");
+        }
+        if self.progress {
+            // Раунд 58 (43): \r\n обязателен — голый \n приклеивал следующую
+            // строку (Module=) к значению Progress, парсер терял оба ключа и
+            // окно прогресса SFX не включалось никогда (аудит K-1).
+            s.push_str("Progress=\"1\"\r\n");
+        }
+        if !self.module.is_empty() {
+            add_line(&mut s, "Module", &self.module);
+        }
+        // Light пишем всегда: иначе для module=classic + light=false
+        // парсер применит старый fallback «тема по модулю»
+        add_line(&mut s, "Light", if self.light { "1" } else { "0" });
+        if !self.image.is_empty() {
+            add_line(&mut s, "Image", &self.image);
+        }
+        if !self.icon.is_empty() {
+            add_line(&mut s, "Icon", &self.icon);
+        }
+        if !self.readme.is_empty() {
+            add_line(&mut s, "Readme", &self.readme);
+        }
+        if !self.license.is_empty() {
+            add_line(&mut s, "License", &self.license);
+        }
+        add_line(&mut s, "PasswordHint", &self.password_hint);
+        for k in &self.license_keys {
+            add_line(&mut s, "LicenseKey", k);
+        }
+        s.push_str(CFG_END);
+        s.push_str("\r\n");
+        s
+    }
+
+    /// Разбор текстового блока конфигурации (обратная операция к `serialize`).
+    ///
+    /// Формат: строки `Key="Value"`, комментарии и маркеры (`;;!@…`) пропускаются.
+    /// Поля `Shortcut=loc,name,target,args` разделяются по **сырому** значению
+    /// (до unescape): запятая внутри поля записана как `\,` и не ломает разбор.
+    pub fn parse(block: &str) -> Self {
+        // нейтральное состояние разбора: отсутствующая строка не должна
+        // наследовать «умные» дефолты модели (run_wait=true, overwrite=1…)
+        // Раунд 58 (44): аудит K-11 — нумерованные RunProgram2..N собираются
+        // по номеру, а не по порядку строк в конфиге (ручная правка не
+        // меняет порядок запуска)
+        let mut indexed_rps: Vec<(usize, String)> = Vec::new();
+        let mut s = Self {
+            title: String::new(),
+            begin_prompt: String::new(),
+            extract_title: String::new(),
+            install_path: String::new(),
+            run_programs: Vec::new(),
+            run_wait: false,
+            shortcuts: Vec::new(),
+            finish_message: String::new(),
+            auto_start: false,
+            silent: false,
+            overwrite: 0,
+            delete_temp: false,
+            elevation: false,
+            progress: false,
+            module: String::new(),
+            image: String::new(),
+            icon: String::new(),
+            readme: String::new(),
+            license: String::new(),
+            password_hint: String::new(),
+            license_keys: Vec::new(),
+            // раунд 55: если ключа Light нет — тема по модулю (старые конфиги)
+            light: true,
+        };
+        let mut light_seen = false;
+        for raw in block.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim().to_string();
+            // снять ровно одну пару кавычек (trim_matches съел бы и экранированную
+            // \" на краю значения); сырое значение — для Shortcut
+            let mut raw_value = v.trim();
+            raw_value = raw_value.strip_prefix('"').unwrap_or(raw_value);
+            raw_value = raw_value.strip_suffix('"').unwrap_or(raw_value);
+            let raw_value = raw_value.to_string();
+            let value = unescape(&raw_value);
+            match key.as_str() {
+                "Title" => s.title = value,
+                "BeginPrompt" => s.begin_prompt = value,
+                "ExtractTitle" => s.extract_title = value,
+                "InstallPath" => s.install_path = value,
+                "RunProgram" => {
+                    if !value.is_empty() {
+                        indexed_rps.push((1, value));
+                    }
+                }
+                _ if key.starts_with("RunProgram") && key != "RunProgramWait" => {
+                    if let Some(n) = key
+                        .strip_prefix("RunProgram")
+                        .and_then(|suffix| suffix.parse::<usize>().ok())
+                    {
+                        if n >= 2 && !value.is_empty() {
+                            indexed_rps.push((n, value));
+                        }
+                    }
+                }
+                "RunProgramWait" => s.run_wait = value == "1",
+                "Shortcut" => {
+                    let fields = split_shortcut_fields(&raw_value);
+                    if fields.len() >= 3 {
+                        let un = |p: &str| unescape(p.trim());
+                        s.shortcuts.push(ShortcutSpec {
+                            loc: un(&fields[0]),
+                            name: un(&fields[1]),
+                            target: un(&fields[2]),
+                            args: fields
+                                .get(3)
+                                .map(|p| unescape(p.trim()))
+                                .unwrap_or_default(),
+                            // раунд 57: 5-е поле — иконка ярлыка (опционально;
+                            // старые конфиги из 4 полей — пустая иконка)
+                            icon: fields
+                                .get(4)
+                                .map(|p| unescape(p.trim()))
+                                .unwrap_or_default(),
+                        });
+                    }
+                }
+                "FinishMessage" => s.finish_message = value,
+                "AutoStart" => s.auto_start = value == "1",
+                "Silent" => s.silent = value == "1",
+                // невалидное значение — самый безопасный режим «спрашивать»
+                "Overwrite" => s.overwrite = value.parse().unwrap_or(0),
+                "DeleteTemp" => s.delete_temp = value == "1",
+                "Elevation" => s.elevation = value == "1",
+                "Progress" => s.progress = value == "1",
+                "Module" => s.module = value,
+                "Light" => {
+                    s.light = value == "1";
+                    light_seen = true;
+                }
+                "Image" => s.image = value,
+                // раунд 57: иконка окон установщика (base64 PNG/ICO)
+                "Icon" => s.icon = value,
+                "Readme" => s.readme = value,
+                "License" => s.license = value,
+                "PasswordHint" => s.password_hint = value,
+                "LicenseKey" if !value.is_empty() => {
+                    s.license_keys.push(value.to_lowercase());
+                }
+                _ => {}
+            }
+        }
+        // порядок запуска — по номеру суффикса (RunProgram = 1)
+        indexed_rps.sort_by_key(|(index, _)| *index);
+        s.run_programs = indexed_rps.into_iter().map(|(_, v)| v).collect();
+        if !light_seen {
+            // старые конфиги: классический модуль был светлым
+            s.light = s.module == "classic";
+        }
+        if s.title.is_empty() {
+            s.title = "AuraArc".into();
+        }
+        s
+    }
+}
+
+/// Раунд 56: нормализация ввода лицензионного ключа — без пробелов,
+/// дефисов/подчёркиваний, верхний регистр. Хэш от нормализованного вида.
+fn key_normalize(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+/// BLAKE3-хэш нормализованного ключа (hex, lowercase) — так ключи
+/// записываются в конфиг установщика: сам ключ из exe не выковырять.
+pub fn license_key_hash(input: &str) -> String {
+    blake3::hash(key_normalize(input).as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+/// Проверка ключа по списку хэшей из конфига. Пустой список = любой ввод.
+pub fn license_key_ok(keys: &[String], input: &str) -> bool {
+    if keys.is_empty() {
+        return true;
+    }
+    let norm = key_normalize(input);
+    if norm.is_empty() {
+        return false;
+    }
+    let h = blake3::hash(norm.as_bytes()).to_hex().to_string();
+    keys.iter().any(|k| k.eq_ignore_ascii_case(&h))
+}
+
+/// Разделение значения Shortcut на поля: запятая разделяет поля,
+/// только если она не экранирована (`\,` — часть поля).
+/// Поля возвращаются «сырыми» — с последовательностями экранирования.
+fn split_shortcut_fields(raw: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for c in raw.chars() {
+        if escaped {
+            cur.push('\\');
+            cur.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == ',' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    fields.push(cur);
+    fields
+}
+
+/// Разворачивание экранирования (`\\`, `\"`, `\n`, `\t`, `\r`, `\,`).
+pub fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('r') => out.push('\r'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(',') => out.push(','),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sc(loc: &str, name: &str, target: &str, args: &str) -> ShortcutSpec {
+        ShortcutSpec {
+            loc: loc.into(),
+            name: name.into(),
+            target: target.into(),
+            args: args.into(),
+            icon: String::new(),
+        }
+    }
+
+    /// Раунд 57: синтетический .ico с двумя 32bpp-BMP картинками 16x16 и
+    /// 32x32 (данные — просто заполненные буферы, парсер их не валидирует).
+    fn sample_ico() -> Vec<u8> {
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&2u16.to_le_bytes());
+        let img1 = vec![0u8; 100];
+        let img2 = vec![7u8; 200];
+        // запись 1: 16x16, 0 цветов, planes=1, bitcount=32
+        ico.extend_from_slice(&[16, 16, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(img1.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes()); // 6 + 2*16
+                                                     // запись 2: 32x32
+        ico.extend_from_slice(&[32, 32, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(img2.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&(22 + img1.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&img1);
+        ico.extend_from_slice(&img2);
+        ico
+    }
+
+    #[test]
+    fn roundtrip_default() {
+        let c = SfxConfig::default();
+        assert_eq!(SfxConfig::parse(&c.serialize()), c);
+    }
+
+    // Раунд 58 (43), аудит K-1: Progress должен заканчиваться \r\n, иначе
+    // следующая строка (Module) приклеивается и теряется при разборе.
+    #[test]
+    fn progress_line_does_not_glue_next_key() {
+        let mut c = SfxConfig::default();
+        c.progress = true;
+        c.module = "classic".into();
+        let text = c.serialize();
+        assert!(
+            text.contains("Progress=\"1\"\r\n"),
+            "Progress без \\r\\n: {text:?}"
+        );
+        let parsed = SfxConfig::parse(&text);
+        assert!(parsed.progress, "Progress потерян при разборе");
+        assert_eq!(parsed.module, "classic", "Module приклеился к Progress");
+    }
+
+    #[test]
+    fn installer_stream_matches_in_memory_build() {
+        // Раунд 58 (44), аудит K-9: потоковая сборка (архив из Read) должна
+        // давать БАЙТ-В-БАЙТ тот же установщик, что и сборка в памяти
+        let stub = vec![0x4Au8; 7000];
+        let archive: Vec<u8> = (0..250_000u32).map(|i| (i % 251) as u8).collect();
+        let cfg = SfxConfig {
+            title: "Тест".into(),
+            ..SfxConfig::default()
+        };
+        let expected = build_installer(&stub, &archive, &cfg, None).unwrap();
+        let mut streamed = Vec::new();
+        let len = build_installer_to_writer(
+            &mut streamed,
+            &stub,
+            &mut std::io::Cursor::new(&archive),
+            archive.len() as u64,
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(len as usize, expected.len());
+        assert_eq!(streamed, expected, "потоковая сборка == сборке в памяти");
+        // трейлер парсится и CRC совпадает
+        let trailer = Trailer::parse(&streamed).expect("трейлер");
+        assert_eq!(trailer.arc_len as usize, archive.len());
+    }
+
+    /// Раунд 58 (51): редактирование готового установщика — замена конфига
+    /// без перепаковки: payload не меняется, новый конфиг читается,
+    /// CRC в трейлере согласован, размер файла меняется корректно.
+    #[test]
+    fn write_installer_config_edits_without_repack() {
+        let stub = vec![0x5Au8; 3000];
+        let archive: Vec<u8> = (0..80_000u32).map(|i| (i % 97) as u8).collect();
+        let mut cfg = SfxConfig::default();
+        cfg.title = "Версия 1".into();
+        let installer = build_installer(&stub, &archive, &cfg, None).unwrap();
+        let trailer = Trailer::parse(&installer).expect("трейлер исходного");
+        let dir = std::env::temp_dir().join(format!("aura_sfx_edit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, &installer).unwrap();
+
+        // редактирование: новый заголовок, другой модуль и тема
+        let mut new_cfg = SfxConfig::default();
+        new_cfg.title = "Версия 2 — ООО «Аура»".into();
+        new_cfg.module = "classic".into();
+        new_cfg.light = true;
+        new_cfg.install_path = "%LocalAppData%\\Новый".into();
+        write_installer_config(&path, &new_cfg).expect("правка конфига");
+
+        let edited = std::fs::read(&path).unwrap();
+        // payload (стаб+dll+архив) не тронут
+        assert_eq!(
+            &edited[..archive.len() + stub.len()],
+            &installer[..archive.len() + stub.len()]
+        );
+        // трейлер валиден, конфиг читается
+        let t2 = Trailer::parse(&edited).expect("трейлер после правки");
+        assert_eq!(t2.cfg_offset, trailer.cfg_offset);
+        let back = read_installer_sfx_config(&path).unwrap();
+        assert_eq!(back.title, new_cfg.title);
+        assert_eq!(back.module, "classic");
+        assert!(back.light);
+        assert_eq!(back.install_path, new_cfg.install_path);
+        // CRC согласован (как в стабе: dll+arc+cfg)
+        let mut state = crc32_begin();
+        let dll_len = t2.dll_len as usize;
+        if dll_len > 0 {
+            crc32_feed(
+                &mut state,
+                &edited[t2.dll_offset as usize..t2.dll_offset as usize + dll_len],
+            );
+        }
+        let ao = t2.arc_offset as usize;
+        let al = t2.arc_len as usize;
+        crc32_feed(&mut state, &edited[ao..ao + al]);
+        let co = t2.cfg_offset as usize;
+        let cl = t2.cfg_len as usize;
+        crc32_feed(&mut state, &edited[co..co + cl]);
+        assert_eq!(crc32_finish(state), t2.crc32);
+        // повторная правка поверх отредактированного
+        let mut cfg3 = new_cfg.clone();
+        cfg3.title = "Версия 3".into();
+        write_installer_config(&path, &cfg3).unwrap();
+        assert_eq!(read_installer_sfx_config(&path).unwrap().title, "Версия 3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Раунд 58 (53): правка СОДЕРЖИМОГО — замена/добавление/удаление
+    /// записей payload без смены стаба; конфиг сохраняется.
+    #[test]
+    fn edit_installer_payload_replaces_adds_removes() {
+        use crate::aura::{append_aura_m, compress_aura};
+        let stub = vec![0x3Bu8; 2000];
+        // payload: настоящий .aura с файлом data.txt
+        let srcdir = std::env::temp_dir().join(format!("aura_sfx_pl_src_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&srcdir);
+        std::fs::create_dir_all(&srcdir).unwrap();
+        std::fs::write(srcdir.join("data.txt"), b"v1 old content").unwrap();
+        let payload = srcdir.join("payload.aura");
+        compress_aura(&[srcdir.join("data.txt")], &payload, 4).unwrap();
+        let archive = std::fs::read(&payload).unwrap();
+
+        let cfg = SfxConfig::default();
+        let installer = build_installer(&stub, &archive, &cfg, None).unwrap();
+        let dir = std::env::temp_dir().join(format!("aura_sfx_pl_edit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, &installer).unwrap();
+        let stub_before: Vec<u8> = installer[..2000].to_vec();
+
+        // правка: data.txt → v2, добавить new.bin, удалить nothing
+        let v2 = dir.join("v2.txt");
+        std::fs::write(&v2, b"v2 new content").unwrap();
+        let newfile = dir.join("new.bin");
+        std::fs::write(&newfile, b"NEW").unwrap();
+        edit_installer_payload(
+            &path,
+            &cfg,
+            4,
+            None,
+            &PayloadEdit {
+                remove: vec![],
+                replace: vec![("data.txt".into(), v2.clone())],
+                add: vec![newfile.clone()],
+            },
+        )
+        .expect("правка payload");
+
+        let edited = std::fs::read(&path).unwrap();
+        // стаб не изменился, трейлер валиден
+        assert_eq!(&edited[..2000], &stub_before[..]);
+        let t = Trailer::parse(&edited).expect("трейлер после правки payload");
+        assert!(t.arc_len > 0);
+
+        // payload читается: извлекаем и проверяем содержимое
+        let payload_out = dir.join("payload_new.aura");
+        std::fs::write(
+            &payload_out,
+            &edited[t.arc_offset as usize..(t.arc_offset + t.arc_len) as usize],
+        )
+        .unwrap();
+        let (index, _, _) = crate::aura::open_index(&payload_out).unwrap();
+        let names: Vec<&str> = index.files.iter().map(|f| f.name.as_str()).collect();
+        // замена = та же запись с новым содержимым (имя сохраняется)
+        assert!(
+            names.contains(&"data.txt"),
+            "замена под тем же именем: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("new.bin")),
+            "добавление: {names:?}"
+        );
+        let outdir = dir.join("out");
+        std::fs::create_dir_all(&outdir).unwrap();
+        crate::aura::extract_aura(&payload_out, &outdir, &index, None).unwrap();
+        assert_eq!(
+            std::fs::read(outdir.join("data.txt")).unwrap(),
+            b"v2 new content"
+        );
+        assert_eq!(std::fs::read(outdir.join("new.bin")).unwrap(), b"NEW");
+        // конфиг сохранился
+        assert_eq!(
+            read_installer_sfx_config(&path).unwrap().title,
+            SfxConfig::default().title
+        );
+        let _ = append_aura_m; // silence unused if any
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&srcdir);
+    }
+
+    #[test]
+    fn roundtrip_many_file_specific_run_programs() {
+        let mut config = SfxConfig::default();
+        config.run_programs = (0..140)
+            .map(|index| format!("\"%TARGET%\\\\app-{index}.exe\" --mode={index}"))
+            .collect();
+        assert_eq!(SfxConfig::parse(&config.serialize()), config);
+    }
+
+    #[test]
+    fn roundtrip_tricky_fields() {
+        let c = SfxConfig {
+            light: false,
+            title: "Программа \"Альфа\"".into(),
+            begin_prompt: "Установить?\r\nПуть: C:\\Program Files, версия 2".into(),
+            extract_title: "Установка…\\".into(),
+            install_path: "%LocalAppData%\\App, тест*".into(),
+            run_programs: vec!["app.exe, --flag=1".into(), "C:\\bin\\run.cmd".into()],
+            run_wait: false,
+            shortcuts: vec![
+                sc(
+                    "desktop",
+                    "Мой архив, версия 2",
+                    "C:\\Program Files\\App\\app.exe",
+                    "--open, \"%1\"",
+                ),
+                sc("startmenu", "Читатель \\чтение\\", "%TARGET%\\read.exe", ""),
+            ],
+            finish_message: "Готово!\nСтрока 2, с запятой".into(),
+            auto_start: true,
+            silent: true,
+            overwrite: 2,
+            delete_temp: true,
+            elevation: true,
+            progress: false,
+            module: "classic".into(),
+            image: String::new(),
+            icon: "iVBORw0KGgo=".into(),
+            readme: String::new(),
+            license: String::new(),
+            password_hint: String::new(),
+            license_keys: Vec::new(),
+        };
+        assert_eq!(SfxConfig::parse(&c.serialize()), c);
+    }
+
+    #[test]
+    fn shortcut_comma_survives() {
+        let c = SfxConfig {
+            shortcuts: vec![sc("desktop", "a,b", "t,g", "x, y")],
+            ..Default::default()
+        };
+        let rt = SfxConfig::parse(&c.serialize());
+        assert_eq!(rt.shortcuts.len(), 1);
+        assert_eq!(rt.shortcuts[0].name, "a,b");
+        assert_eq!(rt.shortcuts[0].target, "t,g");
+        assert_eq!(rt.shortcuts[0].args, "x, y");
+        assert_eq!(rt.shortcuts[0].loc, "desktop");
+    }
+
+    #[test]
+    fn parse_skips_comments_and_markers() {
+        let block =
+            ";;!@AuraArcInstall@!UTF-8!\n; комментарий\nTitle=\"X\"\n;;!@AuraArcInstallEnd@!\n";
+        let c = SfxConfig::parse(block);
+        assert_eq!(c.title, "X");
+        // отсутствующие строки → нейтральные значения (как у заглушки),
+        // а не «умные» дефолты модели
+        assert_eq!(c.overwrite, 0);
+        assert!(!c.silent);
+        assert!(c.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn empty_title_gets_stub_default() {
+        let c = SfxConfig {
+            title: String::new(),
+            ..Default::default()
+        };
+        // пустой Title не сериализуется → парсер подставляет дефолт заглушки
+        let rt = SfxConfig::parse(&c.serialize());
+        assert_eq!(rt.title, "AuraArc");
+    }
+
+    #[test]
+    fn shortcut_icon_roundtrip() {
+        // раунд 57: 5-е поле Shortcut (иконка) сериализуется и парсится;
+        // пустая иконка — старый формат из 4 полей
+        let c = SfxConfig {
+            icon: "aGVsbG8=".into(),
+            shortcuts: vec![ShortcutSpec {
+                loc: "desktop".into(),
+                name: "Приложение".into(),
+                target: "%TARGET%\\app.exe".into(),
+                args: "--run".into(),
+                icon: "%TARGET%\\app.exe,0".into(),
+            }],
+            ..Default::default()
+        };
+        let rt = SfxConfig::parse(&c.serialize());
+        assert_eq!(rt.icon, c.icon);
+        assert_eq!(rt.shortcuts.len(), 1);
+        assert_eq!(rt.shortcuts[0].icon, "%TARGET%\\app.exe,0");
+        // 4 поля (без иконки) — обратная совместимость. Обратные слэши в
+        // конфиге удвоены (escape/unescape), иначе unescape их съедает.
+        let old = "Shortcut=\"desktop,имя,C:\\\\x\\\\y.exe,\"\r\n".to_string();
+        let p = SfxConfig::parse(&old);
+        assert_eq!(p.shortcuts.len(), 1);
+        assert_eq!(p.shortcuts[0].icon, "");
+        assert_eq!(p.shortcuts[0].target, "C:\\x\\y.exe");
+    }
+
+    #[test]
+    fn ico_parse_and_group() {
+        // раунд 57: разбор каталога ICO + сборка GRPICONDIR
+        let ico = sample_ico();
+        let entries = parse_ico(&ico).expect("валидный ico");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].width, 16);
+        assert_eq!(entries[0].height, 16);
+        assert_eq!(entries[0].bit_count, 32);
+        assert_eq!(entries[0].planes, 1);
+        assert_eq!(entries[1].data.len(), 200);
+        // group: заголовок + записи по 14 байт, ID с 1
+        let g = build_group_icon(&entries, 1);
+        assert_eq!(g.len(), 6 + 2 * 14);
+        assert_eq!(u16::from_le_bytes([g[4], g[5]]), 2);
+        let id1 = u16::from_le_bytes([g[6 + 12], g[6 + 13]]);
+        assert_eq!(id1, 1);
+        // первая картинка — данные записи 1
+        assert_eq!(ico_first_image(&ico), Some(entries[0].data.clone()));
+    }
+
+    #[test]
+    fn ico_rejects_garbage() {
+        assert!(parse_ico(&[]).is_none());
+        assert!(parse_ico(&[0, 0]).is_none());
+        // type=2 (курсор) — не иконка
+        let mut bad = sample_ico();
+        bad[3] = 2;
+        assert!(parse_ico(&bad).is_none());
+        // запись уходит за границы файла
+        let mut bad = sample_ico();
+        bad[6 + 11] = 0x01; // старший байт dwBytes записи 1 → 16 МиБ
+        assert!(parse_ico(&bad).is_none());
+        // count = 0
+        let mut bad = sample_ico();
+        bad[4] = 0; // младший байт count
+        assert!(parse_ico(&bad).is_none());
+    }
+
+    #[test]
+    fn unescape_known_sequences() {
+        assert_eq!(unescape("a\\\\b"), "a\\b");
+        assert_eq!(unescape("x\\\"y"), "x\"y");
+        assert_eq!(unescape("l\\,m"), "l,m");
+        assert_eq!(unescape("n\\nt\\t"), "n\nt\t");
+        assert_eq!(unescape("trailing\\"), "trailing");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Трейлер
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct Trailer {
+    pub dll_offset: u64,
+    pub dll_len: u64,
+    pub arc_offset: u64,
+    pub arc_len: u64,
+    pub cfg_offset: u64,
+    pub cfg_len: u64,
+    pub flags: u32,
+    pub crc32: u32,
+}
+
+impl Trailer {
+    pub fn to_bytes(&self) -> [u8; TRAILER_SIZE] {
+        let mut b = [0u8; TRAILER_SIZE];
+        b[0..8].copy_from_slice(&SFX_MAGIC);
+        b[8..16].copy_from_slice(&self.dll_offset.to_le_bytes());
+        b[16..24].copy_from_slice(&self.dll_len.to_le_bytes());
+        b[24..32].copy_from_slice(&self.arc_offset.to_le_bytes());
+        b[32..40].copy_from_slice(&self.arc_len.to_le_bytes());
+        b[40..48].copy_from_slice(&self.cfg_offset.to_le_bytes());
+        b[48..56].copy_from_slice(&self.cfg_len.to_le_bytes());
+        b[56..60].copy_from_slice(&self.flags.to_le_bytes());
+        b[60..64].copy_from_slice(&self.crc32.to_le_bytes());
+        b
+    }
+
+    /// Разобрать последние 64 байта файла установщика.
+    pub fn parse(tail: &[u8]) -> Option<Trailer> {
+        if tail.len() < TRAILER_SIZE {
+            return None;
+        }
+        let b = &tail[tail.len() - TRAILER_SIZE..];
+        if b[0..8] != SFX_MAGIC {
+            return None;
+        }
+        let rd64 = |o: usize| -> Option<u64> {
+            let arr: [u8; 8] = b[o..o + 8].try_into().ok()?;
+            Some(u64::from_le_bytes(arr))
+        };
+        let rd32 = |o: usize| -> Option<u32> {
+            let arr: [u8; 4] = b[o..o + 4].try_into().ok()?;
+            Some(u32::from_le_bytes(arr))
+        };
+        Some(Trailer {
+            dll_offset: rd64(8)?,
+            dll_len: rd64(16)?,
+            arc_offset: rd64(24)?,
+            arc_len: rd64(32)?,
+            cfg_offset: rd64(40)?,
+            cfg_len: rd64(48)?,
+            flags: rd32(56)?,
+            crc32: rd32(60)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Раунд 57: разбор .ico (ICO-каталог) и сборка RT_GROUP_ICON.
+//
+// ICO-файл = каталог ICONDIR + одна или несколько картинок RT_ICON
+// (BMP с BITMAPINFOHEADER или PNG). Для UpdateResourceW каждую картинку
+// добавляем как RT_ICON (данные как есть), а каталог пересобираем в
+// GRPICONDIR (та же структура, но вместо offset — ID ресурса).
+// ---------------------------------------------------------------------------
+
+/// Одна картинка внутри .ico (кандидат в RT_ICON).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IcoEntry {
+    /// Ширина в пикселях (256 кодируется в каталоге как 0).
+    pub width: u32,
+    /// Высота в пикселях.
+    pub height: u32,
+    /// Число цветов палитры (0 для 32bpp).
+    pub colors: u16,
+    pub planes: u16,
+    pub bit_count: u16,
+    /// Байты картинки как есть (BMP с заголовком или PNG) —
+    /// пишутся в RT_ICON без изменений.
+    pub data: Vec<u8>,
+}
+
+/// Разобрать ICO-каталог: reserved=0, type=1, count; записи по 16 байт
+/// (width, height, colors, reserved, planes, bitcount, bytes, offset).
+/// Возвращает None при любой невалидности (пустой файл, неверный тип,
+/// выход записи за границы файла) — вызывающий собирает установщик
+/// без иконки и пишет предупреждение.
+pub fn parse_ico(ico: &[u8]) -> Option<Vec<IcoEntry>> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let rd16 = |o: usize| u16::from_le_bytes([ico[o], ico[o + 1]]);
+    let rd32 = |o: usize| u32::from_le_bytes([ico[o], ico[o + 1], ico[o + 2], ico[o + 3]]);
+    if rd16(0) != 0 || rd16(2) != 1 {
+        // reserved != 0 или type != 1 (это не иконка, например CUR)
+        return None;
+    }
+    let count = rd16(4) as usize;
+    if count == 0 || 6 + count * 16 > ico.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let e = 6 + i * 16;
+        let width = if ico[e] == 0 { 256 } else { ico[e] as u32 };
+        let height = if ico[e + 1] == 0 {
+            256
+        } else {
+            ico[e + 1] as u32
+        };
+        let colors = ico[e + 2] as u16;
+        let planes = rd16(e + 4);
+        let bit_count = rd16(e + 6);
+        let bytes = rd32(e + 8) as usize;
+        let offset = rd32(e + 12) as usize;
+        // картинка обязана целиком лежать внутри файла
+        if bytes == 0 || offset.checked_add(bytes)? > ico.len() {
+            return None;
+        }
+        out.push(IcoEntry {
+            width,
+            height,
+            colors,
+            planes,
+            bit_count,
+            data: ico[offset..offset + bytes].to_vec(),
+        });
+    }
+    Some(out)
+}
+
+/// Собрать GRPICONDIR (RT_GROUP_ICON): тот же каталог ICONDIR, но вместо
+/// offset — ID ресурса RT_ICON (нумерация с first_id).
+pub fn build_group_icon(entries: &[IcoEntry], first_id: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + entries.len() * 14);
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (icon)
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (i, e) in entries.iter().enumerate() {
+        out.push((e.width % 256) as u8); // 256 → 0, как требует каталог
+        out.push((e.height % 256) as u8);
+        out.push((e.colors.min(255)) as u8);
+        out.push(0); // reserved
+        out.extend_from_slice(&e.planes.to_le_bytes());
+        out.extend_from_slice(&e.bit_count.to_le_bytes());
+        out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(first_id + i as u16).to_le_bytes());
+    }
+    out
+}
+
+/// Первая картинка из .ico (данные RT_ICON как есть: BMP с заголовком
+/// или PNG) — для HICON в окнах установщика через CreateIconFromResourceEx.
+pub fn ico_first_image(ico: &[u8]) -> Option<Vec<u8>> {
+    parse_ico(ico).and_then(|v| v.into_iter().next().map(|e| e.data))
+}
+
+// ---------------------------------------------------------------------------
+// CRC32 (IEEE, poly 0xEDB88320)
+// ---------------------------------------------------------------------------
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut state = 0xFFFF_FFFFu32;
+    crc32_feed(&mut state, data);
+    !state
+}
+
+/// Потоковый CRC32 (SFX-02: секции читаются блоками, без копии файла в RAM).
+pub fn crc32_begin() -> u32 {
+    0xFFFF_FFFF
+}
+
+pub fn crc32_feed(state: &mut u32, data: &[u8]) {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, e) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *e = c;
+        }
+        t
+    });
+    for &b in data {
+        *state = table[(((*state) ^ b as u32) & 0xFF) as usize] ^ ((*state) >> 8);
+    }
+}
+
+pub fn crc32_finish(state: u32) -> u32 {
+    !state
+}
+
+// ---------------------------------------------------------------------------
+// Сборка установщика
+// ---------------------------------------------------------------------------
+
+/// Собрать установщик: заглушка + [7z.dll] + архив + конфиг + трейлер.
+pub fn build_installer(
+    stub: &[u8],
+    archive: &[u8],
+    cfg: &SfxConfig,
+    embed_dll: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    build_installer_to_writer(
+        &mut out,
+        stub,
+        &mut std::io::Cursor::new(archive),
+        archive.len() as u64,
+        cfg,
+        embed_dll,
+    )?;
+    Ok(out)
+}
+
+/// Раунд 58 (44): аудит K-9/A-4 — сборка установщика БЕЗ удержания всего
+/// архива в памяти: архив идёт потоком из Read, CRC считается на лету.
+/// Возвращает длину записанного установщика.
+pub fn build_installer_to_writer<W: std::io::Write>(
+    out: &mut W,
+    stub: &[u8],
+    archive: &mut dyn std::io::Read,
+    archive_len: u64,
+    cfg: &SfxConfig,
+    embed_dll: Option<&[u8]>,
+) -> Result<u64, String> {
+    let cfg_text = cfg.serialize().into_bytes();
+    let dll = embed_dll.unwrap_or(&[]);
+
+    out.write_all(stub).map_err(|e| format!("стаб: {e}"))?;
+
+    let dll_offset = if dll.is_empty() { 0 } else { stub.len() as u64 };
+    out.write_all(dll).map_err(|e| format!("dll: {e}"))?;
+    let arc_offset = (stub.len() + dll.len()) as u64;
+    // CRC по dll+архиву+конфигу — на лету, без копии всего архива
+    let mut crc_state = crc32_begin();
+    crc32_feed(&mut crc_state, dll);
+    let mut copied = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while copied < archive_len {
+        let want = buf.len().min((archive_len - copied) as usize);
+        let n = archive
+            .read(&mut buf[..want])
+            .map_err(|e| format!("архив: {e}"))?;
+        if n == 0 {
+            return Err(format!("архив короче заголовка: {copied} из {archive_len}"));
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("запись архива: {e}"))?;
+        crc32_feed(&mut crc_state, &buf[..n]);
+        copied += n as u64;
+    }
+    let cfg_offset = (stub.len() + dll.len()) as u64 + archive_len;
+    out.write_all(&cfg_text)
+        .map_err(|e| format!("конфиг: {e}"))?;
+    crc32_feed(&mut crc_state, &cfg_text);
+
+    let flags = if dll.is_empty() { 0 } else { FLAG_EMBED_DLL };
+    let trailer = Trailer {
+        dll_offset,
+        dll_len: dll.len() as u64,
+        arc_offset,
+        arc_len: archive_len,
+        cfg_offset,
+        cfg_len: cfg_text.len() as u64,
+        flags,
+        crc32: crc32_finish(crc_state),
+    };
+    out.write_all(&trailer.to_bytes())
+        .map_err(|e| format!("трейлер: {e}"))?;
+    Ok(cfg_offset + cfg_text.len() as u64 + TRAILER_SIZE as u64)
+}
+
+/// Прочитать конфиг из файла установщика (для отображения в GUI).
+pub fn read_installer_config(installer_bytes: &[u8]) -> Option<String> {
+    let trailer = Trailer::parse(installer_bytes)?;
+    // 32-битные смещения могут не влезть в usize (32-битная платформа) …
+    let cfg_off = usize::try_from(trailer.cfg_offset).ok()?;
+    let cfg_len = usize::try_from(trailer.cfg_len).ok()?;
+    // … а cfg_off + cfg_len — переполниться
+    let cfg_end = cfg_off.checked_add(cfg_len)?;
+    if cfg_end > installer_bytes.len() {
+        return None;
+    }
+    String::from_utf8(installer_bytes[cfg_off..cfg_end].to_vec()).ok()
+}
+
+/// Раунд 58 (51): редактирование готового установщика — заменить конфиг
+/// (тексты/ярлыки/RunProgram/модуль/тема…) БЕЗ перепаковки payload:
+/// область [cfg_offset .. файл-64] перезаписывается новым конфигом,
+/// трейлер перестраивается (новые cfg_len/crc32). Payload и dll не
+/// затрагиваются, смещения валидны. Атомарная запись tmp→rename.
+pub fn write_installer_config(path: &std::path::Path, cfg: &SfxConfig) -> Result<(), String> {
+    let mut bytes = std::fs::read(path).map_err(|e| format!("чтение установщика: {e}"))?;
+    if bytes.len() < TRAILER_SIZE {
+        return Err("Файл слишком мал для установщика AuraArc".into());
+    }
+    let trailer = Trailer::parse(&bytes).ok_or("Это не установщик AuraArc (трейлер не найден)")?;
+    let cfg_off = usize::try_from(trailer.cfg_offset).map_err(|_| "cfg_offset вне usize")?;
+    if cfg_off > bytes.len().saturating_sub(TRAILER_SIZE) {
+        return Err("Повреждённый трейлер установщика".into());
+    }
+    let cfg_text = cfg.serialize().into_bytes();
+    let flags = if trailer.dll_len > 0 {
+        FLAG_EMBED_DLL
+    } else {
+        0
+    };
+    // CRC по dll+архиву+конфигу — dll и архив не менялись, пересчитываем
+    // лениво: вместо перечитывания считаем crc только конфига поверх
+    // СОХРАНЁННОГО состояния нельзя — crc32 не инкрементально отменяема.
+    // Поэтому: crc_state = crc32(dll) ⊕ crc32(arc) ⊕ crc32(new_cfg) нельзя
+    // вывести — пересчитываем по областям файла (dll+arc читаются с диска
+    // поточно через уже прочитанный bytes — он в памяти).
+    let mut crc_state = crc32_begin();
+    let dll_len = usize::try_from(trailer.dll_len).map_err(|_| "dll_len вне usize")?;
+    let arc_off = usize::try_from(trailer.arc_offset).map_err(|_| "arc_offset вне usize")?;
+    let arc_len = usize::try_from(trailer.arc_len).map_err(|_| "arc_len вне usize")?;
+    if dll_len > 0 {
+        let dll_off = usize::try_from(trailer.dll_offset).map_err(|_| "dll_offset вне usize")?;
+        let dll_end = dll_off
+            .checked_add(dll_len)
+            .ok_or("Повреждённый трейлер установщика")?;
+        if dll_end > bytes.len() {
+            return Err("Повреждённый трейлер установщика".into());
+        }
+        crc32_feed(&mut crc_state, &bytes[dll_off..dll_end]);
+    }
+    let arc_end = arc_off
+        .checked_add(arc_len)
+        .ok_or("Повреждённый трейлер установщика")?;
+    if arc_end > bytes.len() {
+        return Err("Повреждённый трейлер установщика".into());
+    }
+    crc32_feed(&mut crc_state, &bytes[arc_off..arc_end]);
+    crc32_feed(&mut crc_state, &cfg_text);
+    let new_trailer = Trailer {
+        dll_offset: trailer.dll_offset,
+        dll_len: trailer.dll_len,
+        arc_offset: trailer.arc_offset,
+        arc_len: trailer.arc_len,
+        cfg_offset: trailer.cfg_offset,
+        cfg_len: cfg_text.len() as u64,
+        flags,
+        crc32: crc32_finish(crc_state),
+    };
+    bytes.truncate(cfg_off);
+    bytes.extend_from_slice(&cfg_text);
+    bytes.extend_from_slice(&new_trailer.to_bytes());
+    // Атомарная замена через MoveFileExW (Windows) / rename (Unix):
+    // уникальный tmp рядом → запись → fsync → атомарная замена.
+    // Оригинал не трогаем до успешной замены: сбой питания/процесса
+    // оставляет либо старый, либо новый установщик, но не отсутствие файла.
+    let tmp = crate::disk::unique_tmp_sibling(path, "aura-edit.tmp");
+    let write_tmp = (|| -> Result<(), String> {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("запись tmp: {e}"))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("запись tmp: {e}"))?;
+        f.sync_all().map_err(|e| format!("fsync tmp: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_tmp {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    crate::disk::atomic_replace_from_temp(&tmp, path)
+        .map_err(|e| format!("замена установщика: {e}"))?;
+    Ok(())
+}
+
+/// Раунд 58 (51): конфиг готового установщика в модель SfxConfig.
+pub fn read_installer_sfx_config(path: &std::path::Path) -> Result<SfxConfig, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("чтение установщика: {e}"))?;
+    let text = read_installer_config(&bytes).ok_or("Это не установщик AuraArc")?;
+    Ok(SfxConfig::parse(&text))
+}
+
+/// Раунд 58 (53): список записей payload готового установщика
+/// (имя, размер) — для панели правки содержимого в GUI.
+pub fn installer_payload_entries(
+    path: &std::path::Path,
+    password: Option<&str>,
+) -> Result<Vec<(String, u64)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("чтение установщика: {e}"))?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if file_len < TRAILER_SIZE as u64 {
+        return Err("Файл слишком мал для установщика AuraArc".into());
+    }
+    f.seek(SeekFrom::End(-(TRAILER_SIZE as i64)))
+        .map_err(|e| e.to_string())?;
+    let mut tail = [0u8; TRAILER_SIZE];
+    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+    let trailer = Trailer::parse(&tail).ok_or("Это не установщик AuraArc")?;
+    let work = std::env::temp_dir().join(format!(
+        "aura_sfx_list_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let tmp = work.join("payload.aura");
+    let res = (|| {
+        {
+            let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            copy_range(&mut f, trailer.arc_offset, trailer.arc_len, &mut out)
+                .map_err(|e| e.to_string())?;
+        }
+        let (index, _, _) = crate::aura::open_index_secret(
+            &tmp,
+            password
+                .map(|p| crate::aura::AuraSecret::Password(p.to_string()))
+                .as_ref(),
+        )
+        .map_err(|e| format!("payload: {e}"))?;
+        Ok(index
+            .files
+            .iter()
+            .map(|f| (f.name.clone(), f.size))
+            .collect())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    res
+}
+
+/// Раунд 58 (53): правка СОДЕРЖИМОГО готового установщика — какие записи
+/// payload удалить, чем заменить, что добавить.
+#[derive(Default, Debug, Clone)]
+pub struct PayloadEdit {
+    /// Имена записей payload для удаления (tombstone; «sub/dir/»).
+    pub remove: Vec<String>,
+    /// Замена: имя записи payload → путь к новому файлу на диске.
+    pub replace: Vec<(String, std::path::PathBuf)>,
+    /// Новые файлы (кладутся по basename в корень payload).
+    pub add: Vec<std::path::PathBuf>,
+}
+
+/// Скопировать байты [start..start+len) из файла в writer (поточно).
+fn copy_range(
+    f: &mut std::fs::File,
+    start: u64,
+    len: u64,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(start))?;
+    let mut copied = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while copied < len {
+        let want = buf.len().min((len - copied) as usize);
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "payload короче трейлера",
+            ));
+        }
+        out.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+    Ok(copied)
+}
+
+/// Раунд 58 (53): редактирование файлов ВНУТРИ готового SFX:
+/// удалить (tombstone), заменить, добавить — payload перепаковывается
+/// только для новых данных (append), старые чанки не трогаются;
+/// установщик пересобирается (стаб/dll/конфиг сохраняются).
+pub fn edit_installer_payload(
+    path: &std::path::Path,
+    cfg: &SfxConfig,
+    level: u32,
+    password: Option<&str>,
+    edit: &PayloadEdit,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("чтение установщика: {e}"))?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if file_len < TRAILER_SIZE as u64 {
+        return Err("Файл слишком мал для установщика AuraArc".into());
+    }
+    f.seek(SeekFrom::End(-(TRAILER_SIZE as i64)))
+        .map_err(|e| e.to_string())?;
+    let mut tail = [0u8; TRAILER_SIZE];
+    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+    let trailer = Trailer::parse(&tail).ok_or("Это не установщик AuraArc")?;
+    let arc_off = trailer.arc_offset;
+    let arc_len = trailer.arc_len;
+    let dll_len = trailer.dll_len;
+
+    // Временный каталог уникален не только по времени (миллисекунды
+    // коллидируют у параллельных правок в одном процессе), но и по PID+счётчику.
+    static WORK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let work = std::env::temp_dir().join(format!(
+        "aura_sfx_payload_edit_{}_{}_{}",
+        std::process::id(),
+        WORK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&work).map_err(|e| format!("временный каталог: {e}"))?;
+    let work_cleanup = work.clone();
+    // Временный .exe рядом с установщиком: уникальное имя (не фиксированное
+    // `*.aura-edit.exe`), чтобы параллельные правки не делили один файл.
+    let tmp_exe = crate::disk::unique_tmp_sibling(path, "aura-edit.exe");
+    let tmp_exe_cleanup = tmp_exe.clone();
+    let result = (move || -> Result<(), String> {
+        // 1) payload → временный .aura (поток, без копии в RAM)
+        let tmp_aura = work.join("payload.aura");
+        {
+            let mut out = std::fs::File::create(&tmp_aura).map_err(|e| e.to_string())?;
+            copy_range(&mut f, arc_off, arc_len, &mut out).map_err(|e| e.to_string())?;
+            out.sync_all().map_err(|e| e.to_string())?;
+        }
+
+        // 2) tombstone: удаляемые и заменяемые записи
+        let mut names: Vec<String> = edit.remove.clone();
+        names.extend(edit.replace.iter().map(|(name, _)| name.clone()));
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            crate::aura::append_aura_m_with_removals(
+                &tmp_aura,
+                &[],
+                level,
+                password,
+                crate::aura::CompressMethod::Hybr,
+                &names,
+            )
+            .map_err(|e| format!("удаление записей: {e}"))?;
+        }
+
+        // 3) staging: замены кладутся по исходным именам записей
+        // (включая вложенность «sub/dir/файл»), добавления — по basename
+        let staged = !edit.replace.is_empty();
+        if staged {
+            let staging = work.join("staging");
+            for (name, src) in &edit.replace {
+                let rel = name.trim_end_matches('/');
+                let dest = staging.join(rel.replace('/', "\\"));
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::copy(src, &dest).map_err(|e| format!("замена {}: {}", rel, e))?;
+            }
+            // добавляем ПОТОМКИ staging (не сам каталог — иначе записи
+            // получили бы префикс «staging/»): имена = относительные пути
+            let mut roots: Vec<std::path::PathBuf> = Vec::new();
+            for child in std::fs::read_dir(&staging).map_err(|e| e.to_string())? {
+                let child = child.map_err(|e| e.to_string())?.path();
+                roots.push(child);
+            }
+            if roots.is_empty() {
+                return Err("Замена: пустой staging".into());
+            }
+            crate::aura::append_aura_m(
+                &tmp_aura,
+                &roots,
+                level,
+                password,
+                crate::aura::CompressMethod::Hybr,
+            )
+            .map_err(|e| format!("замена записей: {e}"))?;
+        }
+        if !edit.add.is_empty() {
+            // добавления идут напрямую (collect_entries даст basename)
+            crate::aura::append_aura_m(
+                &tmp_aura,
+                &edit.add,
+                level,
+                password,
+                crate::aura::CompressMethod::Hybr,
+            )
+            .map_err(|e| format!("добавление записей: {e}"))?;
+        }
+
+        // 4) пересборка установщика: старый стаб + [dll] + новый payload
+        let stub_len = if dll_len > 0 {
+            trailer.dll_offset
+        } else {
+            arc_off
+        };
+        let mut stub = Vec::new();
+        if stub_len > 0 {
+            stub.try_reserve_exact(stub_len as usize).ok();
+            copy_range(&mut f, 0, stub_len, &mut stub).map_err(|e| e.to_string())?;
+        }
+        let mut dll = Vec::new();
+        if dll_len > 0 {
+            dll.try_reserve_exact(dll_len as usize).ok();
+            copy_range(&mut f, trailer.dll_offset, dll_len, &mut dll).map_err(|e| e.to_string())?;
+        }
+        {
+            let mut out = std::fs::File::create(&tmp_exe).map_err(|e| e.to_string())?;
+            let mut payload = std::fs::File::open(&tmp_aura).map_err(|e| e.to_string())?;
+            let payload_len = payload.metadata().map_err(|e| e.to_string())?.len();
+            build_installer_to_writer(&mut out, &stub, &mut payload, payload_len, cfg, {
+                if dll.is_empty() {
+                    None
+                } else {
+                    Some(dll.as_slice())
+                }
+            })?;
+            out.sync_all().map_err(|e| e.to_string())?;
+        }
+        // 5) атомарная замена установщика.
+        // Важно: исходный файл f ещё открыт — на Windows MoveFileEx(REPLACE_EXISTING)
+        // для открытого назначения возвращает ERROR_ACCESS_DENIED, поэтому
+        // закрываем дескриптор до замены (stub/dll уже в памяти, payload — в tmp_aura).
+        drop(f);
+        crate::disk::atomic_replace_from_temp(&tmp_exe, path)
+            .map_err(|e| format!("замена установщика: {e}"))?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&work_cleanup);
+    if result.is_err() {
+        // Неудавшаяся пересборка не должна оставлять собранный наполовину
+        // временный установщик рядом с оригиналом (оригинал не тронут).
+        let _ = std::fs::remove_file(&tmp_exe_cleanup);
+    }
+    result
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn license_key_check() {
+        // раунд 56: нормализация ввода (пробелы/дефисы/регистр) + BLAKE3
+        let hash = license_key_hash("ABCD-1234-efgh");
+        assert_eq!(hash, license_key_hash("abcd 1234 EFGH"));
+        assert_eq!(hash, license_key_hash("abcd_1234_efgh"));
+        assert!(license_key_ok(
+            std::slice::from_ref(&hash),
+            "ABCD-1234-EFGH"
+        ));
+        assert!(license_key_ok(std::slice::from_ref(&hash), "abcd1234efgh"));
+        assert!(!license_key_ok(&[hash], "wrong-key"));
+        assert!(!license_key_ok(&[license_key_hash("k1")], ""));
+        // пустой список ключей — проверка не требуется
+        assert!(license_key_ok(&[], "anything"));
+        // хэши читаются из конфига без потерь
+        let mut c = SfxConfig::default();
+        c.password_hint = "Введите пароль:".into();
+        c.license_keys = vec![license_key_hash("секретный-ключ")];
+        let back = SfxConfig::parse(&c.serialize());
+        assert_eq!(back.password_hint, c.password_hint);
+        assert_eq!(back.license_keys, c.license_keys);
+    }
+}

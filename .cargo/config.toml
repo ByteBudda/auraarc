@@ -17,5 +17,11 @@ rustflags = [
 # Кодек/архиватор оптимизируем под машину пользователя (Ryzen 7 5700X):
 # авто-векторизация под нативный CPU. Бинарники не предназначены для
 # распространения на другие машины без пересборки.
-[build]
+# ВАЖНО: флаги scoped по хост-таргетам, НЕ через [build] — иначе
+# target-cpu=native протекал в кросс-сборки (Android aarch64/armv7:
+# rustc падал с SIGSEGV в LLVM на x86-фичах на ARM-таргете).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=native"]
+
+[target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=native"]

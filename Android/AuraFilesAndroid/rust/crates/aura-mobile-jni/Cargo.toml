@@ -1,0 +1,31 @@
+[package]
+name = "aura-mobile-jni"
+version.workspace = true
+edition.workspace = true
+description = "Android JNI & mobile service bridge over Aura Codec (HYBR) and AuraArc Core"
+
+[lib]
+name = "aura_mobile_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aura-codec = { workspace = true }
+auraarc-core = { workspace = true }
+aura-arc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+blake3 = "1"
+base64 = "0.22"
+chrono = { workspace = true }
+jni = "0.21"
+log = "0.4"
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aura-codec",
+    "crates/auraarc-core",
+    "crates/aura-mobile-jni",
+]
+
+[workspace.package]
+version = "0.3.1"
+edition = "2021"
+
+[profile.release]
+opt-level = 2
+codegen-units = 16
+strip = true
+debug = false
+
+[profile.release.package."*"]
+opt-level = 1
+
+[profile.release.package."aura-arc"]
+opt-level = 2
+
+[profile.release.package."aura-codec"]
+opt-level = 2
+
+[profile.release.package."auraarc-core"]
+opt-level = 2
+
+[workspace.dependencies]
+windows = "0.58"
+tempfile = "3"
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aura-codec = { path = "crates/aura-codec" }
+auraarc-core = { path = "crates/auraarc-core" }
+aura-arc = { path = "vendor/aura-arc" }

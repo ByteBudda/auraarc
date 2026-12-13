@@ -1,6 +1,7 @@
 //! Ассоциации файлов (HKCU\Software\Classes): AuraArc как обработчик форматов
 //! архивов. Права администратора не требуются — пишем только в HKCU.
 
+use auraarc_ui::i18n::tr;
 #[cfg(windows)]
 use std::path::PathBuf;
 #[cfg(windows)]
@@ -520,7 +521,7 @@ pub fn set_compress_verb() -> Result<(), String> {
     for class in ["*", "Directory"] {
         if write_verb(
             &compress_sub(class),
-            "Сжать в архив (AuraArc)",
+            tr("assoc_menu_compress"),
             &format!("\"{exe}\" --compress \"%1\""),
         )? {
             changed = true;
@@ -562,7 +563,7 @@ pub fn set_extract_verbs() -> Result<(), String> {
     for ext in MENU_EXTRACT_EXTS {
         if write_verb(
             &extract_sub(ext),
-            "Распаковать здесь (AuraArc)",
+            tr("assoc_menu_extract_here"),
             &format!("\"{exe}\" --extract \"%1\""),
         )? {
             changed = true;
@@ -575,7 +576,7 @@ pub fn set_extract_verbs() -> Result<(), String> {
                     "Software\\Classes\\{}\\shell\\{MENU_EXTRACT_KEY}",
                     prog_id(ext)
                 ),
-                "Распаковать здесь (AuraArc)",
+                tr("assoc_menu_extract_here"),
                 &format!("\"{exe}\" --extract \"%1\""),
             )?
         {
@@ -643,7 +644,7 @@ pub fn repair_associations() -> usize {
 
 #[cfg(not(windows))]
 pub fn set_association(_ext: &str) -> Result<(), String> {
-    Err("Ассоциации файлов поддерживаются только на Windows".into())
+    Err(tr("assoc_windows_only_files").into())
 }
 
 #[cfg(not(windows))]
@@ -656,7 +657,7 @@ pub fn notify_shell_changed_public() {}
 
 #[cfg(not(windows))]
 pub fn set_compress_verb() -> Result<(), String> {
-    Err("Контекстное меню поддерживается только на Windows".into())
+    Err(tr("assoc_windows_only_menu").into())
 }
 
 #[cfg(not(windows))]
@@ -664,7 +665,7 @@ pub fn remove_compress_verb() {}
 
 #[cfg(not(windows))]
 pub fn set_extract_verbs() -> Result<(), String> {
-    Err("Контекстное меню поддерживается только на Windows".into())
+    Err(tr("assoc_windows_only_menu").into())
 }
 
 #[cfg(not(windows))]

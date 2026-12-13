@@ -1,0 +1,21 @@
+# Android/Gradle build artifacts (project is built locally / in WSL)
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+.kotlin/
+
+# Local machine config and signing secrets — never commit
+local.properties
+keystore.properties
+*.keystore
+*.jks
+
+# Rust JNI outputs (built by scripts/build_rust_android.sh / buildRustJni)
+app/src/main/jniLibs/
+
+# IDE
+*.iml
+.idea/

@@ -14,7 +14,7 @@ use gpui_component::{
 
 use crate::state::AuraApp;
 use auraarc_ui::fmt::level_name;
-use auraarc_ui::i18n::tr;
+use auraarc_ui::i18n::{tr, trf};
 use auraarc_ui::theme::{glass, rgb_h, tint, ACCENT, CYAN, LABEL_W, TEXT, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::{glass_panel, kv, page_title, section_title, seg_button};
 
@@ -39,14 +39,17 @@ impl AuraApp {
                     .w_full()
                     .max_w(px(760.0))
                     .gap(px(16.0))
-                    .child(page_title("Настройки", "Всё сохраняется автоматически в %APPDATA%\\AuraArc\\settings.json"))
+                    .child(page_title(
+                        tr("nav_settings"),
+                        tr("settings_saved_auto_hint"),
+                    ))
                     // внешний вид
                     .child(
                         glass_panel()
                             .v_flex()
                             .p(px(12.0))
                             .gap(px(10.0))
-                            .child(section_title("Внешний вид"))
+                            .child(section_title(tr("settings_appearance")))
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -55,7 +58,7 @@ impl AuraApp {
                                         div()
                                             .text_size(px(13.0))
                                             .text_color(rgb_h(TEXT_DIM))
-                                            .child("Тёмная тема · Material Indigo"),
+                                            .child(tr("settings_dark_theme")),
                                     )
                                     .child(
                                         Switch::new("dark-theme")
@@ -114,7 +117,7 @@ impl AuraApp {
                             .v_flex()
                             .p(px(12.0))
                             .gap(px(12.0))
-                            .child(section_title("Архивация по умолчанию"))
+                            .child(section_title(tr("settings_default_archiving")))
                             .child(
                                 h_flex()
                                     .gap(px(12.0))
@@ -124,31 +127,27 @@ impl AuraApp {
                                             .w(px(LABEL_W))
                                             .text_size(px(13.0))
                                             .text_color(rgb_h(TEXT_DIM))
-                                            .child("Формат"),
+                                            .child(tr("field_format")),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .flex_wrap()
-                                            .gap(px(6.0))
-                                            .children(auraarc_ui::fmt::FORMAT_LIST
-                                                .iter()
-                                                .map(|(label, ext, _)| {
-                                                    let ext = *ext;
-                                                    let id = SharedString::from(format!(
-                                                        "set-fmt-{}",
-                                                        ext.replace('.', "-")
-                                                    ));
-                                                    seg_button(
-                                                        id,
-                                                        label,
-                                                        self.settings.default_format == ext,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.set_default_format(ext, cx)
-                                                        }),
-                                                    )
-                                                }),
-                                    ),
-                            )
+                                    .child(h_flex().flex_wrap().gap(px(6.0)).children(
+                                        auraarc_ui::fmt::FORMAT_LIST.iter().map(
+                                            |(label, ext, _)| {
+                                                let ext = *ext;
+                                                let id = SharedString::from(format!(
+                                                    "set-fmt-{}",
+                                                    ext.replace('.', "-")
+                                                ));
+                                                seg_button(
+                                                    id,
+                                                    label,
+                                                    self.settings.default_format == ext,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.set_default_format(ext, cx)
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                    )),
                             )
                             .child(
                                 h_flex()
@@ -159,7 +158,7 @@ impl AuraApp {
                                             .w(px(LABEL_W))
                                             .text_size(px(13.0))
                                             .text_color(rgb_h(TEXT_DIM))
-                                            .child("Уровень сжатия"),
+                                            .child(tr("field_compression_level")),
                                     )
                                     .child({
                                         // шкала зависит от формата по умолчанию:
@@ -169,11 +168,7 @@ impl AuraApp {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(tint(CYAN, 0.95))
-                                            .child(format!(
-                                                "{} — {}",
-                                                lvl,
-                                                level_name(lvl)
-                                            ))
+                                            .child(format!("{} — {}", lvl, level_name(lvl)))
                                     })
                                     .child(
                                         Button::new("lvl-minus")
@@ -181,7 +176,8 @@ impl AuraApp {
                                             .xsmall()
                                             .disabled(self.settings.default_level == 0)
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                let v = this.settings.default_level.saturating_sub(1);
+                                                let v =
+                                                    this.settings.default_level.saturating_sub(1);
                                                 this.set_default_level(v, cx);
                                                 this.level.update(cx, |s, cx| {
                                                     s.set_value(v as f32, window, cx)
@@ -214,7 +210,7 @@ impl AuraApp {
                                             .w(px(LABEL_W))
                                             .text_size(px(13.0))
                                             .text_color(rgb_h(TEXT_DIM))
-                                            .child("Каталог сохранения"),
+                                            .child(tr("settings_save_dir")),
                                     )
                                     .child(
                                         div()
@@ -227,7 +223,7 @@ impl AuraApp {
                                     )
                                     .child(
                                         Button::new("pick-dir")
-                                            .label("Выбрать…")
+                                            .label(tr("act_choose"))
                                             .small()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.pick_save_dir_flow(window, cx)
@@ -235,7 +231,7 @@ impl AuraApp {
                                     )
                                     .child(
                                         Button::new("reset-dir")
-                                            .label("Сбросить")
+                                            .label(tr("act_reset"))
                                             .small()
                                             .disabled(self.settings.save_dir.is_none())
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -252,7 +248,7 @@ impl AuraApp {
                             .v_flex()
                             .p(px(12.0))
                             .gap(px(10.0))
-                            .child(section_title("Защита · ML-KEM"))
+                            .child(section_title(tr("settings_protection_kem")))
                             // Раунд 58 (53): менеджер ключей переехал на
                             // отдельную страницу «Менеджер ключей» — в
                             // Настройках осталась сводка и переход
@@ -264,15 +260,18 @@ impl AuraApp {
                                         div()
                                             .text_size(px(10.0))
                                             .text_color(rgb_h(TEXT_DIM))
-                                            .child(format!(
-                                                "Ключей в контейнере: {} · привязок архивов: {}",
-                                                self.settings.kem_keys.len(),
-                                                self.settings.kem_archive_keys.len(),
+                                            .child(trf(
+                                                "settings_keys_container_status",
+                                                &[
+                                                    &(self.settings.kem_keys.len()).to_string(),
+                                                    &(self.settings.kem_archive_keys.len())
+                                                        .to_string(),
+                                                ],
                                             )),
                                     )
                                     .child(
                                         Button::new("open-keys-page")
-                                            .label("Открыть менеджер ключей…")
+                                            .label(tr("settings_open_key_manager"))
                                             .small()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.set_page(crate::state::Page::Keys, cx);
@@ -287,7 +286,7 @@ impl AuraApp {
                                         div()
                                             .text_size(px(13.0))
                                             .text_color(rgb_h(TEXT_DIM))
-                                            .child("Файл ключа"),
+                                            .child(tr("settings_key_file")),
                                     )
                                     .child(
                                         div()
@@ -305,7 +304,7 @@ impl AuraApp {
                                     )
                                     .child(
                                         Button::new("pick-kem-key")
-                                            .label("Выбрать…")
+                                            .label(tr("act_choose"))
                                             .small()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.pick_kem_keyfile_flow(window, cx)
@@ -313,7 +312,7 @@ impl AuraApp {
                                     )
                                     .child(
                                         Button::new("clear-kem-key")
-                                            .label("Сбросить")
+                                            .label(tr("act_reset"))
                                             .small()
                                             .disabled(self.settings.kem_keyfile.is_none())
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -325,7 +324,7 @@ impl AuraApp {
                     // поведение
                     .child({
                         let mut panel = glass_panel().v_flex().p(px(12.0)).gap(px(10.0));
-                        panel = panel.child(section_title("Поведение"));
+                        panel = panel.child(section_title(tr("settings_behavior")));
                         panel = panel.child(
                             h_flex()
                                 .justify_between()
@@ -334,7 +333,7 @@ impl AuraApp {
                                     div()
                                         .text_size(px(13.0))
                                         .text_color(rgb_h(TEXT_DIM))
-                                        .child("Подтверждать перезапись при извлечении"),
+                                        .child(tr("settings_confirm_overwrite")),
                                 )
                                 .child(
                                     Switch::new("confirm-overwrite")
@@ -353,7 +352,7 @@ impl AuraApp {
                                     div()
                                         .text_size(px(13.0))
                                         .text_color(rgb_h(TEXT_DIM))
-                                        .child("Бэкапы перезаписи при извлечении (.bak рядом с файлом)"),
+                                        .child(tr("settings_overwrite_backups")),
                                 )
                                 .child(
                                     Switch::new("overwrite-backups")
@@ -362,7 +361,9 @@ impl AuraApp {
                                             if this.settings.overwrite_backups != *v {
                                                 this.settings.overwrite_backups = *v;
                                                 this.settings.save();
-                                                aura_arc::extractor::safe_fs::set_overwrite_backups(*v);
+                                                aura_arc::extractor::safe_fs::set_overwrite_backups(
+                                                    *v,
+                                                );
                                                 cx.notify();
                                             }
                                         })),
@@ -376,7 +377,7 @@ impl AuraApp {
                                     div()
                                         .text_size(px(13.0))
                                         .text_color(rgb_h(TEXT_DIM))
-                                        .child("Сохранять полные пути при извлечении выделенных файлов"),
+                                        .child(tr("settings_keep_full_paths")),
                                 )
                                 .child(
                                     Switch::new("extract-full-paths")
@@ -394,7 +395,7 @@ impl AuraApp {
                             .v_flex()
                             .p(px(12.0))
                             .gap(px(10.0))
-                            .child(section_title("Ассоциации файлов"))
+                            .child(section_title(tr("settings_associations")))
                             .child({
                                 // сетка форматов: расширение + переключатель
                                 let mut grid = h_flex().flex_wrap().gap(px(12.0));
@@ -419,24 +420,30 @@ impl AuraApp {
                                                 div()
                                                     .text_size(px(12.0))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if on { rgb_h(TEXT) } else { rgb_h(TEXT_FAINT) })
+                                                    .text_color(if on {
+                                                        rgb_h(TEXT)
+                                                    } else {
+                                                        rgb_h(TEXT_FAINT)
+                                                    })
                                                     .child(format!(".{ext}")),
                                             )
                                             .child(
                                                 Switch::new(format!("assoc-{ext}"))
                                                     .checked(on)
-                                                    .on_change(cx.listener(move |this, v: &bool, window, cx| {
-                                                        let e = ext.clone();
-                                                        this.set_association_ext(&e, *v, window, cx)
-                                                    })),
+                                                    .on_change(cx.listener(
+                                                        move |this, v: &bool, window, cx| {
+                                                            let e = ext.clone();
+                                                            this.set_association_ext(
+                                                                &e, *v, window, cx,
+                                                            )
+                                                        },
+                                                    )),
                                             ),
                                     );
                                 }
                                 grid
                             })
-                            .child(auraarc_ui::widgets::hint(
-                                "Записи создаются в HKCU (права администратора не нужны)",
-                            ))
+                            .child(auraarc_ui::widgets::hint(tr("settings_assoc_hint")))
                             // Раунд 59: пакетные «Выбрать все»/«Снять все» + ремонт иконок.
                             .child(
                                 h_flex()
@@ -462,7 +469,7 @@ impl AuraApp {
                                     )
                                     .child(
                                         Button::new("assoc-repair-icons")
-                                            .label("Восстановить иконки")
+                                            .label(tr("settings_restore_icons"))
                                             .small()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.repair_icons_action(window, cx)
@@ -476,7 +483,7 @@ impl AuraApp {
                             .v_flex()
                             .p(px(12.0))
                             .gap(px(10.0))
-                            .child(section_title("Меню Проводника"))
+                            .child(section_title(tr("settings_explorer_menu")))
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -490,16 +497,16 @@ impl AuraApp {
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb_h(TEXT))
-                                                    .child("«AuraArc: Сжать в архив»"),
+                                                    .child(tr("settings_menu_compress_cmd")),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.0))
                                                     .text_color(rgb_h(TEXT_FAINT))
                                                     .child(if menu_compress {
-                                                        "команда показывается для любых файлов и папок"
+                                                        tr("settings_menu_any_status")
                                                     } else {
-                                                        "команда не установлена"
+                                                        tr("settings_menu_not_installed")
                                                     }),
                                             ),
                                     )
@@ -524,16 +531,16 @@ impl AuraApp {
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb_h(TEXT))
-                                                    .child("«AuraArc: Извлечь здесь»"),
+                                                    .child(tr("settings_menu_extract_cmd")),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.0))
                                                     .text_color(rgb_h(TEXT_FAINT))
                                                     .child(if menu_extract {
-                                                        "команда показывается для поддерживаемых форматов"
+                                                        tr("settings_menu_supported_status")
                                                     } else {
-                                                        "команда не установлена"
+                                                        tr("settings_menu_not_installed")
                                                     }),
                                             ),
                                     )
@@ -545,9 +552,7 @@ impl AuraApp {
                                             })),
                                     ),
                             )
-                            .child(auraarc_ui::widgets::hint(
-                                "Сжатие берет формат и уровень из настроек; извлечение создаёт папку с именем архива. В Windows 11 команды видны в «Показать другие параметры»",
-                            )),
+                            .child(auraarc_ui::widgets::hint(tr("settings_menu_hint"))),
                     )
                     // о программе
                     .child(
@@ -555,15 +560,18 @@ impl AuraApp {
                             .v_flex()
                             .p(px(12.0))
                             .gap(px(6.0))
-                            .child(section_title("О программе"))
-                            .child(kv("Версия", format!("AuraArc v{}", crate::state::APP_VERSION)))
+                            .child(section_title(tr("settings_about")))
                             .child(kv(
-                                "Интерфейс",
-                                "GPUI Kit 0.10 (gpui-pre 0.3.12, GPU-рендер)",
+                                tr("settings_version"),
+                                format!("AuraArc v{}", crate::state::APP_VERSION),
                             ))
-                            .child(kv("Движок архивов", "aura-arc — чистый Rust: чтение 12 форматов, запись 7"))
-                            .child(kv("Автор", "ByteBudda"))
-                            .child(kv("Система", format!("Windows · {}", std::env::consts::ARCH))),
+                            .child(kv(tr("settings_ui_row"), tr("settings_ui_value")))
+                            .child(kv(tr("settings_engine_row"), tr("settings_engine_value")))
+                            .child(kv(tr("settings_author_row"), "ByteBudda"))
+                            .child(kv(
+                                tr("settings_system_row"),
+                                format!("Windows · {}", std::env::consts::ARCH),
+                            )),
                     ),
             )
             .into_any_element()
@@ -590,63 +598,54 @@ impl AuraApp {
         // разблокировки; содержимое недоступно и не отображается
         if self.keystore_locked() || self.keystore_missing && self.keystore.is_none() {
             return v_flex()
-            .id("page-keys-locked")
-            .size_full()
-            .items_center()
-            .overflow_y_scrollbar()
-            .p(px(16.0))
-            .gap(px(14.0))
-            .child(page_title(
-                "Менеджер ключей — заблокировано",
-                "Ключи и сохранённые пароли зашифрованы мастер-паролем",
-            ))
-            .child(
-                glass_panel()
-                    .w(px(420.0))
-                    .p(px(18.0))
-                    .gap(px(10.0))
-                    .v_flex()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(rgb_h(TEXT_DIM))
-                            .child(if self.keystore_missing {
-                                "Хранилище ещё не создано — установите мастер-пароль:"
+                .id("page-keys-locked")
+                .size_full()
+                .items_center()
+                .overflow_y_scrollbar()
+                .p(px(16.0))
+                .gap(px(14.0))
+                .child(page_title(tr("keys_locked_title"), tr("keys_locked_hint")))
+                .child(
+                    glass_panel()
+                        .w(px(420.0))
+                        .p(px(18.0))
+                        .gap(px(10.0))
+                        .v_flex()
+                        .child(div().text_size(px(13.0)).text_color(rgb_h(TEXT_DIM)).child(
+                            if self.keystore_missing {
+                                tr("keys_vault_create_prompt")
                             } else {
-                                "Введите мастер-пароль хранилища:"
-                            }),
-                    )
-                    .child(
-                        gpui_component::input::Input::new(&self.keystore_unlock_input)
-                            .mask_toggle(),
-                    )
-                    .child(
-                        Switch::new("ks-no-ask")
-                            .checked(self.keystore_no_ask_toggle)
-                            .label(if self.keystore_no_ask_toggle {
-                            "Не требовать пароль при входе (vault без пароля — ключи доступны без защиты!)"
-                        } else {
-                            "Не требовать пароль при входе"
-                        })
-                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                this.keystore_no_ask_toggle = *v;
-                                if this.settings.keystore_no_ask != *v {
-                                    this.settings.keystore_no_ask = *v;
-                                    this.settings.save();
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(
+                                tr("keys_enter_master_prompt")
+                            },
+                        ))
+                        .child(
+                            gpui_component::input::Input::new(&self.keystore_unlock_input)
+                                .mask_toggle(),
+                        )
+                        .child(
+                            Switch::new("ks-no-ask")
+                                .checked(self.keystore_no_ask_toggle)
+                                .label(if self.keystore_no_ask_toggle {
+                                    tr("keys_no_password_long")
+                                } else {
+                                    tr("keys_no_password_short")
+                                })
+                                .on_change(cx.listener(|this, v: &bool, _, cx| {
+                                    this.keystore_no_ask_toggle = *v;
+                                    if this.settings.keystore_no_ask != *v {
+                                        this.settings.keystore_no_ask = *v;
+                                        this.settings.save();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            h_flex().justify_end().gap(px(8.0)).child(
                                 gpui_component::button::Button::new("ks-unlock")
                                     .label(if self.keystore_missing {
-                                        "Установить пароль"
+                                        tr("keys_set_password")
                                     } else {
-                                        "Разблокировать"
+                                        tr("act_unlock_btn")
                                     })
                                     .primary()
                                     .small()
@@ -654,18 +653,16 @@ impl AuraApp {
                                         this.keystore_unlock_submit(Some(window), cx);
                                     })),
                             ),
-                    )
-                    .children((!self.keystore_error.is_empty()).then(|| {
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(gpui::rgb(0xff6b6b))
-                            .child(self.keystore_error.clone())
-                    }))
-                    .child(auraarc_ui::widgets::hint(
-                        "Пока хранилище заблокировано, ML-KEM-архивы не открываются и сохранённые пароли недоступны.",
-                    )),
-            )
-            .into_any_element();
+                        )
+                        .children((!self.keystore_error.is_empty()).then(|| {
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(gpui::rgb(0xff6b6b))
+                                .child(self.keystore_error.clone())
+                        }))
+                        .child(auraarc_ui::widgets::hint(tr("keys_locked_note"))),
+                )
+                .into_any_element();
         }
         // Разблокировано: вкладки «Ключи» / «Сохранённые пароли»
         let passwords_count = self
@@ -676,7 +673,10 @@ impl AuraApp {
         let tab = self.keys_tab;
         let tab_keys = {
             let b = gpui_component::button::Button::new("ks-tab-keys")
-                .label(format!("Ключи ({})", self.settings.kem_keys.len()))
+                .label(trf(
+                    "keys_count_title",
+                    &[&(self.settings.kem_keys.len()).to_string()],
+                ))
                 .small();
             if tab == 0 {
                 b.primary()
@@ -686,7 +686,10 @@ impl AuraApp {
         };
         let tab_pw = {
             let b = gpui_component::button::Button::new("ks-tab-pw")
-                .label(format!("Сохранённые пароли ({passwords_count})"))
+                .label(trf(
+                    "keys_saved_count_title",
+                    &[&(passwords_count).to_string()],
+                ))
                 .small();
             if tab == 1 {
                 b.primary()
@@ -706,7 +709,7 @@ impl AuraApp {
             })))
             .child(
                 gpui_component::button::Button::new("ks-lock")
-                    .label("Заблокировать")
+                    .label(tr("keys_lock"))
                     .small()
                     .icon(gpui_kit_assets::IconName::LockKeyhole)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -719,57 +722,57 @@ impl AuraApp {
             container_keys_list(self, cx)
         };
         v_flex()
-        .id("page-keys")
-        .size_full()
-        .items_center()
-        .overflow_y_scrollbar()
-        .p(px(16.0))
-        .gap(px(14.0))
-        .child(page_title(
-            "Менеджер ключей",
-            "ML-KEM-ключи: свои и чужие; привязка «архив → ключ» по uid переживает перенос файла",
-        ))
-        .child(header)
-        // Раунд 58 (55), UX-2: генерация ключа — ЗДЕСЬ, не в Настройках
-        .child(
-            h_flex()
-                .gap(px(8.0))
-                .child(
-                    gpui_component::button::Button::new("keys-generate")
-                        .label("Создать ключ…")
-                        .icon(gpui_kit_assets::IconName::Plus)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.generate_kem_key_flow(window, cx)
-                        })),
-                )
-                .child(
-                    gpui_component::button::Button::new("keys-pick")
-                        .label("Добавить файл ключа…")
-                        .small()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.pick_kem_keyfile_flow(window, cx)
-                        })),
-                )
-                .child(
-                    gpui_component::button::Button::new("keys-import-pub")
-                        .label("Импорт .pub…")
-                        .small()
-                        .ghost()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.import_kem_pub_flow(window, cx)
-                        })),
-                ),
-        )
-        .child(
-            glass_panel()
-                .v_flex()
-                .p(px(12.0))
-                .gap(px(10.0))
-                .w_full()
-                .max_w(px(1200.0))
-                .child(body),
-        )
-        .into_any_element()
+            .id("page-keys")
+            .size_full()
+            .items_center()
+            .overflow_y_scrollbar()
+            .p(px(16.0))
+            .gap(px(14.0))
+            .child(page_title(
+                tr("nav_key_manager"),
+                tr("keys_manager_subtitle"),
+            ))
+            .child(header)
+            // Раунд 58 (55), UX-2: генерация ключа — ЗДЕСЬ, не в Настройках
+            .child(
+                h_flex()
+                    .gap(px(8.0))
+                    .child(
+                        gpui_component::button::Button::new("keys-generate")
+                            .label(tr("keys_create"))
+                            .icon(gpui_kit_assets::IconName::Plus)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.generate_kem_key_flow(window, cx)
+                            })),
+                    )
+                    .child(
+                        gpui_component::button::Button::new("keys-pick")
+                            .label(tr("keys_add_file"))
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_kem_keyfile_flow(window, cx)
+                            })),
+                    )
+                    .child(
+                        gpui_component::button::Button::new("keys-import-pub")
+                            .label(tr("keys_import_pub"))
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_kem_pub_flow(window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                glass_panel()
+                    .v_flex()
+                    .p(px(12.0))
+                    .gap(px(10.0))
+                    .w_full()
+                    .max_w(px(1200.0))
+                    .child(body),
+            )
+            .into_any_element()
     }
 }
 
@@ -818,9 +821,7 @@ fn passwords_tab(
             div()
                 .text_size(px(10.0))
                 .text_color(rgb_h(TEXT_FAINT))
-                .child(
-                "Пароли не сохранены — они запоминаются при успешном открытии защищённого архива",
-            ),
+                .child(tr("keys_passwords_none")),
         );
     }
     for (index, display, mask, empty) in entries.iter().cloned() {
@@ -853,7 +854,7 @@ fn passwords_tab(
                             rgb_h(TEXT)
                         })
                         .child(if empty {
-                            "(пусто)".to_string()
+                            tr("keys_empty_paren").to_string()
                         } else {
                             mask
                         }),
@@ -862,7 +863,7 @@ fn passwords_tab(
                     gpui_component::button::Button::new(SharedString::from(format!(
                         "pw-del-{index}"
                     )))
-                    .label("Убрать")
+                    .label(tr("act_remove"))
                     .small()
                     .ghost()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -886,11 +887,11 @@ fn passwords_tab(
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb_h(TEXT_DIM))
-                        .child("Сохранённые пароли архивов"),
+                        .child(tr("keys_saved_passwords_title")),
                 )
                 .child(
                     gpui_component::button::Button::new("pw-clear-all")
-                        .label("Очистить всё")
+                        .label(tr("keys_clear_all"))
                         .small()
                         .danger()
                         .disabled(entries.is_empty())
@@ -906,9 +907,7 @@ fn passwords_tab(
                 ),
         )
         .child(list)
-        .child(auraarc_ui::widgets::hint(
-            "Пароли хранятся ТОЛЬКО в зашифрованном хранилище (мастер-пароль). После блокировки они недоступны.",
-        ))
+        .child(auraarc_ui::widgets::hint(tr("keys_passwords_storage_hint")))
         .into_any_element()
 }
 
@@ -920,10 +919,7 @@ fn container_keys_list(
     let keys = this.settings.kem_keys.clone();
     let active = this.settings.kem_keyfile.clone();
     if keys.is_empty() {
-        return auraarc_ui::widgets::hint(
-            "Контейнер ключей пуст — добавьте свой или чужой ключ кнопкой «Выбрать…»; ключи сохраняются с ограниченным доступом (DACL).",
-        )
-        .into_any_element();
+        return auraarc_ui::widgets::hint(tr("keys_container_empty")).into_any_element();
     }
     let query = this.key_search_text.trim().to_lowercase();
     let filtered: Vec<&String> = keys
@@ -949,7 +945,7 @@ fn container_keys_list(
                     (
                         e.fingerprint.clone(),
                         if e.label.is_empty() {
-                            "чужой .pub".to_string()
+                            tr("kem_foreign_pub").to_string()
                         } else {
                             e.label.clone()
                         },
@@ -969,7 +965,7 @@ fn container_keys_list(
             div()
                 .text_size(px(10.0))
                 .text_color(rgb_h(TEXT_FAINT))
-                .child("Ничего не найдено"),
+                .child(tr("browse_not_found")),
         );
     }
     for (fp, label, fp_short) in pub_entries {
@@ -991,7 +987,7 @@ fn container_keys_list(
                                 .text_size(px(11.0))
                                 .text_color(rgb_h(TEXT))
                                 .truncate()
-                                .child(format!("◌ {label} — чужой .pub")),
+                                .child(trf("keys_foreign_row", &[&(label).to_string()])),
                         )
                         .child(
                             div()
@@ -1007,7 +1003,7 @@ fn container_keys_list(
                         gpui_component::button::Button::new(SharedString::from(format!(
                             "pub-remove-{fp}"
                         )))
-                        .label("Убрать")
+                        .label(tr("act_remove"))
                         .small()
                         .ghost()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1053,7 +1049,7 @@ fn container_keys_list(
                 )
                 .child(
                     Button::new(SharedString::from(format!("kem-rename-ok-{index}")))
-                        .label("ОК")
+                        .label(tr("btn_ok"))
                         .small()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.commit_kem_key_rename(cx);
@@ -1061,7 +1057,7 @@ fn container_keys_list(
                 )
                 .child(
                     Button::new(SharedString::from(format!("kem-rename-no-{index}")))
-                        .label("Отмена")
+                        .label(tr("btn_cancel"))
                         .small()
                         .ghost()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1097,12 +1093,12 @@ fn container_keys_list(
                         .truncate()
                         .child(match fp {
                             Some(fp) => format!("{}…{}", &fp[..6], &fp[28..]),
-                            None => "файл ключа недоступен".to_string(),
+                            None => tr("settings_key_file_unavailable").to_string(),
                         }),
                 )
                 .child(div().text_size(px(10.0)).text_color(rgb_h(TEXT_DIM)).child(
                     if archives > 0 {
-                        format!("{archives} арх.")
+                        trf("settings_key_arch_count", &[&(archives).to_string()])
                     } else {
                         String::new()
                     },
@@ -1134,69 +1130,74 @@ fn container_keys_list(
                     .gap(px(8.0))
                     .child(
                         Button::new(SharedString::from(format!("kem-activate-{index}")))
-                            .label("Активировать")
-                        .small()
-                        .disabled(is_active || renaming)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.activate_kem_key(&key2, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("kem-rename-{index}")))
-                        .label("Имя…")
-                        .small()
-                        .ghost()
-                        .disabled(renaming)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_kem_key_rename(&key3, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("kem-export-{index}")))
-                        .label("Экспорт .pub")
-                        .small()
-                        .ghost()
-                        .disabled(renaming)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.export_kem_pub_flow(&key4, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("kem-remove-{index}")))
-                        .label("Убрать")
-                        .small()
-                        .ghost()
-                        .disabled(renaming)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            // Раунд 58 (53), аудит K-6: подтверждение с числом
-                            // затронутых архивов (после убирания ключа его
-                            // архивы перестанут открываться — это и есть цель,
-                            // но пользователь должен видеть, что происходит)
-                            let count = this.kem_key_archives_count(&key5);
-                            let key6 = key5.clone();
-                            window.open_alert_dialog(cx, move |alert, _window, _cx| {
-                                let keyfile = key6.clone();
-                                alert
-                                    .title("Убрать ключ из контейнера")
-                                    .description(format!(
-                                        "Убрать ключ? Привязки {count} арх. будут сняты — архивы этого ключа перестанут открываться (файл ключа останется на диске)."
-                                    ))
-                                    .ok_text("Убрать")
-                                    .cancel_text("Отмена")
-                                    .on_ok(move |_, _, app| {
-                                        if let Some(r) = app.try_global::<crate::state::AppRef>() {
-                                            if let Some(entity) = r.0.upgrade() {
-                                                entity.update(app, |this, cx| {
-                                                    this.remove_key_from_container(&keyfile, cx);
-                                                });
+                            .label(tr("settings_key_activate"))
+                            .small()
+                            .disabled(is_active || renaming)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_kem_key(&key2, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("kem-rename-{index}")))
+                            .label(tr("settings_key_name"))
+                            .small()
+                            .ghost()
+                            .disabled(renaming)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_kem_key_rename(&key3, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("kem-export-{index}")))
+                            .label(tr("settings_key_export_pub"))
+                            .small()
+                            .ghost()
+                            .disabled(renaming)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.export_kem_pub_flow(&key4, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("kem-remove-{index}")))
+                            .label(tr("act_remove"))
+                            .small()
+                            .ghost()
+                            .disabled(renaming)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // Раунд 58 (53), аудит K-6: подтверждение с числом
+                                // затронутых архивов (после убирания ключа его
+                                // архивы перестанут открываться — это и есть цель,
+                                // но пользователь должен видеть, что происходит)
+                                let count = this.kem_key_archives_count(&key5);
+                                let key6 = key5.clone();
+                                window.open_alert_dialog(cx, move |alert, _window, _cx| {
+                                    let keyfile = key6.clone();
+                                    alert
+                                        .title(tr("settings_key_remove_hint"))
+                                        .description(trf(
+                                            "keys_remove_confirm",
+                                            &[&(count).to_string()],
+                                        ))
+                                        .ok_text(tr("act_remove"))
+                                        .cancel_text(tr("btn_cancel"))
+                                        .on_ok(move |_, _, app| {
+                                            if let Some(r) =
+                                                app.try_global::<crate::state::AppRef>()
+                                            {
+                                                if let Some(entity) = r.0.upgrade() {
+                                                    entity.update(app, |this, cx| {
+                                                        this.remove_key_from_container(
+                                                            &keyfile, cx,
+                                                        );
+                                                    });
+                                                }
                                             }
-                                        }
-                                        true
-                                    })
-                            });
-                        })),
-            ),
-        );
+                                            true
+                                        })
+                                });
+                            })),
+                    ),
+            );
         list = list.child(key_card);
     }
     div()
@@ -1206,7 +1207,7 @@ fn container_keys_list(
             div()
                 .text_size(px(11.0))
                 .text_color(rgb_h(TEXT_DIM))
-                .child("Менеджер ключей ML-KEM"),
+                .child(tr("keys_manager_title")),
         )
         .child(
             div()
@@ -1214,8 +1215,6 @@ fn container_keys_list(
                 .child(Input::new(&this.key_search).small()),
         )
         .child(list)
-        .child(auraarc_ui::widgets::hint(
-            "Каждому архиву запоминается ключ, которым он открывался (по uid архива — переживает перенос файла). Имя… — карточка («ООО «Аура»»), экспорт .pub — для тех, кто будет создавать архивы под этот ключ.",
-        ))
+        .child(auraarc_ui::widgets::hint(tr("keys_manager_hint")))
         .into_any_element()
 }

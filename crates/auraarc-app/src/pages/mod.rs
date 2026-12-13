@@ -15,6 +15,7 @@ use gpui::{
 use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable, TitleBar};
 
 use crate::state::{AppRef, AuraApp, Page};
+use auraarc_ui::i18n::{tr, trf};
 use auraarc_ui::theme::{
     glass, rgb_h, tint, ACCENT, ACCENT_WASH, BG, GOOD, LINE, MUTED, PANEL, RAISED, SIDE, SUB, TEXT,
 };
@@ -183,11 +184,7 @@ impl Render for AuraApp {
                             this.drag_just_done = true;
                             cx.notify();
                             crate::dragout::run_drag_out(
-                                dp.paths,
-                                dp.indices,
-                                dp.archive,
-                                password,
-                                kem_sk,
+                                dp.paths, dp.indices, dp.archive, password, kem_sk,
                             );
                         });
                         if entity.read(cx).drag_kem_missing {
@@ -196,9 +193,9 @@ impl Render for AuraApp {
                                 let _ = win.update(cx, |_, window, cx| {
                                     use gpui_component::WindowExt as _;
                                     window.push_notification(
-                                        gpui_component::notification::Notification::error(
-                                            "Для перетаскивания из ML-KEM-архива нужен ключ: выберите его в Менеджере ключей",
-                                        ),
+                                        gpui_component::notification::Notification::error(tr(
+                                            "nav_drag_kem_hint",
+                                        )),
                                         cx,
                                     );
                                 });
@@ -295,10 +292,10 @@ impl AuraApp {
             .bg(rgb_h(SIDE))
             .border_r_1()
             .border_color(rgb_h(LINE))
-            .child(sidebar_section("РАБОЧЕЕ"))
+            .child(sidebar_section(tr("nav_section_work")))
             .child(sidebar_item(
                 "sidebar-home",
-                "Главная",
+                tr("nav_home"),
                 IconName::LayoutDashboard,
                 self.page == Page::Home,
                 None,
@@ -306,7 +303,7 @@ impl AuraApp {
             ))
             .child(sidebar_item(
                 "sidebar-browse",
-                "Обзор архива",
+                tr("nav_browse"),
                 IconName::FolderOpen,
                 self.page == Page::Browse,
                 Some(self.entries.len().to_string()),
@@ -314,7 +311,7 @@ impl AuraApp {
             ))
             .child(sidebar_item(
                 "sidebar-create",
-                "Создать архив",
+                tr("nav_create"),
                 IconName::Plus,
                 self.page == Page::Create,
                 (!self.sources.is_empty()).then(|| self.sources.len().to_string()),
@@ -322,20 +319,20 @@ impl AuraApp {
             ))
             .child(sidebar_item(
                 "sidebar-sfx",
-                "SFX и установщик",
+                tr("nav_sfx"),
                 IconName::Star,
                 self.page == Page::Sfx,
                 None,
                 cx.listener(|this, _, _, cx| this.set_page(Page::Sfx, cx)),
             ))
             .child(div().mt(px(5.0)).h(px(1.0)).w_full().bg(rgb_h(LINE)))
-            .child(sidebar_section("ПРИЛОЖЕНИЕ"))
+            .child(sidebar_section(tr("nav_section_app")))
             // Раунд 58 (53): «Менеджер ключей» — отдельная видимая страница
             // (раньше контейнер был в глубине Настроек и пользователь его
             // не находил)
             .child(sidebar_item(
                 "sidebar-keys",
-                "Менеджер ключей",
+                tr("nav_key_manager"),
                 gpui_kit_assets::IconName::Key,
                 self.page == Page::Keys,
                 (!self.settings.kem_keys.is_empty())
@@ -344,7 +341,7 @@ impl AuraApp {
             ))
             .child(sidebar_item(
                 "sidebar-settings",
-                "Настройки",
+                tr("nav_settings"),
                 gpui_kit_assets::IconName::Settings,
                 self.page == Page::Settings,
                 None,
@@ -394,7 +391,7 @@ impl AuraApp {
             .child(self.browse_toolbar_button(
                 "browse-open",
                 IconName::FolderOpen,
-                "Открыть другой",
+                tr("nav_open_other"),
                 true,
                 false,
                 cx,
@@ -402,7 +399,7 @@ impl AuraApp {
             .child(self.browse_toolbar_button(
                 "browse-extract-all",
                 IconName::ExternalLink,
-                "Извлечь всё",
+                tr("nav_extract_all"),
                 has_archive,
                 true,
                 cx,
@@ -410,7 +407,7 @@ impl AuraApp {
             .child(self.browse_toolbar_button(
                 "browse-test",
                 IconName::Check,
-                "Тест",
+                tr("nav_test"),
                 has_archive,
                 false,
                 cx,
@@ -418,7 +415,7 @@ impl AuraApp {
             .child(self.browse_toolbar_button(
                 "browse-add",
                 IconName::Plus,
-                "Добавить",
+                tr("nav_add"),
                 has_archive,
                 false,
                 cx,
@@ -426,7 +423,7 @@ impl AuraApp {
             .child(self.browse_toolbar_button(
                 "browse-gc",
                 gpui_kit_assets::IconName::Recycle,
-                "Сжать (GC)",
+                tr("nav_gc"),
                 has_archive,
                 false,
                 cx,
@@ -434,7 +431,7 @@ impl AuraApp {
             .child(self.browse_toolbar_button(
                 "browse-refresh",
                 IconName::RefreshCw,
-                "Обновить",
+                tr("nav_refresh"),
                 has_archive,
                 false,
                 cx,
@@ -473,35 +470,51 @@ impl AuraApp {
     /// Контекст текущего экрана; справа — активная операция и версия.
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let context = match self.page {
-            Page::Home => "Готово · перетащите архив или файлы".to_string(),
+            Page::Home => tr("nav_status_ready").to_string(),
             Page::Browse => {
                 if self.arc_path.is_none() {
-                    "Архив не открыт".to_string()
+                    tr("browse_not_open").to_string()
                 } else if self.browse.selected.is_empty() {
-                    format!("{} объектов", self.visible_indices().len())
+                    trf(
+                        "nav_objects_count",
+                        &[&(self.visible_indices().len()).to_string()],
+                    )
                 } else {
-                    format!(
-                        "Выбрано {} · {}",
-                        self.browse.selected.len(),
-                        auraarc_ui::fmt::fmt_size(self.selected_size())
+                    trf(
+                        "nav_selected_status",
+                        &[
+                            &(self.browse.selected.len()).to_string(),
+                            &(auraarc_ui::fmt::fmt_size(self.selected_size())).to_string(),
+                        ],
                     )
                 }
             }
-            Page::Create => format!("{} источников · {}", self.sources.len(), self.fmt.ext()),
-            Page::Sfx => format!(
-                "SFX · {} источников · {}",
-                self.sources.len(),
-                if self.plain_sfx {
-                    "только распаковка"
-                } else {
-                    "установщик"
-                }
+            Page::Create => trf(
+                "nav_sources_status",
+                &[
+                    &(self.sources.len()).to_string(),
+                    &(self.fmt.ext()).to_string(),
+                ],
             ),
-            Page::Settings => "Настройки".to_string(),
-            Page::Keys => format!(
-                "Менеджер ключей · {} ключей · {} привязок",
-                self.settings.kem_keys.len(),
-                self.settings.kem_archive_keys.len()
+            Page::Sfx => trf(
+                "nav_sfx_status",
+                &[
+                    &(self.sources.len()).to_string(),
+                    &(if self.plain_sfx {
+                        tr("nav_plain_sfx_suffix")
+                    } else {
+                        tr("nav_installer_suffix")
+                    })
+                    .to_string(),
+                ],
+            ),
+            Page::Settings => tr("nav_settings").to_string(),
+            Page::Keys => trf(
+                "nav_keys_status",
+                &[
+                    &(self.settings.kem_keys.len()).to_string(),
+                    &(self.settings.kem_archive_keys.len()).to_string(),
+                ],
             ),
         };
 
@@ -543,7 +556,7 @@ impl AuraApp {
                     format!("{} · {}%", status.headline, percent.round() as u32)
                 }
                 crate::op_status::BarMode::Indeterminate if status.quiet => {
-                    format!("{} · работает…", status.headline)
+                    trf("nav_working_status", &[&(status.headline).to_string()])
                 }
                 crate::op_status::BarMode::Indeterminate => status.headline.clone(),
             };

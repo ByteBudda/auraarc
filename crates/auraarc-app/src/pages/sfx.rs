@@ -18,7 +18,7 @@ use gpui_component::{
 use crate::state::{sfx_is_real_dir, sfx_is_reparse, AuraApp};
 use auraarc_core::aura::CompressMethod;
 use auraarc_ui::fmt::fmt_size;
-use auraarc_ui::i18n::tr;
+use auraarc_ui::i18n::{tr, trf};
 use auraarc_ui::theme::{rgb_h, tint, ACCENT, BAD, LABEL_W, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::{file_badge, glass_panel, page_title, section_title, seg_button};
 
@@ -56,7 +56,7 @@ impl AuraApp {
                     .py(px(18.0))
                     .text_size(px(11.0))
                     .text_color(rgb_h(TEXT_FAINT))
-                    .child("Добавьте файлы или папки для пакета"),
+                    .child(tr("sfx_add_files_hint")),
             );
         } else {
             let roots = self.sources.clone();
@@ -105,7 +105,7 @@ impl AuraApp {
                     .child(section_title(&if aura_mode {
                         tr("sfx_source_aura").to_string()
                     } else {
-                        format!("Содержимое пакета ({})", self.sources.len())
+                        trf("sfx_contents_count", &[&(self.sources.len()).to_string()])
                     }))
                     .child(if aura_mode {
                         h_flex()
@@ -121,7 +121,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("sfx-aura-clear")
-                                    .label("Очистить")
+                                    .label(tr("act_clear"))
                                     .small()
                                     .danger()
                                     .disabled(self.sfx_aura_path.is_none())
@@ -143,7 +143,7 @@ impl AuraApp {
                             .gap(px(7.0))
                             .child(
                                 Button::new("sfx-add")
-                                    .label("Файлы")
+                                    .label(tr("act_files"))
                                     .small()
                                     .icon(IconName::Plus)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -152,7 +152,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("sfx-add-folder")
-                                    .label("Папку")
+                                    .label(tr("sfx_add_folder_btn"))
                                     .small()
                                     .icon(IconName::FolderClosed)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -161,7 +161,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("sfx-clear")
-                                    .label("Очистить")
+                                    .label(tr("act_clear"))
                                     .small()
                                     .danger()
                                     .disabled(self.sources.is_empty())
@@ -234,12 +234,15 @@ impl AuraApp {
                         div()
                             .text_size(px(11.0))
                             .text_color(tint(BAD, 0.9))
-                            .child(format!("Содержимое не прочитано: {aura_entries_error}"))
+                            .child(trf(
+                                "sfx_contents_unread",
+                                &[&(aura_entries_error).to_string()],
+                            ))
                     }))
                     .child(
                         h_flex().gap(px(8.0)).items_center().child(
                             Button::new("sfx-aura-refresh")
-                                .label("Обновить список")
+                                .label(tr("sfx_refresh_list"))
                                 .small()
                                 .ghost()
                                 .on_click(
@@ -279,7 +282,10 @@ impl AuraApp {
                 .v_flex()
                 .p(px(12.0))
                 .gap(px(9.0))
-                .child(section_title(&format!("Свойства файла: {file_name}")))
+                .child(section_title(&trf(
+                    "sfx_file_properties_named",
+                    &[&(file_name).to_string()],
+                )))
                 .child(
                     div()
                         .text_size(px(10.0))
@@ -293,7 +299,7 @@ impl AuraApp {
                         .child(
                             Switch::new("sfx-file-run")
                                 .checked(self.sfx_file_run_after_install)
-                                .label("Запустить после установки")
+                                .label(tr("sfx_run_after_install"))
                                 .on_change(cx.listener(|this, value: &bool, _, cx| {
                                     this.sfx_file_run_after_install = *value;
                                     this.save_current_sfx_file_properties(cx);
@@ -303,7 +309,7 @@ impl AuraApp {
                         .child(
                             Switch::new("sfx-file-desktop")
                                 .checked(self.sfx_file_desktop_shortcut)
-                                .label("Ярлык на рабочий стол")
+                                .label(tr("sfx_desktop_shortcut"))
                                 .on_change(cx.listener(|this, value: &bool, _, cx| {
                                     this.sfx_file_desktop_shortcut = *value;
                                     this.save_current_sfx_file_properties(cx);
@@ -313,7 +319,7 @@ impl AuraApp {
                         .child(
                             Switch::new("sfx-file-startmenu")
                                 .checked(self.sfx_file_startmenu_shortcut)
-                                .label("Ярлык в меню «Пуск»")
+                                .label(tr("sfx_startmenu_shortcut"))
                                 .on_change(cx.listener(|this, value: &bool, _, cx| {
                                     this.sfx_file_startmenu_shortcut = *value;
                                     this.save_current_sfx_file_properties(cx);
@@ -322,27 +328,25 @@ impl AuraApp {
                         ),
                 )
                 .child(field(
-                    "Имя ярлыка:",
+                    tr("sfx_shortcut_name_label"),
                     Input::new(&self.sfx_shortcut_name).flex_1(),
                 ))
                 .child(field(
-                    "Аргументы запуска:",
+                    tr("sfx_launch_args_label"),
                     Input::new(&self.sfx_file_args).flex_1(),
                 ))
-                .child(auraarc_ui::widgets::hint(
-                    "Аргументы применяются и к ярлыку, и к запуску после установки. Путь файла внутри пакета сохраняет структуру папок.",
-                ))
+                .child(auraarc_ui::widgets::hint(tr("sfx_file_props_hint")))
         } else {
             glass_panel()
                 .w_full()
                 .v_flex()
                 .p(px(12.0))
                 .gap(px(8.0))
-                .child(section_title("Свойства файла"))
+                .child(section_title(tr("sfx_file_properties")))
                 .child(auraarc_ui::widgets::hint(if aura_mode {
-                    "Нажмите «Настроить» у файла в списке содержимого готового .aura, чтобы задать ярлык, запуск и аргументы."
+                    tr("sfx_file_props_aura_hint")
                 } else {
-                    "Раскройте папку и нажмите «Настроить» у файла, чтобы задать ярлыки, запуск и аргументы."
+                    tr("sfx_file_props_files_hint")
                 }))
         };
         let mut sources_section = v_flex().w_full().gap(px(10.0)).child(sources_panel);
@@ -441,23 +445,23 @@ impl AuraApp {
             .p(px(12.0))
             .gap(px(12.0))
             .child(section_title(if self.plain_sfx {
-                "Параметры распаковки"
+                tr("sfx_extract_params")
             } else {
-                "Параметры установки"
+                tr("sfx_install_params")
             }))
             .child(field(
                 if self.plain_sfx {
-                    "Заголовок окна (необязательно):"
+                    tr("sfx_window_title_optional")
                 } else {
-                    "Заголовок окна:"
+                    tr("sfx_window_title_label")
                 },
                 Input::new(&self.sfx_title).flex_1(),
             ))
             .child(field(
                 if self.plain_sfx {
-                    "Каталог распаковки по умолчанию:"
+                    tr("sfx_default_extract_dir")
                 } else {
-                    "Каталог установки:"
+                    tr("sfx_install_dir_label")
                 },
                 Input::new(&self.sfx_path).flex_1(),
             ))
@@ -477,29 +481,27 @@ impl AuraApp {
                             .w_full(),
                     )
                     .child(
-                        h_flex()
-                            .justify_end()
-                            .child(
-                                Button::new("sfx-path-template-save")
-                                    .label(tr("sfx_path_template_save"))
-                                    .small()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_sfx_path_template(window, cx)
-                                    })),
-                            ),
+                        h_flex().justify_end().child(
+                            Button::new("sfx-path-template-save")
+                                .label(tr("sfx_path_template_save"))
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_sfx_path_template(window, cx)
+                                })),
+                        ),
                     ),
             ))
             .child(auraarc_ui::widgets::hint(if self.plain_sfx {
-                "Каталог, предлагаемый пользователю по умолчанию при извлечении."
+                tr("sfx_dir_hint_plain")
             } else {
-                "«*» в конце каталога — путь запрашивается у пользователя при установке; переменные окружения поддерживаются."
+                tr("sfx_dir_hint_full")
             }));
 
         if !self.plain_sfx {
             parameters_panel = parameters_panel
                 .child(field(
-                    "Вопрос перед установкой:",
+                    tr("sfx_begin_prompt_label"),
                     Input::new(&self.sfx_begin).flex_1(),
                 ))
                 .child(
@@ -509,7 +511,7 @@ impl AuraApp {
                         .child(
                             Switch::new("autorun")
                                 .checked(self.auto_start)
-                                .label("Запустить сразу")
+                                .label(tr("sfx_auto_start"))
                                 .on_change(cx.listener(|this, value: &bool, _, cx| {
                                     this.auto_start = *value;
                                     cx.notify();
@@ -518,7 +520,7 @@ impl AuraApp {
                         .child(
                             Switch::new("run-wait")
                                 .checked(self.run_wait)
-                                .label("Ждать завершения программы")
+                                .label(tr("sfx_run_wait"))
                                 .on_change(cx.listener(|this, value: &bool, _, cx| {
                                     this.run_wait = *value;
                                     cx.notify();
@@ -527,7 +529,7 @@ impl AuraApp {
                         .child(
                             Switch::new("silent")
                                 .checked(self.silent)
-                                .label("Тихая установка (/S)")
+                                .label(tr("sfx_silent_install"))
                                 .on_change(cx.listener(|this, value: &bool, _, cx| {
                                     this.silent = *value;
                                     cx.notify();
@@ -537,21 +539,21 @@ impl AuraApp {
                 .child(
                     Switch::new("elevation")
                         .checked(self.elevation)
-                        .label("Права администратора")
+                        .label(tr("sfx_elevation"))
                         .on_change(cx.listener(|this, value: &bool, _, cx| {
                             this.elevation = *value;
                             cx.notify();
                         })),
                 )
                 .child(field(
-                    "README после установки:",
+                    tr("sfx_readme_label"),
                     h_flex()
                         .w_full()
                         .gap(px(8.0))
                         .child(Input::new(&self.sfx_readme).flex_1().cleanable(true))
                         .child(
                             Button::new("browse-sfx-readme")
-                                .label("Обзор…")
+                                .label(tr("btn_browse"))
                                 .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_sfx_readme_flow(window, cx)
@@ -559,12 +561,10 @@ impl AuraApp {
                         ),
                 ))
                 .child(field(
-                    "Сообщение в конце:",
+                    tr("sfx_finish_message_label"),
                     Input::new(&self.sfx_fin).flex_1(),
                 ))
-                .child(auraarc_ui::widgets::hint(
-                    "Если указан README, показывается он, а «Сообщение в конце» не выводится.",
-                ));
+                .child(auraarc_ui::widgets::hint(tr("sfx_readme_hint")));
         }
 
         let mut protection_panel = glass_panel()
@@ -573,29 +573,27 @@ impl AuraApp {
             .p(px(12.0))
             .gap(px(10.0))
             .child(section_title(if self.plain_sfx {
-                "Защита распаковки"
+                tr("sfx_extract_protection")
             } else {
-                "Защита и лицензирование"
+                tr("sfx_protection_licensing")
             }))
             .child(field(
-                "Пароль payload:",
+                tr("sfx_payload_password_label"),
                 Input::new(&self.sfx_pw).mask_toggle().flex_1(),
             ))
             .child(auraarc_ui::widgets::hint(if self.plain_sfx {
-                "При заданном пароле содержимое пакета шифруется; пароль потребуется перед распаковкой."
+                tr("sfx_password_hint_plain")
             } else {
-                "Payload шифруется XChaCha20-Poly1305; в тихом режиме пароль передаётся через /P=пароль."
+                tr("sfx_password_hint_full")
             }));
 
         if !self.plain_sfx {
             protection_panel = protection_panel
                 .child(field(
-                    "Лицензионные ключи:",
+                    tr("sfx_license_keys_label"),
                     Input::new(&self.sfx_keys).flex_1(),
                 ))
-                .child(auraarc_ui::widgets::hint(
-                    "В установщик попадают только BLAKE3-хэши; в тихом режиме ключ передаётся через /KEY=ключ.",
-                ))
+                .child(auraarc_ui::widgets::hint(tr("sfx_license_keys_hint")))
                 .child(field(
                     "EULA (.txt/.rtf):",
                     h_flex()
@@ -604,7 +602,7 @@ impl AuraApp {
                         .child(Input::new(&self.sfx_license).flex_1().cleanable(true))
                         .child(
                             Button::new("browse-sfx-license")
-                                .label("Обзор…")
+                                .label(tr("btn_browse"))
                                 .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_sfx_license_flow(window, cx)
@@ -628,18 +626,13 @@ impl AuraApp {
             .v_flex()
             .p(px(12.0))
             .gap(px(10.0))
-            .child(section_title("Сжатие payload"))
+            .child(section_title(tr("sfx_payload_compression")))
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Slider::new(&self.sfx_level)),
-                    )
+                    .child(div().flex_1().min_w_0().child(Slider::new(&self.sfx_level)))
                     .child(
                         div()
                             .flex_none()
@@ -653,40 +646,31 @@ impl AuraApp {
                     ),
             )
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap(px(5.0))
-                    .children(
-                        [
-                            ("sfx-prof-speed", "Скорость", 3u32),
-                            ("sfx-prof-bal", "Баланс", 9u32),
-                            ("sfx-prof-max", "Максимум", 22u32),
-                        ]
-                        .into_iter()
-                        .map(|(id, label, value)| {
-                            seg_button(
-                                id,
-                                label,
-                                self.sfx_level_value == value,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.compress_method = CompressMethod::Hybr;
-                                    this.sfx_level_value = value;
-                                    this.sfx_level.update(cx, |slider, cx| {
-                                        slider.set_value(
-                                            SliderValue::Single(value as f32),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                        }),
-                    ),
+                h_flex().flex_wrap().gap(px(5.0)).children(
+                    [
+                        ("sfx-prof-speed", tr("prof_speed"), 3u32),
+                        ("sfx-prof-bal", tr("prof_balance"), 9u32),
+                        ("sfx-prof-max", tr("prof_maximum"), 22u32),
+                    ]
+                    .into_iter()
+                    .map(|(id, label, value)| {
+                        seg_button(
+                            id,
+                            label,
+                            self.sfx_level_value == value,
+                            cx.listener(move |this, _, window, cx| {
+                                this.compress_method = CompressMethod::Hybr;
+                                this.sfx_level_value = value;
+                                this.sfx_level.update(cx, |slider, cx| {
+                                    slider.set_value(SliderValue::Single(value as f32), window, cx);
+                                });
+                                cx.notify();
+                            }),
+                        )
+                    }),
+                ),
             )
-            .child(auraarc_ui::widgets::hint(
-                "Payload пакета — .aura (HYBR): 0 — без сжатия, 9 — баланс, 22 — максимум (медленно).",
-            ));
+            .child(auraarc_ui::widgets::hint(tr("sfx_compression_hint")));
 
         if !self.plain_sfx {
             let appearance_panel = glass_panel()
@@ -694,16 +678,16 @@ impl AuraApp {
                 .v_flex()
                 .p(px(12.0))
                 .gap(px(10.0))
-                .child(section_title("Оформление, иконка и модуль"))
+                .child(section_title(tr("sfx_appearance_icon_module")))
                 .child(field(
-                    "Фон карточек:",
+                    tr("sfx_card_background"),
                     h_flex()
                         .w_full()
                         .gap(px(8.0))
                         .child(Input::new(&self.sfx_image).flex_1().cleanable(true))
                         .child(
                             Button::new("browse-sfx-image")
-                                .label("Обзор…")
+                                .label(tr("btn_browse"))
                                 .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_sfx_image_flow(window, cx)
@@ -711,14 +695,14 @@ impl AuraApp {
                         ),
                 ))
                 .child(field(
-                    "Иконка (.ico):",
+                    tr("sfx_icon_label"),
                     h_flex()
                         .w_full()
                         .gap(px(8.0))
                         .child(Input::new(&self.sfx_ico).flex_1().cleanable(true))
                         .child(
                             Button::new("browse-sfx-ico")
-                                .label("Обзор…")
+                                .label(tr("btn_browse"))
                                 .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_sfx_ico_flow(window, cx)
@@ -737,14 +721,12 @@ impl AuraApp {
                         ))
                         .child(seg_button(
                             "sfx-mod-classic",
-                            "Классический",
+                            tr("sfx_module_classic"),
                             self.sfx_module == "classic",
                             cx.listener(|this, _, _, cx| this.set_sfx_module("classic", cx)),
                         )),
                 )
-                .child(auraarc_ui::widgets::hint(
-                    "README показывается после установки; лицензия запрашивается до установки.",
-                ));
+                .child(auraarc_ui::widgets::hint(tr("sfx_module_hint")));
             right_column = right_column.child(appearance_panel);
         }
 
@@ -754,9 +736,9 @@ impl AuraApp {
             .p(px(12.0))
             .gap(px(9.0))
             .child(section_title(if self.plain_sfx {
-                "Файл Lite SFX"
+                tr("sfx_out_lite_label")
             } else {
-                "Файл установщика"
+                tr("sfx_out_installer_label")
             }))
             .child(
                 h_flex()
@@ -767,7 +749,7 @@ impl AuraApp {
                     .child(Input::new(&self.sfx_out).flex_1().cleanable(true))
                     .child(
                         Button::new("browse-sfx-out")
-                            .label("Обзор…")
+                            .label(tr("btn_browse"))
                             .small()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_sfx_out_flow(window, cx)
@@ -779,7 +761,7 @@ impl AuraApp {
                 div()
                     .text_size(px(11.0))
                     .text_color(tint(BAD, 0.9))
-                    .child(format!("{stub_name} не найден рядом с AuraArc.exe")),
+                    .child(trf("sfx_stub_not_found", &[&(stub_name).to_string()])),
             );
         }
 
@@ -791,11 +773,11 @@ impl AuraApp {
         };
         let build_button = Button::new("do-build-sfx")
             .label(if editing {
-                "Обновить установщик"
+                tr("sfx_update_installer")
             } else if self.plain_sfx {
-                "Собрать Lite SFX"
+                tr("sfx_build_lite")
             } else {
-                "Собрать установщик"
+                tr("sfx_build_installer")
             })
             .primary()
             .large()
@@ -813,7 +795,7 @@ impl AuraApp {
             }));
         let edit_buttons = h_flex().gap(px(8.0)).child(
             Button::new("do-edit-sfx")
-                .label("Редактировать готовый SFX…")
+                .label(tr("sfx_edit_ready"))
                 .ghost()
                 .on_click(cx.listener(|this, _, window, cx| this.edit_sfx_flow(window, cx))),
         );
@@ -834,9 +816,9 @@ impl AuraApp {
                         if self.plain_sfx {
                             "Lite SFX"
                         } else {
-                            "SFX-установщик"
+                            tr("sfx_page_title")
                         },
-                        "Создание самораспаковывающегося пакета.",
+                        tr("sfx_page_subtitle"),
                     ))
                     .child(
                         h_flex()
@@ -851,20 +833,20 @@ impl AuraApp {
                                     .gap(px(6.0))
                                     .child(seg_button(
                                         "sfx-mode-full",
-                                        "Полный установщик",
+                                        tr("sfx_full_installer"),
                                         !self.plain_sfx,
                                         cx.listener(|this, _, _, cx| this.set_plain_sfx(false, cx)),
                                     ))
                                     .child(seg_button(
                                         "sfx-mode-lite",
-                                        "Lite SFX · только распаковка",
+                                        tr("sfx_lite_mode"),
                                         self.plain_sfx,
                                         cx.listener(|this, _, _, cx| this.set_plain_sfx(true, cx)),
                                     )),
                             )
                             .child(
                                 Button::new("sfx-reset-fields")
-                                    .label("Сбросить поля")
+                                    .label(tr("sfx_reset_fields"))
                                     .small()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -899,17 +881,19 @@ impl AuraApp {
                                         .text_size(px(10.0))
                                         .text_color(tint(ACCENT, 0.9))
                                         .truncate()
-                                        .child(format!(
-                                            "Правка готового установщика: {} (payload не перепаковывается)",
-                                            self.sfx_edit_path
+                                        .child(trf(
+                                            "sfx_edit_ready_banner",
+                                            &[&(self
+                                                .sfx_edit_path
                                                 .as_ref()
                                                 .map(|p| p.display().to_string())
-                                                .unwrap_or_default()
+                                                .unwrap_or_default())
+                                            .to_string()],
                                         )),
                                 )
                                 .child(
                                     Button::new("do-cancel-sfx-edit")
-                                        .label("Отмена правки")
+                                        .label(tr("sfx_cancel_edit"))
                                         .ghost()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_sfx_edit(cx);
@@ -919,7 +903,14 @@ impl AuraApp {
                     } else {
                         None
                     })
-                    .child(h_flex().w_full().justify_end().gap(px(8.0)).child(edit_buttons).child(build_button)),
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(edit_buttons)
+                            .child(build_button),
+                    ),
             )
             .into_any_element()
     }
@@ -936,7 +927,7 @@ impl AuraApp {
             self.sfx_selected_file.as_ref() == Some(&std::path::PathBuf::from(&entry.rel_path));
         let label = entry.rel_path.clone();
         let size = if entry.is_dir {
-            "папка".to_string()
+            tr("create_folder_suffix").to_string()
         } else {
             fmt_size(entry.size)
         };
@@ -992,9 +983,9 @@ impl AuraApp {
                     entry.rel_path
                 )))
                 .label(if selected {
-                    "Свойства"
+                    tr("act_properties")
                 } else {
-                    "Настроить"
+                    tr("sfx_configure")
                 })
                 .small()
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1030,8 +1021,8 @@ impl AuraApp {
         let size = if is_dir {
             self.sfx_dir_children
                 .get(&path)
-                .map(|children| format!("папка · {} элементов", children.len()))
-                .unwrap_or_else(|| "папка".to_string())
+                .map(|children| trf("sfx_folder_items", &[&(children.len()).to_string()]))
+                .unwrap_or_else(|| tr("create_folder_suffix").to_string())
         } else {
             std::fs::metadata(&path)
                 .map(|metadata| fmt_size(metadata.len()))
@@ -1095,9 +1086,9 @@ impl AuraApp {
                     path.display()
                 )))
                 .label(if selected {
-                    "Свойства"
+                    tr("act_properties")
                 } else {
-                    "Настроить"
+                    tr("sfx_configure")
                 })
                 .small()
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1144,10 +1135,10 @@ impl AuraApp {
 
 fn reset_sfx_fields(this: &mut AuraApp, window: &mut gpui::Window, cx: &mut Context<AuraApp>) {
     this.sfx_title.update(cx, |state, cx| {
-        state.set_value("AuraArc Установщик".to_string(), window, cx)
+        state.set_value(tr("sfx_default_title").to_string(), window, cx)
     });
     this.sfx_begin.update(cx, |state, cx| {
-        state.set_value("Установить приложение?".to_string(), window, cx)
+        state.set_value(tr("sfx_default_begin_prompt").to_string(), window, cx)
     });
     this.sfx_path.update(cx, |state, cx| {
         state.set_value("%LocalAppData%\\AuraArc*".to_string(), window, cx)
@@ -1224,10 +1215,10 @@ fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::
             h_flex()
                 .justify_between()
                 .items_center()
-                .child(section_title("Содержимое установщика"))
+                .child(section_title(tr("sfx_installer_contents")))
                 .child(
                     Button::new("sfx-payload-add")
-                        .label("Добавить файлы…")
+                        .label(tr("sfx_add_files_edit"))
                         .small()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.sfx_pick_add(window, cx);
@@ -1240,9 +1231,9 @@ fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::
                 let replaced = this.sfx_replace.iter().any(|(n, _)| n == &name);
                 let removed = this.sfx_remove.contains(&name);
                 let pending = if replaced {
-                    "→ заменён"
+                    tr("sfx_mark_replaced")
                 } else if removed {
-                    "→ удалён"
+                    tr("sfx_mark_deleted")
                 } else {
                     ""
                 };
@@ -1282,7 +1273,11 @@ fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::
                         )
                         .child(
                             Button::new(SharedString::from(format!("sfx-repl-{name}")))
-                                .label(if replaced { "Отменить" } else { "Заменить…" })
+                                .label(if replaced {
+                                    tr("sfx_undo_mark")
+                                } else {
+                                    tr("sfx_replace_file")
+                                })
                                 .small()
                                 .ghost()
                                 .disabled(removed)
@@ -1296,7 +1291,11 @@ fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::
                         )
                         .child(
                             Button::new(SharedString::from(format!("sfx-del-{name}")))
-                                .label(if removed { "Вернуть" } else { "Удалить" })
+                                .label(if removed {
+                                    tr("sfx_restore_mark")
+                                } else {
+                                    tr("act_delete")
+                                })
                                 .small()
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1325,11 +1324,11 @@ fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::
                                 .font_family(auraarc_ui::theme::MONO_FONT)
                                 .text_color(tint(ACCENT, 0.9))
                                 .truncate()
-                                .child(format!("{bn}  → добавлен")),
+                                .child(trf("sfx_mark_added", &[&(bn).to_string()])),
                         )
                         .child(
                             Button::new(SharedString::from(format!("sfx-unadd-{bn}")))
-                                .label("Отменить")
+                                .label(tr("sfx_undo_mark"))
                                 .small()
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1340,8 +1339,6 @@ fn payload_edit_content(this: &mut AuraApp, cx: &mut Context<AuraApp>) -> gpui::
             }
             list
         }))
-        .child(auraarc_ui::widgets::hint(
-            "Замена кладёт новый файл под тем же именем записи; удаления и замены применяются при «Обновить установщик». Если payload зашифрован паролем — введите его в поле выше.",
-        ))
+        .child(auraarc_ui::widgets::hint(tr("sfx_edit_hint")))
         .into_any_element()
 }

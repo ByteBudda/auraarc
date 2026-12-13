@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized Aura Indigo Folder + Shield / Codec Prism -->
+    <path
+        android:fillColor="#5362A5"
+        android:pathData="M26,38 C26,34.7 28.7,32 32,32 L46,32 L52,38 L76,38 C79.3,38 82,40.7 82,44 L82,70 C82,73.3 79.3,76 76,76 L32,76 C28.7,76 26,73.3 26,70 Z" />
+    <path
+        android:fillColor="#9999EE"
+        android:pathData="M26,45 L82,45 L82,70 C82,73.3 79.3,76 76,76 L32,76 C28.7,76 26,73.3 26,70 Z" />
+    <path
+        android:fillColor="#E5E5FF"
+        android:pathData="M54,51 L63,56 L63,65 L54,70 L45,65 L45,56 Z" />
+</vector>

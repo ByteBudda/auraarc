@@ -17,17 +17,18 @@ use gpui_component::{
 use crate::state::AuraApp;
 use auraarc_core::aura::CompressMethod;
 use auraarc_ui::fmt::{fmt_size, level_name};
+use auraarc_ui::i18n::{tr, trf};
 use auraarc_ui::theme::{glass, rgb_h, tint, ACCENT, BAD, LINE, MUTED, SIDE, SUB, TEXT_DIM};
 use auraarc_ui::widgets::{file_badge, glass_panel, hint, page_title, section_title, seg_button};
 
 /// Человекочитаемый размер тома: «512 МиБ» / «1,25 ГиБ».
 fn vol_name(mib: u64) -> String {
     if mib >= 1024 && !mib.is_multiple_of(1024) {
-        format!("{:.2} ГиБ", mib as f64 / 1024.0).replace('.', ",")
+        trf("create_vol_gib2", &[&format!("{:.2}", mib as f64 / 1024.0)]).replace('.', ",")
     } else if mib >= 1024 {
-        format!("{} ГиБ", mib / 1024)
+        trf("create_vol_gib", &[&(mib / 1024).to_string()])
     } else {
-        format!("{} МиБ", mib)
+        trf("create_vol_mib", &[&(mib).to_string()])
     }
 }
 
@@ -59,13 +60,13 @@ impl AuraApp {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb_h(SUB))
-                            .child("Перетащите файлы или папки сюда"),
+                            .child(tr("create_drop_title")),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb_h(MUTED))
-                            .child("или добавьте источники кнопками выше"),
+                            .child(tr("create_drop_hint")),
                     ),
             );
         } else {
@@ -73,7 +74,7 @@ impl AuraApp {
                 let name = path.to_string_lossy().to_string();
                 let is_dir = path.is_dir();
                 let size = if is_dir {
-                    "папка".to_string()
+                    tr("create_folder_suffix").to_string()
                 } else {
                     std::fs::metadata(path)
                         .map(|metadata| fmt_size(metadata.len()))
@@ -95,16 +96,16 @@ impl AuraApp {
                     .justify_between()
                     .items_center()
                     .gap(px(8.0))
-                    .child(section_title(&format!(
-                        "Источники ({})",
-                        self.sources.len()
+                    .child(section_title(&trf(
+                        "create_sources_count",
+                        &[&(self.sources.len()).to_string()],
                     )))
                     .child(
                         h_flex()
                             .gap(px(7.0))
                             .child(
                                 Button::new("add-files")
-                                    .label("Файлы")
+                                    .label(tr("act_files"))
                                     .small()
                                     .icon(IconName::Plus)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -113,7 +114,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("add-folder")
-                                    .label("Папка")
+                                    .label(tr("act_folder"))
                                     .small()
                                     .icon(IconName::FolderClosed)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -122,7 +123,7 @@ impl AuraApp {
                             )
                             .child(
                                 Button::new("clear-src")
-                                    .label("Очистить")
+                                    .label(tr("act_clear"))
                                     .small()
                                     .danger()
                                     .disabled(self.sources.is_empty())
@@ -146,7 +147,7 @@ impl AuraApp {
         let format_panel = self.render_format_panel(cx, level_num);
         let save_panel = self.render_save_panel(cx, &out_value);
         let target = if out_value.trim().is_empty() {
-            format!("Архив.{}", self.fmt.ext())
+            trf("create_archive_name_tpl", &[&(self.fmt.ext()).to_string()])
         } else {
             out_value.clone()
         };
@@ -162,10 +163,7 @@ impl AuraApp {
                     .w_full()
                     .max_w(px(1200.0))
                     .gap(px(14.0))
-                    .child(page_title(
-                        "Создать архив",
-                        "Добавьте источники, выберите формат и параметры сжатия.",
-                    ))
+                    .child(page_title(tr("nav_create"), tr("create_subtitle")))
                     .child(sources_panel)
                     .child(
                         h_flex()
@@ -196,22 +194,27 @@ impl AuraApp {
                             .border_1()
                             .border_color(rgb_h(LINE))
                             .child(
-                                v_flex().gap(px(3.0)).child(section_title("Итог")).child(
-                                    div()
-                                        .font_family(auraarc_ui::theme::MONO_FONT)
-                                        .text_size(px(10.0))
-                                        .text_color(rgb_h(SUB))
-                                        .truncate()
-                                        .child(format!(
-                                            "{} источников → {}",
-                                            self.sources.len(),
-                                            target
-                                        )),
-                                ),
+                                v_flex()
+                                    .gap(px(3.0))
+                                    .child(section_title(tr("create_total")))
+                                    .child(
+                                        div()
+                                            .font_family(auraarc_ui::theme::MONO_FONT)
+                                            .text_size(px(10.0))
+                                            .text_color(rgb_h(SUB))
+                                            .truncate()
+                                            .child(trf(
+                                                "create_total_line",
+                                                &[
+                                                    &(self.sources.len()).to_string(),
+                                                    &(target).to_string(),
+                                                ],
+                                            )),
+                                    ),
                             )
                             .child(
                                 Button::new("do-create")
-                                    .label("Создать архив")
+                                    .label(tr("nav_create"))
                                     .primary()
                                     .large()
                                     .disabled(
@@ -233,28 +236,33 @@ impl AuraApp {
             .v_flex()
             .p(px(12.0))
             .gap(px(12.0))
-            .child(section_title("Формат и сжатие"))
+            .child(section_title(tr("create_format_compression")))
             .child(
-                v_flex().gap(px(7.0)).child(field_label("Формат")).child(
-                    h_flex().flex_wrap().gap(px(6.0)).children(
-                        auraarc_ui::fmt::FORMAT_LIST
-                            .iter()
-                            .map(|(label, ext, format)| {
-                                let ext = *ext;
-                                let format = *format;
-                                let id =
-                                    SharedString::from(format!("fmt-{}", ext.replace('.', "-")));
-                                seg_button(
-                                    id,
-                                    label,
-                                    self.fmt == format,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_default_format(ext, cx)
-                                    }),
-                                )
-                            }),
+                v_flex()
+                    .gap(px(7.0))
+                    .child(field_label(tr("field_format")))
+                    .child(
+                        h_flex().flex_wrap().gap(px(6.0)).children(
+                            auraarc_ui::fmt::FORMAT_LIST
+                                .iter()
+                                .map(|(label, ext, format)| {
+                                    let ext = *ext;
+                                    let format = *format;
+                                    let id = SharedString::from(format!(
+                                        "fmt-{}",
+                                        ext.replace('.', "-")
+                                    ));
+                                    seg_button(
+                                        id,
+                                        label,
+                                        self.fmt == format,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.set_default_format(ext, cx)
+                                        }),
+                                    )
+                                }),
+                        ),
                     ),
-                ),
             )
             // Дизайн-ревью по gpui-kit: один заголовок секции на панель;
             // уровень — подпись поля, текущее значение — вторичным
@@ -268,7 +276,7 @@ impl AuraApp {
                             .w_full()
                             .items_center()
                             .gap(px(8.0))
-                            .child(field_label("Уровень сжатия"))
+                            .child(field_label(tr("field_compression_level")))
                             .child(
                                 div()
                                     .flex_1()
@@ -283,11 +291,16 @@ impl AuraApp {
                     .child(div().flex_1().min_w_0().child(Slider::new(&self.level)))
                     .child({
                         let mut presets: Vec<(&str, &str, u32, CompressMethod)> = vec![
-                            ("prof-speed", "Скорость", 3, CompressMethod::Hybr),
-                            ("prof-bal", "Баланс", 9, CompressMethod::Hybr),
+                            ("prof-speed", tr("prof_speed"), 3, CompressMethod::Hybr),
+                            ("prof-bal", tr("prof_balance"), 9, CompressMethod::Hybr),
                         ];
                         if self.fmt == auraarc_core::archives::Format::Aura {
-                            presets.push(("prof-max", "Максимум", 22, CompressMethod::Hybr));
+                            presets.push((
+                                "prof-max",
+                                tr("prof_maximum"),
+                                22,
+                                CompressMethod::Hybr,
+                            ));
                         }
                         h_flex()
                             .flex_wrap()
@@ -325,12 +338,12 @@ impl AuraApp {
                 .child(
                     v_flex()
                         .gap(px(7.0))
-                        .child(field_label("Метод"))
+                        .child(field_label(tr("field_method")))
                         .child(
                             h_flex().flex_wrap().gap(px(5.0)).children(
                                 [
                                     ("m-hybr", "HYBR", CompressMethod::Hybr),
-                                    ("m-auto", "Авто", CompressMethod::Auto),
+                                    ("m-auto", tr("lang_auto"), CompressMethod::Auto),
                                     ("m-zstd", "zstd", CompressMethod::Zstd),
                                     ("m-lzma2", "LZMA2", CompressMethod::Lzma2),
                                 ]
@@ -349,18 +362,10 @@ impl AuraApp {
                             ),
                         )
                         .child(hint(match self.compress_method {
-                            CompressMethod::Hybr => {
-                                "Собственный кодек Split-LZ с BCJ2-фильтром."
-                            }
-                            CompressMethod::Auto => {
-                                "Для каждого чанка выбирается лучший из zstd и LZMA2."
-                            }
-                            CompressMethod::Zstd => {
-                                "Быстрое сжатие: выше скорость, больше размер."
-                            }
-                            CompressMethod::Lzma2 => {
-                                "Самое плотное сжатие, заметно медленнее zstd."
-                            }
+                            CompressMethod::Hybr => tr("create_method_hybr_hint"),
+                            CompressMethod::Auto => tr("create_method_auto_hint"),
+                            CompressMethod::Zstd => tr("create_method_zstd_hint"),
+                            CompressMethod::Lzma2 => tr("create_method_lzma2_hint"),
                         })),
                 )
                 .child(
@@ -372,7 +377,7 @@ impl AuraApp {
                                 .justify_between()
                                 .items_center()
                                 .gap(px(10.0))
-                                .child(field_label("Дедупликация"))
+                                .child(field_label(tr("create_dedup")))
                                 .child(Switch::new("create-dedup").checked(self.dedup).on_change(
                                     cx.listener(|this, value: &bool, _, cx| {
                                         this.dedup = *value;
@@ -380,9 +385,7 @@ impl AuraApp {
                                     }),
                                 )),
                         )
-                        .child(hint(
-                            "Повторяющиеся блоки не дублируются между файлами: компактнее, но медленнее.",
-                        )),
+                        .child(hint(tr("create_dedup_hint"))),
                 )
                 .child(
                     v_flex()
@@ -392,7 +395,7 @@ impl AuraApp {
                                 .w_full()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(field_label("Тома"))
+                                .child(field_label(tr("field_volumes")))
                                 .child(
                                     div()
                                         .flex_1()
@@ -413,23 +416,20 @@ impl AuraApp {
                                             let stem = std::path::Path::new(&stem)
                                                 .file_stem()
                                                 .map(|s| s.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|| "архив".into());
+                                                .unwrap_or_else(|| {
+                                                    tr("create_archive_fallback").into()
+                                                });
                                             format!(
                                                 "{} → {}-1.aura…",
                                                 vol_name(self.volume_mib),
                                                 stem
                                             )
                                         } else {
-                                            "Один файл".to_string()
+                                            tr("vol_single_file").to_string()
                                         }),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Slider::new(&self.volume)),
-                        ),
+                        .child(div().flex_1().min_w_0().child(Slider::new(&self.volume))),
                 );
         }
 
@@ -443,34 +443,36 @@ impl AuraApp {
             .v_flex()
             .p(px(12.0))
             .gap(px(13.0))
-            .child(section_title("Сохранение и пароль"))
+            .child(section_title(tr("create_save_password")))
             .child(
                 v_flex()
                     .gap(px(7.0))
-                    .child(field_label("Куда сохранить"))
+                    .child(field_label(tr("create_save_to")))
                     .child(
                         h_flex()
                             .w_full()
                             .gap(px(7.0))
                             .child(Input::new(&self.out).flex_1().cleanable(true))
-                            .child(Button::new("browse-out").label("Обзор…").small().on_click(
-                                cx.listener(|this, _, window, cx| this.browse_out_flow(window, cx)),
-                            )),
+                            .child(
+                                Button::new("browse-out")
+                                    .label(tr("btn_browse"))
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_out_flow(window, cx)
+                                    })),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb_h(MUTED))
-                            .child(format!(
-                                "Расширение .{} подставляется под выбранный формат",
-                                self.fmt.ext()
-                            )),
+                            .child(trf("create_ext_hint", &[&(self.fmt.ext()).to_string()])),
                     ),
             )
             .child(
                 v_flex()
                     .gap(px(7.0))
-                    .child(field_label("Пароль"))
+                    .child(field_label(tr("field_password")))
                     .child(
                         Input::new(&self.pw_field)
                             .mask_toggle()
@@ -478,7 +480,7 @@ impl AuraApp {
                     )
                     .child(div().text_size(px(10.0)).text_color(rgb_h(MUTED)).child(
                         if self.encrypt_ml_kem {
-                            "Шифрование ML-KEM включено — пароль не используется".to_string()
+                            tr("create_kem_no_password_hint").to_string()
                         } else {
                             auraarc_ui::fmt::password_hint(self.fmt).to_string()
                         },
@@ -501,9 +503,9 @@ impl AuraApp {
                     .text_color(rgb_h(SUB))
                     .truncate()
                     .child(if out_value.trim().is_empty() {
-                        format!("Предпросмотр: Архив.{}", self.fmt.ext())
+                        trf("create_preview_archive", &[&(self.fmt.ext()).to_string()])
                     } else {
-                        format!("Предпросмотр: {out_value}")
+                        trf("create_preview_out", &[&(out_value).to_string()])
                     }),
             )
     }
@@ -531,7 +533,7 @@ fn panel_child_ml_kem_switch(
             div()
                 .text_size(px(12.0))
                 .text_color(rgb_h(TEXT_DIM))
-                .child("Шифрование ML-KEM"),
+                .child(tr("create_kem_title")),
         )
         .child(
             Switch::new("create-ml-kem")
@@ -576,7 +578,7 @@ fn panel_child_ml_kem_switch(
                             .filter(|e| e.source_path.is_empty())
                             .map(|e| {
                                 let name = if e.label.is_empty() {
-                                    "чужой .pub".to_string()
+                                    tr("kem_foreign_pub").to_string()
                                 } else {
                                     e.label.clone()
                                 };
@@ -617,9 +619,9 @@ fn panel_child_ml_kem_switch(
                             let is_picked = this.create_kem_pub_fp.as_deref() == Some(fp.as_str());
                             Button::new(SharedString::from(format!("kem-pub-{fp}")))
                                 .label(if is_picked {
-                                    format!("● {name} (чужой — откроет только получатель)")
+                                    trf("create_kem_foreign_own", &[&(name).to_string()])
                                 } else {
-                                    format!("○ {name} (чужой .pub)")
+                                    trf("create_kem_foreign_pub", &[&(name).to_string()])
                                 })
                                 .small()
                                 .ghost()

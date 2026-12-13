@@ -19,6 +19,7 @@ use gpui_component::{
 
 use auraarc_core::archives::Format;
 use auraarc_ui::fmt::{level_name, max_level_for, supports_password, FORMAT_LIST};
+use auraarc_ui::i18n::tr;
 use auraarc_ui::theme::apply_theme;
 
 const BG: u32 = 0x0B0F17;
@@ -31,14 +32,17 @@ const TEXT: u32 = 0xE5EAF2;
 const MUTED: u32 = 0x8B96A8;
 
 /// Fixed choices requested for Explorer compression; values are MiB.
-const VOLUME_PRESETS: [(u64, &str); 6] = [
-    (0, "Один файл"),
-    (100, "100 МБ"),
-    (700, "700 МБ"),
-    (2 * 1024, "2 ГБ"),
-    (4 * 1024, "4 ГБ"),
-    (8 * 1024, "8 ГБ"),
-];
+/// Labels go through i18n, so this is a function, not a const (фаза 2).
+fn volume_presets() -> [(u64, &'static str); 6] {
+    [
+        (0, tr("vol_single_file")),
+        (100, tr("vol_100mb")),
+        (700, tr("vol_700mb")),
+        (2 * 1024, tr("vol_2gb")),
+        (4 * 1024, tr("vol_4gb")),
+        (8 * 1024, tr("vol_8gb")),
+    ]
+}
 
 pub(crate) type Choice = (Format, u32, u64, Option<String>, bool);
 
@@ -70,7 +74,7 @@ impl FormatChooser {
         let level_slider = Self::new_slider(level, max_level_for(format), cx);
         let password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Без пароля")
+                .placeholder(tr("chooser_no_password"))
                 .masked(true)
         });
 
@@ -158,44 +162,40 @@ impl FormatChooser {
 
     fn volume_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.format == Format::Aura;
+        let presets = volume_presets();
         h_flex()
             .w_full()
             .items_center()
             .gap(px(6.0))
             .opacity(if enabled { 1.0 } else { 0.48 })
-            .children(
-                VOLUME_PRESETS
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (mib, label))| {
-                        let selected = self.volume_mib == *mib;
-                        let mib = *mib;
-                        let id = SharedString::from(format!("volume-chip-{index}"));
-                        let base = div()
-                            .id(id)
-                            .h(px(30.0))
-                            .px(px(9.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.0))
-                            .border_1()
-                            .text_size(px(11.0));
-                        if enabled {
-                            let on_click = cx.listener(move |this, _, _, cx| {
-                                this.volume_mib = mib;
-                                cx.notify();
-                            });
-                            volume_chip(base, label, selected, on_click).into_any_element()
-                        } else {
-                            base.border_color(gpui::rgb(BORDER))
-                                .bg(gpui::rgb(CHIP_BG))
-                                .text_color(gpui::rgb(TEXT))
-                                .child(*label)
-                                .into_any_element()
-                        }
-                    }),
-            )
+            .children(presets.iter().enumerate().map(|(index, (mib, label))| {
+                let selected = self.volume_mib == *mib;
+                let mib = *mib;
+                let id = SharedString::from(format!("volume-chip-{index}"));
+                let base = div()
+                    .id(id)
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .text_size(px(11.0));
+                if enabled {
+                    let on_click = cx.listener(move |this, _, _, cx| {
+                        this.volume_mib = mib;
+                        cx.notify();
+                    });
+                    volume_chip(base, *label, selected, on_click).into_any_element()
+                } else {
+                    base.border_color(gpui::rgb(BORDER))
+                        .bg(gpui::rgb(CHIP_BG))
+                        .text_color(gpui::rgb(TEXT))
+                        .child(*label)
+                        .into_any_element()
+                }
+            }))
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -215,7 +215,7 @@ impl FormatChooser {
             .text_size(px(12.0))
             .text_color(gpui::rgb(TEXT))
             .on_click(cx.listener(|_, _, window, _| window.remove_window()))
-            .child("Отмена");
+            .child(tr("btn_cancel"));
 
         let compress = div()
             .id("compress-confirm")
@@ -234,7 +234,7 @@ impl FormatChooser {
             .font_weight(FontWeight::BOLD)
             .text_color(gpui::rgb(ACCENT_TEXT))
             .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))
-            .child("Сжать");
+            .child(tr("act_compress"));
 
         h_flex()
             .w_full()
@@ -271,7 +271,7 @@ impl Render for FormatChooser {
                     .text_size(px(16.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(gpui::rgb(TEXT))
-                    .child("Сжать в архив"),
+                    .child(tr("chooser_compress_to_archive")),
             )
             .child(
                 div()
@@ -294,7 +294,7 @@ impl Render for FormatChooser {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(section_label("Уровень сжатия"))
+            .child(section_label(tr("field_compression_level")))
             .child(
                 div()
                     .text_size(px(12.0))
@@ -303,7 +303,7 @@ impl Render for FormatChooser {
                     .child(level_label),
             );
         let level_slider = Slider::new(&self.level_slider)
-            .accessibility_label("Уровень сжатия")
+            .accessibility_label(tr("field_compression_level"))
             .w_full()
             .h(px(26.0))
             .bg(gpui::rgb(ACCENT))
@@ -329,7 +329,7 @@ impl Render for FormatChooser {
         let kem_switch_row = is_aura.then(|| {
             Switch::new("chooser-kem")
                 .checked(self.use_kem)
-                .label("Шифрование ML-KEM (пост-квантовое)")
+                .label(tr("chooser_kem_postquantum"))
                 .on_change(cx.listener(|this, v: &bool, window, cx| {
                     this.use_kem = *v;
                     if *v {
@@ -349,7 +349,7 @@ impl Render for FormatChooser {
                 div()
                     .text_size(px(10.0))
                     .text_color(gpui::rgb(MUTED))
-                    .child("Тома доступны только для .aura")
+                    .child(tr("chooser_volumes_aura_only"))
                     .into_any_element(),
             )
         };
@@ -357,7 +357,7 @@ impl Render for FormatChooser {
         let mut volumes = v_flex()
             .w_full()
             .gap(px(7.0))
-            .child(section_label("Тома"))
+            .child(section_label(tr("field_volumes")))
             .child(self.volume_chips(cx));
         if let Some(note) = volume_note {
             volumes = volumes.child(note);
@@ -375,7 +375,7 @@ impl Render for FormatChooser {
                 v_flex()
                     .w_full()
                     .gap(px(7.0))
-                    .child(section_label("Формат"))
+                    .child(section_label(tr("field_format")))
                     .child(self.format_chips(cx)),
             )
             .child(
@@ -390,7 +390,7 @@ impl Render for FormatChooser {
                 v_flex()
                     .w_full()
                     .gap(px(7.0))
-                    .child(section_label("Пароль"))
+                    .child(section_label(tr("field_password")))
                     .child(password_field)
                     .children(kem_switch_row),
             )
@@ -456,7 +456,7 @@ fn volume_chip(
 
 fn chooser_level_name(level: u32) -> &'static str {
     if level >= 19 {
-        "Максимальный"
+        tr("chooser_level_maximum")
     } else {
         level_name(level)
     }
@@ -500,12 +500,15 @@ pub(crate) fn apply_dialog_theme(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{chooser_level_name, VOLUME_PRESETS};
+    use super::{chooser_level_name, volume_presets};
+    use auraarc_ui::i18n::{current_lang, set_lang, Lang};
 
     #[test]
     fn volume_choices_match_the_compact_dialog_presets() {
+        let saved = current_lang();
+        set_lang(Lang::Ru);
         assert_eq!(
-            VOLUME_PRESETS,
+            volume_presets(),
             [
                 (0, "Один файл"),
                 (100, "100 МБ"),
@@ -515,10 +518,14 @@ mod tests {
                 (8 * 1024, "8 ГБ"),
             ]
         );
+        set_lang(saved);
     }
 
     #[test]
     fn maximum_level_label_does_not_repeat_the_level_number() {
+        let saved = current_lang();
+        set_lang(Lang::Ru);
         assert_eq!(chooser_level_name(22), "Максимальный");
+        set_lang(saved);
     }
 }

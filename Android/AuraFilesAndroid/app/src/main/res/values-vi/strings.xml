@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AuraFiles</string>
+    <string name="tab_home">Trang chủ</string>
+    <string name="tab_files">Tệp</string>
+    <string name="tab_vault">Khóa</string>
+    <string name="tab_settings">Cài đặt</string>
+</resources>

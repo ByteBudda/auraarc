@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AuraFiles</string>
+    <string name="tab_home">Accueil</string>
+    <string name="tab_files">Fichiers</string>
+    <string name="tab_vault">Coffre</string>
+    <string name="tab_settings">Paramètres</string>
+</resources>

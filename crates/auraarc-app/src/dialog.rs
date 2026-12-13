@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 
+use auraarc_ui::i18n::tr;
 #[cfg(windows)]
 use windows::core::{GUID, PCWSTR, PWSTR};
 #[cfg(windows)]
@@ -292,10 +293,10 @@ fn modern_open_archive(title: &str) -> DialogResult<PathBuf> {
         hr(dialog.SetOptions(opts), "Не удалось настроить диалог")?;
         // буферы живут до конца функции — указатели внутри SPEC валидны при Show
         let bufs: Vec<(Vec<u16>, Vec<u16>)> = [
-            ("Все поддерживаемые архивы",
+            (tr("dlg_filter_archives"),
              "*.aura;*.7z;*.zip;*.jar;*.war;*.ear;*.tar;*.tgz;*.tar.gz;*.tbz2;*.tar.bz2;*.txz;*.tar.xz;*.tar.zst;*.tzst;*.rar;*.cab;*.cpio;*.ar;*.a;*.lib;*.lha;*.lzh"),
             (".aura", "*.aura"),
-            ("7z и zip", "*.7z;*.zip"),
+            (tr("dlg_filter_7z_zip"), "*.7z;*.zip"),
         ]
         .iter()
         .map(|(n, s)| (pw(n), pw(s)))
@@ -500,7 +501,7 @@ unsafe fn classic_save(title: &str, default_name: &str, ext: &str) -> DialogResu
 
     let title_w = pw(title);
     let ext_w = pw(ext);
-    let filter_w = pw("Все файлы (*.*)\0*.*\0\0");
+    let filter_w = pw(tr("dlg_filter_all_files"));
     let mut file_buf = vec![0u16; 32768];
     for (i, c) in default_name.encode_utf16().enumerate() {
         if i + 1 < file_buf.len() {
@@ -582,12 +583,8 @@ pub fn open_archive_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
                 "диалог: современный �{title}� не открылся: {e}; фолбэк comdlg32"
             ));
             unsafe {
-                classic_open_files(
-                    &title,
-                    "Все поддерживаемые архивы\0*.aura;*.7z;*.zip;*.jar;*.war;*.ear;*.tar;*.tgz;*.tar.gz;*.tbz2;*.tar.bz2;*.txz;*.tar.xz;*.tar.zst;*.tzst;*.rar;*.cab;*.cpio;*.ar;*.a;*.lib;*.lha;*.lzh\0.aura\0*.aura\07z и zip\0*.7z;*.zip\0\0",
-                    false,
-                )
-                .map(|opt| opt.and_then(|paths| paths.into_iter().next()))
+                classic_open_files(&title, tr("dlg_filter_archives_spec"), false)
+                    .map(|opt| opt.and_then(|paths| paths.into_iter().next()))
             }
         }
     })
@@ -603,7 +600,7 @@ pub fn open_files_dialog(title: &str) -> Receiver<DialogResult<Vec<PathBuf>>> {
             crate::startup::log(&format!(
                 "диалог: современный �{title}� не открылся: {e}; фолбэк comdlg32"
             ));
-            unsafe { classic_open_files(&title, "Все файлы (*.*)\0*.*\0\0", true) }
+            unsafe { classic_open_files(&title, tr("dlg_filter_all_files"), true) }
         }
     })
 }
@@ -747,7 +744,7 @@ pub fn open_archive_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
         let dialog = rfd::FileDialog::new()
             .set_title(&title)
             .add_filter(
-                "Все поддерживаемые архивы",
+                tr("dlg_filter_archives"),
                 &[
                     "aura", "7z", "zip", "jar", "war", "ear", "tar", "tgz", "tbz2", "bz2", "txz",
                     "xz", "zst", "tzst", "zstd", "rar", "cab", "cpio", "ar", "a", "lib", "lha",
@@ -755,7 +752,7 @@ pub fn open_archive_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
                 ],
             )
             .add_filter(".aura", &["aura"])
-            .add_filter("7z и zip", &["7z", "zip"]);
+            .add_filter(tr("dlg_filter_7z_zip"), &["7z", "zip"]);
         Ok(dialog.pick_file())
     })
 }

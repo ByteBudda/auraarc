@@ -2,6 +2,8 @@
 
 use auraarc_core::archives::Format;
 
+use crate::i18n::{current_lang, tr, trf, Lang};
+
 // ---------------------------------------------------------------------------
 // Единый список форматов и шкала уровня сжатия (аудит UI, раунд 49).
 // Раньше список форматов задавался в трёх копиях (create.rs, settings.rs,
@@ -44,21 +46,30 @@ pub fn password_hint(fmt: Format) -> &'static str {
         Format::Aura => ".aura — XChaCha20-Poly1305",
         Format::SevenZip => "7z — AES-256",
         Format::Zip => "zip — ZipCrypto/AES-256",
-        _ => "tar-семейство не шифрует",
+        _ => tr("pw_hint_tar_no_encrypt"),
     }
 }
 
 /// Форматирование размера («12,4 КБ», «4,2 МБ»).
+/// Десятичный разделитель — по языку интерфейса: ru — запятая, en — точка.
 pub fn fmt_size(v: u64) -> String {
     let v = v as f64;
+    let one_decimal = |x: f64| {
+        let s = format!("{:.1}", x);
+        if current_lang() == Lang::Ru {
+            s.replace('.', ",")
+        } else {
+            s
+        }
+    };
     if v >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1} ГБ", v / (1024.0 * 1024.0 * 1024.0)).replace('.', ",")
+        trf("size_gb", &[&one_decimal(v / (1024.0 * 1024.0 * 1024.0))])
     } else if v >= 1024.0 * 1024.0 {
-        format!("{:.1} МБ", v / (1024.0 * 1024.0)).replace('.', ",")
+        trf("size_mb", &[&one_decimal(v / (1024.0 * 1024.0))])
     } else if v >= 1024.0 {
-        format!("{:.1} КБ", v / 1024.0).replace('.', ",")
+        trf("size_kb", &[&one_decimal(v / 1024.0)])
     } else {
-        format!("{v} Б")
+        trf("size_b", &[&format!("{v}")])
     }
 }
 
@@ -82,13 +93,13 @@ pub fn fmt_date(unix: u64) -> String {
 
 pub fn level_name(level: u32) -> &'static str {
     match level {
-        0 => "Без сжатия",
-        1..=3 => "Быстрый",
-        4..=6 => "Обычный",
-        7..=9 => "Высокий",
-        10..=13 => "Очень высокий",
-        14..=18 => "Экстрим",
-        _ => "Максимальный (ultra)",
+        0 => tr("level_none"),
+        1..=3 => tr("level_fast"),
+        4..=6 => tr("level_normal"),
+        7..=9 => tr("level_high"),
+        10..=13 => tr("level_very_high"),
+        14..=18 => tr("level_extreme"),
+        _ => tr("level_maximum_ultra"),
     }
 }
 

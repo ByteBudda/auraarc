@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AuraFiles</string>
+    <string name="tab_home">Beranda</string>
+    <string name="tab_files">File</string>
+    <string name="tab_vault">Brankas</string>
+    <string name="tab_settings">Pengaturan</string>
+</resources>
