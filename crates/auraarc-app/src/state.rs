@@ -3763,6 +3763,17 @@ impl AuraApp {
             if crate::keystore::vault_exists() {
                 match crate::keystore::load("") {
                     Ok(vault) => {
+                        // Аудит 2026-12-13 (В-4): галочка снята, а vault
+                        // по-прежнему под пустым паролем — НЕ открываем
+                        // молча. Пользователь вводит новый пароль ниже:
+                        // ветка load(&pass) мигрирует пустой→заданный.
+                        if !self.keystore_no_ask_toggle {
+                            self.keystore_error = "Хранилище сохранено без пароля, а галочка \
+                                «Не требовать пароль» снята — введите новый мастер-пароль"
+                                .into();
+                            cx.notify();
+                            return;
+                        }
                         self.keystore = Some(vault.clone());
                         self.keystore_pw = Some(zeroize::Zeroizing::new(String::new()));
                         self.keystore_missing = false;
@@ -3806,6 +3817,9 @@ impl AuraApp {
                     self.keystore = Some(vault);
                     self.keystore_pw = Some(zeroize::Zeroizing::new(pass));
                     self.keystore_missing = false;
+                    // Аудит 2026-12-13 (К-2): мигрированные .key больше не
+                    // нужны на диске — секрет теперь в vault.
+                    self.purge_vaulted_keyfiles();
                     clear_input(self, cx, window);
                     cx.notify();
                 }
@@ -3839,8 +3853,37 @@ impl AuraApp {
                 cx.notify();
             }
             Err(e) => {
-                self.keystore_error = e;
-                cx.notify();
+                // Аудит 2026-12-13 (В-4): vault мог остаться под пустым
+                // паролем (галочку сняли в прошлом сеансе). Если пустой
+                // пароль открывает его — мигрируем на заданный (toggle
+                // OFF) или открываем пустым (toggle ON).
+                match crate::keystore::load("") {
+                    Ok(vault) => {
+                        self.keystore = Some(vault.clone());
+                        if self.keystore_no_ask_toggle {
+                            self.keystore_pw = Some(zeroize::Zeroizing::new(String::new()));
+                        } else {
+                            self.keystore_pw = Some(zeroize::Zeroizing::new(pass.clone()));
+                            if let Err(se) = crate::keystore::save(&vault, &pass) {
+                                self.keystore_error = format!("Хранилище не перешифровано: {se}");
+                                self.keystore = None;
+                                self.keystore_pw = None;
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        self.keystore_missing = false;
+                        self.keystore_error.clear();
+                        self.keystore_restore_to_settings(&vault);
+                        clear_input(self, cx, window.as_deref_mut());
+                        self.run_pending_after_unlock(window, cx);
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        self.keystore_error = e;
+                        cx.notify();
+                    }
+                }
             }
         }
     }
@@ -3923,6 +3966,9 @@ impl AuraApp {
         self.kem_key_from = None;
         self.create_kem_pick = None;
         self.kem_fingerprints.clear();
+        // Аудит 2026-12-13 (Н-1): пароли архивов — тоже за блокировкой.
+        self.last_password = None;
+        self.pw_candidates.clear();
         self.keys_tab = 0;
         self.toast_ok("Хранилище заблокировано", window, cx);
         cx.notify();
@@ -4023,6 +4069,44 @@ impl AuraApp {
         // Раунд 58 (72): settings.save() больше не нужен — kem_* поля не
         // сериализуются; кэш живёт в памяти до конца сеанса.
         let _ = changed;
+        // Аудит 2026-12-13 (К-2): plaintext .key-ы, чей секрет уже лежит в
+        // vault, удаляются при разблокировке (vault-first чтение их больше
+        // не требует; сам путь в settings остаётся идентификатором записи).
+        self.purge_vaulted_keyfiles();
+    }
+
+    /// Аудит 2026-12-13 (К-2): удалить .key файлы, секрет которых подтверждён
+    /// в vault НА ДИСКЕ (свежий load под текущим мастер-паролем). Файл без
+    /// записи в vault или при ошибке чтения хранилища НЕ трогаем.
+    fn purge_vaulted_keyfiles(&mut self) {
+        let Some(pw) = self.keystore_pw.clone() else {
+            return;
+        };
+        let Ok(vault) = crate::keystore::load(&pw) else {
+            return;
+        };
+        for e in &vault.data.entries {
+            if e.source_path.is_empty() {
+                continue;
+            }
+            if vault.secret_by_fingerprint(&e.fingerprint).is_none() {
+                continue;
+            }
+            let path = std::path::Path::new(&e.source_path);
+            if !path.is_file() {
+                continue;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => crate::startup::log(&format!(
+                    "ML-KEM: plaintext .key удалён (секрет в vault): {}",
+                    path.display()
+                )),
+                Err(err) => crate::startup::log(&format!(
+                    "ML-KEM: не удалось удалить .key {}: {err}",
+                    path.display()
+                )),
+            }
+        }
     }
 
     /// Раунд 58 (56), UX-5: сохранить пароль успешно проверенного архива.
@@ -4121,6 +4205,46 @@ impl AuraApp {
 
     // ================= конец хранилища =================
 
+    /// Аудит 2026-12-13 (К-2): секрет ключа — из ЗАШИФРОВАННОГО vault по
+    /// отпечатку (запись ищется по source_path; если .key уже удалён —
+    /// отпечаток известен из записи). Fallback — публичная часть .key
+    /// файла только для вычисления отпечатка; сам seed из файла берётся
+    /// лишь вызывающим кодом как легаси (ключи, ещё не импортированные
+    /// в vault).
+    fn vault_secret_for_keyfile(&self, keyfile: &str) -> Option<auraarc_core::kem::MlKemSecretKey> {
+        let vault = self.keystore.as_ref()?;
+        if let Some(entry) = vault.data.entries.iter().find(|e| e.source_path == keyfile) {
+            if let Some(sk) = vault.secret_by_fingerprint(&entry.fingerprint) {
+                return Some(sk);
+            }
+        }
+        let (_sk_file, pk) =
+            auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)).ok()?;
+        let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
+        vault.secret_by_fingerprint(&fp)
+    }
+
+    /// Загрузить секрет ключа по пути файла: сначала vault (К-2), затем —
+    /// легаси .key. Кеширует в kem_key/kem_key_from как раньше.
+    fn load_secret_for_keyfile(
+        &mut self,
+        keyfile: &str,
+    ) -> Option<auraarc_core::kem::MlKemSecretKey> {
+        if let Some(sk) = self.vault_secret_for_keyfile(keyfile) {
+            self.kem_key = Some(sk.clone());
+            self.kem_key_from = Some(keyfile.to_string());
+            return Some(sk);
+        }
+        match auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
+            Ok((sk, _pk)) => {
+                self.kem_key = Some(sk.clone());
+                self.kem_key_from = Some(keyfile.to_string());
+                Some(sk)
+            }
+            Err(_) => None,
+        }
+    }
+
     pub(crate) fn kem_secret_for(
         &mut self,
         archive: &std::path::Path,
@@ -4133,21 +4257,14 @@ impl AuraApp {
         if let Some(uid) = auraarc_core::aura::read_archive_uid(archive) {
             let key = format!("uid:{uid}");
             if let Some(keyfile) = self.settings.kem_archive_keys.get(&key).cloned() {
-                if let Ok((sk, _pk)) =
-                    auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile))
-                {
-                    self.kem_key = Some(sk.clone());
-                    self.kem_key_from = Some(keyfile);
+                if let Some(sk) = self.load_secret_for_keyfile(&keyfile) {
                     return Some(sk);
                 }
             }
         }
         let norm = normalize_archive_key(archive);
         if let Some(keyfile) = self.settings.kem_archive_keys.get(&norm).cloned() {
-            if let Ok((sk, _pk)) = auraarc_core::kem::load_pair_file(std::path::Path::new(&keyfile))
-            {
-                self.kem_key = Some(sk.clone());
-                self.kem_key_from = Some(keyfile);
+            if let Some(sk) = self.load_secret_for_keyfile(&keyfile) {
                 return Some(sk);
             }
         }
@@ -4291,9 +4408,12 @@ impl AuraApp {
         cx.spawn_in(window, async move |_, cx| {
             match dialog::await_dialog(rx, cx).await {
                 Ok(Some(file)) => {
+                    // Аудит 2026-12-13 (В-6): одного размера мало — ключ
+                    // обязан быть валидной точкой ML-KEM-768, иначе
+                    // подменённый .pub молча принимался в хранилище.
                     let loaded = std::fs::read(&file)
                         .ok()
-                        .filter(|b| b.len() == 1184)
+                        .filter(|b| auraarc_core::kem::is_valid_public_key(b))
                         .map(|b| {
                             let mut arr = [0u8; 1184];
                             arr.copy_from_slice(&b);
@@ -4314,12 +4434,20 @@ impl AuraApp {
                                 if let Some(vault) = this.keystore.clone() {
                                     match auraarc_core::vault::make_public_entry(&label, &pk, now) {
                                         Ok(entry) => {
+                                            // Аудит 2026-12-13 (В-6): полный
+                                            // отпечаток в тосте — получатель
+                                            // сверяет его с владельцем .pub
+                                            // вне канала передачи файла.
+                                            let fp = entry.fingerprint.clone();
                                             let mut vault = vault;
                                             vault.upsert_entry(entry, now);
                                             this.keystore = Some(vault);
                                             this.keystore_persist();
                                             this.toast_ok(
-                                                format!("Публичный ключ импортирован: {label}"),
+                                                format!(
+                                                    "Публичный ключ импортирован: {label} \
+                                                     (отпечаток {fp} — сверьте с владельцем)"
+                                                ),
                                                 window,
                                                 cx,
                                             );
@@ -4629,6 +4757,12 @@ impl AuraApp {
         let path = self.settings.kem_keyfile.clone()?;
         if self.kem_key.is_some() && self.kem_key_from.as_deref() == Some(path.as_str()) {
             return self.kem_key.clone();
+        }
+        // Аудит 2026-12-13 (К-2): активный ключ — сначала vault.
+        if let Some(sk) = self.vault_secret_for_keyfile(&path) {
+            self.kem_key = Some(sk.clone());
+            self.kem_key_from = Some(path);
+            return Some(sk);
         }
         match auraarc_core::kem::load_pair_file(std::path::Path::new(&path)) {
             Ok((sk, _pk)) => {
@@ -5004,13 +5138,28 @@ impl AuraApp {
         cx.spawn(async move |this, cx| {
             let check_path_bg = check_path.clone();
             let pass_bg = pass2.clone();
+            // Аудит 2026-12-13 (Н-3): успешный листинг zip пароля НЕ
+            // доказывает (каталог открыт) — проба расшифровкой первой
+            // записи; неверный пароль раньше запоминался как верный.
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    auraarc_core::archives::list_entries_with_password(
+                    let list_res = auraarc_core::archives::list_entries_flagged(
                         &check_path_bg,
                         Some(&pass_bg),
-                    )
+                    );
+                    match list_res {
+                        Ok((entries, recovered)) => {
+                            match auraarc_core::archives::verify_password_probe(
+                                &check_path_bg,
+                                &pass_bg,
+                            ) {
+                                Ok(()) => Ok((entries, recovered)),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 })
                 .await;
             let Some(entity) = this.upgrade() else { return };
@@ -5030,7 +5179,23 @@ impl AuraApp {
                                 });
                                 this.toast_err(format!("Неверный пароль: {e}"), window, cx);
                             }
-                            Ok(entries) => {
+                            Ok((entries, recovered)) => {
+                                // Аудит 2026-12-13 (Н-1): поле ввода не
+                                // должно хранить пароль после успеха.
+                                this.pw_entry.update(cx, |s, cx| {
+                                    s.set_value("", window, cx);
+                                });
+                                // Аудит 2026-12-13 (В-3): восстановление по
+                                // резервному трейлеру — не молчаливый успех.
+                                if recovered {
+                                    this.toast_err(
+                                        "Архив восстановлен по резервной копии индекса: \
+                                         хвост файла отсутствует или повреждён \
+                                         (возможна обрезка). Проверьте состав архива.",
+                                        window,
+                                        cx,
+                                    );
+                                }
                                 if pw_prompt.mode == PwMode::Browse {
                                     let path = check_path.clone();
                                     this.apply_browse_password(
@@ -5064,6 +5229,25 @@ impl AuraApp {
             self.pending_extract = None;
         }
         self.pw = None;
+        // Аудит 2026-12-13 (Н-1): введённый пароль не остаётся в поле
+        // после отмены (очистка отложенно — нужен Window).
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|app| {
+                if let Some(win) = app.active_window() {
+                    let _ = win.update(app, |_, window, app| {
+                        if let Some(entity) = app.try_global::<crate::state::AppRef>() {
+                            if let Some(entity) = entity.0.upgrade() {
+                                let _ = entity.update(app, |this, cx| {
+                                    this.pw_entry
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                });
+                            }
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -5331,6 +5515,18 @@ impl AuraApp {
         } else {
             self.pw_field.read(cx).value().to_string()
         };
+        // Аудит 2026-12-13 (Н-5): пароль из одних пробелов раньше молча
+        // превращался в НЕзашифрованный архив. Различаем «пусто» и
+        // «только пробелы»: последнее — отказ с объяснением.
+        if !pass_raw.is_empty() && pass_raw.trim().is_empty() {
+            self.toast_err(
+                "Пароль состоит только из пробелов — введите пароль по-настоящему \
+                 или очистите поле, чтобы создать архив без пароля",
+                window,
+                cx,
+            );
+            return;
+        }
         let password = if pass_raw.trim().is_empty() {
             None
         } else if matches!(
@@ -5341,15 +5537,18 @@ impl AuraApp {
         ) {
             Some(pass_raw)
         } else {
+            // Fail-closed: раньше архив создавался ОТКРЫТЫМ с тостом,
+            // который легко пропустить, — теперь отказ.
             self.toast_err(
                 format!(
-                    "Формат {} не поддерживает пароль — пароль проигнорирован",
+                    "Формат {} не поддерживает пароль — создание отменено \
+                     (архив без шифрования не создаётся)",
                     self.fmt.ext()
                 ),
                 window,
                 cx,
             );
-            None
+            return;
         };
         // Раунд 58 (47): ML-KEM-архив по ключу из настроек (чекбокс
         // «Шифрование ML-KEM» на странице «Создать»); без ключа — обычный
@@ -5369,7 +5568,9 @@ impl AuraApp {
                         .find(|e| e.fingerprint == fp)
                         .map(|e| {
                             let mut bytes = [0u8; 1184];
-                            if e.public_key.len() < 1184 {
+                            // Аудит 2026-12-13 (В-6): длина обязана быть
+                            // ровно 1184 (раньше молча брались первые байты).
+                            if e.public_key.len() != 1184 {
                                 None
                             } else {
                                 bytes.copy_from_slice(&e.public_key[..1184]);
@@ -6474,13 +6675,36 @@ impl AuraApp {
                                 let saved2 = saved.clone();
                                 app_entity.update(app, |this, cx| match saved {
                                     Ok(()) => {
-                                        this.kem_key = Some(sk);
+                                        this.kem_key = Some(sk.clone());
                                         this.kem_key_from =
                                             Some(file.to_string_lossy().to_string());
                                         this.settings.kem_keyfile =
                                             Some(file.to_string_lossy().to_string());
                                         // Раунд 58 (49): ключ попадает в контейнер
                                         this.add_key_to_container(&file.to_string_lossy());
+                                        // Аудит 2026-12-13 (К-2): plaintext .key
+                                        // удаляем, только если секрет подтверждённо
+                                        // записан в vault НА ДИСКЕ (перечитaли файл
+                                        // хранилища свежим load-ом).
+                                        if let Some(pw) = this.keystore_pw.clone() {
+                                            let fp =
+                                                auraarc_core::vault::fingerprint_of(pk.as_bytes());
+                                            let vaulted = crate::keystore::load(&pw)
+                                                .map(|v| v.secret_by_fingerprint(&fp).is_some())
+                                                .unwrap_or(false);
+                                            if vaulted {
+                                                let _ = std::fs::remove_file(&file);
+                                                crate::startup::log(
+                                                    "ML-KEM: plaintext .key удалён \
+                                                     (секрет в vault)",
+                                                );
+                                            } else {
+                                                crate::startup::log(
+                                                    "ML-KEM: .key ОСТАВЛЕН на диске — \
+                                                     секрет не найден в vault на диске",
+                                                );
+                                            }
+                                        }
                                         this.settings.save();
                                         cx.notify();
                                     }

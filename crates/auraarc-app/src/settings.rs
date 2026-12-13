@@ -168,6 +168,12 @@ pub fn kem_keys_dir() -> PathBuf {
         .unwrap_or_else(app_config_dir);
     let dir = base.join("AuraArc").join("keys");
     let _ = std::fs::create_dir_all(&dir);
+    // Аудит 2026-12-13 (В-5): на Unix каталог ключей — только владельцу.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     dir
 }
 

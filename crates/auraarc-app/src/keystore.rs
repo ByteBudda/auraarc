@@ -26,12 +26,13 @@ pub fn vault_exists() -> bool {
 pub fn save(vault: &Vault, password: &str) -> Result<(), String> {
     let path = vault_path();
     let result = vault.save_to_file(&path, password);
-    // rename поверх создаёт файл с DACL по умолчанию — ограничиваем
-    // после каждой записи (замена наследуемого ACL на защищённый)
-    if result.is_ok() {
-        let _ = auraarc_core::kem::restrict_keyfile_acl(&path);
+    // rename поверх может создать файл с DACL по умолчанию — ограничиваем
+    // после каждой записи. Аудит 2026-12-13 (В-5): ошибка больше не
+    // игнорируется — вызывающий (keystore_persist) пишет её в лог.
+    match result {
+        Ok(()) => auraarc_core::kem::restrict_keyfile_acl(&path),
+        Err(e) => Err(e),
     }
-    result
 }
 
 /// Загрузить хранилище (расшифровать) под мастер-паролем.

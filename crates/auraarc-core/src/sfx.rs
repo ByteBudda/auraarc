@@ -432,15 +432,88 @@ fn key_normalize(input: &str) -> String {
         .collect()
 }
 
-/// BLAKE3-хэш нормализованного ключа (hex, lowercase) — так ключи
-/// записываются в конфиг установщика: сам ключ из exe не выковырять.
+/// Аудит 2026-12-13 (В-8): формат v2 — `v2$<salt_hex>$<hash_hex>`,
+/// Argon2id(нормализованный ключ, случайная соль 16 Б на каждый ключ).
+/// Раньше — несолёный быстрый BLAKE3: словарные ключи перебирались
+/// офлайн по одному установщику за миллисекунды на догадку.
+/// Старые записи (голый hex BLAKE3) по-прежнему принимаются при проверке
+/// (совместимость со собранными установщиками) — см. `license_key_ok`.
+const LICENSE_ARGON2_M_KIB: u32 = 19456;
+const LICENSE_ARGON2_T: u32 = 2;
+const LICENSE_ARGON2_P: u32 = 1;
+
+fn license_derive(norm: &str, salt: &[u8]) -> Option<[u8; 32]> {
+    use argon2::Argon2;
+    let params = argon2::Params::new(
+        LICENSE_ARGON2_M_KIB,
+        LICENSE_ARGON2_T,
+        LICENSE_ARGON2_P,
+        Some(32),
+    )
+    .ok()?;
+    let a2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = [0u8; 32];
+    a2.hash_password_into(norm.as_bytes(), salt, &mut out)
+        .ok()?;
+    Some(out)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = char::from(b[i]).to_digit(16)? as u8;
+        let lo = char::from(b[i + 1]).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+/// Хэш лицензионного ключа для конфига установщика (формат v2, см. выше).
+/// Сам ключ в exe не попадает — только солёный Argon2id-хэш.
 pub fn license_key_hash(input: &str) -> String {
-    blake3::hash(key_normalize(input).as_bytes())
-        .to_hex()
-        .to_string()
+    let norm = key_normalize(input);
+    let mut salt = [0u8; 16];
+    if getrandom::getrandom(&mut salt).is_err() {
+        // Катастрофический сбой системного RNG: детерминированная соль из
+        // самого ключа (уникальна на значение, перебор всё равно платит
+        // Argon2 на догадку) — лучше, чем паника или нулевой вектор.
+        let h = blake3::hash(norm.as_bytes());
+        salt.copy_from_slice(&h.as_bytes()[..16]);
+    }
+    match license_derive(&norm, &salt) {
+        Some(hash) => format!("v2${}${}", hex_lower(&salt), hex_lower(&hash)),
+        // Argon2 недоступен (не должно случаться на валидных параметрах) —
+        // легаси-формат, который проверка по-прежнему понимает.
+        None => blake3::hash(norm.as_bytes()).to_hex().to_string(),
+    }
+}
+
+/// Сравнение байтов без раннего выхода.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Проверка ключа по списку хэшей из конфига. Пустой список = любой ввод.
+/// Принимает записи v2 (соль+Argon2id) и легаси (голый BLAKE3-hex).
 pub fn license_key_ok(keys: &[String], input: &str) -> bool {
     if keys.is_empty() {
         return true;
@@ -449,8 +522,26 @@ pub fn license_key_ok(keys: &[String], input: &str) -> bool {
     if norm.is_empty() {
         return false;
     }
-    let h = blake3::hash(norm.as_bytes()).to_hex().to_string();
-    keys.iter().any(|k| k.eq_ignore_ascii_case(&h))
+    // Легаси-кандидат считаем один раз, только если список его содержит.
+    let legacy_h = blake3::hash(norm.as_bytes()).to_hex().to_string();
+    keys.iter().any(|stored| {
+        if let Some(rest) = stored.strip_prefix("v2$") {
+            let mut parts = rest.split('$');
+            let (Some(salt_hex), Some(hash_hex), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            let (Some(salt), Some(expected)) = (hex_decode(salt_hex), hex_decode(hash_hex)) else {
+                return false;
+            };
+            match license_derive(&norm, &salt) {
+                Some(got) => ct_eq(&got, &expected),
+                None => false,
+            }
+        } else {
+            stored.eq_ignore_ascii_case(&legacy_h)
+        }
+    })
 }
 
 /// Разделение значения Shortcut на поля: запятая разделяет поля,
@@ -1173,6 +1264,23 @@ pub struct Trailer {
 }
 
 impl Trailer {
+    /// Аудит 2026-12-13 (Н): все сегменты трейлера обязаны лежать внутри
+    /// файла (до самого трейлера) без переполнения — крафтовые
+    /// offset/len не должны уводить чтение за пределы установщика.
+    pub fn ranges_within(&self, file_len: u64) -> bool {
+        let limit = file_len.saturating_sub(TRAILER_SIZE as u64);
+        let seg = |off: u64, len: u64| -> bool {
+            len == 0
+                || off
+                    .checked_add(len)
+                    .map(|end| end <= limit)
+                    .unwrap_or(false)
+        };
+        seg(self.dll_offset, self.dll_len)
+            && seg(self.arc_offset, self.arc_len)
+            && seg(self.cfg_offset, self.cfg_len)
+    }
+
     pub fn to_bytes(&self) -> [u8; TRAILER_SIZE] {
         let mut b = [0u8; TRAILER_SIZE];
         b[0..8].copy_from_slice(&SFX_MAGIC);
@@ -1746,6 +1854,30 @@ fn slice_expected_len(total: u64, volume_size: u64, index: usize) -> Option<u64>
     Some(volume_size.min(total - start))
 }
 
+/// Аудит 2026-12-13 (В-10): имя внешнего тома из конфига обязано быть
+/// обычным именем файла без разделителей/`.`/`..`/двоеточия — иначе
+/// `dir.join(name)` уводил чтение за пределы каталога установщика.
+fn safe_volume_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    let bad = || format!("Небезопасное имя файла тома в конфиге установщика: {name:?}");
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+    {
+        return Err(bad());
+    }
+    match std::path::Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+    {
+        Some(file_name) if file_name == name => Ok(name.to_string()),
+        _ => Err(bad()),
+    }
+}
+
 fn payload_segments(
     exe: &std::path::Path,
     trailer: &Trailer,
@@ -1761,12 +1893,12 @@ fn payload_segments(
     let multi = trailer.flags & FLAG_PAYLOAD_MULTI != 0;
     let mut segs = Vec::new();
     if external && !multi {
-        let name = cfg.payload_file.trim().to_string();
-        if name.is_empty() {
+        if cfg.payload_file.trim().is_empty() {
             return Err(
                 "Это не установщик AuraArc: внешний payload без имени файла (PayloadFile)".into(),
             );
         }
+        let name = safe_volume_name(&cfg.payload_file)?;
         segs.push(PayloadSegment::File {
             path: dir.join(&name),
             expected_len: (cfg.payload_total > 0).then_some(cfg.payload_total),
@@ -1781,9 +1913,10 @@ fn payload_segments(
                         (нет VolumeSize/PayloadTotal)"
                 .into());
         }
-        for (i, name) in cfg.volume_files.iter().enumerate() {
+        for (i, raw_name) in cfg.volume_files.iter().enumerate() {
+            let name = safe_volume_name(raw_name)?;
             segs.push(PayloadSegment::File {
-                path: dir.join(name),
+                path: dir.join(&name),
                 expected_len: cfg
                     .volume_lens
                     .get(i)
@@ -1814,10 +1947,11 @@ fn payload_segments(
                         (нет VolumeSize/PayloadTotal)"
                 .into());
         }
-        for (j, name) in cfg.volume_files.iter().enumerate() {
+        for (j, raw_name) in cfg.volume_files.iter().enumerate() {
+            let name = safe_volume_name(raw_name)?;
             let i = j + 1;
             segs.push(PayloadSegment::File {
-                path: dir.join(name),
+                path: dir.join(&name),
                 expected_len: cfg
                     .volume_lens
                     .get(i)
@@ -2006,6 +2140,9 @@ pub fn validate_aura_source(
 /// Прочитать конфиг из файла установщика (для отображения в GUI).
 pub fn read_installer_config(installer_bytes: &[u8]) -> Option<String> {
     let trailer = Trailer::parse(installer_bytes)?;
+    if !trailer.ranges_within(installer_bytes.len() as u64) {
+        return None;
+    }
     // 32-битные смещения могут не влезть в usize (32-битная платформа) …
     let cfg_off = usize::try_from(trailer.cfg_offset).ok()?;
     let cfg_len = usize::try_from(trailer.cfg_len).ok()?;
@@ -2028,6 +2165,9 @@ pub fn write_installer_config(path: &std::path::Path, cfg: &SfxConfig) -> Result
         return Err("Файл слишком мал для установщика AuraArc".into());
     }
     let trailer = Trailer::parse(&bytes).ok_or("Это не установщик AuraArc (трейлер не найден)")?;
+    if !trailer.ranges_within(bytes.len() as u64) {
+        return Err("Повреждённый трейлер установщика (диапазоны за пределами файла)".into());
+    }
     let cfg_off = usize::try_from(trailer.cfg_offset).map_err(|_| "cfg_offset вне usize")?;
     if cfg_off > bytes.len().saturating_sub(TRAILER_SIZE) {
         return Err("Повреждённый трейлер установщика".into());
@@ -2111,6 +2251,19 @@ pub fn read_installer_sfx_config(path: &std::path::Path) -> Result<SfxConfig, St
     Ok(SfxConfig::parse(&text))
 }
 
+/// Аудит 2026-12-13 (CWE-377): временный каталог в общем temp обязан быть
+/// непредсказуемым (случайный суффикс) — раньше имя строилось только из
+/// миллисекунд/PID+счётчика и каталог можно было заранее подложить
+/// symlink-ом. `create_dir` (не `create_dir_all`) откажет при коллизии.
+fn unique_temp_dir(tag: &str) -> Result<std::path::PathBuf, String> {
+    let mut rng = [0u8; 8];
+    getrandom::getrandom(&mut rng).map_err(|e| format!("getrandom (temp): {e}"))?;
+    let suffix: String = rng.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("aura_sfx_{tag}_{suffix}"));
+    std::fs::create_dir(&dir).map_err(|e| format!("временный каталог: {e}"))?;
+    Ok(dir)
+}
+
 /// Раунд 58 (53): список записей payload готового установщика
 /// (имя, размер) — для панели правки содержимого в GUI.
 pub fn installer_payload_entries(
@@ -2128,14 +2281,10 @@ pub fn installer_payload_entries(
     let mut tail = [0u8; TRAILER_SIZE];
     f.read_exact(&mut tail).map_err(|e| e.to_string())?;
     let trailer = Trailer::parse(&tail).ok_or("Это не установщик AuraArc")?;
-    let work = std::env::temp_dir().join(format!(
-        "aura_sfx_list_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    if !trailer.ranges_within(file_len) {
+        return Err("Повреждённый трейлер установщика (диапазоны за пределами файла)".into());
+    }
+    let work = unique_temp_dir("list")?;
     let tmp = work.join("payload.aura");
     let res = (|| {
         {
@@ -2220,23 +2369,15 @@ pub fn edit_installer_payload(
     let mut tail = [0u8; TRAILER_SIZE];
     f.read_exact(&mut tail).map_err(|e| e.to_string())?;
     let trailer = Trailer::parse(&tail).ok_or("Это не установщик AuraArc")?;
+    if !trailer.ranges_within(file_len) {
+        return Err("Повреждённый трейлер установщика (диапазоны за пределами файла)".into());
+    }
     let arc_off = trailer.arc_offset;
     let arc_len = trailer.arc_len;
     let dll_len = trailer.dll_len;
 
-    // Временный каталог уникален не только по времени (миллисекунды
-    // коллидируют у параллельных правок в одном процессе), но и по PID+счётчику.
-    static WORK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let work = std::env::temp_dir().join(format!(
-        "aura_sfx_payload_edit_{}_{}_{}",
-        std::process::id(),
-        WORK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&work).map_err(|e| format!("временный каталог: {e}"))?;
+    // Аудит 2026-12-13 (CWE-377): случайный суффикс (см. unique_temp_dir).
+    let work = unique_temp_dir("payload_edit")?;
     let work_cleanup = work.clone();
     // Временный .exe рядом с установщиком: уникальное имя (не фиксированное
     // `*.aura-edit.exe`), чтобы параллельные правки не делили один файл.
@@ -2365,10 +2506,15 @@ mod key_tests {
 
     #[test]
     fn license_key_check() {
-        // раунд 56: нормализация ввода (пробелы/дефисы/регистр) + BLAKE3
+        // раунд 56: нормализация ввода (пробелы/дефисы/регистр).
+        // Аудит 2026-12-13 (В-8): хэши v2 солёные — два вызова дают разные
+        // строки, но оба обязаны проходить проверку; легаси-BLAKE3 тоже.
         let hash = license_key_hash("ABCD-1234-efgh");
-        assert_eq!(hash, license_key_hash("abcd 1234 EFGH"));
-        assert_eq!(hash, license_key_hash("abcd_1234_efgh"));
+        assert!(hash.starts_with("v2$"));
+        assert_ne!(hash, license_key_hash("abcd 1234 EFGH"));
+        assert!(license_key_ok(&[hash.clone()], "abcd_1234_efgh"));
+        let legacy = blake3::hash(b"ABCD1234EFGH").to_hex().to_string();
+        assert!(license_key_ok(&[legacy], "abcd-1234-efgh"));
         assert!(license_key_ok(
             std::slice::from_ref(&hash),
             "ABCD-1234-EFGH"

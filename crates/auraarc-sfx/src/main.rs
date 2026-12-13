@@ -254,10 +254,11 @@ fn run() -> i32 {
             if ok {
                 break;
             }
+            // Аудит 2026-12-13 (Н-1): ключ вводится под маской, как пароль.
             let Some(input) = installer_ui::input_card(
                 &setup.title,
                 "Для установки введите лицензионный ключ:",
-                false,
+                true,
                 setup.light,
             ) else {
                 return 1602; // отмена/Esc

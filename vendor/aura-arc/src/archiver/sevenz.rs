@@ -59,11 +59,14 @@ fn set_compression_level(szw: &mut ArchiveWriter<File>, level: u8, password: Opt
     // шифрует заголовок архива (encrypt_header по умолчанию включён)
     let mut methods = vec![EncoderConfiguration::new(method)];
     if let Some(pass) = password {
-        methods.push(EncoderConfiguration::from(
-            sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::from(
-                pass,
-            )),
-        ));
+        // Аудит 2026-12-13 (К-1): дефолт sevenz-rust2 — всего 2^8 раундов
+        // SHA-256 на производный ключ. Поднимаем до 2^19, как 7-Zip по
+        // умолчанию (читатель ограничивает приём сверху 2^24).
+        let mut aes = sevenz_rust2::encoder_options::AesEncoderOptions::new(
+            sevenz_rust2::Password::from(pass),
+        );
+        aes.num_cycles_power = 19;
+        methods.push(EncoderConfiguration::from(aes));
     }
     szw.set_content_methods(methods);
 }

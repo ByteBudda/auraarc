@@ -1183,12 +1183,18 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                 // сырая нарезка), пишем один раз туда — открытие любого
                 // тома читает футер последнего, привязка переживает перенос
                 let mut uid = [0u8; 16];
-                let _ = getrandom::getrandom(&mut uid);
+                // Аудит 2026-12-13: сбой RNG нельзя глотать — нулевой uid
+                // клеит привязки нескольких архивов в один ключ.
+                let uid_err = getrandom::getrandom(&mut uid).err();
                 let last_volume = volume_output_path(&out, volume_count);
                 report_link_stage(&last_volume);
-                if let Err(e) =
-                    auraarc_core::aura::set_archive_uid(&last_volume, uid, uid_secret.as_ref())
-                {
+                let uid_result: Result<(), String> = match uid_err {
+                    Some(e) => Err(format!("getrandom (uid): {e}")),
+                    None => {
+                        auraarc_core::aura::set_archive_uid(&last_volume, uid, uid_secret.as_ref())
+                    }
+                };
+                if let Err(e) = uid_result {
                     // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
                     if let Ok(msg) = &res {
                         let mut note = msg.clone();
@@ -1243,10 +1249,13 @@ pub fn run_compress(files: Vec<PathBuf>, out: PathBuf, opts: CompressOptions) ->
                         .map(|pw| auraarc_core::aura::AuraSecret::Password(pw.to_string())),
                 };
                 let mut uid = [0u8; 16];
-                let _ = getrandom::getrandom(&mut uid);
+                let uid_err = getrandom::getrandom(&mut uid).err();
                 report_link_stage(&out);
-                if let Err(e) = auraarc_core::aura::set_archive_uid(&out, uid, uid_secret.as_ref())
-                {
+                let uid_result: Result<(), String> = match uid_err {
+                    Some(e) => Err(format!("getrandom (uid): {e}")),
+                    None => auraarc_core::aura::set_archive_uid(&out, uid, uid_secret.as_ref()),
+                };
+                if let Err(e) = uid_result {
                     // Раунд 58 (54), аудит K-7: отказ uid виден в статусе
                     if let Ok(msg) = &res {
                         let mut note = msg.clone();
