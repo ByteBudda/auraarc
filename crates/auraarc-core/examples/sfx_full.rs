@@ -85,6 +85,14 @@ fn main() {
         // раунд 56: пароль payload + лицензионный ключ
         password_hint: "1".into(),
         license_keys: vec![auraarc_core::sfx::license_key_hash("AURA-2026-KEY")],
+        // Раунд 59 (10.5): поля payload заполняет сборщик срезов.
+        payload_file: String::new(),
+        volume_files: Vec::new(),
+        volume_size: 0,
+        payload_total: 0,
+        volume_hashes: Vec::new(),
+        volume_lens: Vec::new(),
+        language: "ru".into(),
     };
 
     let stub = std::fs::read(&stub_path).expect("заглушка auraarc-sfx.exe");

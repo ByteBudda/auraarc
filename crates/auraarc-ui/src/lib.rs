@@ -4,6 +4,7 @@
 //! акценты — циан/фиолетовый/розовый.
 
 pub mod fmt;
+pub mod i18n;
 pub mod theme;
 pub mod widgets;
 

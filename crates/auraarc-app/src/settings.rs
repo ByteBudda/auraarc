@@ -37,6 +37,13 @@ pub struct Settings {
     /// SFX-модуль карточек установщика: "glass" | "classic".
     #[serde(default = "default_sfx_module")]
     pub sfx_module: String,
+    /// Раунд 59 (10.8): язык интерфейса — "" (авто по локали) | "ru" | "en".
+    #[serde(default)]
+    pub language: String,
+    /// Раунд 59 (10.4a): пользовательские шаблоны каталога установки SFX —
+    /// дополняют встроенные пресеты в выпадающем списке конструктора.
+    #[serde(default)]
+    pub sfx_path_templates: Vec<String>,
     /// Последние открытые архивы (не более 6).
     pub recent: Vec<String>,
     /// Вид «Обзора»: колонка сортировки ("name"|"size"|"packed"|"date").
@@ -108,6 +115,8 @@ impl Default for Settings {
             overwrite_backups: true,
             keystore_no_ask: false,
             sfx_module: "glass".into(),
+            language: String::new(),
+            sfx_path_templates: Vec::new(),
             recent: Vec::new(),
             browse_sort_key: "name".into(),
             browse_sort_asc: true,

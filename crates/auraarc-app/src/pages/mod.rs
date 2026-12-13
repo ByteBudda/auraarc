@@ -26,7 +26,7 @@ impl Render for AuraApp {
             Page::Home => self.render_home(cx),
             Page::Browse => self.render_browse(cx),
             Page::Create => self.render_create(cx),
-            Page::Sfx => self.render_sfx(cx),
+            Page::Sfx => self.render_sfx(window, cx),
             Page::Settings => self.render_settings(cx),
             Page::Keys => self.render_keys(window, cx),
         };

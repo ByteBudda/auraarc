@@ -5685,6 +5685,10 @@ pub fn extract_aura_secret(
     secret: Option<&AuraSecret>,
 ) -> Result<(), String> {
     let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Отмена: report_progress лишь уведомляет UI — прерывать работу обязаны
+    // сами пути извлечения (раньше проверок здесь не было, и «Отмена» в окне
+    // прогресса SFX/приложения не останавливала распаковку).
+    let reporter = ProgressReporter::capture();
     // этап 6: дедуп — чанки нужны в произвольном порядке (кэш по требованию)
     if index.flags & FLAG_HAS_DEDUP != 0 {
         return extract_aura_dedup(path, &root, index, secret);
@@ -5726,12 +5730,20 @@ pub fn extract_aura_secret(
         // OutFile удаляются своим Drop как временные.
         let (fin_tx, fin_rx) =
             std::sync::mpsc::sync_channel::<(String, std::result::Result<OutFile, String>)>(256);
+        let fin_reporter = reporter.clone();
         let finisher = s.spawn(move || -> Result<(), String> {
             let mut first_err: Option<String> = None;
             while let Ok((name, res)) = fin_rx.recv() {
                 match res {
                     Ok(out) => {
-                        if let Err(e) = out.finish() {
+                        // Отмена: очередь дренируем, но новые файлы не
+                        // коммитим (OutFile в Drop удаляет временный файл).
+                        if fin_reporter.is_cancelled() {
+                            drop(out);
+                            if first_err.is_none() {
+                                first_err = Some("Операция отменена".to_string());
+                            }
+                        } else if let Err(e) = out.finish() {
                             if first_err.is_none() {
                                 first_err = Some(format!("{name}: {e}"));
                             }
@@ -5771,6 +5783,7 @@ pub fn extract_aura_secret(
             let used_chunks = used_chunks.clone();
             let permit_rx = permit_rx.clone();
             let permit_tx = permit_tx.clone();
+            let reporter = reporter.clone();
             // CORE-04: один дескриптор файла на поток вместо File::open
             // на каждый чанк
             let mut fh = match super::volumes::AuraReader::open(path) {
@@ -5787,6 +5800,11 @@ pub fn extract_aura_secret(
                     break;
                 }
                 let permit = ExtractChunkPermit::new(permit_tx.clone());
+                // Проверка после permit: break без permit потерял бы токен
+                // бюджета, и ждущие воркеры не проснулись бы никогда.
+                if reporter.is_cancelled() {
+                    break;
+                }
                 let i = next_chunk.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= chunk_total {
                     drop(permit);
@@ -5811,6 +5829,9 @@ pub fn extract_aura_secret(
 
         let mut ordered = OrderedExtractChunks::new(used_chunks.as_slice(), rx);
         for f in &index.files {
+            if reporter.is_cancelled() {
+                return Err("Операция отменена".to_string());
+            }
             if f.is_dir {
                 continue;
             }
@@ -5827,6 +5848,9 @@ pub fn extract_aura_secret(
                 Some(new_out_file(&root, &f.name, f.mtime_ft)?)
             };
             for r in &f.refs {
+                if reporter.is_cancelled() {
+                    return Err("Операция отменена".to_string());
+                }
                 if r.len == 0 {
                     continue;
                 }
@@ -5910,8 +5934,12 @@ fn extract_aura_dedup(
     let mut fh = super::volumes::AuraReader::open(path)?;
     const CACHE_CAP: usize = 160 * 1024 * 1024;
     let mut cache = FifoChunkCache::new(CACHE_CAP);
+    let reporter = ProgressReporter::capture();
 
     for f in &index.files {
+        if reporter.is_cancelled() {
+            return Err("Операция отменена".to_string());
+        }
         if f.is_dir {
             continue;
         }
@@ -5928,6 +5956,9 @@ fn extract_aura_dedup(
             Some(new_out_file(root, &f.name, f.mtime_ft)?)
         };
         for r in &f.refs {
+            if reporter.is_cancelled() {
+                return Err("Операция отменена".to_string());
+            }
             if r.len == 0 {
                 continue;
             }
@@ -6136,6 +6167,7 @@ pub fn extract_selected_aura_secret(
         Result<zeroize::Zeroizing<Vec<u8>>, String>,
     )>(worker_count * 2);
     let mut fh = crate::volumes::AuraReader::open(path)?;
+    let reporter = ProgressReporter::capture();
     std::thread::scope(|s| {
         for _ in 0..worker_count {
             let tx = tx.clone();
@@ -6146,6 +6178,7 @@ pub fn extract_selected_aura_secret(
             let first_error = &first_error;
             let offsets = &offsets;
             let crypto = &crypto;
+            let reporter = &reporter;
             s.spawn(move || {
                 let mut fh = match crate::volumes::AuraReader::open(path) {
                     Ok(f) => f,
@@ -6158,7 +6191,7 @@ pub fn extract_selected_aura_secret(
                     }
                 };
                 loop {
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) || reporter.is_cancelled() {
                         break;
                     }
                     let k = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6300,6 +6333,9 @@ pub fn extract_selected_aura_secret(
             let mut pending: std::collections::HashSet<usize> =
                 need_chunks.iter().copied().collect();
             for f in &need {
+                if reporter.is_cancelled() {
+                    return Err("Операция отменена".to_string());
+                }
                 if f.is_dir {
                     continue;
                 }
@@ -6316,6 +6352,9 @@ pub fn extract_selected_aura_secret(
                     Some(new_out_file(&root, &f.name, f.mtime_ft)?)
                 };
                 for r in &f.refs {
+                    if reporter.is_cancelled() {
+                        return Err("Операция отменена".to_string());
+                    }
                     if r.len == 0 {
                         continue;
                     }
@@ -6369,6 +6408,9 @@ pub fn extract_selected_aura_secret(
                             }
                         }
                         if !cache.map.contains_key(&ci) {
+                            if reporter.is_cancelled() {
+                                return Err("Операция отменена".to_string());
+                            }
                             // Воркеры недоступны/завершились (или результат потерян):
                             // синхронно читаем сами. Дубль воркера позже придёт в
                             // канал и будет отброшен writer-дренажом с release резерва.
@@ -6874,6 +6916,53 @@ mod tests {
             written_before_unwind >= CHUNK_TARGET as u64,
             "the submitted dedup pack must be drained before unwind"
         );
+    }
+
+    #[test]
+    fn extract_cancel_check_stops_extraction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let d = tmp_dir("extract_cancel");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("big.bin"), rnd_payload(8 * 1024 * 1024, 7)).unwrap();
+        let arc = d.join("payload.aura");
+        compress_aura(std::slice::from_ref(&src), &arc, 4).unwrap();
+        let (index, _, _) = open_index(&arc).unwrap();
+
+        // «Отмена» с самого старта: оба пути извлечения обязаны остановиться
+        // с «Операция отменена» и не создать файл (раньше проверки отмены в
+        // извлечении не было — окно прогресса жмало отмену впустую).
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let check = cancelled.clone();
+        let session = aura_arc::progress::ProgressSession::with_cancel_check(
+            Arc::new(|_| {}),
+            Some(Arc::new(move || check.load(Ordering::SeqCst))),
+        );
+        let _scope = session.enter();
+
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let res = extract_aura(&arc, &out, &index, None);
+        assert_eq!(res.err().as_deref(), Some("Операция отменена"));
+        assert!(
+            !out.join("src").join("big.bin").exists(),
+            "отменённое извлечение не должно создавать файл"
+        );
+
+        let file_idx = index
+            .files
+            .iter()
+            .position(|f| f.name.ends_with("big.bin"))
+            .expect("big.bin в индексе") as u32;
+        let out2 = d.join("out2");
+        std::fs::create_dir_all(&out2).unwrap();
+        let res2 = extract_selected_aura(&arc, &out2, &index, &[file_idx], None);
+        assert_eq!(res2.err().as_deref(), Some("Операция отменена"));
+        assert!(!out2.join("src").join("big.bin").exists());
+        drop(_scope);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

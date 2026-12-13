@@ -3,7 +3,7 @@
 //! Запуск: cargo run -p auraarc-core --release --example sfx_probe --
 //!         <заглушка> <исходник> <куда установить>
 use auraarc_core::archives::{compress_to_bytes, CompressOptions, Format};
-use auraarc_core::sfx::{SfxConfig, ShortcutSpec};
+use auraarc_core::sfx::{PayloadPlacement, SfxConfig, ShortcutSpec, SplitBuildOptions};
 use std::path::PathBuf;
 
 fn main() {
@@ -88,12 +88,80 @@ fn main() {
         icon: String::new(),
         readme: readme_text,
         license: license_text,
+        // Раунд 59 (10.5): поля payload заполняет сборщик срезов.
+        payload_file: String::new(),
+        volume_files: Vec::new(),
+        volume_size: 0,
+        payload_total: 0,
+        volume_hashes: Vec::new(),
+        volume_lens: Vec::new(),
+        language: "ru".into(),
     };
-    let installer = auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None)
-        .expect("сборка установщика");
+    // Раунд 59 (10.5): необязательный режим размещения 9-м аргументом —
+    // embedded (как раньше) | first (первый том внутри, остальные рядом) |
+    // external (весь payload рядом). 10-й аргумент — размер тома, байт.
+    let mode = args.get(8).map(String::as_str).unwrap_or("embedded");
+    let mut part_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let installer = if mode == "first" || mode == "external" {
+        let placement = if mode == "first" {
+            PayloadPlacement::FirstVolumeExternalRest
+        } else {
+            PayloadPlacement::External
+        };
+        let vol_size: u64 = args
+            .get(9)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096)
+            .max(4096);
+        let opts = SplitBuildOptions {
+            volume_size: vol_size,
+            placement,
+            slice_sizes: None,
+            part_names: None,
+        };
+        let mut main_buf: Vec<u8> = Vec::new();
+        let mut arc_cursor = std::io::Cursor::new(&archive);
+        let mut write_part =
+            |name: &str, reader: &mut dyn std::io::Read, _len: u64| -> Result<(), String> {
+                let mut data = Vec::new();
+                reader.read_to_end(&mut data).map_err(|e| e.to_string())?;
+                part_files.push((name.to_string(), data));
+                Ok(())
+            };
+        let mut progress = |_done: u64| -> Result<(), String> { Ok(()) };
+        auraarc_core::sfx::build_installer_split_to_writers(
+            &mut main_buf,
+            &stub,
+            &mut arc_cursor,
+            archive.len() as u64,
+            &cfg,
+            None,
+            &opts,
+            "sfx-probe-installer",
+            &mut write_part,
+            &mut progress,
+        )
+        .expect("разрезанная сборка установщика");
+        drop(write_part);
+        main_buf
+    } else {
+        auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None).expect("сборка установщика")
+    };
+    for (name, data) in &part_files {
+        println!("том payload: {name} ({} байт)", data.len());
+    }
     std::fs::create_dir_all(&target).expect("каталог");
     let out = PathBuf::from(&target).join("sfx-probe-installer.exe");
     std::fs::write(&out, &installer).expect("записать установщик");
+    // Linux-стаб должен быть исполняемым, иначе запуск даст Permission denied
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
+    }
+    for (name, data) in &part_files {
+        std::fs::write(PathBuf::from(&target).join(name), data).expect("записать том payload");
+    }
     println!("установщик: {}", out.display());
 
     // прогон установки (ui-режим показывает карточки, иначе тихо)

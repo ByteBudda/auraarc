@@ -7,40 +7,18 @@
 //! распаковывает через totebag (чистый Rust, без 7z.dll), выполняет
 //! RunProgram, создаёт ярлыки.
 
-#[cfg(windows)]
 use auraarc_sfx::common::*;
-#[cfg(windows)]
 use auraarc_sfx::config;
-#[cfg(windows)]
 use auraarc_sfx::installer_ui;
 
-#[cfg(windows)]
 use auraarc_core::sfx::Trailer;
-#[cfg(windows)]
 use std::path::PathBuf;
 
-/// Не-Windows: стаб установщика — Windows PE по построению, запускать
-/// его на прочих платформах бессмысленно.
-#[cfg(not(windows))]
 fn main() {
-    eprintln!("AuraArc SFX: установщик доступен только на Windows");
-    std::process::exit(1);
+    std::process::exit(installer_ui::run_flow(run));
 }
 
-#[cfg(windows)]
-fn main() {
-    let code = run();
-    std::process::exit(code);
-}
-
-#[cfg(windows)]
 fn run() -> i32 {
-    // DPI-aware: иначе система масштабирует отрисовку наших окон (размытие
-    // и съехавшая раскладка на системах с DPI ≠ 96)
-    unsafe {
-        use windows::Win32::UI::HiDpi::*;
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
     // 1. Открыть собственный файл: трейлер — в последних байтах, секции
     //    (7z.dll/архив/конфиг) читаются потоково блоками — пик RAM
     //    НЕ зависит от размера вшитого архива (SFX-02).
@@ -107,16 +85,13 @@ fn run() -> i32 {
             "Файл установщика повреждён (не совпала контрольная сумма).\nПересоберите установщик или скачайте его заново.",
         );
     }
-    // голова архива — для детектора формата (первая запись секции)
-    let arc_head = match read_range(
-        &mut exe_f,
-        trailer.arc_offset,
-        trailer.arc_len.min(16 * 1024),
-    ) {
-        Ok(b) => b,
-        Err(e) => return fail("AuraArc", &e),
-    };
     let cfg_text = String::from_utf8_lossy(&cfg_bytes).to_string();
+    // Раунд 59 (10.5): голова payload — из первого среза, где бы он ни лежал
+    // (встроенный диапазон / внешний файл / первый том рядом). Лучшая попытка:
+    // точная диагностика отсутствия тома — на этапе сборки payload ниже.
+    let core_cfg = auraarc_core::sfx::SfxConfig::parse(&cfg_text);
+    let arc_head = auraarc_core::sfx::read_sfx_payload_head(&exe, &trailer, &core_cfg, 16 * 1024)
+        .unwrap_or_default();
 
     // 2. Аргументы: /S (тихо), /D=путь, /P=пароль payload, /KEY=ключ,
     //    /? — справка
@@ -150,82 +125,107 @@ fn run() -> i32 {
         }
     }
 
-    // 3. COM (диалоги, ярлыки)
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-        );
-    }
-
-    // 4. Конфигурация
+    // 3. Конфигурация (COM для диалогов/ярлыков инициализируется точечно
+    //    в платформенных операциях installer_ui на их потоках)
     let setup = config::parse(&cfg_text);
     // раунд 57: иконка окон установщика из конфига (base64 PNG/ICO)
     installer_ui::set_window_icon_bytes(&setup.icon_bytes);
+    // Раунд 59 (10.8): язык карточек из конфига ("" — авто по локали)
+    auraarc_ui::i18n::set_lang(auraarc_ui::i18n::resolve_lang(&setup.language));
     if setup.silent {
         silent = true;
     }
+    installer_ui::set_ui_silent(silent);
     // DeleteTemp: чистим осиротевшие временные файлы прошлых установок
     // (от упавших/убитых копий), если флаг включён в конфигурации
     if setup.delete_temp {
         cleanup_stale_sfx_temp();
     }
 
-    // 5. Права администратора: перезапуск с runas (один раз)
+    // 5. Права администратора: перезапуск с повышением (Windows — runas/UAC,
+    //    unix — pkexec), один раз (маркер /ELEVATED в аргументах).
     if setup.elevation && !elevated {
-        let self_path = exe.to_string_lossy().to_string();
-        // перекавычиваем аргументы по правилам CommandLineToArgvW:
-        // 1) с пробелами — в кавычках;
-        // 2) хвостовые «\» перед закрывающей кавычкой удваиваются
-        //    (иначе «\"» воспринимается как экранированная кавычка и
-        //    /ELEVATED склеивается со значением пути);
-        // 3) внутренние «"» экранируются как \"
-        fn quote_arg(a: &str) -> String {
-            if !a.contains(' ') && !a.contains('"') && !a.ends_with('\\') {
-                return a.to_string();
+        #[cfg(not(windows))]
+        {
+            let mut cmd = std::process::Command::new("pkexec");
+            cmd.arg(&exe);
+            for a in std::env::args().skip(1) {
+                cmd.arg(a);
             }
-            let mut out = String::from("\"");
-            let mut backslashes = 0usize;
-            for ch in a.chars() {
-                if ch == '\\' {
-                    backslashes += 1;
-                } else {
-                    if ch == '"' {
-                        // \" — экранируем кавычку вместе с накопленными \.
-                        out.push_str("\\".repeat(backslashes + 1).as_str());
-                        out.push('"');
-                    } else {
-                        out.push_str("\\".repeat(backslashes).as_str());
-                        out.push(ch);
-                    }
-                    backslashes = 0;
-                }
-            }
-            // хвостовые \ перед закрывающей кавычкой удваиваем
-            out.push_str("\\".repeat(backslashes * 2).as_str());
-            out.push('"');
-            out
-        }
-        let params = std::env::args()
-            .skip(1)
-            .map(|a| quote_arg(&a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let cmd = format!("\"{self_path}\" {params} /ELEVATED");
-        return match installer_ui::run_program_verb("", &cmd, true, Some("runas")) {
-            Ok(()) => 0,
-            Err(e) => {
-                // пользователь отменил UAC — код отмены 1602 (MSI)
-                if e.contains("0x800704C7") || e.contains("отменена пользователем")
-                {
-                    return 1602;
-                }
-                fail(
+            cmd.arg("/ELEVATED");
+            return match cmd.status() {
+                Ok(st) if st.success() => 0,
+                // pkexec: 126 — диалог отклонён, 127 — не найден
+                Ok(st) if matches!(st.code(), Some(126) | Some(127)) => 1602,
+                Ok(st) => fail(
+                    &setup.title,
+                    &format!(
+                        "Не удалось получить права администратора (pkexec завершился с кодом {:?})",
+                        st.code()
+                    ),
+                ),
+                Err(e) => fail(
                     &setup.title,
                     &format!("Не удалось получить права администратора: {e}"),
-                )
+                ),
+            };
+        }
+        #[cfg(windows)]
+        {
+            let self_path = exe.to_string_lossy().to_string();
+            // перекавычиваем аргументы по правилам CommandLineToArgvW:
+            // 1) с пробелами — в кавычках;
+            // 2) хвостовые «\» перед закрывающей кавычкой удваиваются
+            //    (иначе «\"» воспринимается как экранированная кавычка и
+            //    /ELEVATED склеивается со значением пути);
+            // 3) внутренние «"» экранируются как \"
+            fn quote_arg(a: &str) -> String {
+                if !a.contains(' ') && !a.contains('"') && !a.ends_with('\\') {
+                    return a.to_string();
+                }
+                let mut out = String::from("\"");
+                let mut backslashes = 0usize;
+                for ch in a.chars() {
+                    if ch == '\\' {
+                        backslashes += 1;
+                    } else {
+                        if ch == '"' {
+                            // \" — экранируем кавычку вместе с накопленными \.
+                            out.push_str("\\".repeat(backslashes + 1).as_str());
+                            out.push('"');
+                        } else {
+                            out.push_str("\\".repeat(backslashes).as_str());
+                            out.push(ch);
+                        }
+                        backslashes = 0;
+                    }
+                }
+                // хвостовые \ перед закрывающей кавычкой удваиваем
+                out.push_str("\\".repeat(backslashes * 2).as_str());
+                out.push('"');
+                out
             }
-        };
+            let params = std::env::args()
+                .skip(1)
+                .map(|a| quote_arg(&a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cmd = format!("\"{self_path}\" {params} /ELEVATED");
+            return match installer_ui::run_program_verb("", &cmd, true, Some("runas")) {
+                Ok(()) => 0,
+                Err(e) => {
+                    // пользователь отменил UAC — код отмены 1602 (MSI)
+                    if e.contains("0x800704C7") || e.contains("отменена пользователем")
+                    {
+                        return 1602;
+                    }
+                    fail(
+                        &setup.title,
+                        &format!("Не удалось получить права администратора: {e}"),
+                    )
+                }
+            };
+        }
     }
 
     // 5b. Лицензия (если задана): карточка «Принимаю/Отмена»
@@ -382,18 +382,20 @@ fn run() -> i32 {
         }
     };
     let temp_arc = temp_arc_path.to_path_buf();
-    if let Err(e) = stream_range_crc(
-        &mut exe_f,
-        trailer.arc_offset,
-        trailer.arc_len,
-        &mut 0,
-        Some(&temp_arc),
-    ) {
+    // Раунд 59 (10.5): единый .aura собирается из срезов payload (встроенный
+    // диапазон — прежнее поведение; MULTI/EXTERNAL — первый срез в exe,
+    // остальные файлы рядом; каждый внешний срез проверяется по размеру
+    // и BLAKE3, ошибка называет конкретный файл).
+    let assembled = (|| -> Result<(), String> {
+        let mut temp_file = std::fs::File::create(&temp_arc)
+            .map_err(|e| format!("Не удалось создать временный файл: {e}"))?;
+        auraarc_core::sfx::assemble_sfx_payload(&exe, &trailer, &core_cfg, &mut temp_file)?;
+        temp_file.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = assembled {
         let _ = std::fs::remove_file(&temp_arc);
-        return fail(
-            &setup.title,
-            &format!("Не удалось создать временный файл: {e}"),
-        );
+        return fail(&setup.title, &e);
     }
     let temp_arc2 = temp_arc.clone();
 
@@ -486,13 +488,7 @@ fn run() -> i32 {
         })
         .collect::<Vec<_>>()
     {
-        let dir = match loc.as_str() {
-            "desktop" => installer_ui::expand_env("%USERPROFILE%\\Desktop"),
-            "startmenu" => {
-                installer_ui::expand_env("%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs")
-            }
-            other => installer_ui::expand_env(other),
-        };
+        let dir = installer_ui::shortcut_dir(&loc);
         // %TARGET% — путь установки (ExpandEnvironmentStrings его не знает):
         // заменяем до раскрытия переменных окружения, как для RunProgram
         let replace_target = |s: &str| s.replace("%TARGET%", &target.to_string_lossy());
@@ -517,7 +513,10 @@ fn run() -> i32 {
         for prog_cmd in &setup.run_programs {
             // Заменяем макрос сырым путём: кавычки должны охватывать весь
             // executable path, включая вложенные каталоги, а не только корень.
-            let target_path = target.to_string_lossy().trim_end_matches('\\').to_string();
+            let target_path = target
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_string();
             let cmd = prog_cmd.replace("%TARGET%", &target_path);
             if let Err(e) =
                 installer_ui::run_program(&target.to_string_lossy(), &cmd, setup.run_wait)
@@ -550,7 +549,6 @@ fn run() -> i32 {
     0
 }
 
-#[cfg(windows)]
 fn fail(title: &str, msg: &str) -> i32 {
     installer_ui::error_box(title, msg);
     1

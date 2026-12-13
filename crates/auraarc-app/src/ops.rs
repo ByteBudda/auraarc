@@ -1365,13 +1365,33 @@ pub fn run_update_sfx(path: PathBuf, cfg: auraarc_core::sfx::SfxConfig) -> OpHan
     })
 }
 
+/// Раунд 59 (10.4a): источник payload сборки SFX.
+#[derive(Clone, Debug)]
+pub enum SfxBuildSource {
+    /// Упаковать файлы/папки в новый .aura (прежнее поведение).
+    Files(Vec<PathBuf>),
+    /// Готовый .aura: тома по порядку, склеиваются без перекомпрессии.
+    Aura(Vec<PathBuf>),
+}
+
+/// Раунд 59 (10.5): план разрезанной сборки (None — обычный встроенный exe).
+#[derive(Clone, Debug)]
+pub struct SfxSplitPlan {
+    pub placement: auraarc_core::sfx::PayloadPlacement,
+    /// Размер среза, байт; 0 — один срез (External) / как в slice_sizes.
+    pub volume_size: u64,
+    pub slice_sizes: Option<Vec<u64>>,
+    pub part_names: Option<Vec<String>>,
+}
+
 pub fn run_build_sfx(
-    files: Vec<PathBuf>,
+    source: SfxBuildSource,
     stub_path: PathBuf,
     out_path: PathBuf,
     opts: CompressOptions,
     cfg: SfxConfig,
     ico: Vec<u8>,
+    split: Option<SfxSplitPlan>,
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         let extension = out_path
@@ -1386,7 +1406,16 @@ pub fn run_build_sfx(
                 // Раунд 58 (44): аудит K-9/A-4 — архив НЕ держится в памяти:
                 // упаковка идёт в файл во временном каталоге (tempfile с
                 // уникальным именем), сборка установщика — потоково из файла
-                let (bytes, count) = source_totals(&files, cancel, pause)?;
+                let (bytes, count) = match &source {
+                    SfxBuildSource::Files(files) => source_totals(files, cancel, pause)?,
+                    SfxBuildSource::Aura(vols) => {
+                        let total: u64 = vols
+                            .iter()
+                            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                            .sum();
+                        (total, vols.len() as u64)
+                    }
+                };
                 let temp_arc_dir = tempfile::Builder::new()
                     .prefix("AuraArcSfxBuild.")
                     .tempdir()
@@ -1394,16 +1423,34 @@ pub fn run_build_sfx(
                 let temp_arc = temp_arc_dir
                     .path()
                     .join(format!("payload.{}", opts.format.ext()));
-                {
-                    let _guard = install_progress(
-                        tx.clone(),
-                        "Упаковка",
-                        Some(bytes),
-                        Some(count),
-                        cancel,
-                        pause,
-                    );
-                    auraarc_core::archives::compress(&files, &temp_arc, &opts)?;
+                match &source {
+                    SfxBuildSource::Files(files) => {
+                        let _guard = install_progress(
+                            tx.clone(),
+                            "Упаковка",
+                            Some(bytes),
+                            Some(count),
+                            cancel,
+                            pause,
+                        );
+                        auraarc_core::archives::compress(files, &temp_arc, &opts)?;
+                    }
+                    SfxBuildSource::Aura(vols) => {
+                        // Раунд 59 (10.4a): готовый .aura не перепаковывается —
+                        // валидируем набор и склеиваем тома в единый поток.
+                        let first = vols.first().ok_or("не выбран .aura")?;
+                        auraarc_core::sfx::validate_aura_source(first, opts.password.as_deref())?;
+                        let pairs: Vec<(PathBuf, u64)> = vols
+                            .iter()
+                            .map(|p| {
+                                let len = std::fs::metadata(p)
+                                    .map_err(|e| format!("{}: {e}", p.display()))?
+                                    .len();
+                                Ok((p.clone(), len))
+                            })
+                            .collect::<Result<_, String>>()?;
+                        auraarc_core::volumes::join_volumes(&pairs, &temp_arc)?;
+                    }
                 }
                 let _ = tx.send(OpEvent::Progress(ProgressMsg {
                     stage: "Сборка".into(),
@@ -1474,16 +1521,151 @@ pub fn run_build_sfx(
                 // Раунд 58 (44): аудит K-9 — установщик пишется потоком:
                 // архив читается из временного файла блоками, в памяти —
                 // только стаб (пара МиБ максимум)
-                write_installer_stream_with_progress(
-                    tx, &temporary, &out_path, &stub, &temp_arc, arc_len, &cfg, cancel, pause,
-                )?;
-                backups = commit_file_set(
-                    slot,
-                    vec![temporary.clone()],
-                    &[(temporary.clone(), out_path.clone())],
-                    &[],
-                )?;
-                Ok(format!("Установщик собран: {}{note}", out_path.display()))
+                // Раунд 59 (10.5): разрезанная сборка — главный exe атомарно
+                // вместе со всеми соседними томами (commit_file_set набором).
+                let mut result_suffix = String::new();
+                if let Some(plan) = &split {
+                    let stem = out_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Setup".to_string());
+                    let n_vols = plan.slice_sizes.as_ref().map_or_else(
+                        || {
+                            if plan.volume_size == 0 {
+                                1
+                            } else {
+                                arc_len.div_ceil(plan.volume_size)
+                            }
+                        },
+                        |sizes| sizes.len() as u64,
+                    );
+                    let names: Vec<String> = if let Some(names) = &plan.part_names {
+                        names.clone()
+                    } else if plan.placement == auraarc_core::sfx::PayloadPlacement::External
+                        && n_vols <= 1
+                    {
+                        vec![format!("{stem}.aura")]
+                    } else {
+                        let start =
+                            if plan.placement == auraarc_core::sfx::PayloadPlacement::External {
+                                1
+                            } else {
+                                2
+                            };
+                        (start..=n_vols as u32)
+                            .map(|n| auraarc_core::sfx::installer_volume_name(&stem, n))
+                            .collect()
+                    };
+                    let out_dir = out_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let part_finals: Vec<PathBuf> = names.iter().map(|n| out_dir.join(n)).collect();
+                    let part_temps: Vec<PathBuf> = part_finals
+                        .iter()
+                        .map(|f| unique_sibling_path(f, "partial", None))
+                        .collect();
+                    // План очистки отмены — все временные файлы набора.
+                    *slot.lock_recover() = crate::cliwin::CancelCleanup::Files(
+                        std::iter::once(temporary.clone())
+                            .chain(part_temps.iter().cloned())
+                            .collect(),
+                    );
+                    let mut arc_file = std::fs::File::open(&temp_arc)
+                        .map_err(|e| format!("{}: {e}", temp_arc.display()))?;
+                    let mut main_file = std::fs::File::create(&temporary)
+                        .map_err(|e| format!("{}: {e}", temporary.display()))?;
+                    let mut part_iter = part_temps.iter().zip(names.iter());
+                    let mut write_part = |name: &str, reader: &mut dyn std::io::Read, _len: u64| {
+                        let (tmpfile, expected) = part_iter
+                            .next()
+                            .ok_or_else(|| "лишний том payload".to_string())?;
+                        if *expected != name {
+                            return Err(format!("имя тома: ожидался {expected}, строится {name}"));
+                        }
+                        let mut f = std::fs::File::create(tmpfile)
+                            .map_err(|e| format!("{}: {e}", tmpfile.display()))?;
+                        std::io::copy(reader, &mut f)
+                            .map_err(|e| format!("{}: {e}", tmpfile.display()))?;
+                        f.sync_all()
+                            .map_err(|e| format!("{}: {e}", tmpfile.display()))?;
+                        Ok(())
+                    };
+                    let total2 = arc_len.saturating_mul(2);
+                    let tx_progress = tx.clone();
+                    let mut last_report = Instant::now() - Duration::from_secs(1);
+                    let mut progress_cb = |done: u64| -> Result<(), String> {
+                        check_cancel_pause(cancel, pause)?;
+                        if last_report.elapsed() >= Duration::from_millis(100) || done >= total2 {
+                            last_report = Instant::now();
+                            let _ = tx_progress.send(OpEvent::Progress(ProgressMsg {
+                                stage: "Сборка".into(),
+                                file: out_path.display().to_string(),
+                                index: 0,
+                                bytes_done: done.min(total2),
+                                file_size: Some(total2),
+                                file_bytes_done: done.min(total2),
+                                done: false,
+                                bytes_total: Some(total2),
+                                entries_total: Some(1),
+                            }));
+                        }
+                        Ok(())
+                    };
+                    let core_opts = auraarc_core::sfx::SplitBuildOptions {
+                        volume_size: if plan.volume_size == 0 {
+                            u64::MAX / 4
+                        } else {
+                            plan.volume_size
+                        },
+                        placement: plan.placement,
+                        slice_sizes: plan.slice_sizes.clone(),
+                        part_names: plan.part_names.clone(),
+                    };
+                    auraarc_core::sfx::build_installer_split_to_writers(
+                        &mut main_file,
+                        &stub,
+                        &mut arc_file,
+                        arc_len,
+                        &cfg,
+                        None,
+                        &core_opts,
+                        &stem,
+                        &mut write_part,
+                        &mut progress_cb,
+                    )?;
+                    main_file
+                        .sync_all()
+                        .map_err(|e| format!("{}: {e}", temporary.display()))?;
+                    drop(main_file);
+                    drop(arc_file);
+                    let mut writes: Vec<(PathBuf, PathBuf)> =
+                        vec![(temporary.clone(), out_path.clone())];
+                    for (tmp, fin) in part_temps.iter().zip(part_finals.iter()) {
+                        writes.push((tmp.clone(), fin.clone()));
+                    }
+                    let mut all_temps = vec![temporary.clone()];
+                    all_temps.extend(part_temps.iter().cloned());
+                    backups = commit_file_set(slot, all_temps, &writes, &[])?;
+                    if n_vols > 1 {
+                        result_suffix = format!(" (томов: {n_vols})");
+                    }
+                } else {
+                    write_installer_stream_with_progress(
+                        &tx, &temporary, &out_path, &stub, &temp_arc, arc_len, &cfg, cancel, pause,
+                    )?;
+                    backups = commit_file_set(
+                        slot,
+                        vec![temporary.clone()],
+                        &[(temporary.clone(), out_path.clone())],
+                        &[],
+                    )?;
+                }
+                Ok(format!(
+                    "Установщик собран: {}{result_suffix}{note}",
+                    out_path.display()
+                ))
             })()
         });
         if res.is_ok() && !is_cancelled_result(&res) {

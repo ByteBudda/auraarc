@@ -42,6 +42,17 @@ pub struct SfxSetup {
     pub password_hint: String,
     /// Раунд 56: лицензионные ключи (BLAKE3-хэши, lowercase hex).
     pub license_keys: Vec<String>,
+    /// Раунд 59 (10.8): язык карточек («ru»|«en»); "" — авто по локали.
+    pub language: String,
+    /// Раунд 59 (10.5): размещение payload (имена/размеры/хэши срезов) —
+    /// зеркало SfxConfig для сборки payload в main (`assemble_sfx_payload`
+    /// работает напрямую с SfxConfig, поля нужны полноте представления).
+    pub payload_file: String,
+    pub volume_files: Vec<String>,
+    pub volume_size: u64,
+    pub payload_total: u64,
+    pub volume_hashes: Vec<String>,
+    pub volume_lens: Vec<u64>,
 }
 
 impl From<sfx::SfxConfig> for SfxSetup {
@@ -91,6 +102,13 @@ impl From<sfx::SfxConfig> for SfxSetup {
             license: c.license,
             password_hint: c.password_hint,
             license_keys: c.license_keys,
+            language: c.language,
+            payload_file: c.payload_file,
+            volume_files: c.volume_files,
+            volume_size: c.volume_size,
+            payload_total: c.payload_total,
+            volume_hashes: c.volume_hashes,
+            volume_lens: c.volume_lens,
         }
     }
 }

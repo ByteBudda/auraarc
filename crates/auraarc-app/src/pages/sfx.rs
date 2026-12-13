@@ -2,13 +2,14 @@
 
 use gpui::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled,
+    SharedString, Styled, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
     scroll::ScrollableElement,
+    select::Select,
     slider::{Slider, SliderValue},
     switch::Switch,
     v_flex, Disableable, IconName, Sizable, StyledExt as _,
@@ -17,25 +18,22 @@ use gpui_component::{
 use crate::state::{sfx_is_real_dir, sfx_is_reparse, AuraApp};
 use auraarc_core::aura::CompressMethod;
 use auraarc_ui::fmt::fmt_size;
+use auraarc_ui::i18n::tr;
 use auraarc_ui::theme::{rgb_h, tint, ACCENT, BAD, LABEL_W, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::{file_badge, glass_panel, page_title, section_title, seg_button};
 
 impl AuraApp {
-    pub fn render_sfx(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_sfx(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Раунд 59 (10.4a): выбранный в Select шаблон применяется здесь —
+        // подписка SelectEvent не имеет Window для обновления InputState.
+        if let Some(template) = self.sfx_path_template_pending.take() {
+            self.sfx_path
+                .update(cx, |state, cx| state.set_value(template, window, cx));
+        }
+        let editing = self.sfx_edit_path.is_some();
+        // Правка готового установщика всегда работает со списком файлов.
+        let aura_mode = self.sfx_source_mode == "aura" && !editing;
         let sfx_out_value = self.sfx_out.read(cx).value().to_string();
-        let path_presets: &[&str] = if self.plain_sfx {
-            &[
-                ".\\AuroraArc-Extracted",
-                "%TEMP%\\AuroraArc",
-                "%USERPROFILE%\\Downloads",
-            ]
-        } else {
-            &[
-                "%ProgramFiles%\\AuraArc",
-                "%LOCALAPPDATA%\\AuraArc",
-                "%TEMP%\\AuraArc",
-            ]
-        };
         let stub_name = if self.plain_sfx {
             "auraarc-sfx-lite.exe"
         } else {
@@ -76,6 +74,22 @@ impl AuraApp {
                 }
             }
         }
+        // Раунд 59 (10.4a, дополнение): содержимое готового .aura строками
+        // рядом с обычными источниками — по файлу выбираются свойства
+        // (ярлык на рабочий стол/в меню «Пуск», запуск, аргументы).
+        let mut aura_rows = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(1.0))
+            .overflow_y_scrollbar()
+            .max_h(px(260.0));
+        if aura_mode {
+            for entry in self.sfx_aura_entries.clone() {
+                aura_rows = aura_rows.child(self.render_sfx_aura_entry_row(entry, cx));
+            }
+        }
+        let aura_entries_empty = self.sfx_aura_entries.is_empty();
+        let aura_entries_error = self.sfx_aura_entries_error.clone();
         let sources_panel = glass_panel()
             .w_full()
             .max_w(px(1200.0))
@@ -88,11 +102,43 @@ impl AuraApp {
                     .justify_between()
                     .items_center()
                     .gap(px(8.0))
-                    .child(section_title(&format!(
-                        "Содержимое пакета ({})",
-                        self.sources.len()
-                    )))
-                    .child(
+                    .child(section_title(&if aura_mode {
+                        tr("sfx_source_aura").to_string()
+                    } else {
+                        format!("Содержимое пакета ({})", self.sources.len())
+                    }))
+                    .child(if aura_mode {
+                        h_flex()
+                            .gap(px(7.0))
+                            .child(
+                                Button::new("sfx-pick-aura")
+                                    .label(tr("sfx_pick_aura"))
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_sfx_aura_flow(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("sfx-aura-clear")
+                                    .label("Очистить")
+                                    .small()
+                                    .danger()
+                                    .disabled(self.sfx_aura_path.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_current_sfx_file_properties(cx);
+                                        this.sfx_aura_path = None;
+                                        this.sfx_aura_info.clear();
+                                        this.sfx_aura_entries.clear();
+                                        this.sfx_aura_entries_error.clear();
+                                        this.sfx_selected_file = None;
+                                        this.sfx_file_run_after_install = false;
+                                        this.sfx_file_desktop_shortcut = false;
+                                        this.sfx_file_startmenu_shortcut = false;
+                                        cx.notify();
+                                    })),
+                            )
+                    } else {
                         h_flex()
                             .gap(px(7.0))
                             .child(
@@ -120,10 +166,90 @@ impl AuraApp {
                                     .danger()
                                     .disabled(self.sources.is_empty())
                                     .on_click(cx.listener(|this, _, _, cx| this.clear_sources(cx))),
-                            ),
-                    ),
+                            )
+                    }),
             )
-            .child(
+            // Раунд 59 (10.4a): источник payload — файлы/папки или готовый .aura.
+            .children((!editing).then(|| {
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(seg_button(
+                        "sfx-source-files",
+                        tr("sfx_source_files"),
+                        self.sfx_source_mode != "aura",
+                        cx.listener(|this, _, _, cx| {
+                            this.set_sfx_source_mode("files", cx);
+                        }),
+                    ))
+                    .child(seg_button(
+                        "sfx-source-aura",
+                        tr("sfx_source_aura"),
+                        self.sfx_source_mode == "aura",
+                        cx.listener(|this, _, _, cx| {
+                            this.set_sfx_source_mode("aura", cx);
+                        }),
+                    ))
+            }))
+            .child(if aura_mode {
+                // Раунд 59 (10.4a): выбранный готовый .aura и его подпись.
+                let label = self
+                    .sfx_aura_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| tr("sfx_aura_none").to_string());
+                let info = self.sfx_aura_info.clone();
+                v_flex()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(tint(ACCENT, 0.30))
+                    .overflow_hidden()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.0))
+                            .text_color(rgb_h(TEXT_DIM))
+                            .truncate()
+                            .child(label),
+                    )
+                    .children((!info.is_empty()).then(|| {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb_h(TEXT_FAINT))
+                            .child(info)
+                    }))
+                    // Список — в блоке на всю ширину с обрезкой, как
+                    // файловый выше: иначе враппер скролла во flex-колонке
+                    // распирается по самому длинному пути и кнопка
+                    // «Настроить» уезжает за край (жалоба пользователя).
+                    .children(
+                        (!aura_entries_empty)
+                            .then(|| div().w_full().min_w_0().overflow_hidden().child(aura_rows)),
+                    )
+                    .children((!aura_entries_error.is_empty()).then(|| {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(tint(BAD, 0.9))
+                            .child(format!("Содержимое не прочитано: {aura_entries_error}"))
+                    }))
+                    .child(
+                        h_flex().gap(px(8.0)).items_center().child(
+                            Button::new("sfx-aura-refresh")
+                                .label("Обновить список")
+                                .small()
+                                .ghost()
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.refresh_sfx_aura_entries(cx)),
+                                ),
+                        ),
+                    )
+                    .child(auraarc_ui::widgets::hint(tr("sfx_aura_hint")))
+                    .into_any_element()
+            } else {
                 div()
                     .w_full()
                     .rounded(px(8.0))
@@ -131,8 +257,9 @@ impl AuraApp {
                     .border_dashed()
                     .border_color(tint(ACCENT, 0.30))
                     .overflow_hidden()
-                    .child(source_rows),
-            )
+                    .child(source_rows)
+                    .into_any_element()
+            })
             // Раунд 58 (55), UX-1: список payload показывается ВНУТРИ
             // блока «Содержимое пакета» — там, где пользователь добавляет
             // файлы, а не в отдельной панели внизу
@@ -212,14 +339,101 @@ impl AuraApp {
                 .p(px(12.0))
                 .gap(px(8.0))
                 .child(section_title("Свойства файла"))
-                .child(auraarc_ui::widgets::hint(
-                    "Раскройте папку и нажмите «Настроить» у файла, чтобы задать ярлыки, запуск и аргументы.",
-                ))
+                .child(auraarc_ui::widgets::hint(if aura_mode {
+                    "Нажмите «Настроить» у файла в списке содержимого готового .aura, чтобы задать ярлык, запуск и аргументы."
+                } else {
+                    "Раскройте папку и нажмите «Настроить» у файла, чтобы задать ярлыки, запуск и аргументы."
+                }))
         };
         let mut sources_section = v_flex().w_full().gap(px(10.0)).child(sources_panel);
         if !self.plain_sfx {
             sources_section = sources_section.child(file_properties_panel);
         }
+
+        // Раунд 59 (10.5, уточнение пользователя): размещение payload —
+        // только «вшить» или «внешний». Многотомник по определению
+        // «первый том внутри, остальные рядом»: отдельной кнопки для
+        // этого не нужно — так собирается любая многотомная сборка при
+        // вшитом размещении (для готового .aura — из его исходных томов).
+        let mut payload_panel = glass_panel()
+            .w_full()
+            .v_flex()
+            .p(px(12.0))
+            .gap(px(10.0))
+            .child(section_title(tr("sfx_payload_placement")))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(seg_button(
+                        "sfx-place-embedded",
+                        tr("sfx_place_embedded"),
+                        self.sfx_placement == "embedded",
+                        cx.listener(|this, _, _, cx| {
+                            this.sfx_placement = "embedded".to_string();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(seg_button(
+                        "sfx-place-external",
+                        tr("sfx_place_external"),
+                        self.sfx_placement == "external",
+                        cx.listener(|this, _, _, cx| {
+                            this.sfx_placement = "external".to_string();
+                            cx.notify();
+                        }),
+                    )),
+            );
+        if !aura_mode {
+            // Сборка из файлов: многотомность — отдельный переключатель
+            // поверх размещения; размер тома нужен только при нём.
+            payload_panel = payload_panel.child(
+                Switch::new("sfx-multi-volume")
+                    .checked(self.sfx_multi_volume)
+                    .label(tr("sfx_multivolume"))
+                    .on_change(cx.listener(|this, value: &bool, _, cx| {
+                        this.sfx_multi_volume = *value;
+                        cx.notify();
+                    })),
+            );
+            if self.sfx_multi_volume {
+                let volume_value = self.sfx_volume_mb.read(cx).value().trim().to_string();
+                payload_panel = payload_panel.child(field(
+                    tr("sfx_volume_size"),
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(Input::new(&self.sfx_volume_mb).w(px(120.0)))
+                        .child(seg_button(
+                            "sfx-vol-cd",
+                            tr("sfx_vol_cd"),
+                            volume_value == "700",
+                            cx.listener(|this, _, window, cx| {
+                                this.sfx_volume_mb.update(cx, |state, cx| {
+                                    state.set_value("700".to_string(), window, cx)
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_button(
+                            "sfx-vol-fat32",
+                            tr("sfx_vol_fat32"),
+                            volume_value == "4000",
+                            cx.listener(|this, _, window, cx| {
+                                this.sfx_volume_mb.update(cx, |state, cx| {
+                                    state.set_value("4000".to_string(), window, cx)
+                                });
+                                cx.notify();
+                            }),
+                        )),
+                ));
+            }
+        }
+        if aura_mode || self.sfx_multi_volume || self.sfx_placement == "external" {
+            payload_panel = payload_panel.child(auraarc_ui::widgets::hint(tr("sfx_vol_hint")));
+        }
+        let payload_panel = (!editing).then_some(payload_panel);
 
         let mut parameters_panel = glass_panel()
             .w_full()
@@ -247,23 +461,35 @@ impl AuraApp {
                 },
                 Input::new(&self.sfx_path).flex_1(),
             ))
-            .child(
-                h_flex()
-                    .flex_wrap()
+            // Раунд 59 (10.4a): выпадающий список шаблонов каталога вместо
+            // чипов-пресетов; текущий путь можно сохранить как свой шаблон.
+            // Кнопка — отдельной строкой под списком: рядом с Select в
+            // левой колонке она не влезала и ломала вёрстку.
+            .child(field(
+                tr("sfx_path_template"),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap(px(6.0))
-                    .children(path_presets.iter().enumerate().map(|(index, template)| {
-                        let template = *template;
-                        let path = template.to_string();
-                        Button::new(SharedString::from(format!("sfx-path-preset-{index}")))
-                            .label(template)
-                            .small()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.sfx_path.update(cx, |state, cx| {
-                                    state.set_value(path.clone(), window, cx)
-                                });
-                            }))
-                    })),
-            )
+                    .child(
+                        Select::new(&self.sfx_path_select)
+                            .placeholder(tr("sfx_path_template_placeholder"))
+                            .w_full(),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .child(
+                                Button::new("sfx-path-template-save")
+                                    .label(tr("sfx_path_template_save"))
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_sfx_path_template(window, cx)
+                                    })),
+                            ),
+                    ),
+            ))
             .child(auraarc_ui::widgets::hint(if self.plain_sfx {
                 "Каталог, предлагаемый пользователю по умолчанию при извлечении."
             } else {
@@ -408,9 +634,15 @@ impl AuraApp {
                     .w_full()
                     .items_center()
                     .gap(px(10.0))
-                    .child(Slider::new(&self.sfx_level).w(px(220.0)))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Slider::new(&self.sfx_level)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .font_family(auraarc_ui::theme::MONO_FONT)
                             .w(px(26.0))
                             .text_size(px(10.0))
@@ -552,7 +784,11 @@ impl AuraApp {
         }
 
         // Раунд 58 (51): режим правки готового установщика
-        let editing = self.sfx_edit_path.is_some();
+        let source_ready = if aura_mode {
+            self.sfx_aura_path.is_some()
+        } else {
+            !self.sources.is_empty()
+        };
         let build_button = Button::new("do-build-sfx")
             .label(if editing {
                 "Обновить установщик"
@@ -566,7 +802,7 @@ impl AuraApp {
             .disabled(if editing {
                 false
             } else {
-                self.sources.is_empty() || sfx_out_value.trim().is_empty() || !stub_ok
+                !source_ready || sfx_out_value.trim().is_empty() || !stub_ok
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 if this.sfx_edit_path.is_some() {
@@ -637,6 +873,7 @@ impl AuraApp {
                             ),
                     )
                     .child(sources_section)
+                    .children(payload_panel)
                     .child(
                         h_flex()
                             .w_full()
@@ -646,7 +883,8 @@ impl AuraApp {
                             .child(v_flex().flex_1().min_w(px(360.0)).child(parameters_panel))
                             .child(right_column),
                     )
-                    .child(compression_panel)
+                    // Готовый .aura не перепаковывается — уровень сжатия не нужен.
+                    .children((!aura_mode).then_some(compression_panel))
                     .child(output_panel)
                     // Раунд 58 (51): правка готового установщика — баннер
                     // режима + кнопки редактирования/отмены
@@ -684,6 +922,87 @@ impl AuraApp {
                     .child(h_flex().w_full().justify_end().gap(px(8.0)).child(edit_buttons).child(build_button)),
             )
             .into_any_element()
+    }
+
+    /// Раунд 59 (10.4a, дополнение): строка содержимого готового .aura —
+    /// путь записи, размер и кнопка свойств файла (ярлык/запуск), как у
+    /// обычных источников выше.
+    fn render_sfx_aura_entry_row(
+        &mut self,
+        entry: crate::state::SfxAuraEntryInfo,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected =
+            self.sfx_selected_file.as_ref() == Some(&std::path::PathBuf::from(&entry.rel_path));
+        let label = entry.rel_path.clone();
+        let size = if entry.is_dir {
+            "папка".to_string()
+        } else {
+            fmt_size(entry.size)
+        };
+        let mut row = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(if selected {
+                tint(ACCENT, 0.12)
+            } else {
+                tint(ACCENT, 0.075)
+            })
+            .hover(|style| style.bg(tint(ACCENT, 0.075)));
+        if entry.is_dir {
+            row = row.child(
+                Button::new(SharedString::from(format!(
+                    "sfx-aura-dir-{}",
+                    entry.rel_path
+                )))
+                .small()
+                .disabled(true)
+                .icon(IconName::FolderClosed),
+            );
+        } else {
+            row = row.child(file_badge(&label, false));
+        }
+        row = row
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(rgb_h(TEXT_DIM))
+                    .truncate()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(9.0))
+                    .text_color(rgb_h(TEXT_FAINT))
+                    .child(size),
+            );
+        if !entry.is_dir && !self.plain_sfx {
+            let entry_path = std::path::PathBuf::from(entry.rel_path.clone());
+            row = row.child(
+                Button::new(SharedString::from(format!(
+                    "sfx-aura-props-{}",
+                    entry.rel_path
+                )))
+                .label(if selected {
+                    "Свойства"
+                } else {
+                    "Настроить"
+                })
+                .small()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_sfx_file(entry_path.clone(), window, cx)
+                })),
+            );
+        }
+        row.into_any_element()
     }
 
     fn render_sfx_source_row(
@@ -762,6 +1081,7 @@ impl AuraApp {
             )
             .child(
                 div()
+                    .flex_none()
                     .text_size(px(9.0))
                     .text_color(rgb_h(TEXT_FAINT))
                     .child(size),
@@ -861,6 +1181,18 @@ fn reset_sfx_fields(this: &mut AuraApp, window: &mut gpui::Window, cx: &mut Cont
     this.auto_start = true;
     this.silent = false;
     this.elevation = false;
+    // Раунд 59 (10.4a/10.5): источник, размещение и многотомность — к основному виду.
+    this.sfx_source_mode = "files".to_string();
+    this.sfx_aura_path = None;
+    this.sfx_aura_info.clear();
+    this.sfx_aura_entries.clear();
+    this.sfx_aura_entries_error.clear();
+    this.sfx_placement = "embedded".to_string();
+    this.sfx_multi_volume = false;
+    this.sfx_path_template_pending = None;
+    this.sfx_volume_mb.update(cx, |state, cx| {
+        state.set_value("4000".to_string(), window, cx)
+    });
     this.set_plain_sfx(false, cx);
     this.set_sfx_module("glass", cx);
 }

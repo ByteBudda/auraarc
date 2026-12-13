@@ -2,6 +2,16 @@ use super::next_temp_name;
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, mkdirat, open, openat, renameat, statat, unlinkat,
 };
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "redox"
+))]
+use rustix::fs::{RenameFlags, renameat_with};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -117,7 +127,48 @@ pub(super) fn backup_existing(parent: &File, name: &OsStr) -> io::Result<Option<
         } else {
             format!("{stem}.bak ({attempt})").into()
         };
-        match renameat(parent, name, parent, backup_name.as_os_str()).map_err(io::Error::from) {
+        // POSIX renameat молча перезаписывает существующий .bak: без
+        // NOREPLACE вторая перезапись затирала первую версию. На платформах
+        // с renameat2/renameatx_np используем NOREPLACE; иначе проверяем
+        // занятость имени перед обычным renameat.
+        let rename_result: io::Result<()> = {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos",
+                target_os = "redox"
+            ))]
+            {
+                renameat_with(
+                    parent,
+                    name,
+                    parent,
+                    backup_name.as_os_str(),
+                    RenameFlags::NOREPLACE,
+                )
+                .map_err(io::Error::from)
+            }
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos",
+                target_os = "redox"
+            )))]
+            {
+                if entry_exists(parent, backup_name.as_os_str())? {
+                    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                } else {
+                    renameat(parent, name, parent, backup_name.as_os_str())
+                }
+            }
+        };
+        match rename_result {
             Ok(()) => return Ok(Some(backup_name)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),

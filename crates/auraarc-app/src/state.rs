@@ -6,6 +6,8 @@ use auraarc_core::archives::{
 use gpui::{App, AppContext as _, AsyncWindowContext, Context, Entity, Global, WeakEntity, Window};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::notification::Notification;
+use gpui_component::searchable_list::{SearchableListDelegate, SearchableListItem};
+use gpui_component::select::{SelectEvent, SelectState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use gpui_component::WindowExt;
 use std::collections::{HashMap, HashSet};
@@ -409,6 +411,16 @@ pub struct AppRetainer {
 }
 impl Global for AppRetainer {}
 
+/// Запись готового .aura в конструкторе (раунд 59, дополнение):
+/// путь внутри архива («/»-разделители) — ключ свойств файла
+/// (ярлык/запуск), размер и признак каталога — для списка содержимого.
+#[derive(Clone, Debug)]
+pub struct SfxAuraEntryInfo {
+    pub rel_path: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SfxFileProperties {
     /// Запустить этот файл после установки.
@@ -482,6 +494,92 @@ fn sfx_archive_target(
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+}
+
+/// Раунд 59 (10.4a, дополнение): содержимое готового .aura одним чтением
+/// индекса (пароль — из поля конструктора; без пароля запечатанный архив
+/// честно даёт ошибку, которую показывает страница SFX).
+fn sfx_aura_listing(
+    path: &std::path::Path,
+    password: Option<&str>,
+) -> Result<Vec<SfxAuraEntryInfo>, String> {
+    let secret = password.map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
+    let entries = list_entries_with_secret(path, secret.as_ref())?;
+    Ok(entries
+        .into_iter()
+        .map(|e| SfxAuraEntryInfo {
+            rel_path: e.path.trim_end_matches('/').to_string(),
+            size: e.size,
+            is_dir: e.is_dir,
+        })
+        .collect())
+}
+
+/// Превратить свойства одного файла payload (относительный путь уже с
+/// «\») в записи RunProgram и ShortcutSpec. Общая логика сборки из файлов
+/// и из готового .aura (раунд 59, дополнение).
+fn sfx_apply_file_properties(
+    properties: &SfxFileProperties,
+    relative: &str,
+    ico_b64: &str,
+    run_programs: &mut Vec<String>,
+    shortcuts: &mut Vec<auraarc_core::sfx::ShortcutSpec>,
+) {
+    let target = format!("%TARGET%\\{relative}");
+    let args = properties.arguments.trim().to_string();
+    if properties.run_after_install {
+        let mut command = format!("\"{target}\"");
+        if !args.is_empty() {
+            command.push(' ');
+            command.push_str(&args);
+        }
+        run_programs.push(command);
+    }
+    if properties.desktop_shortcut || properties.startmenu_shortcut {
+        let name = if properties.shortcut_name.trim().is_empty() {
+            // Относительный путь здесь строковый с «\» на любой платформе:
+            // имя файла режется по обоим разделителям, а не через Path
+            // (на Linux «\» — не разделитель, тест это ловил).
+            let file_name = relative
+                .split(|c| c == '\\' || c == '/')
+                .last()
+                .unwrap_or(relative);
+            let stem = match file_name.rfind('.') {
+                Some(pos) if pos > 0 => &file_name[..pos],
+                _ => file_name,
+            };
+            if stem.is_empty() {
+                relative.to_string()
+            } else {
+                stem.to_string()
+            }
+        } else {
+            properties.shortcut_name.trim().to_string()
+        };
+        let icon = if ico_b64.is_empty() {
+            String::new()
+        } else {
+            target.clone()
+        };
+        if properties.desktop_shortcut {
+            shortcuts.push(auraarc_core::sfx::ShortcutSpec {
+                loc: "desktop".into(),
+                name: name.clone(),
+                target: target.clone(),
+                args: args.clone(),
+                icon: icon.clone(),
+            });
+        }
+        if properties.startmenu_shortcut {
+            shortcuts.push(auraarc_core::sfx::ShortcutSpec {
+                loc: "startmenu".into(),
+                name,
+                target,
+                args,
+                icon,
+            });
+        }
     }
 }
 
@@ -630,6 +728,31 @@ pub struct AuraApp {
     pub plain_sfx: bool,
     /// SFX-модуль карточек установщика: "glass" | "classic".
     pub sfx_module: String,
+    /// Раунд 59 (10.4a): источник payload конструктора: "files" | "aura".
+    pub sfx_source_mode: String,
+    /// Выбранный готовый .aura (любой том набора — остальные найдутся рядом).
+    pub sfx_aura_path: Option<PathBuf>,
+    /// Раунд 59 (10.4a): подпись выбранного .aura (число томов, размер).
+    pub sfx_aura_info: String,
+    /// Раунд 59 (10.4a, дополнение): содержимое готового .aura списком —
+    /// без него нельзя выбрать файл для ярлыка/запуска после установки.
+    pub sfx_aura_entries: Vec<SfxAuraEntryInfo>,
+    /// Ошибка чтения содержимого готового .aura (пусто — список актуален
+    /// или ещё не читался); пароль берётся из поля пароля конструктора.
+    pub sfx_aura_entries_error: String,
+    /// Раунд 59 (10.4a): размещение payload — "embedded" | "external".
+    /// Многотомник при "embedded" по определению собирается «первый том
+    /// внутри, остальные рядом» — отдельного режима для этого нет.
+    pub sfx_placement: String,
+    /// Раунд 59 (10.5): многотомная сборка из файлов включена.
+    pub sfx_multi_volume: bool,
+    /// Раунд 59 (10.5): размер тома в МиБ (текст; парсится при сборке).
+    pub sfx_volume_mb: Entity<InputState>,
+    /// Раунд 59 (10.4a): выпадающий список шаблонов каталога установки.
+    pub sfx_path_select: Entity<SelectState<PathTemplatesDelegate>>,
+    /// Значение шаблона из Select, применяемое в ближайшем render
+    /// (подписка SelectEvent не имеет Window — как pw_focus_pending).
+    pub sfx_path_template_pending: Option<String>,
 
     // Настройки и операции
     pub settings: Settings,
@@ -732,6 +855,93 @@ pub struct DragPending {
     /// Позиция мыши в координатах окна (gpui) при нажатии.
     pub start_x: f32,
     pub start_y: f32,
+}
+
+/// Раунд 59 (10.4a): элемент выпадающего списка шаблонов путей SFX.
+#[derive(Clone)]
+pub struct PathTemplateItem(pub String);
+
+impl SearchableListItem for PathTemplateItem {
+    type Value = String;
+
+    fn title(&self) -> gpui::SharedString {
+        gpui::SharedString::from(self.0.clone())
+    }
+
+    fn value(&self) -> &String {
+        &self.0
+    }
+}
+
+/// Раунд 59 (10.4a): делегат списка шаблонов каталога установки.
+pub struct PathTemplatesDelegate {
+    pub items: Vec<PathTemplateItem>,
+}
+
+impl SearchableListDelegate for PathTemplatesDelegate {
+    type Item = PathTemplateItem;
+
+    fn items_count(&self, _section: usize) -> usize {
+        self.items.len()
+    }
+
+    fn item(&self, ix: gpui_component::IndexPath) -> Option<&Self::Item> {
+        self.items.get(ix.row)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<gpui_component::IndexPath>
+    where
+        Self::Item: SearchableListItem<Value = V>,
+        V: PartialEq,
+    {
+        self.items
+            .iter()
+            .position(|item| item.value() == value)
+            .map(gpui_component::IndexPath::new)
+    }
+}
+
+/// Раунд 59 (10.4a): встроенные шаблоны каталога (Full + Lite) и
+/// пользовательские из настроек — одним списком для Select без дублей.
+pub fn sfx_path_template_items(custom: &[String]) -> Vec<PathTemplateItem> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for t in [
+        "%ProgramFiles%\\AuraArc",
+        "%LOCALAPPDATA%\\AuraArc",
+        "%LocalAppData%\\AuraArc*",
+        "%TEMP%\\AuraArc",
+        ".\\AuraArc-Extracted",
+        "%USERPROFILE%\\Downloads",
+    ]
+    .into_iter()
+    .chain(custom.iter().map(|s| s.as_str()))
+    {
+        if !seen.iter().any(|v| v == t) {
+            seen.push(t.to_string());
+            out.push(PathTemplateItem(t.to_string()));
+        }
+    }
+    out
+}
+
+/// Раунд 59 (10.4a): подпись выбранного готового .aura для конструктора:
+/// «3 тома · 1,2 ГиБ» или текст ошибки набора (неполный набор и т.п.).
+pub fn sfx_aura_info_for(path: &std::path::Path) -> String {
+    match auraarc_core::volumes::aura_source_volumes(path) {
+        Ok(vols) => {
+            let total: u64 = vols
+                .iter()
+                .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .sum();
+            if vols.len() > 1 {
+                format!("{} тома · {}", vols.len(), auraarc_ui::fmt::fmt_size(total))
+            } else {
+                auraarc_ui::fmt::fmt_size(total)
+            }
+        }
+        Err(e) => e,
+    }
 }
 
 impl AuraApp {
@@ -907,16 +1117,57 @@ impl AuraApp {
         let sfx_pw =
             cx.new(|cx| InputState::new(window, cx).placeholder("Пароль payload (опционально)"));
         // Раунд 58 (64): Enter в поле пароля SFX перечитывает список
-        // payload запечатанного установщика
+        // payload запечатанного установщика. Раунд 59 (10.4a, дополнение):
+        // пока содержимое готового .aura не прочитано (нужен пароль),
+        // каждый ввод перечитывает его — список появится сразу после
+        // верного пароля, без отдельной кнопки.
         cx.subscribe(&sfx_pw, |this, _, ev: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.sfx_payload_reload(cx);
+                if this.sfx_source_mode == "aura" && this.sfx_aura_path.is_some() {
+                    this.refresh_sfx_aura_entries(cx);
+                }
+            } else if let InputEvent::Change = ev {
+                if this.sfx_source_mode == "aura"
+                    && this.sfx_aura_path.is_some()
+                    && this.sfx_aura_entries.is_empty()
+                {
+                    this.refresh_sfx_aura_entries(cx);
+                }
             }
         })
         .detach();
         let sfx_keys = cx.new(|cx| {
             InputState::new(window, cx).placeholder("ключ1, ключ2 — спрашиваются при установке")
         });
+        // Раунд 59 (10.5): размер тома многотомной сборки из файлов (МиБ).
+        let sfx_volume_mb = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("4000")
+                .placeholder("4000")
+        });
+        // Раунд 59 (10.4a): выпадающий список шаблонов каталога установки.
+        let sfx_path_select = cx.new(|cx| {
+            SelectState::new(
+                PathTemplatesDelegate {
+                    items: sfx_path_template_items(&settings.sfx_path_templates),
+                },
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.subscribe(
+            &sfx_path_select,
+            |this, _, ev: &SelectEvent<PathTemplatesDelegate>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = ev {
+                    // Подписка без Window: значение применится в render_sfx.
+                    this.sfx_path_template_pending = Some(value.clone());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
 
         let weak_self = cx.entity().downgrade();
         cx.set_global(AppRef(weak_self));
@@ -1046,6 +1297,18 @@ impl AuraApp {
             // Раунд 58 (54), аудит K-18: чекбокс ML-KEM переживает рестарт
             encrypt_ml_kem: settings.create_ml_kem,
             sfx_module: settings.sfx_module.clone(),
+            sfx_source_mode: "files".to_string(),
+            sfx_aura_path: None,
+            sfx_aura_info: String::new(),
+            sfx_aura_entries: Vec::new(),
+            sfx_aura_entries_error: String::new(),
+            // Раунд 59: основной многотомный режим — первый том внутри,
+            // остальные рядом (уточнение пользователя).
+            sfx_placement: "embedded".to_string(),
+            sfx_multi_volume: false,
+            sfx_volume_mb,
+            sfx_path_select,
+            sfx_path_template_pending: None,
             settings,
             operations: HashMap::new(),
             op_details_open: None,
@@ -4878,6 +5141,77 @@ impl AuraApp {
         .detach();
     }
 
+    /// Раунд 59 (10.4a): выбор готового .aura как источника payload SFX.
+    /// Подпись (число томов и суммарный размер) считается один раз здесь —
+    /// не на каждый кадр рендера.
+    pub fn browse_sfx_aura_flow(&self, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::open_file_dialog_filtered(
+            "Готовый архив .aura для установщика",
+            &[("Архивы AuraArc", "*.aura"), ("Все файлы", "*.*")],
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            match dialog::await_dialog(rx, cx).await {
+                Ok(Some(path)) => {
+                    with_app(cx, |app_entity, _window, app| {
+                        app_entity.update(app, |this, cx| {
+                            this.sfx_aura_info = sfx_aura_info_for(&path);
+                            this.sfx_aura_path = Some(path);
+                            // Раунд 59 (10.4a, дополнение): сразу показать
+                            // содержимое — выбор файла для ярлыка/запуска.
+                            this.refresh_sfx_aura_entries(cx);
+                        });
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
+    /// Раунд 59 (10.4a, дополнение): перечитать содержимое выбранного
+    /// готового .aura (пароль — из поля пароля конструктора). Ошибка
+    /// (например, нужен пароль) сохраняется для показа на странице SFX.
+    pub fn refresh_sfx_aura_entries(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.sfx_aura_path.clone() else {
+            self.sfx_aura_entries.clear();
+            self.sfx_aura_entries_error.clear();
+            cx.notify();
+            return;
+        };
+        match sfx_aura_listing(&path, self.sfx_pw_pw(cx).as_deref()) {
+            Ok(entries) => {
+                self.sfx_aura_entries = entries;
+                self.sfx_aura_entries_error.clear();
+            }
+            Err(e) => {
+                self.sfx_aura_entries.clear();
+                self.sfx_aura_entries_error = e;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Раунд 59 (10.4a, дополнение): переключить источник payload
+    /// («files» | «aura») с сохранением свойств текущего файла; выбор
+    /// файла относится к прежнему списку и сбрасывается, для готового
+    /// .aura содержимое перечитывается.
+    pub fn set_sfx_source_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
+        if self.sfx_source_mode == mode {
+            return;
+        }
+        self.save_current_sfx_file_properties(cx);
+        self.sfx_source_mode = mode.to_string();
+        self.sfx_selected_file = None;
+        self.sfx_file_run_after_install = false;
+        self.sfx_file_desktop_shortcut = false;
+        self.sfx_file_startmenu_shortcut = false;
+        if mode == "aura" {
+            self.refresh_sfx_aura_entries(cx);
+        }
+        cx.notify();
+    }
+
     /// Выбор фоновой картинки установщика (страница SFX).
     pub fn browse_sfx_image_flow(&self, window: &Window, cx: &Context<Self>) {
         let rx = dialog::open_file_dialog_filtered(
@@ -5409,7 +5743,18 @@ impl AuraApp {
     }
 
     pub fn start_build_sfx(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sources.is_empty() {
+        // Раунд 59 (10.4a): источник — файлы/папки или готовый .aura.
+        let aura_mode = self.sfx_source_mode == "aura";
+        if aura_mode {
+            if self.sfx_aura_path.is_none() {
+                self.toast_err(
+                    "Выберите готовый .aura кнопкой «Выбрать .aura…»",
+                    window,
+                    cx,
+                );
+                return;
+            }
+        } else if self.sources.is_empty() {
             self.toast_err("Добавьте содержимое установщика", window, cx);
             return;
         }
@@ -5494,55 +5839,77 @@ impl AuraApp {
         let mut file_run_programs = Vec::new();
         let mut file_shortcuts = Vec::new();
         if !self.plain_sfx {
-            let archive_roots = sfx_archive_roots(&self.sources);
-            let mut properties = self.sfx_file_properties.iter().collect::<Vec<_>>();
-            properties.sort_by_key(|(left, _)| *left);
-            for (path, properties) in properties {
-                let Some(relative) = sfx_archive_target(&archive_roots, path) else {
-                    continue;
-                };
-                let relative = relative.replace('/', "\\");
-                let target = format!("%TARGET%\\{relative}");
-                let args = properties.arguments.trim().to_string();
-                if properties.run_after_install {
-                    let mut command = format!("\"{target}\"");
-                    if !args.is_empty() {
-                        command.push(' ');
-                        command.push_str(&args);
+            if aura_mode {
+                // Раунд 59 (10.4a, дополнение): свойства файлов готового
+                // .aura ключуются путями записей внутри архива; список
+                // перечитывается с паролем из поля конструктора. Если
+                // ярлыки/запуск заданы, а содержимое не читается — сборка
+                // честно прерывается, а не теряет настройки молча.
+                let aura_path = self.sfx_aura_path.clone().unwrap_or_default();
+                let mut properties: Vec<(PathBuf, SfxFileProperties)> = self
+                    .sfx_file_properties
+                    .iter()
+                    .map(|(p, v)| (p.clone(), v.clone()))
+                    .collect();
+                properties.sort_by(|a, b| a.0.cmp(&b.0));
+                let any_active = properties.iter().any(|(_, p)| {
+                    p.run_after_install || p.desktop_shortcut || p.startmenu_shortcut
+                });
+                match sfx_aura_listing(&aura_path, self.sfx_pw_pw(cx).as_deref()) {
+                    Ok(entries) => {
+                        let valid: HashSet<String> = entries
+                            .iter()
+                            .filter(|e| !e.is_dir)
+                            .map(|e| e.rel_path.clone())
+                            .collect();
+                        self.sfx_aura_entries = entries;
+                        self.sfx_aura_entries_error.clear();
+                        for (path, props) in &properties {
+                            let relative = path.to_string_lossy().replace('\\', "/");
+                            if !valid.contains(&relative) {
+                                continue;
+                            }
+                            let relative = relative.replace('/', "\\");
+                            sfx_apply_file_properties(
+                                props,
+                                &relative,
+                                &ico_b64,
+                                &mut file_run_programs,
+                                &mut file_shortcuts,
+                            );
+                        }
                     }
-                    file_run_programs.push(command);
+                    Err(e) => {
+                        if any_active {
+                            self.toast_err(
+                                format!(
+                                    "Не удалось прочитать содержимое готового .aura \
+                                     (ярлыки и запуск не применены): {e}"
+                                ),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        self.sfx_aura_entries_error = e;
+                    }
                 }
-                if properties.desktop_shortcut || properties.startmenu_shortcut {
-                    let name = if properties.shortcut_name.trim().is_empty() {
-                        path.file_stem()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| relative.clone())
-                    } else {
-                        properties.shortcut_name.trim().to_string()
+            } else {
+                let archive_roots = sfx_archive_roots(&self.sources);
+                let mut properties = self.sfx_file_properties.iter().collect::<Vec<_>>();
+                properties.sort_by_key(|(left, _)| *left);
+                for (path, properties) in properties {
+                    let Some(relative) = sfx_archive_target(&archive_roots, path) else {
+                        continue;
                     };
-                    let icon = if ico_b64.is_empty() {
-                        String::new()
-                    } else {
-                        target.clone()
-                    };
-                    if properties.desktop_shortcut {
-                        file_shortcuts.push(auraarc_core::sfx::ShortcutSpec {
-                            loc: "desktop".into(),
-                            name: name.clone(),
-                            target: target.clone(),
-                            args: args.clone(),
-                            icon: icon.clone(),
-                        });
-                    }
-                    if properties.startmenu_shortcut {
-                        file_shortcuts.push(auraarc_core::sfx::ShortcutSpec {
-                            loc: "startmenu".into(),
-                            name,
-                            target,
-                            args,
-                            icon,
-                        });
-                    }
+                    let relative = relative.replace('/', "\\");
+                    sfx_apply_file_properties(
+                        properties,
+                        &relative,
+                        &ico_b64,
+                        &mut file_run_programs,
+                        &mut file_shortcuts,
+                    );
                 }
             }
         }
@@ -5573,6 +5940,15 @@ impl AuraApp {
             license: decor.2.clone(),
             password_hint: self.sfx_pw_hint(cx),
             license_keys: self.sfx_keys_hashes(cx),
+            // Раунд 59 (10.5/10.8): поля размещения заполняет сборщик,
+            // язык карточек фиксируется из настроек интерфейса.
+            payload_file: String::new(),
+            volume_files: Vec::new(),
+            volume_size: 0,
+            payload_total: 0,
+            volume_hashes: Vec::new(),
+            volume_lens: Vec::new(),
+            language: auraarc_ui::i18n::lang_code().to_string(),
         };
         // раунд 54: payload установщика — только собственный движок:
         // .aura (HYBR). Стаб извлекает через auraarc-core::archives::extract,
@@ -5612,14 +5988,106 @@ impl AuraApp {
                 license: String::new(),
                 password_hint: self.sfx_pw_hint(cx),
                 license_keys: self.sfx_keys_hashes(cx),
+                payload_file: String::new(),
+                volume_files: Vec::new(),
+                volume_size: 0,
+                payload_total: 0,
+                volume_hashes: Vec::new(),
+                volume_lens: Vec::new(),
+                language: auraarc_ui::i18n::lang_code().to_string(),
             }
         } else {
             cfg
         };
+        // Раунд 59 (10.4a/10.5): источник payload и план размещения.
+        // Уточнение пользователя: многотомник по определению — первый том
+        // внутри, остальные рядом. Отдельного режима под это нет: при
+        // вшитом размещении любая многотомная сборка идёт так; «external»
+        // кладёт рядом все тома.
+        let external = self.sfx_placement == "external";
+        let placement = if external {
+            auraarc_core::sfx::PayloadPlacement::External
+        } else {
+            auraarc_core::sfx::PayloadPlacement::FirstVolumeExternalRest
+        };
+        let (source, split_plan, subtitle_sources) = if aura_mode {
+            let aura_path = self.sfx_aura_path.clone().unwrap_or_default();
+            let vols = match auraarc_core::volumes::aura_source_volumes(&aura_path) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.toast_err(e, window, cx);
+                    return;
+                }
+            };
+            // Вшитый однотомный готовый .aura — обычная однофайловая
+            // сборка; многотомный при вшитом размещении — первый том
+            // внутри, остальные рядом (исходные границы и имена точно).
+            let plan = if !external && vols.len() <= 1 {
+                None
+            } else {
+                // Исходные границы и имена томов сохраняются точно.
+                let slice_sizes: Vec<u64> = vols
+                    .iter()
+                    .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                    .collect();
+                let part_names: Vec<String> = vols
+                    .iter()
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                Some(ops::SfxSplitPlan {
+                    placement,
+                    volume_size: 0,
+                    slice_sizes: Some(slice_sizes),
+                    part_names: Some(part_names),
+                })
+            };
+            let subtitle = vols.clone();
+            (ops::SfxBuildSource::Aura(vols), plan, subtitle)
+        } else {
+            // Вшитая однофайловая сборка из файлов — без разреза; иначе
+            // (многотомник или внешнее размещение) — план срезов.
+            let plan = if !external && !self.sfx_multi_volume {
+                None
+            } else {
+                let volume_size = if self.sfx_multi_volume {
+                    let mib: u64 = self
+                        .sfx_volume_mb
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse()
+                        .unwrap_or(0);
+                    if mib == 0 {
+                        self.toast_err("Укажите размер тома в МиБ (больше нуля)", window, cx);
+                        return;
+                    }
+                    mib.saturating_mul(1024 * 1024)
+                } else {
+                    0
+                };
+                Some(ops::SfxSplitPlan {
+                    placement,
+                    volume_size,
+                    slice_sizes: None,
+                    part_names: None,
+                })
+            };
+            (
+                ops::SfxBuildSource::Files(self.sources.clone()),
+                plan,
+                self.sources.clone(),
+            )
+        };
         if out.exists() {
             // раунд 8: подтверждение перезаписи, как на странице «Создать»
             let out2 = out.clone();
-            let sources2 = self.sources.clone();
+            let sources2 = subtitle_sources.clone();
+            let source2 = source.clone();
+            let split2 = split_plan.clone();
             let opts2 = opts.clone();
             let stub2 = stub.clone();
             let cfg2 = cfg.clone();
@@ -5627,6 +6095,8 @@ impl AuraApp {
             window.open_alert_dialog(cx, move |alert, _window, _cx| {
                 let out = out2.clone();
                 let sources = sources2.clone();
+                let source = source2.clone();
+                let split = split2.clone();
                 let opts = opts2.clone();
                 let stub = stub2.clone();
                 let cfg = cfg2.clone();
@@ -5643,12 +6113,13 @@ impl AuraApp {
                                     return;
                                 }
                                 let handle = ops::run_build_sfx(
-                                    sources.clone(),
+                                    source.clone(),
                                     stub.clone(),
                                     out.clone(),
                                     opts.clone(),
                                     cfg.clone(),
                                     ico.clone(),
+                                    split.clone(),
                                 );
                                 let subtitle = compress_subtitle(&sources, &out);
                                 let gw = crate::cliwin::gui_open(
@@ -5679,15 +6150,9 @@ impl AuraApp {
             });
             return;
         }
-        let handle = ops::run_build_sfx(
-            self.sources.clone(),
-            stub,
-            out.clone(),
-            opts,
-            cfg,
-            ico_bytes,
-        );
-        let subtitle = compress_subtitle(&self.sources, &out);
+        let handle =
+            ops::run_build_sfx(source, stub, out.clone(), opts, cfg, ico_bytes, split_plan);
+        let subtitle = compress_subtitle(&subtitle_sources, &out);
         let gw = crate::cliwin::gui_open(
             "AuraArc — SFX",
             "Сборка установщика",
@@ -5714,6 +6179,14 @@ impl AuraApp {
         self.settings.dark_theme = dark;
         self.settings.save();
         auraarc_ui::theme::apply_theme(dark, cx);
+        cx.notify();
+    }
+
+    /// Раунд 59 (10.8): язык интерфейса («» — авто, «ru», «en») + сохранение.
+    pub fn set_language(&mut self, code: &str, cx: &mut Context<Self>) {
+        self.settings.language = code.to_string();
+        self.settings.save();
+        auraarc_ui::i18n::set_lang(auraarc_ui::i18n::resolve_lang(code));
         cx.notify();
     }
 
@@ -5801,6 +6274,34 @@ impl AuraApp {
         self.settings.plain_sfx = v;
         self.settings.save();
         cx.notify();
+    }
+
+    /// Раунд 59 (10.4a): сохранить текущий путь каталога как пользовательский
+    /// шаблон в выпадающем списке конструктора (настройки переживают рестарт).
+    pub fn save_sfx_path_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.sfx_path.read(cx).value().trim().to_string();
+        if value.is_empty() {
+            self.toast_err("Сначала укажите каталог установки", window, cx);
+            return;
+        }
+        if self.settings.sfx_path_templates.iter().any(|t| t == &value) {
+            self.toast_ok(format!("Шаблон уже сохранён: {value}"), window, cx);
+            return;
+        }
+        self.settings.sfx_path_templates.push(value.clone());
+        self.settings.save();
+        self.refresh_sfx_path_select(window, cx);
+        self.toast_ok(format!("Шаблон сохранён: {value}"), window, cx);
+        cx.notify();
+    }
+
+    /// Раунд 59 (10.4a): перечитать список шаблонов в Select (встроенные +
+    /// пользовательские из настроек).
+    pub fn refresh_sfx_path_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = sfx_path_template_items(&self.settings.sfx_path_templates);
+        self.sfx_path_select.update(cx, |state, cx| {
+            state.set_items(PathTemplatesDelegate { items }, window, cx);
+        });
     }
 
     /// Выбор SFX-модуля (дизайна карточек установщика).
@@ -6063,6 +6564,44 @@ impl AuraApp {
             .iter()
             .map(|e| (e.to_string(), assoc::is_fully_associated(e)))
             .collect();
+        cx.notify();
+    }
+
+    /// Раунд 59: «Выбрать все» / «Снять все» у ассоциаций файлов — пакетно,
+    /// с одной сводкой ошибок вместо тоста на каждое расширение.
+    pub fn set_all_associations(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut errors: Vec<String> = Vec::new();
+        for ext in assoc::ASSOC_EXTS {
+            let res = if on {
+                assoc::set_association(ext)
+            } else {
+                assoc::remove_association(ext)
+            };
+            if let Err(e) = res {
+                errors.push(format!(".{ext}: {e}"));
+            }
+        }
+        self.assoc_list = assoc::ASSOC_EXTS
+            .iter()
+            .map(|e| (e.to_string(), assoc::is_fully_associated(e)))
+            .collect();
+        if errors.is_empty() {
+            if on {
+                self.toast_ok("Все ассоциации установлены", window, cx)
+            } else {
+                self.toast_ok("Все ассоциации сняты", window, cx)
+            }
+        } else {
+            self.toast_err(
+                format!(
+                    "Ассоциации обновлены с ошибками ({}): {}",
+                    errors.len(),
+                    errors.join("; ")
+                ),
+                window,
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -6927,5 +7466,41 @@ mod browse_tests {
             true,
         );
         assert_eq!(vis2, vec![1]);
+    }
+
+    /// Раунд 59 (10.4a, дополнение): свойства файла из готового .aura
+    /// (путь записи внутри архива) превращаются в ярлык на рабочем столе
+    /// и запуск после установки с относительным путём payload.
+    #[test]
+    fn sfx_apply_properties_builds_shortcut_and_run() {
+        use super::{sfx_apply_file_properties, SfxFileProperties};
+        let props = SfxFileProperties {
+            run_after_install: true,
+            desktop_shortcut: true,
+            startmenu_shortcut: false,
+            shortcut_name: String::new(),
+            arguments: "--fast".to_string(),
+        };
+        let mut run = Vec::new();
+        let mut shortcuts = Vec::new();
+        sfx_apply_file_properties(&props, "bin\\app.exe", "", &mut run, &mut shortcuts);
+        assert_eq!(run, vec!["\"%TARGET%\\bin\\app.exe\" --fast".to_string()]);
+        assert_eq!(shortcuts.len(), 1);
+        assert_eq!(shortcuts[0].loc, "desktop");
+        assert_eq!(shortcuts[0].name, "app");
+        assert_eq!(shortcuts[0].target, "%TARGET%\\bin\\app.exe");
+        assert_eq!(shortcuts[0].args, "--fast");
+
+        // без флагов — ничего не добавляется
+        let mut run2 = Vec::new();
+        let mut shortcuts2 = Vec::new();
+        sfx_apply_file_properties(
+            &SfxFileProperties::default(),
+            "readme.txt",
+            "",
+            &mut run2,
+            &mut shortcuts2,
+        );
+        assert!(run2.is_empty() && shortcuts2.is_empty());
     }
 }

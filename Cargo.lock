@@ -540,7 +540,14 @@ version = "0.3.1"
 dependencies = [
  "aura-arc",
  "auraarc-core",
+ "auraarc-ui",
  "base64 0.22.1",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "image",
+ "rfd",
  "tempfile",
  "windows 0.58.0",
 ]
@@ -549,10 +556,9 @@ dependencies = [
 name = "auraarc-sfx-lite"
 version = "0.3.1"
 dependencies = [
+ "aura-arc",
  "auraarc-core",
- "auraarc-sfx",
  "tempfile",
- "windows 0.58.0",
 ]
 
 [[package]]

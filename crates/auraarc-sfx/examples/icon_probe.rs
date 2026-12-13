@@ -9,12 +9,16 @@
 //!
 //! Запуск: cargo run -p auraarc-sfx --release --example icon_probe --
 //!         <заглушка> <файл-источник> <каталог установки>
+#[cfg(windows)]
 use auraarc_core::archives::{compress_to_bytes, CompressOptions, Format};
+#[cfg(windows)]
 use auraarc_core::sfx::{SfxConfig, ShortcutSpec};
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 
 /// Собрать минимальный валидный .ico: одна картинка 32x32 32bpp-BMP
 /// (BITMAPINFOHEADER с удвоенной высотой + XOR + AND-маска).
+#[cfg(windows)]
 fn make_test_ico() -> Vec<u8> {
     const W: u32 = 32;
     const H: u32 = 32;
@@ -64,7 +68,19 @@ fn make_test_ico() -> Vec<u8> {
     ico
 }
 
+#[cfg(not(windows))]
 fn main() {
+    eprintln!("icon_probe: вставка иконки через UpdateResourceW доступна только на Windows");
+    std::process::exit(2);
+}
+
+#[cfg(windows)]
+fn main() {
+    main_impl();
+}
+
+#[cfg(windows)]
+fn main_impl() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         eprintln!("использование: icon_probe <stub.exe> <файл-источник> <каталог установки>");
@@ -180,6 +196,7 @@ fn main() {
 }
 
 /// Имя файла-источника в каталоге установки (для ярлыка).
+#[cfg(windows)]
 fn exe_name(target: &Path) -> String {
     target
         .file_name()

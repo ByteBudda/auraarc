@@ -18,7 +18,7 @@ use crate::state::AuraApp;
 use auraarc_core::aura::CompressMethod;
 use auraarc_ui::fmt::{fmt_size, level_name};
 use auraarc_ui::theme::{glass, rgb_h, tint, ACCENT, BAD, LINE, MUTED, SIDE, SUB, TEXT_DIM};
-use auraarc_ui::widgets::{file_badge, glass_panel, page_title, section_title, seg_button};
+use auraarc_ui::widgets::{file_badge, glass_panel, hint, page_title, section_title, seg_button};
 
 /// Человекочитаемый размер тома: «512 МиБ» / «1,25 ГиБ».
 fn vol_name(mib: u64) -> String {
@@ -256,18 +256,31 @@ impl AuraApp {
                     ),
                 ),
             )
+            // Дизайн-ревью по gpui-kit: один заголовок секции на панель;
+            // уровень — подпись поля, текущее значение — вторичным
+            // моноширинным текстом справа (без дубля цифры у слайдера),
+            // слайдер на всю ширину, пресеты — своей строкой под ним.
             .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(section_title(&format!(
-                        "Уровень {} · {}",
-                        level,
-                        level_name(level)
-                    )))
+                v_flex()
+                    .gap(px(7.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(field_label("Уровень сжатия"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(auraarc_ui::theme::MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_align(gpui::TextAlign::Right)
+                                    .text_color(rgb_h(SUB))
+                                    .child(format!("{level} · {}", level_name(level))),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0().child(Slider::new(&self.level)))
                     .child({
                         let mut presets: Vec<(&str, &str, u32, CompressMethod)> = vec![
                             ("prof-speed", "Скорость", 3, CompressMethod::Hybr),
@@ -305,23 +318,6 @@ impl AuraApp {
                                 )
                             }))
                     }),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(Slider::new(&self.level).w(px(220.0)))
-                    .child(
-                        div()
-                            .font_family(auraarc_ui::theme::MONO_FONT)
-                            .w(px(26.0))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_align(gpui::TextAlign::Right)
-                            .text_color(rgb_h(ACCENT))
-                            .child(format!("{level}")),
-                    ),
             );
 
         if self.fmt == auraarc_core::archives::Format::Aura {
@@ -352,69 +348,88 @@ impl AuraApp {
                                 }),
                             ),
                         )
-                        .child(div().text_size(px(10.0)).text_color(rgb_h(MUTED)).child(
-                            match self.compress_method {
-                                CompressMethod::Hybr => "собственный кодек (Split-LZ, BCJ2)",
-                                CompressMethod::Auto => "best-of zstd + LZMA2 на чанк",
-                                CompressMethod::Zstd => "быстро",
-                                CompressMethod::Lzma2 => "максимальное сжатие",
-                            },
+                        .child(hint(match self.compress_method {
+                            CompressMethod::Hybr => {
+                                "Собственный кодек Split-LZ с BCJ2-фильтром."
+                            }
+                            CompressMethod::Auto => {
+                                "Для каждого чанка выбирается лучший из zstd и LZMA2."
+                            }
+                            CompressMethod::Zstd => {
+                                "Быстрое сжатие: выше скорость, больше размер."
+                            }
+                            CompressMethod::Lzma2 => {
+                                "Самое плотное сжатие, заметно медленнее zstd."
+                            }
+                        })),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(7.0))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(field_label("Дедупликация"))
+                                .child(Switch::new("create-dedup").checked(self.dedup).on_change(
+                                    cx.listener(|this, value: &bool, _, cx| {
+                                        this.dedup = *value;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(hint(
+                            "Повторяющиеся блоки не дублируются между файлами: компактнее, но медленнее.",
                         )),
                 )
                 .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap(px(10.0))
+                    v_flex()
+                        .gap(px(7.0))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(field_label("Тома"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_family(auraarc_ui::theme::MONO_FONT)
+                                        .text_align(gpui::TextAlign::Right)
+                                        .text_color(if self.volume_mib > 0 {
+                                            rgb_h(SUB)
+                                        } else {
+                                            rgb_h(MUTED)
+                                        })
+                                        .truncate()
+                                        .child(if self.volume_mib > 0 {
+                                            // Раунд 58 (49): аудит M4 — реальное
+                                            // имя: <имя архива>-1.aura
+                                            let stem = self.out.read(cx).value().to_string();
+                                            let stem = std::path::Path::new(&stem)
+                                                .file_stem()
+                                                .map(|s| s.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| "архив".into());
+                                            format!(
+                                                "{} → {}-1.aura…",
+                                                vol_name(self.volume_mib),
+                                                stem
+                                            )
+                                        } else {
+                                            "Один файл".to_string()
+                                        }),
+                                ),
+                        )
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .text_color(rgb_h(TEXT_DIM))
-                                .child("Дедупликация"),
-                        )
-                        .child(Switch::new("create-dedup").checked(self.dedup).on_change(
-                            cx.listener(|this, value: &bool, _, cx| {
-                                this.dedup = *value;
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(
-                    v_flex().gap(px(7.0)).child(field_label("Тома")).child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(9.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(120.0))
-                                    .child(Slider::new(&self.volume)),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(125.0))
-                                    .text_size(px(10.0))
-                                    .text_color(if self.volume_mib > 0 {
-                                        rgb_h(SUB)
-                                    } else {
-                                        rgb_h(MUTED)
-                                    })
-                                    .child(if self.volume_mib > 0 {
-                                        // Раунд 58 (49): аудит M4 — реальное
-                                        // имя: <имя архива>-1.aura
-                                        let stem = self.out.read(cx).value().to_string();
-                                        let stem = std::path::Path::new(&stem)
-                                            .file_stem()
-                                            .map(|s| s.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| "архив".into());
-                                        format!("{} → {}-1.aura…", vol_name(self.volume_mib), stem)
-                                    } else {
-                                        "Нет — один файл".to_string()
-                                    }),
-                            ),
-                    ),
+                                .flex_1()
+                                .min_w_0()
+                                .child(Slider::new(&self.volume)),
+                        ),
                 );
         }
 

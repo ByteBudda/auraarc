@@ -1,14 +1,11 @@
-//! Общий код SFX-стабов: потоковые хелперы трейлера, окно прогресса,
-//! разнос staging, политика отмены (CancelCleanup). Используется полным
-//! стабом и лёгким (auraarc-sfx-lite, L1).
+//! Общий код полного SFX-стаба: потоковые хелперы трейлера, окно прогресса,
+//! разнос staging, политика отмены (CancelCleanup).
+//! Лёгкий CLI-стаб (auraarc-sfx-lite) автономен и эти хелперы не использует.
 
 use crate::config::SfxSetup;
 use crate::installer_ui;
 use std::path::PathBuf;
 use std::sync::mpsc;
-
-/// HWND окна прогресса для воркера (HWND не Send — через isize).
-static PROGRESS_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// Расширение по магической сигнатуре (детекторы форматов смотрят на
 /// расширение временного файла).
@@ -70,13 +67,16 @@ pub fn stream_range_crc(
     Ok(())
 }
 
-/// Хук прогресса воркера: обновляет окно; отмена — через scoped-сессию с
-/// cancel_check (раунд 58 (46): аудит A-3/V-2 — без паники: читатели
-/// aura-arc прерываются честной io::Error). Возвращает страж сессии.
+/// Хук прогресса воркера: обновляет `shared` (карточка прогресса GPUI
+/// опрашивает его); отмена — через scoped-сессию с cancel_check
+/// (раунд 58 (46): аудит A-3/V-2 — без паники: читатели aura-arc
+/// прерываются честной io::Error). Возвращает страж сессии.
 pub fn sfx_progress_scope(
     bytes_total: u64,
     entries_total: u64,
+    shared: &std::sync::Arc<installer_ui::ProgressShared>,
 ) -> aura_arc::progress::ProgressScope {
+    let shared = shared.clone();
     let handler: aura_arc::progress::ProgressHandler =
         std::sync::Arc::new(move |info: &aura_arc::progress::ProgressInfo| {
             // раунд 54: процент по байтам (гладкий), подпись — файл + байты
@@ -114,14 +114,7 @@ pub fn sfx_progress_scope(
             } else {
                 format!("{}%", permille / 10)
             };
-            installer_ui::post_progress(
-                windows::Win32::Foundation::HWND(
-                    PROGRESS_HWND.load(std::sync::atomic::Ordering::SeqCst)
-                        as *mut core::ffi::c_void,
-                ),
-                permille,
-                &text,
-            );
+            shared.update(permille, &text);
         });
     let cancel_check: aura_arc::progress::CancelCheck =
         std::sync::Arc::new(installer_ui::progress_cancelled);
@@ -189,10 +182,11 @@ pub fn extract_with_progress_ui(
     initial_label: &str,
 ) -> Result<(), String> {
     if !silent && setup.progress {
-        let (hwnd, _prog) =
-            installer_ui::create_progress_window(window_title, initial_label, setup.light);
+        // Карточка прогресса GPUI (installer_ui::progress_begin); воркер
+        // пишет в shared, view опрашивает его. Отмена из UI — флаг
+        // installer_ui::progress_cancelled (cancel_check ниже).
+        let shared = installer_ui::progress_begin(window_title, initial_label, setup.light);
         let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
-        PROGRESS_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let target2 = target.to_path_buf();
         let arc2 = temp_arc.to_path_buf();
         let pass_owned = password.map(|s| s.to_string());
@@ -215,7 +209,7 @@ pub fn extract_with_progress_ui(
                 });
             let (bytes_total, entries_total) = totals.unwrap_or((0, 0));
             // страж сессии держит scoped-обработчик до конца распаковки
-            let _progress_scope = sfx_progress_scope(bytes_total, entries_total);
+            let _progress_scope = sfx_progress_scope(bytes_total, entries_total, &shared);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 extract_sfx_payload(&arc2, &target2, pass_owned.as_deref())
             }))
@@ -226,17 +220,22 @@ pub fn extract_with_progress_ui(
                     Err("Внутренняя ошибка распаковки (panic)".into())
                 }
             });
+            // Гонка на финише: «Отмена» нажата, когда распаковка уже
+            // завершилась, но окно прогресса ещё не скрыто. Успех здесь —
+            // всё равно отмена (частичные файлы в direct-режиме снесёт
+            // политика очистки в main по флагу progress_cancelled).
+            let res = if res.is_ok() && installer_ui::progress_cancelled() {
+                Err("Установка отменена".into())
+            } else {
+                res
+            };
             let _ = result_tx.send(res);
-            let hwnd = windows::Win32::Foundation::HWND(
-                PROGRESS_HWND.load(std::sync::atomic::Ordering::SeqCst) as *mut core::ffi::c_void,
-            );
-            installer_ui::post_finished(hwnd);
         });
-        installer_ui::pump_until_finished();
-        installer_ui::close_window(hwnd);
-        result_rx
+        let result = result_rx
             .recv()
-            .unwrap_or_else(|_| Err("Поток распаковки завершился аварийно".into()))
+            .unwrap_or_else(|_| Err("Поток распаковки завершился аварийно".into()));
+        installer_ui::progress_end();
+        result
     } else {
         extract_sfx_payload(temp_arc, target, password)
     }

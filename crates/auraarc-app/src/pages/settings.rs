@@ -14,12 +14,16 @@ use gpui_component::{
 
 use crate::state::AuraApp;
 use auraarc_ui::fmt::level_name;
+use auraarc_ui::i18n::tr;
 use auraarc_ui::theme::{glass, rgb_h, tint, ACCENT, CYAN, LABEL_W, TEXT, TEXT_DIM, TEXT_FAINT};
 use auraarc_ui::widgets::{glass_panel, kv, page_title, section_title, seg_button};
 
 impl AuraApp {
     pub fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let assoc_list = self.assoc_list.clone();
+        // Раунд 59: состояния кнопок «Выбрать все»/«Снять все».
+        let assoc_all_on = !assoc_list.is_empty() && assoc_list.iter().all(|(_, on)| *on);
+        let assoc_any_on = assoc_list.iter().any(|(_, on)| *on);
         let menu_compress = self.menu_compress;
         let menu_extract = self.menu_extract;
         let save_dir = crate::state::default_save_dir(&self.settings);
@@ -59,6 +63,48 @@ impl AuraApp {
                                             .on_change(cx.listener(|this, v: &bool, _, cx| {
                                                 this.set_dark_theme(*v, cx)
                                             })),
+                                    ),
+                            )
+                            // Раунд 59 (10.8): язык интерфейса.
+                            .child(
+                                h_flex()
+                                    .gap(px(12.0))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(LABEL_W))
+                                            .text_size(px(13.0))
+                                            .text_color(rgb_h(TEXT_DIM))
+                                            .child(tr("settings_language")),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(seg_button(
+                                                "set-lang-auto",
+                                                tr("lang_auto"),
+                                                self.settings.language.is_empty(),
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.set_language("", cx)
+                                                }),
+                                            ))
+                                            .child(seg_button(
+                                                "set-lang-ru",
+                                                tr("lang_ru"),
+                                                self.settings.language == "ru",
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.set_language("ru", cx)
+                                                }),
+                                            ))
+                                            .child(seg_button(
+                                                "set-lang-en",
+                                                tr("lang_en"),
+                                                self.settings.language == "en",
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.set_language("en", cx)
+                                                }),
+                                            )),
                                     ),
                             ),
                     )
@@ -391,13 +437,37 @@ impl AuraApp {
                             .child(auraarc_ui::widgets::hint(
                                 "Записи создаются в HKCU (права администратора не нужны)",
                             ))
+                            // Раунд 59: пакетные «Выбрать все»/«Снять все» + ремонт иконок.
                             .child(
-                                Button::new("assoc-repair-icons")
-                                    .label("Восстановить иконки")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.repair_icons_action(window, cx)
-                                    })),
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Button::new("assoc-all")
+                                            .label(tr("assoc_select_all"))
+                                            .small()
+                                            .disabled(assoc_all_on)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_all_associations(true, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("assoc-none")
+                                            .label(tr("assoc_clear_all"))
+                                            .small()
+                                            .disabled(!assoc_any_on)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_all_associations(false, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("assoc-repair-icons")
+                                            .label("Восстановить иконки")
+                                            .small()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.repair_icons_action(window, cx)
+                                            })),
+                                    ),
                             ),
                     )
                     // меню Проводника
