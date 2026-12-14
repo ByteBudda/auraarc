@@ -72,6 +72,14 @@ pub const FOOTER_SEC_CRYPTO_ENVELOPE: u8 = 2;
 /// файла. Привязка «архив → ключ» по uid переживает перенос и
 /// переименование. Payload — ровно 16 байт.
 pub const FOOTER_SEC_ARCHIVE_UID: u8 = 3;
+/// Аудит 2026-12-13 (В-3): случайный префикс nonce-пространства, генерируемый
+/// при КАЖДОМ append и хранящийся в зашифрованном/MAC-защищённом футере.
+/// При внешней обрезке файла + backscan следующий append получает другой
+/// префикс, поэтому счётчики чанков не могут пересечься с отрезанными
+/// (раньше они могли: nonce_start = file_len + chunk_count, а файл укорачивается).
+/// Payload: u64 LE. parse_footer не интерпретирует Unknown секции, но
+/// carry-список переносит их при append — мы заменяем старую секцию новой.
+pub const FOOTER_SEC_NONCE_PREFIX: u8 = 4;
 /// Лимит числа секций футера и буфер на один payload.
 const MAX_AURA_SECTIONS: usize = 64;
 const MAX_AURA_SECTION_BYTES: usize = 8 * 1024 * 1024;
@@ -5063,8 +5071,27 @@ fn append_aura_dedup(
     let fec = index.flags & FLAG_HAS_FEC != 0;
 
     // 0-1) сохранить crash-tail, добавить резервную копию и fsync
-    let (nonce_start_index, old_trailer, sink_start) =
+    let (base_nonce, old_trailer, sink_start) =
         prepare_append(path, &index, (fo, fl), crypto.as_ref().map(|(k, _)| k))?;
+    // Аудит 2026-12-13 (В-3): свежий случайный префикс nonce-пространства на
+    // каждый append. После внешней обрезки + backscan file_len возвращается к
+    // старому значению, поэтому один `file_len + chunk_count` не защищает от
+    // повторного использования диапазона nonce. Префикс хранится в футере
+    // (зашифрованном/MAC-защищённом) — он аутентифицирован и переживает append.
+    let mut nonce_prefix = [0u8; 8];
+    getrandom::getrandom(&mut nonce_prefix).map_err(|e| format!("getrandom (nonce prefix): {e}"))?;
+    let nonce_prefix_u64 = u64::from_le_bytes(nonce_prefix);
+    let mut sections: Vec<FooterSection> = index
+        .sections
+        .iter()
+        .filter(|s| s.kind != FOOTER_SEC_NONCE_PREFIX)
+        .cloned()
+        .collect();
+    sections.push(FooterSection {
+        kind: FOOTER_SEC_NONCE_PREFIX,
+        payload: nonce_prefix_u64.to_le_bytes().to_vec(),
+    });
+    let nonce_start_index = base_nonce.wrapping_add(nonce_prefix_u64);
 
     if new_entries.is_empty() {
         // удаление-only: перезапись футера на месте (чанки не трогаем);
@@ -5170,11 +5197,12 @@ fn append_aura_dedup(
         &names.iter().copied().collect::<Vec<_>>(),
     );
     let append_key = index.crypto_key.as_ref();
+    // Аудит 2026-12-13 (В-3): в футер пишется свежий префикс nonce-пространства.
     let (footer_plain, env_range) = build_footer(
         &merged_files,
         &merged_chunks,
         &tombstones,
-        &index.sections,
+        &sections,
         footer_write_version(append_key),
     )?;
     let footer = finalize_footer(&footer_plain, &env_range, append_key)?;
@@ -5387,8 +5415,27 @@ pub fn append_aura_secret_m_with_removals(
     let crypto: Option<(AuraKey, [u8; 24])> = resolve_index_key(&index, secret)?;
 
     // 0-1) сохранить crash-tail, добавить резервную копию и fsync
-    let (nonce_start_index, old_trailer, sink_start) =
+    let (base_nonce, old_trailer, sink_start) =
         prepare_append(path, &index, (fo, fl), crypto.as_ref().map(|(k, _)| k))?;
+    // Аудит 2026-12-13 (В-3): свежий случайный префикс nonce-пространства на
+    // каждый append. После внешней обрезки + backscan file_len возвращается к
+    // старому значению, поэтому один `file_len + chunk_count` не защищает от
+    // повторного использования диапазона nonce. Префикс хранится в футере
+    // (зашифрованном/MAC-защищённом) — он аутентифицирован и переживает append.
+    let mut nonce_prefix = [0u8; 8];
+    getrandom::getrandom(&mut nonce_prefix).map_err(|e| format!("getrandom (nonce prefix): {e}"))?;
+    let nonce_prefix_u64 = u64::from_le_bytes(nonce_prefix);
+    let mut sections: Vec<FooterSection> = index
+        .sections
+        .iter()
+        .filter(|s| s.kind != FOOTER_SEC_NONCE_PREFIX)
+        .cloned()
+        .collect();
+    sections.push(FooterSection {
+        kind: FOOTER_SEC_NONCE_PREFIX,
+        payload: nonce_prefix_u64.to_le_bytes().to_vec(),
+    });
+    let nonce_start_index = base_nonce.wrapping_add(nonce_prefix_u64);
 
     // 2) новые чанки — в конец файла, после резервных копий
     // FEC-блоки есть только если они есть у исходного архива (этап 5):
@@ -5459,11 +5506,12 @@ pub fn append_aura_secret_m_with_removals(
         &names.iter().copied().collect::<Vec<_>>(),
     );
     let append_key = index.crypto_key.as_ref();
+    // Аудит 2026-12-13 (В-3): в футер пишется свежий префикс nonce-пространства.
     let (footer_plain, env_range) = build_footer(
         &merged_files,
         &merged_chunks,
         &tombstones,
-        &index.sections,
+        &sections,
         footer_write_version(append_key),
     )?;
     let footer = finalize_footer(&footer_plain, &env_range, append_key)?;
@@ -8808,9 +8856,18 @@ mod append_tests {
                 .last()
                 .and_then(|chunk| chunk.nonce_index)
                 .expect("retry chunk has a v4 nonce");
+            // Аудит 2026-12-13 (В-3): после отката + повтора append nonce должен
+            // НЕ ПОВТОРЯТЬ ни nonce отменённого чанка, ни nonce уже существующих
+            // чанков. Случайный префикс не гарантирует строгого возрастания, но
+            // гарантирует отсутствие коллизий (вероятность 2^-64 на пару аппендов).
+            let old_nonces: std::collections::HashSet<u64> = before
+                .chunks
+                .iter()
+                .filter_map(|c| c.nonce_index)
+                .collect();
             assert!(
-                retry_nonce > failed_nonce,
-                "{label}: nonce range was reused"
+                retry_nonce != failed_nonce && !old_nonces.contains(&retry_nonce),
+                "{label}: nonce range was reused after rollback"
             );
             verify_aura(&arc, &retried, Some("pw"))
                 .unwrap_or_else(|error| panic!("{label}: verification failed: {error}"));
