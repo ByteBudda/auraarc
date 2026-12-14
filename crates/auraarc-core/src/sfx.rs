@@ -581,13 +581,16 @@ pub fn verify_config_mac(cfg_bytes: &[u8], stored_mac: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Убрать строку `ConfigMac="..."` из текста конфига (для пересчёта MAC).
-/// Сохраняет исходные разделители строк (`\r\n`), иначе MAC не совпадёт
-/// с тем, что был вычислен при сериализации.
+/// Убрать строку `ConfigMac="..."` и маркер `CFG_END` из текста конфига
+/// (для пересчёта MAC). Сохраняет исходные разделители строк (`\r\n`),
+/// иначе MAC не совпадёт с тем, что был вычислен при сериализации.
 pub fn strip_config_mac_line(cfg_text: &str) -> String {
     let mut out = String::new();
     for line in cfg_text.split_inclusive('\n') {
         if line.trim_start().starts_with("ConfigMac=") {
+            continue;
+        }
+        if line.trim() == CFG_END {
             continue;
         }
         out.push_str(line);
