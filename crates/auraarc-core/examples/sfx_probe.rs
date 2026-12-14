@@ -96,6 +96,7 @@ fn main() {
         volume_hashes: Vec::new(),
         volume_lens: Vec::new(),
         language: "ru".into(),
+        config_mac: String::new(),
     };
     // Раунд 59 (10.5): необязательный режим размещения 9-м аргументом —
     // embedded (как раньше) | first (первый том внутри, остальные рядом) |

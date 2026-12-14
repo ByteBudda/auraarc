@@ -86,10 +86,17 @@ fn run() -> i32 {
         );
     }
     let cfg_text = String::from_utf8_lossy(&cfg_bytes).to_string();
-    // Раунд 59 (10.5): голова payload — из первого среза, где бы он ни лежал
-    // (встроенный диапазон / внешний файл / первый том рядом). Лучшая попытка:
-    // точная диагностика отсутствия тома — на этапе сборки payload ниже.
+    // Аудит 2026-12-13 (К-4): проверить MAC конфига перед использованием.
+    // MAC считается от байт конфига без поля ConfigMac — подмена конфига с
+    // пересчётом CRC32 insufficient: нужен ключ MAC (константа ядра SFX).
+    let cfg_no_mac = auraarc_core::sfx::strip_config_mac_line(&cfg_text);
     let core_cfg = auraarc_core::sfx::SfxConfig::parse(&cfg_text);
+    if let Err(e) = auraarc_core::sfx::verify_config_mac(
+        cfg_no_mac.as_bytes(),
+        &core_cfg.config_mac,
+    ) {
+        return fail("AuraArc", &e);
+    }
     let arc_head = auraarc_core::sfx::read_sfx_payload_head(&exe, &trailer, &core_cfg, 16 * 1024)
         .unwrap_or_default();
 
@@ -445,7 +452,7 @@ fn run() -> i32 {
         std::collections::HashSet::new()
     });
     let result = if overwrite_mode == 1 {
-        extract_with_progress(&temp_arc2, &target, silent, &setup, final_payload_pass.as_deref())
+        extract_with_progress(&temp_arc2, &target, silent, &setup, final_payload_pass.as_deref(), license_key.as_deref())
     } else {
         // Раунд 58 (44): аудит L-1 — staging-каталог уникальный (TempDir
         // удаляется сам при выходе из области видимости)
@@ -468,6 +475,7 @@ fn run() -> i32 {
             silent,
             &setup,
             final_payload_pass.as_deref(),
+            license_key.as_deref(),
         );
         if let Err(e) = res {
             let _ = std::fs::remove_dir_all(&staging);

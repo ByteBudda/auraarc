@@ -93,6 +93,7 @@ fn main() {
         volume_hashes: Vec::new(),
         volume_lens: Vec::new(),
         language: "ru".into(),
+        config_mac: String::new(),
     };
 
     let stub = std::fs::read(&stub_path).expect("заглушка auraarc-sfx.exe");

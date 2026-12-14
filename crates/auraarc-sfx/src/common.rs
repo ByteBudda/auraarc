@@ -128,14 +128,22 @@ pub fn extract_sfx_payload(
     arc: &std::path::Path,
     target: &std::path::Path,
     password: Option<&str>,
+    // Аудит 2026-12-13 (К-3): лицензионный ключ криптографически привязан к
+    // DEK payload — эффективный пароль = password \x00 license_key, так что
+    // без правильного ключа расшифровать .aura невозможно даже зная пароль.
+    license_key: Option<&str>,
 ) -> Result<(), String> {
-    // Раунд 58 (69): зашифрованный payload запечатан — индекс требует
-    // секрет. Без этого установщик с паролем payload ВСЕГДА падал на
-    // «Требуется пароль», хотя пароль уже ввели (или передали /P=).
-    let secret = password.map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
+    let effective_pass: Option<String> = match (password, license_key) {
+        (Some(pw), Some(lk)) => Some(format!("{}\x00{}", pw, lk)),
+        (Some(pw), None) => Some(pw.to_string()),
+        _ => None,
+    };
+    let secret = effective_pass
+        .as_deref()
+        .map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
     let (index, _, _) =
         auraarc_core::aura::open_index_secret(arc, secret.as_ref()).map_err(|e| e.to_string())?;
-    auraarc_core::aura::extract_aura(arc, target, &index, password)
+    auraarc_core::aura::extract_aura(arc, target, &index, effective_pass.as_deref())
 }
 
 /// Краткий размер (КиБ/МиБ) для подписи прогресса.
@@ -157,6 +165,8 @@ pub fn extract_with_progress(
     setup: &SfxSetup,
     // раунд 56: пароль payload (зашифрованный установщик)
     password: Option<&str>,
+    // Аудит 2026-12-13 (К-3): лицензионный ключ для привязки к DEK payload
+    license_key: Option<&str>,
 ) -> Result<(), String> {
     extract_with_progress_ui(
         temp_arc,
@@ -164,6 +174,7 @@ pub fn extract_with_progress(
         silent,
         setup,
         password,
+        license_key,
         &setup.extract_title,
         &setup.title,
     )
@@ -178,6 +189,8 @@ pub fn extract_with_progress_ui(
     silent: bool,
     setup: &SfxSetup,
     password: Option<&str>,
+    // Аудит 2026-12-13 (К-3): лицензионный ключ для привязки к DEK payload
+    license_key: Option<&str>,
     window_title: &str,
     initial_label: &str,
 ) -> Result<(), String> {
@@ -190,6 +203,14 @@ pub fn extract_with_progress_ui(
         let target2 = target.to_path_buf();
         let arc2 = temp_arc.to_path_buf();
         let pass_owned = password.map(|s| s.to_string());
+        let key_owned = license_key.map(|s| s.to_string());
+        // Эффективный пароль для прогресса (totals) и распаковки:
+        // password \x00 license_key (К-3).
+        let effective_pass: Option<String> = match (&pass_owned, &key_owned) {
+            (Some(pw), Some(lk)) => Some(format!("{}\x00{}", pw, lk)),
+            (Some(pw), None) => Some(pw.clone()),
+            _ => None,
+        };
         std::thread::spawn(move || {
             // SFX-03: детерминированный прогресс (по числу записей);
             // раунд 54: процент по байтам (гладкий) при известном объёме
@@ -197,7 +218,7 @@ pub fn extract_with_progress_ui(
             // тянущего aura-arc)
             // Раунд 58 (69): тоталы прогресса тоже требуют секрет для
             // зашифрованного payload (иначе окно показывает неопределённость).
-            let progress_secret = pass_owned
+            let progress_secret = effective_pass
                 .as_deref()
                 .map(|p| auraarc_core::aura::AuraSecret::Password(p.to_string()));
             let totals = auraarc_core::aura::open_index_secret(&arc2, progress_secret.as_ref())
@@ -211,7 +232,7 @@ pub fn extract_with_progress_ui(
             // страж сессии держит scoped-обработчик до конца распаковки
             let _progress_scope = sfx_progress_scope(bytes_total, entries_total, &shared);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                extract_sfx_payload(&arc2, &target2, pass_owned.as_deref())
+                extract_sfx_payload(&arc2, &target2, effective_pass.as_deref(), key_owned.as_deref())
             }))
             .unwrap_or_else(|_| {
                 if installer_ui::progress_cancelled() {
@@ -237,7 +258,7 @@ pub fn extract_with_progress_ui(
         installer_ui::progress_end();
         result
     } else {
-        extract_sfx_payload(temp_arc, target, password)
+        extract_sfx_payload(temp_arc, target, password, license_key)
     }
 }
 
@@ -496,9 +517,9 @@ mod tests {
         let out = base.join("out");
         std::fs::create_dir_all(&out).unwrap();
         // Раунд 58 (69): без пароля футер запечатан — честная ошибка
-        assert!(extract_sfx_payload(&arc, &out, None).is_err());
+        assert!(extract_sfx_payload(&arc, &out, None, None).is_err());
         // с паролем — индекс открывается, данные извлекаются
-        extract_sfx_payload(&arc, &out, Some("pw1")).unwrap();
+        extract_sfx_payload(&arc, &out, Some("pw1"), None).unwrap();
         assert_eq!(
             std::fs::read(out.join("src").join("a.txt")).unwrap(),
             b"secret payload"

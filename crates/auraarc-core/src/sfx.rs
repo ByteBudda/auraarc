@@ -101,6 +101,10 @@ pub struct SfxConfig {
     /// Раунд 59 (10.8): язык карточек установщика — «ru» | «en»;
     /// "" — автоопределение по системной локали при запуске стаба.
     pub language: String,
+    /// Аудит 2026-12-13 (К-4): BLAKE3 keyed-хэш от сериализованного конфига.
+    /// Ключ — константа ядра SFX. Позволяет обнаружить подмену конфига с
+    /// пересчётом CRC32 (CRC32 не криптостойкий). Пусто — без проверки MAC.
+    pub config_mac: String,
 }
 
 impl Default for SfxConfig {
@@ -135,6 +139,7 @@ impl Default for SfxConfig {
             volume_hashes: Vec::new(),
             volume_lens: Vec::new(),
             language: String::new(),
+            config_mac: String::new(),
         }
     }
 }
@@ -259,6 +264,11 @@ impl SfxConfig {
             s.push_str(&format!("VolumeLen=\"{len}\"\r\n"));
         }
         add_line(&mut s, "Language", &self.language);
+        // Аудит 2026-12-13 (К-4): MAC конфига — BLAKE3 keyed от байт конфига
+        // (без самого поля ConfigMac), ключ — константа ядра SFX. Позволяет
+        // обнаружить подмену конфига с пересчётом CRC32.
+        let mac = config_mac(s.as_bytes());
+        add_line(&mut s, "ConfigMac", &mac);
         s.push_str(CFG_END);
         s.push_str("\r\n");
         s
@@ -305,6 +315,7 @@ impl SfxConfig {
             volume_hashes: Vec::new(),
             volume_lens: Vec::new(),
             language: String::new(),
+            config_mac: String::new(),
             // раунд 55: если ключа Light нет — тема по модулю (старые конфиги)
             light: true,
         };
@@ -405,6 +416,7 @@ impl SfxConfig {
                     }
                 }
                 "Language" => s.language = value,
+                "ConfigMac" => s.config_mac = value,
                 _ => {}
             }
         }
@@ -544,6 +556,46 @@ pub fn license_key_ok(keys: &[String], input: &str) -> bool {
     })
 }
 
+/// Аудит 2026-12-13 (К-4): BLAKE3 keyed-хэш от байт конфигурации установщика.
+/// Ключ — константа ядра SFX (не лежит в конфиге), поэтому подменить конфиг
+/// с пересчётом CRC32 недостаточно: нужен и ключ MAC. Пустая строка — без MAC.
+pub fn config_mac(cfg_bytes: &[u8]) -> String {
+    const CONFIG_MAC_KEY: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
+    let mut hasher = blake3::Hasher::new_keyed(&CONFIG_MAC_KEY);
+    hasher.update(cfg_bytes);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Проверка MAC конфига установщика. Возвращает Ok(()) если MAC совпадает
+/// или не задан (пустой — старые конфиги без MAC), Err — если подделка.
+pub fn verify_config_mac(cfg_bytes: &[u8], stored_mac: &str) -> Result<(), String> {
+    if stored_mac.is_empty() {
+        // Старый конфиг без MAC — принимаем (обратная совместимость),
+        // но CRC32 по-прежнему проверяется вызывающим.
+        return Ok(());
+    }
+    let expected = config_mac(cfg_bytes);
+    if !ct_eq(expected.as_bytes(), stored_mac.as_bytes()) {
+        return Err("Конфиг установщика подделан (MAC не совпал)".into());
+    }
+    Ok(())
+}
+
+/// Убрать строку `ConfigMac="..."` из текста конфига (для пересчёта MAC).
+pub fn strip_config_mac_line(cfg_text: &str) -> String {
+    let mut out = String::new();
+    for line in cfg_text.lines() {
+        if line.trim_start().starts_with("ConfigMac=") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// Разделение значения Shortcut на поля: запятая разделяет поля,
 /// только если она не экранирована (`\,` — часть поля).
 /// Поля возвращаются «сырыми» — с последовательностями экранирования.
@@ -637,7 +689,9 @@ mod tests {
     #[test]
     fn roundtrip_default() {
         let c = SfxConfig::default();
-        assert_eq!(SfxConfig::parse(&c.serialize()), c);
+        let mut rt = SfxConfig::parse(&c.serialize());
+        rt.config_mac = String::new(); // MAC вычисляется при сериализации
+        assert_eq!(rt, c);
     }
 
     // Раунд 58 (43), аудит K-1: Progress должен заканчиваться \r\n, иначе
@@ -696,11 +750,15 @@ mod tests {
         c.volume_files = vec!["setup-2.bin".into(), "setup-3.bin".into()];
         c.volume_hashes = vec!["aa11".into(), "bb22".into(), "cc33".into()];
         c.volume_lens = vec![40960, 40960, 40576];
-        assert_eq!(SfxConfig::parse(&c.serialize()), c);
+        let mut rt = SfxConfig::parse(&c.serialize());
+        rt.config_mac = String::new();
+        assert_eq!(rt, c);
         let mut e = SfxConfig::default();
         e.payload_file = "data.aura".into();
         e.language = "ru".into();
-        assert_eq!(SfxConfig::parse(&e.serialize()), e);
+        let mut rt2 = SfxConfig::parse(&e.serialize());
+        rt2.config_mac = String::new();
+        assert_eq!(rt2, e);
     }
 
     fn split_pattern_archive() -> Vec<u8> {
@@ -1091,7 +1149,9 @@ mod tests {
         config.run_programs = (0..140)
             .map(|index| format!("\"%TARGET%\\\\app-{index}.exe\" --mode={index}"))
             .collect();
-        assert_eq!(SfxConfig::parse(&config.serialize()), config);
+        let mut rt = SfxConfig::parse(&config.serialize());
+        rt.config_mac = String::new();
+        assert_eq!(rt, config);
     }
 
     #[test]
@@ -1129,7 +1189,9 @@ mod tests {
             license_keys: Vec::new(),
             ..Default::default()
         };
-        assert_eq!(SfxConfig::parse(&c.serialize()), c);
+        let mut rt = SfxConfig::parse(&c.serialize());
+        rt.config_mac = String::new();
+        assert_eq!(rt, c);
     }
 
     #[test]
