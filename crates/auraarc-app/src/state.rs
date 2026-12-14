@@ -6150,6 +6150,7 @@ impl AuraApp {
             volume_hashes: Vec::new(),
             volume_lens: Vec::new(),
             language: auraarc_ui::i18n::lang_code().to_string(),
+            config_mac: String::new(),
         };
         // раунд 54: payload установщика — только собственный движок:
         // .aura (HYBR). Стаб извлекает через auraarc-core::archives::extract,
@@ -6196,6 +6197,7 @@ impl AuraApp {
                 volume_hashes: Vec::new(),
                 volume_lens: Vec::new(),
                 language: auraarc_ui::i18n::lang_code().to_string(),
+                config_mac: String::new(),
             }
         } else {
             cfg
@@ -6566,6 +6568,27 @@ impl AuraApp {
             .filter(|s| !s.is_empty())
             .map(auraarc_core::sfx::license_key_hash)
             .collect()
+    }
+
+    /// Аудит 2026-12-13: метр силы пароля для конструктора .aura.
+    /// Оценка 0..4 без внешних зависимостей (zxcvbn не подключён):
+    /// 0 — пустой/слишком короткий, 1 — слабый, 2 — средний,
+    /// 3 — сильный, 4 — очень сильный.
+    pub(crate) fn compute_pw_strength(password: &str) -> u8 {
+        if password.is_empty() {
+            return 0;
+        }
+        let len = password.chars().count();
+        if len < 8 {
+            return 0;
+        }
+        let has_lower = password.chars().any(|c| c.is_ascii_lowercase());
+        let has_upper = password.chars().any(|c| c.is_ascii_uppercase());
+        let has_digit = password.chars().any(|c| c.is_ascii_digit());
+        let has_symbol = password.chars().any(|c| !c.is_ascii_alphanumeric());
+        let classes = has_lower as u8 + has_upper as u8 + has_digit as u8 + has_symbol as u8;
+        let score = (len.min(64) as u8 / 8) + classes;
+        score.min(4)
     }
 
     fn sfx_decor(&self, cx: &Context<Self>) -> (String, String, String) {

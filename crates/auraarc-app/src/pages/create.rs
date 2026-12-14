@@ -478,6 +478,58 @@ impl AuraApp {
                             .mask_toggle()
                             .disabled(!supports_password || self.encrypt_ml_kem),
                     )
+                    .child(
+                        div()
+                            .mt(px(1.0))
+                            .gap(px(4.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(div().flex_1().min_w_0().child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb_h(MUTED))
+                                            .child({
+                                                let pw = self.pw_field.read(cx).value().to_string();
+                                                let strength = AuraApp::compute_pw_strength(&pw);
+                                                if pw.is_empty() {
+                                                    tr("create_pw_empty").to_string()
+                                                } else {
+                                                    match strength {
+                                                        0 | 1 => tr("create_pw_weak").to_string(),
+                                                        2 => tr("create_pw_fair").to_string(),
+                                                        3 => tr("create_pw_strong").to_string(),
+                                                        _ => tr("create_pw_very_strong").to_string(),
+                                                    }
+                                                }
+                                            }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(5.0))
+                                            .rounded(px(2.5))
+                                            .bg(rgb_h(LINE))
+                                            .child({
+                                                let pw = self.pw_field.read(cx).value().to_string();
+                                                let strength = AuraApp::compute_pw_strength(&pw);
+                                                div()
+                                                    .h_full()
+                                                    .rounded(px(2.5))
+                                                    .w(px(strength as f32 * 50.0))
+                                                    .bg(match strength {
+                                                        0 | 1 => rgb_h(BAD),
+                                                        2 => tint(ACCENT, 0.80),
+                                                        3 => rgb_h(ACCENT),
+                                                        _ => tint(ACCENT, 0.50),
+                                                    })
+                                            }),
+                                    ),
+                            ),
+                    )
                     .child(div().text_size(px(10.0)).text_color(rgb_h(MUTED)).child(
                         if self.encrypt_ml_kem {
                             tr("create_kem_no_password_hint").to_string()
