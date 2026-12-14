@@ -689,7 +689,8 @@ impl Vault {
     ) -> Result<(), String> {
         let key = vault_key(password, &header.salt, &header.kdf)?;
         let cipher = ChaCha20Poly1305::new(key.as_ref().into());
-        let payload = serde_json::to_vec(&self.data).map_err(|e| e.to_string())?;
+        // Аудит 2026-12-13 (Н): plaintext JSON — под Zeroizing.
+        let payload = Zeroizing::new(serde_json::to_vec(&self.data).map_err(|e| e.to_string())?);
         let ct = cipher
             .encrypt(
                 Nonce::from_slice(&header.nonce),
@@ -700,17 +701,24 @@ impl Vault {
             )
             .map_err(|_| "Не удалось зашифровать хранилище".to_string())?;
         let tmp_path = tmp_sibling(path);
-        {
+        // Аудит 2026-12-13 (В-5): create_new (не следует symlink-ам),
+        // ошибка ACL — fail-closed ДО записи секрета (раньше игнорировалась),
+        // tmp убирается при любом сбое записи.
+        let write_res = (|| -> Result<(), String> {
             use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp_path)
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
                 .map_err(|e| format!("{}: {e}", tmp_path.display()))?;
-            // Раунд 58 (70), аудит: DACL ограничивается у ВРЕМЕННОГО
-            // файла ДО записи секрета (rename сохраняет ACL) — окна,
-            // когда свежий файл наследует широкий ACL, больше нет.
-            let _ = crate::kem::restrict_keyfile_acl(&tmp_path);
+            crate::kem::restrict_keyfile_acl(&tmp_path)?;
             f.write_all(&header.to_bytes()).map_err(|e| e.to_string())?;
             f.write_all(&ct).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
         // Атомарная замена через MoveFileExW (Windows) / rename (Unix)
         // Это устраняет окно потери данных между fsync и rename.
@@ -733,15 +741,18 @@ impl Vault {
         let ct = &bytes[VaultHeader::LEN..];
         let key = vault_key(password, &header.salt, &header.kdf)?;
         let cipher = ChaCha20Poly1305::new(key.as_ref().into());
-        let pt = cipher
-            .decrypt(
-                Nonce::from_slice(&header.nonce),
-                Payload {
-                    msg: ct,
-                    aad: &header.aad(),
-                },
-            )
-            .map_err(|_| "Неверный мастер-пароль или хранилище повреждено".to_string())?;
+        // Аудит 2026-12-13 (Н): расшифрованный JSON — под Zeroizing.
+        let pt = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&header.nonce),
+                    Payload {
+                        msg: ct,
+                        aad: &header.aad(),
+                    },
+                )
+                .map_err(|_| "Неверный мастер-пароль или хранилище повреждено".to_string())?,
+        );
         let data: VaultData =
             serde_json::from_slice(&pt).map_err(|e| format!("Повреждённое хранилище: {e}"))?;
         Ok((Self { data }, header))

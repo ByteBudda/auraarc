@@ -37,9 +37,25 @@ const MAGIC_INDEX: &[u8; 8] = b"AURAFIDX";
 /// v5 (Раунд 58 (32)): TLV-секции в конце футера — tombstones и
 /// зарезервированный под ML-KEM crypto-envelope; фундамент бесшовного
 /// изменения архива без перепаковки.
-const VERSION: u32 = 5;
+/// v6 (Аудит 2026-12-13, В-2): футер ЗАШИФРОВАННОГО архива шифруется
+/// (XChaCha20-Poly1305, ключ — blake3::derive_key от ключа чанков):
+/// имена/размеры/mtime/хеши чанков не читаются без секрета. Конверт
+/// ML-KEM (секция kind=2) остаётся открытым хвостом blob'а — из него
+/// получается DEK, которым расшифровывается тело. Незашифрованные
+/// архивы по-прежнему пишутся как v5 (совместимость со старыми версиями).
+const VERSION: u32 = 6;
+/// Версия записи незашифрованного архива (читается любой версией приложения).
+const FOOTER_VERSION_PLAIN: u32 = 5;
+/// Версия записи зашифрованного архива (футер шифруется).
+const FOOTER_VERSION_ENCRYPTED: u32 = 6;
 /// Минимальная поддерживаемая версия футера (v4 — до секций).
 const MIN_SUPPORTED_VERSION: u32 = 4;
+/// Оверхед v6-blob'а футера: env_len(8) + nonce(24) + AEAD-tag(16).
+const FOOTER_V6_OVERHEAD: usize = 8 + 24 + 16;
+/// AAD шифрования футера v6.
+const FOOTER_V6_AAD: &[u8] = b"aura-footer-v6";
+/// Доменное разделение ключа футера от ключа чанков (blake3::derive_key).
+const FOOTER_V6_KEY_CONTEXT: &str = "AuraArc .aura footer v6";
 
 /// Секция футера «удалённые записи»: имена, которые не читаются/не
 /// извлекаются и не возвращаются в list. Имена — как в индексе ('/'-
@@ -56,6 +72,14 @@ pub const FOOTER_SEC_CRYPTO_ENVELOPE: u8 = 2;
 /// файла. Привязка «архив → ключ» по uid переживает перенос и
 /// переименование. Payload — ровно 16 байт.
 pub const FOOTER_SEC_ARCHIVE_UID: u8 = 3;
+/// Аудит 2026-12-13 (В-3): случайный префикс nonce-пространства, генерируемый
+/// при КАЖДОМ append и хранящийся в зашифрованном/MAC-защищённом футере.
+/// При внешней обрезке файла + backscan следующий append получает другой
+/// префикс, поэтому счётчики чанков не могут пересечься с отрезанными
+/// (раньше они могли: nonce_start = file_len + chunk_count, а файл укорачивается).
+/// Payload: u64 LE. parse_footer не интерпретирует Unknown секции, но
+/// carry-список переносит их при append — мы заменяем старую секцию новой.
+pub const FOOTER_SEC_NONCE_PREFIX: u8 = 4;
 /// Лимит числа секций футера и буфер на один payload.
 const MAX_AURA_SECTIONS: usize = 64;
 const MAX_AURA_SECTION_BYTES: usize = 8 * 1024 * 1024;
@@ -365,6 +389,16 @@ pub struct AuraIndex {
     /// футера и извлечение не выводили ключ дважды (Argon2 — дорого).
     /// Только рантайм: в файл не пишется.
     pub crypto_key: Option<AuraKey>,
+    /// Аудит 2026-12-13 (В-3): индекс восстановлен по РЕЗЕРВНОМУ трейлеру
+    /// (backscan) — хвостовой трейлер отсутствовал/повреждён (обрыв
+    /// append ИЛИ внешняя обрезка файла). Вызывающий UI обязан показать
+    /// это пользователю, а не молчаливый успех: отрезанная внешняя
+    /// обрезка неотличима от crash-recovery. Только рантайм.
+    pub recovered_trailer: bool,
+    /// Версия футера (из заголовка открытого футера): нужна prepare_append,
+    /// который копирует футер байт-в-байт и обязан записать трейлер той же
+    /// версии (v5-plain при копировании v5, v6-blob при копировании v6).
+    pub footer_version: u32,
 }
 
 impl AuraIndex {
@@ -432,7 +466,8 @@ fn build_footer(
     chunks: &[AuraChunkInfo],
     tombstones: &[String],
     carried: &[FooterSection],
-) -> Result<Vec<u8>, String> {
+    version: u32,
+) -> Result<(Vec<u8>, Vec<(usize, usize)>), String> {
     if files.len() > MAX_AURA_FILES || chunks.len() > MAX_AURA_CHUNKS {
         return Err("Индекс .aura превышает лимит записей".into());
     }
@@ -516,17 +551,26 @@ fn build_footer(
         .len()
         .checked_mul(69)
         .ok_or("Размер таблицы чанков .aura переполнен")?;
+    // Аудит 2026-12-13 (В-2): v6-blob больше plaintext на FOOTER_V6_OVERHEAD —
+    // plaintext обязан оставлять запас, чтобы читатель не отверг свой футер
+    // по лимиту MAX_AURA_FOOTER_BYTES.
+    let plain_limit =
+        MAX_AURA_FOOTER_BYTES.saturating_sub(if version >= FOOTER_VERSION_ENCRYPTED {
+            FOOTER_V6_OVERHEAD
+        } else {
+            0
+        });
     footer_len = footer_len
         .checked_add(chunk_bytes)
         .and_then(|len| len.checked_add(sections_bytes))
-        .filter(|&len| len <= MAX_AURA_FOOTER_BYTES)
+        .filter(|&len| len <= plain_limit)
         .ok_or("Футер .aura превышает лимит")?;
 
     let mut f = Vec::new();
     f.try_reserve_exact(footer_len)
         .map_err(|_| "Не удалось выделить футер .aura")?;
     f.extend_from_slice(MAGIC_INDEX);
-    put_u32(&mut f, VERSION);
+    put_u32(&mut f, version);
     put_u64(&mut f, files.len() as u64);
     for file in files {
         let name = file.name.as_bytes();
@@ -571,15 +615,23 @@ fn build_footer(
         put_u32(&mut f, payload.len() as u32);
         f.extend_from_slice(&payload);
     }
+    // Диапазоны секций, которые v6-финализатор выносит открытым хвостом
+    // blob'а: конверт ML-KEM (kind=2, нужен для декапсуляции DEK до
+    // расшифровки) и uid архива (kind=3, подсказка привязки без пароля).
+    let mut plain_ranges: Vec<(usize, usize)> = Vec::new();
     for s in carried {
+        let start = f.len();
         put_u8(&mut f, s.kind);
         put_u32(&mut f, s.payload.len() as u32);
         f.extend_from_slice(&s.payload);
+        if s.kind == FOOTER_SEC_CRYPTO_ENVELOPE || s.kind == FOOTER_SEC_ARCHIVE_UID {
+            plain_ranges.push((start, f.len()));
+        }
     }
     if f.len() != footer_len {
         return Err("Внутренняя ошибка размера футера .aura".into());
     }
-    Ok(f)
+    Ok((f, plain_ranges))
 }
 
 fn put_u8(v: &mut Vec<u8>, x: u8) {
@@ -593,13 +645,14 @@ fn build_trailer(
     total_orig: u64,
     footer_hash: &[u8; 32],
     flags: u32,
+    version: u32,
 ) -> Result<[u8; 96], String> {
     let data_end = footer_offset
         .checked_add(footer_len)
         .ok_or("Размер .aura переполнен при записи трейлера")?;
     let mut t = [0u8; TRAILER_SIZE];
     t[..8].copy_from_slice(MAGIC);
-    t[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    t[8..12].copy_from_slice(&version.to_le_bytes());
     t[12..16].copy_from_slice(&flags.to_le_bytes());
     t[16..24].copy_from_slice(&footer_offset.to_le_bytes());
     t[24..32].copy_from_slice(&footer_len.to_le_bytes());
@@ -621,9 +674,9 @@ pub fn read_trailer(bytes: &[u8]) -> Option<(u64, u64, u64, [u8; 32], u32)> {
         return None;
     }
     let ver = u32::from_le_bytes(t[8..12].try_into().ok()?);
-    if ver != VERSION {
-        // Раунд 58 (26): легаси .aura v1/v2/v3 срезаны — читается только
-        // v4 (per-chunk nonce counters, явные смещения, метаданные кодека).
+    if ver < FOOTER_VERSION_PLAIN || ver > VERSION {
+        // Раунд 58 (26): легаси .aura v1/v2/v3 срезаны. v5 — plaintext-
+        // футер, v6 — зашифрованный футер зашифрованных архивов.
         return None;
     }
     let flags = u32::from_le_bytes(t[12..16].try_into().ok()?);
@@ -701,8 +754,16 @@ pub fn set_archive_uid(
         kind: FOOTER_SEC_ARCHIVE_UID,
         payload: uid.to_vec(),
     });
-    let footer = build_footer(&index.files, &index.chunks, &index.tombstones, &sections)?;
-    let hash: [u8; 32] = footer_mac(&footer, index.crypto_key.as_ref());
+    let uid_key = index.crypto_key.as_ref();
+    let (footer_plain, env_range) = build_footer(
+        &index.files,
+        &index.chunks,
+        &index.tombstones,
+        &sections,
+        footer_write_version(uid_key),
+    )?;
+    let footer = finalize_footer(&footer_plain, &env_range, uid_key)?;
+    let hash: [u8; 32] = footer_mac(&footer, uid_key);
 
     // Куда дописываем и какое глобальное смещение у нового футера:
     // - обычный файл: локальный EOF;
@@ -735,6 +796,7 @@ pub fn set_archive_uid(
         index.total_orig,
         &hash,
         index.flags,
+        footer_write_version(uid_key),
     )?;
 
     let mut f = std::fs::OpenOptions::new()
@@ -782,6 +844,39 @@ pub fn read_archive_uid(path: &Path) -> Option<String> {
     }
     let mut footer = vec![0u8; footer_len];
     r.read_at(footer_offset, &mut footer).ok()?;
+    // Аудит 2026-12-13 (В-2): v6 — тело футера зашифровано, но секция uid
+    // (kind=3) остаётся открытым хвостом blob'а: подсказка привязки
+    // по-прежнему читается без секрета (как и раньше, без проверки MAC).
+    if trailer_version_at_tail(&arc_path) >= FOOTER_VERSION_ENCRYPTED {
+        if footer.len() < FOOTER_V6_OVERHEAD {
+            return None;
+        }
+        let tail_len = usize::try_from(u64::from_le_bytes(footer[0..8].try_into().ok()?)).ok()?;
+        if tail_len > footer.len().saturating_sub(8 + 24 + 16) {
+            return None;
+        }
+        let tail = &footer[footer.len() - tail_len..];
+        let mut p = 0usize;
+        while p + 5 <= tail.len() {
+            let kind = tail[p];
+            let len = u32::from_le_bytes(tail[p + 1..p + 5].try_into().ok()?) as usize;
+            let Some(end) = p.checked_add(5).and_then(|s| s.checked_add(len)) else {
+                return None;
+            };
+            if end > tail.len() {
+                return None;
+            }
+            if kind == FOOTER_SEC_ARCHIVE_UID {
+                let payload = &tail[p + 5..end];
+                if payload.len() != 16 {
+                    return None;
+                }
+                return Some(crate::vault::hex_bytes(payload));
+            }
+            p = end;
+        }
+        return None;
+    }
     let index = parse_footer(&footer, total_orig, flags).ok()?;
     let s = index
         .sections
@@ -833,6 +928,63 @@ fn footer_mac(footer: &[u8], key: Option<&AuraKey>) -> [u8; 32] {
     }
 }
 
+/// Версия футера для НОВОЙ записи: зашифрованный архив — v6 (футер
+/// шифруется), незашифрованный — v5 (старые версии приложения читают).
+fn footer_write_version(key: Option<&AuraKey>) -> u32 {
+    if key.is_some() {
+        FOOTER_VERSION_ENCRYPTED
+    } else {
+        FOOTER_VERSION_PLAIN
+    }
+}
+
+/// Ключ шифрования футера v6 — доменно отделён от ключа чанков.
+fn footer_key_v6(chunk_key: &AuraKey) -> [u8; 32] {
+    let key32: &[u8; 32] = chunk_key;
+    blake3::derive_key(FOOTER_V6_KEY_CONTEXT, key32)
+}
+
+/// Аудит 2026-12-13 (В-2): финализировать собранный plaintext-футер перед
+/// записью. Без ключа — как есть (v5). С ключом (v6): тело футера без
+/// открытых секций (конверт ML-KEM kind=2 + uid kind=3, `plain_ranges`)
+/// шифруется XChaCha20-Poly1305 под ключом, выведенным из ключа чанков;
+/// открытые секции остаются хвостом: `[tail_len u64 LE][nonce 24][ct][tail]`.
+/// MAC считается вызывающим по ГОТОВОМУ blob'у (encrypt-then-MAC).
+fn finalize_footer(
+    plain: &[u8],
+    plain_ranges: &[(usize, usize)],
+    key: Option<&AuraKey>,
+) -> Result<Vec<u8>, String> {
+    let Some(key) = key else {
+        return Ok(plain.to_vec());
+    };
+    // Диапазоны возрастают и не пересекаются (порядок сборки build_footer);
+    // всё вне их — шифруемое тело, сами диапазоны — открытый хвост.
+    let mut body = Vec::with_capacity(plain.len());
+    let mut tail: Vec<u8> = Vec::new();
+    let mut cursor = 0usize;
+    for &(start, end) in plain_ranges {
+        if start < cursor || end > plain.len() || start > end {
+            return Err("Внутренняя ошибка диапазонов секций футера".into());
+        }
+        body.extend_from_slice(&plain[cursor..start]);
+        tail.extend_from_slice(&plain[start..end]);
+        cursor = end;
+    }
+    body.extend_from_slice(&plain[cursor..]);
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("getrandom (footer nonce): {e}"))?;
+    let fkey = footer_key_v6(key);
+    let ct = aead_seal(&fkey, &nonce, FOOTER_V6_AAD, &body)
+        .map_err(|e| format!("шифрование футера .aura: {e}"))?;
+    let mut out = Vec::with_capacity(FOOTER_V6_OVERHEAD + body.len() + tail.len());
+    out.extend_from_slice(&(tail.len() as u64).to_le_bytes());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tail);
+    Ok(out)
+}
+
 /// Открыть индекс .aura. O(1): трейлер + футер, без сканирования данных.
 /// Возвращает также (footer_offset, footer_len) ПРИНЯТОГО трейлера
 /// (из хвоста файла или из backscan): append копирует этот footer/trailer
@@ -853,7 +1005,8 @@ pub fn open_index_secret(
         // трейлера в хвосте нет (обрыв append) — сразу обратный скан
         return open_index_backscan(&arc_path, secret);
     };
-    match open_index_trailer(path, trailer, secret) {
+    let trailer_version = trailer_version_at_tail(&arc_path);
+    match open_index_trailer(path, trailer, trailer_version, secret) {
         Ok(index) => Ok((index, trailer.0, trailer.1)),
         Err(first_err) => {
             // этап 4: обрыв append оставляет после конца архива мусор
@@ -867,6 +1020,126 @@ pub fn open_index_secret(
     }
 }
 
+/// Версия трейлера в хвосте физического файла (последнего тома).
+/// read_trailer_file уже подтвердил валидность — здесь только поле ver;
+/// при нечитаемом хвосте — plain (backscan найдёт настоящий кандидат сам).
+fn trailer_version_at_tail(path: &Path) -> u32 {
+    use std::io::{Read as _, Seek, SeekFrom};
+    let Ok(mut f) = File::open(path) else {
+        return FOOTER_VERSION_PLAIN;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return FOOTER_VERSION_PLAIN;
+    };
+    if len < TRAILER_SIZE as u64 || f.seek(SeekFrom::End(-(TRAILER_SIZE as i64))).is_err() {
+        return FOOTER_VERSION_PLAIN;
+    }
+    let mut t = [0u8; TRAILER_SIZE];
+    if f.read_exact(&mut t).is_err() {
+        return FOOTER_VERSION_PLAIN;
+    }
+    let ver = u32::from_le_bytes(t[8..12].try_into().unwrap_or([0; 4]));
+    if (FOOTER_VERSION_PLAIN..=VERSION).contains(&ver) {
+        ver
+    } else {
+        FOOTER_VERSION_PLAIN
+    }
+}
+
+/// Аудит 2026-12-13 (В-2): открыть зашифрованный футер v6. Blob:
+/// `[env_len u64 LE][nonce 24][ct][env_section]`. Ключ чанков добывается
+/// ДО разбора футера: парольный режим — Argon2 напрямую; ML-KEM — декапсуляция
+/// из открытого конверта в хвосте. MAC — по всему blob'у (как писал
+/// финализатор). Тело расшифровывается под доменно отделённым ключом;
+/// конверт приклеивается обратно в конец plaintext'а для parse_footer.
+fn open_encrypted_v6_footer(
+    blob: &[u8],
+    params: &CryptoParams,
+    secret: Option<&AuraSecret>,
+    total_orig: u64,
+    trailer_flags: u32,
+    footer_hash: &[u8; 32],
+) -> Result<AuraIndex, String> {
+    const DAMAGED: &str = "Повреждённый или подменённый индекс .aura (контрольная сумма)";
+    if blob.len() < FOOTER_V6_OVERHEAD {
+        return Err(DAMAGED.into());
+    }
+    let env_len = usize::try_from(u64::from_le_bytes(
+        blob[0..8].try_into().map_err(|_| DAMAGED.to_string())?,
+    ))
+    .map_err(|_| DAMAGED.to_string())?;
+    if env_len > blob.len().saturating_sub(8 + 24 + 16) {
+        return Err(DAMAGED.into());
+    }
+    let ct_end = blob.len() - env_len;
+    let nonce: &[u8; 24] = blob[8..32].try_into().map_err(|_| DAMAGED.to_string())?;
+    // Открытый хвост — TLV-секции подряд: конверт ML-KEM (kind=2) и uid
+    // (kind=3) в любом порядке. Ищем конверт сканом с проверкой границ.
+    let tail = &blob[ct_end..];
+    let envelope_payload: Option<&[u8]> = {
+        let mut p = 0usize;
+        let mut found = None;
+        while p + 5 <= tail.len() {
+            let kind = tail[p];
+            let len = u32::from_le_bytes(tail[p + 1..p + 5].try_into().unwrap_or([0; 4])) as usize;
+            let Some(end) = p.checked_add(5).and_then(|s| s.checked_add(len)) else {
+                break;
+            };
+            if end > tail.len() {
+                break;
+            }
+            if kind == FOOTER_SEC_CRYPTO_ENVELOPE {
+                found = Some(&tail[p + 5..end]);
+                break;
+            }
+            p = end;
+        }
+        found
+    };
+    // Ключ чанков до разбора футера (ошибки — как в chunk_crypto_ctx:
+    // «Архив запечатан: …» — неверный секрет неотличим от отсутствия).
+    let key: AuraKey = match params.mode {
+        CryptoMode::Argon2 => {
+            let pw = password_of(
+                secret
+                    .ok_or("Требуется пароль")
+                    .map_err(|e| format!("Архив запечатан: {e}"))?,
+            )
+            .map_err(|e| format!("Архив запечатан: {e}"))?;
+            derive_key(pw, params).map_err(|e| format!("Архив запечатан: {e}"))?
+        }
+        CryptoMode::MlKem768 => {
+            let sk = kem_of(
+                secret
+                    .ok_or("Требуется ML-KEM-ключ")
+                    .map_err(|e| format!("Архив запечатан: {e}"))?,
+            )
+            .map_err(|e| format!("Архив запечатан: {e}"))?;
+            let Some(payload) = envelope_payload else {
+                return Err("Архив запечатан: В архиве нет конверта ML-KEM".into());
+            };
+            crate::kem::decap_envelope(sk, &params.salt, payload)
+                .map_err(|e| format!("Архив запечатан: {e}"))?
+        }
+    };
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(
+        &footer_mac(blob, Some(&key))[..],
+        &footer_hash[..],
+    )) {
+        return Err(DAMAGED.into());
+    }
+    let fkey = footer_key_v6(&key);
+    let body = aead_open(&fkey, nonce, FOOTER_V6_AAD, &blob[32..ct_end])?;
+    let mut plain = body;
+    plain.extend_from_slice(tail);
+    let mut index = parse_footer(&plain, total_orig, trailer_flags)?;
+    index.flags = trailer_flags;
+    index.crypto = Some(params.clone());
+    index.data_offset = CRYPTO_HDR_SIZE;
+    index.crypto_key = Some(key);
+    Ok(index)
+}
+
 /// Открыть индекс по конкретному (footer_offset, footer_len, total_orig,
 /// hash, flags) — из последнего трейлера или из резервной копии (backscan).
 fn open_index_trailer(
@@ -878,6 +1151,7 @@ fn open_index_trailer(
         [u8; 32],
         u32,
     ),
+    trailer_version: u32,
     secret: Option<&AuraSecret>,
 ) -> Result<AuraIndex, String> {
     // checked_add: переполнение u64 не обходит проверку; footер обязан
@@ -905,16 +1179,45 @@ fn open_index_trailer(
     // audit_integrity закрыт). Незашифрованный — безключевой BLAKE3
     // ДО разбора (порченый футер даёт честную ошибку контрольной
     // суммы, а не ошибки парсера).
-    let crypto = if trailer_flags & FLAG_ENCRYPTED != 0 {
-        let mut hdr = [0u8; 64];
-        r.read_at(0, &mut hdr)?;
-        Some(CryptoParams::parse(&hdr).ok_or("Повреждённый индекс .aura (заголовок шифрования)")?)
-    } else {
-        if secret.is_some() {
-            return Err("Архив не зашифрован — пароль/ключ не применяются".into());
+    // Аудит 2026-12-13 (В-1): режим шифрования определяется НЕ флагом
+    // трейлера (он не аутентифицирован — снятие флага было downgrade-ом
+    // зашифрованного архива в «обычный»), а криптомагикой заголовка в
+    // начале файла. Флаг и заголовок обязаны совпадать — иначе fail-closed.
+    let mut hdr = [0u8; 64];
+    r.read_at(0, &mut hdr)?;
+    let hdr_params = CryptoParams::parse(&hdr);
+    let flag_encrypted = trailer_flags & FLAG_ENCRYPTED != 0;
+    let crypto = match (flag_encrypted, &hdr_params) {
+        (true, Some(p)) => Some(p.clone()),
+        (false, None) => {
+            if secret.is_some() {
+                return Err("Архив не зашифрован — пароль/ключ не применяются".into());
+            }
+            None
         }
-        None
+        (true, None) => {
+            return Err("Повреждённый индекс .aura (заголовок шифрования)".into());
+        }
+        (false, Some(_)) => {
+            return Err(
+                "Повреждённый индекс .aura (заголовок шифрования без флага в трейлере)".into(),
+            );
+        }
     };
+    // Аудит 2026-12-13 (В-2): v6 — футер зашифрован; ключ добывается до
+    // разбора, MAC — по blob'у, тело расшифровывается (см. helper выше).
+    if let Some(params) = &crypto {
+        if trailer_version >= FOOTER_VERSION_ENCRYPTED {
+            return open_encrypted_v6_footer(
+                &footer,
+                params,
+                secret,
+                total_orig,
+                trailer_flags,
+                &footer_hash,
+            );
+        }
+    }
     let (mac_key, index) = match &crypto {
         Some(params) => {
             // ключ чанков нужен ДО проверки MAC: конверт ML-KEM — секция
@@ -932,7 +1235,10 @@ fn open_index_trailer(
             (Some(key), index)
         }
         None => {
-            if footer_mac(&footer, None) != footer_hash {
+            if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                &footer_mac(&footer, None)[..],
+                &footer_hash[..],
+            )) {
                 return Err("Повреждённый или подменённый индекс .aura (контрольная сумма)".into());
             }
             let mut index = parse_footer(&footer, total_orig, trailer_flags)?;
@@ -941,7 +1247,12 @@ fn open_index_trailer(
         }
     };
 
-    if crypto.is_some() && footer_mac(&footer, mac_key.as_ref()) != footer_hash {
+    if crypto.is_some()
+        && !bool::from(subtle::ConstantTimeEq::ct_eq(
+            &footer_mac(&footer, mac_key.as_ref())[..],
+            &footer_hash[..],
+        ))
+    {
         return Err("Повреждённый или подменённый индекс .aura (контрольная сумма)".into());
     }
     Ok(index)
@@ -1017,7 +1328,14 @@ fn open_index_backscan(
             }
             attempts += 1;
             footer_budget -= fl;
-            if let Ok(idx) = open_index_trailer(path, (fo, fl, tot, hash, flags), secret) {
+            let cand_version = u32::from_le_bytes(t[8..12].try_into().unwrap_or([0; 4]));
+            if let Ok(mut idx) =
+                open_index_trailer(path, (fo, fl, tot, hash, flags), cand_version, secret)
+            {
+                // Аудит 2026-12-13 (В-3): диагностика восстановления —
+                // UI показывает предупреждение (обрезка хвоста не должна
+                // выглядеть как обычный успех).
+                idx.recovered_trailer = true;
                 // (fo, fl) — принятый трейлер; append сохранит tail и
                 // запишет этот индекс новой резервной копией.
                 return Ok((idx, fo, fl));
@@ -1411,6 +1729,8 @@ fn parse_footer(footer: &[u8], total_orig: u64, flags: u32) -> Result<AuraIndex,
         total_orig,
         crypto: None,
         crypto_key: None,
+        recovered_trailer: false,
+        footer_version: ver,
     })
 }
 
@@ -2220,13 +2540,17 @@ const CRYPTO_MAGIC: &[u8; 8] = b"AURACR01";
 /// v2 (Раунд 58 (33)): ML-KEM-768 режим.
 const CRYPTO_MAGIC_V2: &[u8; 8] = b"AURACR02";
 /// KDF limits: memory ceiling 256 MiB and aggregate work ceiling 1 GiB-pass.
+/// Аудит 2026-12-13 (В-7): добавлен пол приёма (8 МиБ) и урезан потолок
+/// времени — крафтовый заголовок не должен превращать открытие архива в
+/// многоминутный/гигабайтный Argon2.
 const AURA_ARGON2_MAX_MEMORY_KIB: u32 = 256 * 1024;
-const AURA_ARGON2_MAX_TIME_COST: u32 = 16;
+const AURA_ARGON2_MIN_MEMORY_KIB: u32 = 8 * 1024;
+const AURA_ARGON2_MAX_TIME_COST: u32 = 8;
 const AURA_ARGON2_MAX_PARALLELISM: u32 = 4;
 const AURA_ARGON2_MAX_WORK_KIB_PASSES: u64 = 1024 * 1024;
 
 fn argon2_costs_within_budget(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> bool {
-    if m_cost_kib == 0
+    if m_cost_kib < AURA_ARGON2_MIN_MEMORY_KIB
         || t_cost == 0
         || p_cost == 0
         || m_cost_kib > AURA_ARGON2_MAX_MEMORY_KIB
@@ -2279,9 +2603,10 @@ impl CryptoParams {
             mode,
             salt,
             nonce_base,
-            // OWASP: 19 МиБ, t=2, p=1
-            m_cost_kib: 19456,
-            t_cost: 2,
+            // Аудит 2026-12-13 (В-7): было 19 МиБ/t=2 (нижняя граница
+            // OWASP) — поднято до 64 МиБ/t=3 с запасом под GPU-перебор.
+            m_cost_kib: 65536,
+            t_cost: 3,
             p_cost: 1,
         })
     }
@@ -3639,6 +3964,14 @@ struct CryptoPlan {
 }
 
 fn plan_password(pw: &str) -> Result<CryptoPlan, String> {
+    // Аудит 2026-12-13 (Н-5): пустой пароль — известная секрета нет,
+    // такой архив нельзя создавать (fail-closed).
+    if pw.is_empty() {
+        return Err(
+            "Пустой пароль не поддерживается: укажите пароль или создайте архив без шифрования"
+                .into(),
+        );
+    }
     let params = CryptoParams::new()?; // Argon2
     let key = derive_key(pw, &params)?;
     Ok(CryptoPlan {
@@ -3758,7 +4091,15 @@ fn compress_aura_dedup_impl(
         kind: FOOTER_SEC_CRYPTO_ENVELOPE,
         payload: payload.clone(),
     });
-    let footer = build_footer(&packed.files, &packed.chunks, &[], carried_env.as_slice())?;
+    let pack_key = crypto_ctx.as_ref().map(|(k, _)| k);
+    let (footer_plain, env_range) = build_footer(
+        &packed.files,
+        &packed.chunks,
+        &[],
+        carried_env.as_slice(),
+        footer_write_version(pack_key),
+    )?;
+    let footer = finalize_footer(&footer_plain, &env_range, pack_key)?;
     let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(packed.end_pos));
     let mut save_progress = SaveProgress::new(
@@ -3776,13 +4117,14 @@ fn compress_aura_dedup_impl(
     let footer_offset = packed.end_pos;
     profiled_write_with_progress(&mut out_f, &footer, &mut output_pos, 0, &mut save_progress)
         .map_err(|e| e.to_string())?;
-    let footer_hash = footer_mac(&footer, crypto_ctx.as_ref().map(|(k, _)| k));
+    let footer_hash = footer_mac(&footer, pack_key);
     let trailer = build_trailer(
         footer.len() as u64,
         footer_offset,
         total_orig,
         &footer_hash,
         flags,
+        footer_write_version(pack_key),
     )?;
     profiled_write_with_progress(&mut out_f, &trailer, &mut output_pos, 0, &mut save_progress)
         .map_err(|e| e.to_string())?;
@@ -4457,7 +4799,15 @@ fn compress_aura_pw_m(
         kind: FOOTER_SEC_CRYPTO_ENVELOPE,
         payload: payload.clone(),
     });
-    let footer = build_footer(&packed.files, &packed.chunks, &[], carried_env.as_slice())?;
+    let pack_key = crypto_ctx.as_ref().map(|(k, _)| k);
+    let (footer_plain, env_range) = build_footer(
+        &packed.files,
+        &packed.chunks,
+        &[],
+        carried_env.as_slice(),
+        footer_write_version(pack_key),
+    )?;
+    let footer = finalize_footer(&footer_plain, &env_range, pack_key)?;
     let save_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let save_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(packed.end_pos));
     let mut save_progress = SaveProgress::new(
@@ -4475,13 +4825,14 @@ fn compress_aura_pw_m(
     let footer_offset = packed.end_pos;
     profiled_write_with_progress(&mut out_f, &footer, &mut output_pos, 0, &mut save_progress)
         .map_err(|e| e.to_string())?;
-    let footer_hash = footer_mac(&footer, crypto_ctx.as_ref().map(|(k, _)| k));
+    let footer_hash = footer_mac(&footer, pack_key);
     let trailer = build_trailer(
         footer.len() as u64,
         footer_offset,
         total_orig,
         &footer_hash,
         flags,
+        footer_write_version(pack_key),
     )?;
     profiled_write_with_progress(&mut out_f, &trailer, &mut output_pos, 0, &mut save_progress)
         .map_err(|e| e.to_string())?;
@@ -4566,12 +4917,15 @@ fn prepare_append(
     // The accepted footer may be behind an interrupted append tail.
     f.seek(SeekFrom::Start(fo)).map_err(|e| e.to_string())?;
     f.read_exact(&mut footer).map_err(|e| e.to_string())?;
+    // Футер копируется байт-в-байт — версия трейлера обязана совпадать
+    // с версией скопированного футера (v5 plain или v6 blob).
     let trailer = build_trailer(
         fl,
         fo,
         index.total_orig,
         &footer_mac(&footer, key),
         index.flags,
+        index.footer_version,
     )?;
     if f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())? != file_len {
         return Err("Архив .aura изменился во время append".into());
@@ -4660,7 +5014,14 @@ fn finish_footer_only_append(
         merged_chunks[i].offset = off;
     }
     let total_orig = total_original_size(&merged_files)?;
-    let footer = build_footer(&merged_files, &merged_chunks, &tombstones, carried)?;
+    let (footer_plain, env_range) = build_footer(
+        &merged_files,
+        &merged_chunks,
+        &tombstones,
+        carried,
+        footer_write_version(key),
+    )?;
+    let footer = finalize_footer(&footer_plain, &env_range, key)?;
     let footer_hash = footer_mac(&footer, key);
     let trailer = build_trailer(
         footer.len() as u64,
@@ -4668,6 +5029,7 @@ fn finish_footer_only_append(
         total_orig,
         &footer_hash,
         index.flags,
+        footer_write_version(key),
     )?;
     let mut a = File::options()
         .append(true)
@@ -4709,8 +5071,27 @@ fn append_aura_dedup(
     let fec = index.flags & FLAG_HAS_FEC != 0;
 
     // 0-1) сохранить crash-tail, добавить резервную копию и fsync
-    let (nonce_start_index, old_trailer, sink_start) =
+    let (base_nonce, old_trailer, sink_start) =
         prepare_append(path, &index, (fo, fl), crypto.as_ref().map(|(k, _)| k))?;
+    // Аудит 2026-12-13 (В-3): свежий случайный префикс nonce-пространства на
+    // каждый append. После внешней обрезки + backscan file_len возвращается к
+    // старому значению, поэтому один `file_len + chunk_count` не защищает от
+    // повторного использования диапазона nonce. Префикс хранится в футере
+    // (зашифрованном/MAC-защищённом) — он аутентифицирован и переживает append.
+    let mut nonce_prefix = [0u8; 8];
+    getrandom::getrandom(&mut nonce_prefix).map_err(|e| format!("getrandom (nonce prefix): {e}"))?;
+    let nonce_prefix_u64 = u64::from_le_bytes(nonce_prefix);
+    let mut sections: Vec<FooterSection> = index
+        .sections
+        .iter()
+        .filter(|s| s.kind != FOOTER_SEC_NONCE_PREFIX)
+        .cloned()
+        .collect();
+    sections.push(FooterSection {
+        kind: FOOTER_SEC_NONCE_PREFIX,
+        payload: nonce_prefix_u64.to_le_bytes().to_vec(),
+    });
+    let nonce_start_index = base_nonce.wrapping_add(nonce_prefix_u64);
 
     if new_entries.is_empty() {
         // удаление-only: перезапись футера на месте (чанки не трогаем);
@@ -4815,8 +5196,17 @@ fn append_aura_dedup(
         remove,
         &names.iter().copied().collect::<Vec<_>>(),
     );
-    let footer = build_footer(&merged_files, &merged_chunks, &tombstones, &index.sections)?;
-    let footer_hash = footer_mac(&footer, index.crypto_key.as_ref());
+    let append_key = index.crypto_key.as_ref();
+    // Аудит 2026-12-13 (В-3): в футер пишется свежий префикс nonce-пространства.
+    let (footer_plain, env_range) = build_footer(
+        &merged_files,
+        &merged_chunks,
+        &tombstones,
+        &sections,
+        footer_write_version(append_key),
+    )?;
+    let footer = finalize_footer(&footer_plain, &env_range, append_key)?;
+    let footer_hash = footer_mac(&footer, append_key);
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
         footer.len() as u64,
@@ -4824,6 +5214,7 @@ fn append_aura_dedup(
         total_orig,
         &footer_hash,
         new_flags,
+        footer_write_version(append_key),
     )?;
     {
         let mut a = File::options()
@@ -5024,8 +5415,27 @@ pub fn append_aura_secret_m_with_removals(
     let crypto: Option<(AuraKey, [u8; 24])> = resolve_index_key(&index, secret)?;
 
     // 0-1) сохранить crash-tail, добавить резервную копию и fsync
-    let (nonce_start_index, old_trailer, sink_start) =
+    let (base_nonce, old_trailer, sink_start) =
         prepare_append(path, &index, (fo, fl), crypto.as_ref().map(|(k, _)| k))?;
+    // Аудит 2026-12-13 (В-3): свежий случайный префикс nonce-пространства на
+    // каждый append. После внешней обрезки + backscan file_len возвращается к
+    // старому значению, поэтому один `file_len + chunk_count` не защищает от
+    // повторного использования диапазона nonce. Префикс хранится в футере
+    // (зашифрованном/MAC-защищённом) — он аутентифицирован и переживает append.
+    let mut nonce_prefix = [0u8; 8];
+    getrandom::getrandom(&mut nonce_prefix).map_err(|e| format!("getrandom (nonce prefix): {e}"))?;
+    let nonce_prefix_u64 = u64::from_le_bytes(nonce_prefix);
+    let mut sections: Vec<FooterSection> = index
+        .sections
+        .iter()
+        .filter(|s| s.kind != FOOTER_SEC_NONCE_PREFIX)
+        .cloned()
+        .collect();
+    sections.push(FooterSection {
+        kind: FOOTER_SEC_NONCE_PREFIX,
+        payload: nonce_prefix_u64.to_le_bytes().to_vec(),
+    });
+    let nonce_start_index = base_nonce.wrapping_add(nonce_prefix_u64);
 
     // 2) новые чанки — в конец файла, после резервных копий
     // FEC-блоки есть только если они есть у исходного архива (этап 5):
@@ -5095,8 +5505,17 @@ pub fn append_aura_secret_m_with_removals(
         &remove,
         &names.iter().copied().collect::<Vec<_>>(),
     );
-    let footer = build_footer(&merged_files, &merged_chunks, &tombstones, &index.sections)?;
-    let footer_hash = footer_mac(&footer, index.crypto_key.as_ref());
+    let append_key = index.crypto_key.as_ref();
+    // Аудит 2026-12-13 (В-3): в футер пишется свежий префикс nonce-пространства.
+    let (footer_plain, env_range) = build_footer(
+        &merged_files,
+        &merged_chunks,
+        &tombstones,
+        &sections,
+        footer_write_version(append_key),
+    )?;
+    let footer = finalize_footer(&footer_plain, &env_range, append_key)?;
+    let footer_hash = footer_mac(&footer, append_key);
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
         footer.len() as u64,
@@ -5104,6 +5523,7 @@ pub fn append_aura_secret_m_with_removals(
         total_orig,
         &footer_hash,
         new_flags,
+        footer_write_version(append_key),
     )?;
     {
         let mut a = File::options()
@@ -5296,8 +5716,16 @@ pub fn gc_aura_secret(
         } else {
             0
         };
-    let footer = build_footer(&new_files, &packed.chunks, &[], carried_env.as_slice())?;
-    let footer_hash = footer_mac(&footer, crypto_ctx.as_ref().map(|(k, _)| k));
+    let rebuild_key = crypto_ctx.as_ref().map(|(k, _)| k);
+    let (footer_plain, env_range) = build_footer(
+        &new_files,
+        &packed.chunks,
+        &[],
+        carried_env.as_slice(),
+        footer_write_version(rebuild_key),
+    )?;
+    let footer = finalize_footer(&footer_plain, &env_range, rebuild_key)?;
+    let footer_hash = footer_mac(&footer, rebuild_key);
     let footer_offset = packed.end_pos;
     let trailer = build_trailer(
         footer.len() as u64,
@@ -5305,6 +5733,7 @@ pub fn gc_aura_secret(
         total_orig,
         &footer_hash,
         flags,
+        footer_write_version(rebuild_key),
     )?;
     {
         let mut out_f = File::options()
@@ -5425,7 +5854,7 @@ fn resolve_index_key(
         let Some((fk, base)) = fresh else {
             return Err("Повреждённый индекс .aura (шифрование)".into());
         };
-        if fk.as_slice() != k.as_slice() {
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(fk.as_slice(), k.as_slice())) {
             return Err("Неверный пароль или ключ не открывает архив".into());
         }
         return Ok(Some((k.clone(), base)));
@@ -5685,6 +6114,10 @@ pub fn extract_aura_secret(
     secret: Option<&AuraSecret>,
 ) -> Result<(), String> {
     let root = SafeDir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Отмена: report_progress лишь уведомляет UI — прерывать работу обязаны
+    // сами пути извлечения (раньше проверок здесь не было, и «Отмена» в окне
+    // прогресса SFX/приложения не останавливала распаковку).
+    let reporter = ProgressReporter::capture();
     // этап 6: дедуп — чанки нужны в произвольном порядке (кэш по требованию)
     if index.flags & FLAG_HAS_DEDUP != 0 {
         return extract_aura_dedup(path, &root, index, secret);
@@ -5726,12 +6159,20 @@ pub fn extract_aura_secret(
         // OutFile удаляются своим Drop как временные.
         let (fin_tx, fin_rx) =
             std::sync::mpsc::sync_channel::<(String, std::result::Result<OutFile, String>)>(256);
+        let fin_reporter = reporter.clone();
         let finisher = s.spawn(move || -> Result<(), String> {
             let mut first_err: Option<String> = None;
             while let Ok((name, res)) = fin_rx.recv() {
                 match res {
                     Ok(out) => {
-                        if let Err(e) = out.finish() {
+                        // Отмена: очередь дренируем, но новые файлы не
+                        // коммитим (OutFile в Drop удаляет временный файл).
+                        if fin_reporter.is_cancelled() {
+                            drop(out);
+                            if first_err.is_none() {
+                                first_err = Some("Операция отменена".to_string());
+                            }
+                        } else if let Err(e) = out.finish() {
                             if first_err.is_none() {
                                 first_err = Some(format!("{name}: {e}"));
                             }
@@ -5771,6 +6212,7 @@ pub fn extract_aura_secret(
             let used_chunks = used_chunks.clone();
             let permit_rx = permit_rx.clone();
             let permit_tx = permit_tx.clone();
+            let reporter = reporter.clone();
             // CORE-04: один дескриптор файла на поток вместо File::open
             // на каждый чанк
             let mut fh = match super::volumes::AuraReader::open(path) {
@@ -5787,6 +6229,11 @@ pub fn extract_aura_secret(
                     break;
                 }
                 let permit = ExtractChunkPermit::new(permit_tx.clone());
+                // Проверка после permit: break без permit потерял бы токен
+                // бюджета, и ждущие воркеры не проснулись бы никогда.
+                if reporter.is_cancelled() {
+                    break;
+                }
                 let i = next_chunk.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= chunk_total {
                     drop(permit);
@@ -5811,6 +6258,9 @@ pub fn extract_aura_secret(
 
         let mut ordered = OrderedExtractChunks::new(used_chunks.as_slice(), rx);
         for f in &index.files {
+            if reporter.is_cancelled() {
+                return Err("Операция отменена".to_string());
+            }
             if f.is_dir {
                 continue;
             }
@@ -5827,6 +6277,9 @@ pub fn extract_aura_secret(
                 Some(new_out_file(&root, &f.name, f.mtime_ft)?)
             };
             for r in &f.refs {
+                if reporter.is_cancelled() {
+                    return Err("Операция отменена".to_string());
+                }
                 if r.len == 0 {
                     continue;
                 }
@@ -5910,8 +6363,12 @@ fn extract_aura_dedup(
     let mut fh = super::volumes::AuraReader::open(path)?;
     const CACHE_CAP: usize = 160 * 1024 * 1024;
     let mut cache = FifoChunkCache::new(CACHE_CAP);
+    let reporter = ProgressReporter::capture();
 
     for f in &index.files {
+        if reporter.is_cancelled() {
+            return Err("Операция отменена".to_string());
+        }
         if f.is_dir {
             continue;
         }
@@ -5928,6 +6385,9 @@ fn extract_aura_dedup(
             Some(new_out_file(root, &f.name, f.mtime_ft)?)
         };
         for r in &f.refs {
+            if reporter.is_cancelled() {
+                return Err("Операция отменена".to_string());
+            }
             if r.len == 0 {
                 continue;
             }
@@ -6136,6 +6596,7 @@ pub fn extract_selected_aura_secret(
         Result<zeroize::Zeroizing<Vec<u8>>, String>,
     )>(worker_count * 2);
     let mut fh = crate::volumes::AuraReader::open(path)?;
+    let reporter = ProgressReporter::capture();
     std::thread::scope(|s| {
         for _ in 0..worker_count {
             let tx = tx.clone();
@@ -6146,6 +6607,7 @@ pub fn extract_selected_aura_secret(
             let first_error = &first_error;
             let offsets = &offsets;
             let crypto = &crypto;
+            let reporter = &reporter;
             s.spawn(move || {
                 let mut fh = match crate::volumes::AuraReader::open(path) {
                     Ok(f) => f,
@@ -6158,7 +6620,7 @@ pub fn extract_selected_aura_secret(
                     }
                 };
                 loop {
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) || reporter.is_cancelled() {
                         break;
                     }
                     let k = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6300,6 +6762,9 @@ pub fn extract_selected_aura_secret(
             let mut pending: std::collections::HashSet<usize> =
                 need_chunks.iter().copied().collect();
             for f in &need {
+                if reporter.is_cancelled() {
+                    return Err("Операция отменена".to_string());
+                }
                 if f.is_dir {
                     continue;
                 }
@@ -6316,6 +6781,9 @@ pub fn extract_selected_aura_secret(
                     Some(new_out_file(&root, &f.name, f.mtime_ft)?)
                 };
                 for r in &f.refs {
+                    if reporter.is_cancelled() {
+                        return Err("Операция отменена".to_string());
+                    }
                     if r.len == 0 {
                         continue;
                     }
@@ -6369,6 +6837,9 @@ pub fn extract_selected_aura_secret(
                             }
                         }
                         if !cache.map.contains_key(&ci) {
+                            if reporter.is_cancelled() {
+                                return Err("Операция отменена".to_string());
+                            }
                             // Воркеры недоступны/завершились (или результат потерян):
                             // синхронно читаем сами. Дубль воркера позже придёт в
                             // канал и будет отброшен writer-дренажом с release резерва.
@@ -6877,6 +7348,53 @@ mod tests {
     }
 
     #[test]
+    fn extract_cancel_check_stops_extraction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let d = tmp_dir("extract_cancel");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("big.bin"), rnd_payload(8 * 1024 * 1024, 7)).unwrap();
+        let arc = d.join("payload.aura");
+        compress_aura(std::slice::from_ref(&src), &arc, 4).unwrap();
+        let (index, _, _) = open_index(&arc).unwrap();
+
+        // «Отмена» с самого старта: оба пути извлечения обязаны остановиться
+        // с «Операция отменена» и не создать файл (раньше проверки отмены в
+        // извлечении не было — окно прогресса жмало отмену впустую).
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let check = cancelled.clone();
+        let session = aura_arc::progress::ProgressSession::with_cancel_check(
+            Arc::new(|_| {}),
+            Some(Arc::new(move || check.load(Ordering::SeqCst))),
+        );
+        let _scope = session.enter();
+
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let res = extract_aura(&arc, &out, &index, None);
+        assert_eq!(res.err().as_deref(), Some("Операция отменена"));
+        assert!(
+            !out.join("src").join("big.bin").exists(),
+            "отменённое извлечение не должно создавать файл"
+        );
+
+        let file_idx = index
+            .files
+            .iter()
+            .position(|f| f.name.ends_with("big.bin"))
+            .expect("big.bin в индексе") as u32;
+        let out2 = d.join("out2");
+        std::fs::create_dir_all(&out2).unwrap();
+        let res2 = extract_selected_aura(&arc, &out2, &index, &[file_idx], None);
+        assert_eq!(res2.err().as_deref(), Some("Операция отменена"));
+        assert!(!out2.join("src").join("big.bin").exists());
+        drop(_scope);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn aura_roundtrip_list_extract_selected() {
         let d = tmp_dir("rt");
         let src = d.join("src");
@@ -6954,8 +7472,15 @@ mod hostile_tests {
         let mut out: Vec<u8> = bytes[..foff as usize].to_vec();
         out.extend_from_slice(&footer);
         let fh = blake3::hash(&footer);
-        let trailer = build_trailer(footer.len() as u64, foff, total_orig, fh.as_bytes(), 0)
-            .expect("valid test trailer");
+        let trailer = build_trailer(
+            footer.len() as u64,
+            foff,
+            total_orig,
+            fh.as_bytes(),
+            0,
+            FOOTER_VERSION_PLAIN,
+        )
+        .expect("valid test trailer");
         out.extend_from_slice(&trailer);
         let p = orig.parent().unwrap().join("hostile.aura");
         std::fs::write(&p, &out).unwrap();
@@ -7013,7 +7538,9 @@ mod hostile_tests {
             mtime_ft: None,
             refs: Vec::new(),
         };
-        let footer = build_footer(&[file], &[], &[], &[]).expect("bounded footer");
+        let footer = build_footer(&[file], &[], &[], &[], FOOTER_VERSION_PLAIN)
+            .expect("bounded footer")
+            .0;
         let index = parse_footer(&footer, 0, 0).expect("index parser");
         assert_eq!(index.files.len(), 1);
         assert_eq!(index.files[0].name, "empty.txt");
@@ -7030,7 +7557,9 @@ mod hostile_tests {
             mtime_ft: None,
             refs: Vec::new(),
         };
-        let footer = build_footer(&[file], &[], &[], &[]).unwrap();
+        let footer = build_footer(&[file], &[], &[], &[], FOOTER_VERSION_PLAIN)
+            .unwrap()
+            .0;
         assert!(parse_footer(&footer, 0, 0).is_ok());
         assert!(parse_footer(&footer, 1, 0).is_err());
 
@@ -7044,6 +7573,7 @@ mod hostile_tests {
             0,
             blake3::hash(&footer).as_bytes(),
             0,
+            FOOTER_VERSION_PLAIN,
         )
         .unwrap();
         assert!(read_trailer(&trailer).is_some());
@@ -7393,13 +7923,20 @@ mod hostile_tests {
     #[test]
     fn hostile_trailer_footer_len_is_rejected_by_parser() {
         let fh = blake3::hash(b"x");
-        let too_big =
-            build_trailer(MAX_AURA_FOOTER_BYTES as u64 + 1, 0, 0, fh.as_bytes(), 0).unwrap();
+        let too_big = build_trailer(
+            MAX_AURA_FOOTER_BYTES as u64 + 1,
+            0,
+            0,
+            fh.as_bytes(),
+            0,
+            FOOTER_VERSION_PLAIN,
+        )
+        .unwrap();
         assert!(
             read_trailer(&too_big).is_none(),
             "футер больше лимита не должен приниматься"
         );
-        let too_small = build_trailer(19, 0, 0, fh.as_bytes(), 0).unwrap();
+        let too_small = build_trailer(19, 0, 0, fh.as_bytes(), 0, FOOTER_VERSION_PLAIN).unwrap();
         assert!(
             read_trailer(&too_small).is_none(),
             "футер короче минимума не должен приниматься"
@@ -7414,7 +7951,9 @@ mod hostile_tests {
         let arc = d.join("hostile.aura");
         let mut bytes = vec![0u8; 4096];
         let fh = blake3::hash(&bytes);
-        bytes.extend_from_slice(&build_trailer(1024 * 1024, 0, 0, fh.as_bytes(), 0).unwrap());
+        bytes.extend_from_slice(
+            &build_trailer(1024 * 1024, 0, 0, fh.as_bytes(), 0, FOOTER_VERSION_PLAIN).unwrap(),
+        );
         std::fs::write(&arc, &bytes).unwrap();
         assert!(
             read_archive_uid(&arc).is_none(),
@@ -7922,8 +8461,10 @@ mod append_tests {
             &[],
             &["gone.txt".to_string()],
             &[env],
+            FOOTER_VERSION_PLAIN,
         )
-        .unwrap();
+        .unwrap()
+        .0;
         let index = parse_footer(&footer, 0, 0).expect("парсер v5");
         assert!(index.files.is_empty(), "tombstoned запись вычеркнута");
         assert_eq!(index.tombstones, vec!["gone.txt".to_string()]);
@@ -7935,11 +8476,21 @@ mod append_tests {
             kind: FOOTER_SEC_CRYPTO_ENVELOPE,
             payload: vec![0xAA, 0xBB, 0xCC, 0xDD],
         };
-        let footer_bad = build_footer(std::slice::from_ref(&file0), &[], &[], &[bad]).unwrap();
+        let footer_bad = build_footer(
+            std::slice::from_ref(&file0),
+            &[],
+            &[],
+            &[bad],
+            FOOTER_VERSION_PLAIN,
+        )
+        .unwrap()
+        .0;
         assert!(parse_footer(&footer_bad, 0, 0).is_err());
 
         // обратная совместимость: футер без секций с версией 4 читается
-        let plain = build_footer(&[file0], &[], &[], &[]).unwrap();
+        let plain = build_footer(&[file0], &[], &[], &[], FOOTER_VERSION_PLAIN)
+            .unwrap()
+            .0;
         let mut v4 = plain.clone();
         v4[8..12].copy_from_slice(&4u32.to_le_bytes());
         assert!(parse_footer(&v4, 0, 0).is_ok());
@@ -8305,9 +8856,18 @@ mod append_tests {
                 .last()
                 .and_then(|chunk| chunk.nonce_index)
                 .expect("retry chunk has a v4 nonce");
+            // Аудит 2026-12-13 (В-3): после отката + повтора append nonce должен
+            // НЕ ПОВТОРЯТЬ ни nonce отменённого чанка, ни nonce уже существующих
+            // чанков. Случайный префикс не гарантирует строгого возрастания, но
+            // гарантирует отсутствие коллизий (вероятность 2^-64 на пару аппендов).
+            let old_nonces: std::collections::HashSet<u64> = before
+                .chunks
+                .iter()
+                .filter_map(|c| c.nonce_index)
+                .collect();
             assert!(
-                retry_nonce > failed_nonce,
-                "{label}: nonce range was reused"
+                retry_nonce != failed_nonce && !old_nonces.contains(&retry_nonce),
+                "{label}: nonce range was reused after rollback"
             );
             verify_aura(&arc, &retried, Some("pw"))
                 .unwrap_or_else(|error| panic!("{label}: verification failed: {error}"));

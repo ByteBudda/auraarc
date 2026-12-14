@@ -201,6 +201,20 @@ pub fn find_volumes(any_path: &Path) -> Result<(Vec<(PathBuf, u64)>, u32), Strin
     Ok((vols, known))
 }
 
+/// Раунд 59 (10.4a): исходный набор готового .aura для SFX из готового
+/// архива — одиночный файл сам по себе; любой том набора — все тома
+/// по порядку 1..N (непрерывность проверяет `find_volumes`).
+pub fn aura_source_volumes(path: &Path) -> Result<Vec<PathBuf>, String> {
+    if parse_volume_name(path).is_some() {
+        let (vols, _) = find_volumes(path)?;
+        Ok(vols.into_iter().map(|(p, _)| p).collect())
+    } else if path.is_file() {
+        Ok(vec![path.to_path_buf()])
+    } else {
+        Err(format!("{}: файл не найден", path.display()))
+    }
+}
+
 /// Для многотомника вернуть путь ПОСЛЕДНЕГО тома (там трейлер/футер);
 /// для обычного .aura — путь без изменений. Ошибки набора томов
 /// всплывают отсюда же.

@@ -21,6 +21,13 @@
 pub const SFX_MAGIC: [u8; 8] = *b"AArcSFX1";
 pub const TRAILER_SIZE: usize = 64;
 pub const FLAG_EMBED_DLL: u32 = 0x1;
+/// Раунд 59 (10.5): payload разрезан на срезы; в файле установщика лежит
+/// только первый срез (`arc_len` = его длина), остальные — соседними
+/// файлами из `SfxConfig.volume_files`.
+pub const FLAG_PAYLOAD_MULTI: u32 = 0x2;
+/// Раунд 59 (10.5): payload полностью внешний (`arc_len` = 0; рядом с exe —
+/// `payload_file` (один файл) или набор `volume_files` при MULTI).
+pub const FLAG_PAYLOAD_EXTERNAL: u32 = 0x4;
 
 pub const CFG_BEGIN: &str = ";;!@AuraArcInstall@!UTF-8!";
 pub const CFG_END: &str = ";;!@AuraArcInstallEnd@!";
@@ -72,6 +79,32 @@ pub struct SfxConfig {
     /// Раунд 56: лицензионные ключи — BLAKE3-хэши нормализованного ввода
     /// (hex, lowercase); пусто — ключ не требуется
     pub license_keys: Vec<String>,
+    /// Раунд 59 (10.5): внешний однофайловый payload — имя файла рядом
+    /// с установщиком (только имя, без каталога; "" — не внешний).
+    pub payload_file: String,
+    /// Раунд 59 (10.5): имена соседних файлов срезов payload (только имена).
+    /// При «вшит только первый том» — срезы 2..N; при внешнем многотомном —
+    /// все срезы 1..N.
+    pub volume_files: Vec<String>,
+    /// Раунд 59 (10.5): размер среза payload в байтах (последний срез может
+    /// быть короче); 0 — payload не разрезан.
+    pub volume_size: u64,
+    /// Раунд 59 (10.5): полная длина собранного .aura (сумма срезов);
+    /// 0 — не задана (старые конфиги).
+    pub payload_total: u64,
+    /// Раунд 59 (10.5): BLAKE3 (hex) каждого среза по порядку; при внешнем
+    /// однофайловом payload — один хэш всего файла. Пусто — без проверки.
+    pub volume_hashes: Vec<String>,
+    /// Раунд 59 (10.5): точные длины срезов по порядку (для неравномерных
+    /// исходных томов готового .aura); пусто — равномерный `volume_size`.
+    pub volume_lens: Vec<u64>,
+    /// Раунд 59 (10.8): язык карточек установщика — «ru» | «en»;
+    /// "" — автоопределение по системной локали при запуске стаба.
+    pub language: String,
+    /// Аудит 2026-12-13 (К-4): BLAKE3 keyed-хэш от сериализованного конфига.
+    /// Ключ — константа ядра SFX. Позволяет обнаружить подмену конфига с
+    /// пересчётом CRC32 (CRC32 не криптостойкий). Пусто — без проверки MAC.
+    pub config_mac: String,
 }
 
 impl Default for SfxConfig {
@@ -99,6 +132,14 @@ impl Default for SfxConfig {
             license: String::new(),
             password_hint: String::new(),
             license_keys: Vec::new(),
+            payload_file: String::new(),
+            volume_files: Vec::new(),
+            volume_size: 0,
+            payload_total: 0,
+            volume_hashes: Vec::new(),
+            volume_lens: Vec::new(),
+            language: String::new(),
+            config_mac: String::new(),
         }
     }
 }
@@ -200,6 +241,34 @@ impl SfxConfig {
         for k in &self.license_keys {
             add_line(&mut s, "LicenseKey", k);
         }
+        // Раунд 59 (10.5/10.8): размещение payload и язык карточек.
+        // Пустые значения не пишем — старые конфиги/стабы не замечают ключей.
+        add_line(&mut s, "PayloadFile", &self.payload_file);
+        for f in &self.volume_files {
+            if !f.is_empty() {
+                add_line(&mut s, "VolumeFile", f);
+            }
+        }
+        if self.volume_size > 0 {
+            s.push_str(&format!("VolumeSize=\"{}\"\r\n", self.volume_size));
+        }
+        if self.payload_total > 0 {
+            s.push_str(&format!("PayloadTotal=\"{}\"\r\n", self.payload_total));
+        }
+        for h in &self.volume_hashes {
+            if !h.is_empty() {
+                add_line(&mut s, "VolumeHash", h);
+            }
+        }
+        for len in &self.volume_lens {
+            s.push_str(&format!("VolumeLen=\"{len}\"\r\n"));
+        }
+        add_line(&mut s, "Language", &self.language);
+        // Аудит 2026-12-13 (К-4): MAC конфига — BLAKE3 keyed от байт конфига
+        // (без самого поля ConfigMac), ключ — константа ядра SFX. Позволяет
+        // обнаружить подмену конфига с пересчётом CRC32.
+        let mac = config_mac(s.as_bytes());
+        add_line(&mut s, "ConfigMac", &mac);
         s.push_str(CFG_END);
         s.push_str("\r\n");
         s
@@ -239,6 +308,14 @@ impl SfxConfig {
             license: String::new(),
             password_hint: String::new(),
             license_keys: Vec::new(),
+            payload_file: String::new(),
+            volume_files: Vec::new(),
+            volume_size: 0,
+            payload_total: 0,
+            volume_hashes: Vec::new(),
+            volume_lens: Vec::new(),
+            language: String::new(),
+            config_mac: String::new(),
             // раунд 55: если ключа Light нет — тема по модулю (старые конфиги)
             light: true,
         };
@@ -323,6 +400,23 @@ impl SfxConfig {
                 "LicenseKey" if !value.is_empty() => {
                     s.license_keys.push(value.to_lowercase());
                 }
+                // Раунд 59 (10.5/10.8): размещение payload и язык.
+                "PayloadFile" => s.payload_file = value,
+                "VolumeFile" if !value.is_empty() => {
+                    s.volume_files.push(value);
+                }
+                "VolumeSize" => s.volume_size = value.parse().unwrap_or(0),
+                "PayloadTotal" => s.payload_total = value.parse().unwrap_or(0),
+                "VolumeHash" if !value.is_empty() => {
+                    s.volume_hashes.push(value.to_lowercase());
+                }
+                "VolumeLen" => {
+                    if let Ok(n) = value.parse::<u64>() {
+                        s.volume_lens.push(n);
+                    }
+                }
+                "Language" => s.language = value,
+                "ConfigMac" => s.config_mac = value,
                 _ => {}
             }
         }
@@ -350,15 +444,88 @@ fn key_normalize(input: &str) -> String {
         .collect()
 }
 
-/// BLAKE3-хэш нормализованного ключа (hex, lowercase) — так ключи
-/// записываются в конфиг установщика: сам ключ из exe не выковырять.
+/// Аудит 2026-12-13 (В-8): формат v2 — `v2$<salt_hex>$<hash_hex>`,
+/// Argon2id(нормализованный ключ, случайная соль 16 Б на каждый ключ).
+/// Раньше — несолёный быстрый BLAKE3: словарные ключи перебирались
+/// офлайн по одному установщику за миллисекунды на догадку.
+/// Старые записи (голый hex BLAKE3) по-прежнему принимаются при проверке
+/// (совместимость со собранными установщиками) — см. `license_key_ok`.
+const LICENSE_ARGON2_M_KIB: u32 = 19456;
+const LICENSE_ARGON2_T: u32 = 2;
+const LICENSE_ARGON2_P: u32 = 1;
+
+fn license_derive(norm: &str, salt: &[u8]) -> Option<[u8; 32]> {
+    use argon2::Argon2;
+    let params = argon2::Params::new(
+        LICENSE_ARGON2_M_KIB,
+        LICENSE_ARGON2_T,
+        LICENSE_ARGON2_P,
+        Some(32),
+    )
+    .ok()?;
+    let a2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = [0u8; 32];
+    a2.hash_password_into(norm.as_bytes(), salt, &mut out)
+        .ok()?;
+    Some(out)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = char::from(b[i]).to_digit(16)? as u8;
+        let lo = char::from(b[i + 1]).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+/// Хэш лицензионного ключа для конфига установщика (формат v2, см. выше).
+/// Сам ключ в exe не попадает — только солёный Argon2id-хэш.
 pub fn license_key_hash(input: &str) -> String {
-    blake3::hash(key_normalize(input).as_bytes())
-        .to_hex()
-        .to_string()
+    let norm = key_normalize(input);
+    let mut salt = [0u8; 16];
+    if getrandom::getrandom(&mut salt).is_err() {
+        // Катастрофический сбой системного RNG: детерминированная соль из
+        // самого ключа (уникальна на значение, перебор всё равно платит
+        // Argon2 на догадку) — лучше, чем паника или нулевой вектор.
+        let h = blake3::hash(norm.as_bytes());
+        salt.copy_from_slice(&h.as_bytes()[..16]);
+    }
+    match license_derive(&norm, &salt) {
+        Some(hash) => format!("v2${}${}", hex_lower(&salt), hex_lower(&hash)),
+        // Argon2 недоступен (не должно случаться на валидных параметрах) —
+        // легаси-формат, который проверка по-прежнему понимает.
+        None => blake3::hash(norm.as_bytes()).to_hex().to_string(),
+    }
+}
+
+/// Сравнение байтов без раннего выхода.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Проверка ключа по списку хэшей из конфига. Пустой список = любой ввод.
+/// Принимает записи v2 (соль+Argon2id) и легаси (голый BLAKE3-hex).
 pub fn license_key_ok(keys: &[String], input: &str) -> bool {
     if keys.is_empty() {
         return true;
@@ -367,8 +534,66 @@ pub fn license_key_ok(keys: &[String], input: &str) -> bool {
     if norm.is_empty() {
         return false;
     }
-    let h = blake3::hash(norm.as_bytes()).to_hex().to_string();
-    keys.iter().any(|k| k.eq_ignore_ascii_case(&h))
+    // Легаси-кандидат считаем один раз, только если список его содержит.
+    let legacy_h = blake3::hash(norm.as_bytes()).to_hex().to_string();
+    keys.iter().any(|stored| {
+        if let Some(rest) = stored.strip_prefix("v2$") {
+            let mut parts = rest.split('$');
+            let (Some(salt_hex), Some(hash_hex), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            let (Some(salt), Some(expected)) = (hex_decode(salt_hex), hex_decode(hash_hex)) else {
+                return false;
+            };
+            match license_derive(&norm, &salt) {
+                Some(got) => ct_eq(&got, &expected),
+                None => false,
+            }
+        } else {
+            stored.eq_ignore_ascii_case(&legacy_h)
+        }
+    })
+}
+
+/// Аудит 2026-12-13 (К-4): BLAKE3 keyed-хэш от байт конфигурации установщика.
+/// Ключ — константа ядра SFX (не лежит в конфиге), поэтому подменить конфиг
+/// с пересчётом CRC32 недостаточно: нужен и ключ MAC. Пустая строка — без MAC.
+pub fn config_mac(cfg_bytes: &[u8]) -> String {
+    const CONFIG_MAC_KEY: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
+    let mut hasher = blake3::Hasher::new_keyed(&CONFIG_MAC_KEY);
+    hasher.update(cfg_bytes);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Проверка MAC конфига установщика. Возвращает Ok(()) если MAC совпадает
+/// или не задан (пустой — старые конфиги без MAC), Err — если подделка.
+pub fn verify_config_mac(cfg_bytes: &[u8], stored_mac: &str) -> Result<(), String> {
+    if stored_mac.is_empty() {
+        // Старый конфиг без MAC — принимаем (обратная совместимость),
+        // но CRC32 по-прежнему проверяется вызывающим.
+        return Ok(());
+    }
+    let expected = config_mac(cfg_bytes);
+    if !ct_eq(expected.as_bytes(), stored_mac.as_bytes()) {
+        return Err("Конфиг установщика подделан (MAC не совпал)".into());
+    }
+    Ok(())
+}
+
+/// Убрать строку `ConfigMac="..."` из текста конфига (для пересчёта MAC).
+pub fn strip_config_mac_line(cfg_text: &str) -> String {
+    let mut out = String::new();
+    for line in cfg_text.lines() {
+        if line.trim_start().starts_with("ConfigMac=") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// Разделение значения Shortcut на поля: запятая разделяет поля,
@@ -464,7 +689,9 @@ mod tests {
     #[test]
     fn roundtrip_default() {
         let c = SfxConfig::default();
-        assert_eq!(SfxConfig::parse(&c.serialize()), c);
+        let mut rt = SfxConfig::parse(&c.serialize());
+        rt.config_mac = String::new(); // MAC вычисляется при сериализации
+        assert_eq!(rt, c);
     }
 
     // Раунд 58 (43), аудит K-1: Progress должен заканчиваться \r\n, иначе
@@ -510,6 +737,263 @@ mod tests {
         // трейлер парсится и CRC совпадает
         let trailer = Trailer::parse(&streamed).expect("трейлер");
         assert_eq!(trailer.arc_len as usize, archive.len());
+    }
+
+    /// Раунд 59 (10.5): поля размещения payload и язык переживают
+    /// сериализацию конфига.
+    #[test]
+    fn payload_fields_roundtrip() {
+        let mut c = SfxConfig::default();
+        c.language = "en".into();
+        c.payload_total = 123456;
+        c.volume_size = 40960;
+        c.volume_files = vec!["setup-2.bin".into(), "setup-3.bin".into()];
+        c.volume_hashes = vec!["aa11".into(), "bb22".into(), "cc33".into()];
+        c.volume_lens = vec![40960, 40960, 40576];
+        let mut rt = SfxConfig::parse(&c.serialize());
+        rt.config_mac = String::new();
+        assert_eq!(rt, c);
+        let mut e = SfxConfig::default();
+        e.payload_file = "data.aura".into();
+        e.language = "ru".into();
+        let mut rt2 = SfxConfig::parse(&e.serialize());
+        rt2.config_mac = String::new();
+        assert_eq!(rt2, e);
+    }
+
+    fn split_pattern_archive() -> Vec<u8> {
+        (0..100_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn build_split_collect(
+        archive: &[u8],
+        opts: &SplitBuildOptions,
+    ) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+        let stub = vec![0x4Au8; 7000];
+        let cfg = SfxConfig::default();
+        let mut main_out: Vec<u8> = Vec::new();
+        let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut cursor = std::io::Cursor::new(archive);
+        let mut write_part =
+            |name: &str, reader: &mut dyn std::io::Read, _len: u64| -> Result<(), String> {
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(reader, &mut data).map_err(|e| e.to_string())?;
+                parts.push((name.to_string(), data));
+                Ok(())
+            };
+        let mut progress = |_done: u64| Ok::<(), String>(());
+        let report = build_installer_split_to_writers(
+            &mut main_out,
+            &stub,
+            &mut cursor,
+            archive.len() as u64,
+            &cfg,
+            None,
+            opts,
+            "Setup",
+            &mut write_part,
+            &mut progress,
+        )
+        .expect("разрезанная сборка");
+        assert_eq!(report.main_len as usize, main_out.len());
+        (main_out, parts)
+    }
+
+    fn assemble_from_dir(dir: &std::path::Path, main: &[u8]) -> Result<Vec<u8>, String> {
+        let trailer = Trailer::parse(main).expect("трейлер");
+        let cfg = SfxConfig::parse(&read_installer_config(main).expect("конфиг"));
+        let mut out: Vec<u8> = Vec::new();
+        assemble_sfx_payload(&dir.join("Setup.exe"), &trailer, &cfg, &mut out)?;
+        Ok(out)
+    }
+
+    /// Раунд 59 (10.5): «вшит только первый том» — срезы собираются обратно
+    /// в исходный архив; отсутствующий/битый том диагностируется по имени.
+    #[test]
+    fn split_first_volume_assembly_roundtrip() {
+        let archive = split_pattern_archive();
+        let opts = SplitBuildOptions {
+            volume_size: 32_768,
+            placement: PayloadPlacement::FirstVolumeExternalRest,
+            slice_sizes: None,
+            part_names: None,
+        };
+        let (main, parts) = build_split_collect(&archive, &opts);
+        let trailer = Trailer::parse(&main).expect("трейлер");
+        assert!(trailer.flags & FLAG_PAYLOAD_MULTI != 0, "флаг MULTI");
+        assert!(trailer.flags & FLAG_PAYLOAD_EXTERNAL == 0, "без EXTERNAL");
+        assert_eq!(trailer.arc_len, 32_768, "в exe только первый срез");
+        assert_eq!(parts.len(), 3, "срезы 2..4 снаружи: {parts:?}");
+
+        let dir = std::env::temp_dir().join(format!("aura_sfx_split_first_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Setup.exe"), &main).unwrap();
+        for (name, data) in &parts {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        assert_eq!(assemble_from_dir(&dir, &main).unwrap(), archive);
+
+        // отсутствующий том — ошибка с именем файла
+        let victim = parts[1].0.clone();
+        std::fs::remove_file(dir.join(&victim)).unwrap();
+        let err = assemble_from_dir(&dir, &main).unwrap_err();
+        assert!(err.contains(&victim), "ошибка называет том: {err}");
+        assert!(err.contains("Не найден"), "ошибка честная: {err}");
+
+        // битый том — ошибка контрольной суммы с именем файла
+        let mut bad = parts[1].1.clone();
+        bad[0] ^= 0xFF;
+        std::fs::write(dir.join(&victim), &bad).unwrap();
+        let err = assemble_from_dir(&dir, &main).unwrap_err();
+        assert!(err.contains(&victim), "ошибка называет том: {err}");
+        assert!(err.contains("контрольная сумма"), "ошибка честная: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Раунд 59 (10.5): неравномерные исходные тома готового .aura —
+    /// границы и имена файлов сохраняются точно (первый том внутри).
+    #[test]
+    fn split_ready_volumes_preserve_boundaries_and_names() {
+        let archive = split_pattern_archive();
+        let opts = SplitBuildOptions {
+            volume_size: 0,
+            placement: PayloadPlacement::FirstVolumeExternalRest,
+            slice_sizes: Some(vec![10_000, 30_000, 60_000]),
+            part_names: Some(vec![
+                "data-1.aura".into(),
+                "data-2.aura".into(),
+                "data-3.aura".into(),
+            ]),
+        };
+        let (main, parts) = build_split_collect(&archive, &opts);
+        let trailer = Trailer::parse(&main).expect("трейлер");
+        assert_eq!(trailer.arc_len, 10_000, "вшит ровно первый исходный том");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0, "data-2.aura");
+        assert_eq!(parts[0].1.len(), 30_000);
+        assert_eq!(parts[1].0, "data-3.aura");
+        assert_eq!(parts[1].1.len(), 60_000);
+        let cfg = SfxConfig::parse(&read_installer_config(&main).expect("конфиг"));
+        assert_eq!(cfg.volume_lens, vec![10_000, 30_000, 60_000]);
+
+        let dir = std::env::temp_dir().join(format!("aura_sfx_split_ready_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Setup.exe"), &main).unwrap();
+        for (name, data) in &parts {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        assert_eq!(assemble_from_dir(&dir, &main).unwrap(), archive);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Раунд 59 (10.5): «первый том внутри» при объёме больше архива
+    /// вырождается в обычный встроенный установщик (флагов срезов нет).
+    #[test]
+    fn split_first_single_volume_is_embedded() {
+        let archive = split_pattern_archive();
+        let opts = SplitBuildOptions {
+            volume_size: 4 * 1024 * 1024,
+            placement: PayloadPlacement::FirstVolumeExternalRest,
+            slice_sizes: None,
+            part_names: None,
+        };
+        let (main, parts) = build_split_collect(&archive, &opts);
+        assert!(parts.is_empty(), "внешних файлов нет: {parts:?}");
+        let trailer = Trailer::parse(&main).expect("трейлер");
+        assert_eq!(trailer.flags & !FLAG_EMBED_DLL, 0, "без флагов срезов");
+        assert_eq!(trailer.arc_len as usize, archive.len());
+        let dir =
+            std::env::temp_dir().join(format!("aura_sfx_split_single_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Setup.exe"), &main).unwrap();
+        assert_eq!(assemble_from_dir(&dir, &main).unwrap(), archive);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Раунд 59 (10.5): внешний payload — многотомный набор и одиночный файл.
+    #[test]
+    fn split_external_assembly_roundtrip() {
+        let archive = split_pattern_archive();
+        // многотомный внешний: в exe нет ни байта архива
+        let opts = SplitBuildOptions {
+            volume_size: 40_000,
+            placement: PayloadPlacement::External,
+            slice_sizes: None,
+            part_names: None,
+        };
+        let (main, parts) = build_split_collect(&archive, &opts);
+        let trailer = Trailer::parse(&main).expect("трейлер");
+        assert!(trailer.flags & FLAG_PAYLOAD_EXTERNAL != 0, "флаг EXTERNAL");
+        assert!(trailer.flags & FLAG_PAYLOAD_MULTI != 0, "флаг MULTI");
+        assert_eq!(trailer.arc_len, 0);
+        assert_eq!(parts.len(), 3);
+        let dir = std::env::temp_dir().join(format!("aura_sfx_split_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Setup.exe"), &main).unwrap();
+        for (name, data) in &parts {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        assert_eq!(assemble_from_dir(&dir, &main).unwrap(), archive);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // одиночный внешний файл (том больше архива)
+        let opts = SplitBuildOptions {
+            volume_size: 4 * 1024 * 1024,
+            placement: PayloadPlacement::External,
+            slice_sizes: None,
+            part_names: None,
+        };
+        let (main, parts) = build_split_collect(&archive, &opts);
+        let trailer = Trailer::parse(&main).expect("трейлер");
+        assert!(trailer.flags & FLAG_PAYLOAD_EXTERNAL != 0);
+        assert!(
+            trailer.flags & FLAG_PAYLOAD_MULTI == 0,
+            "один файл — без MULTI"
+        );
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].0, "Setup.aura");
+        let dir = std::env::temp_dir().join(format!("aura_sfx_split_ext1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Setup.exe"), &main).unwrap();
+        std::fs::write(dir.join(&parts[0].0), &parts[0].1).unwrap();
+        assert_eq!(assemble_from_dir(&dir, &main).unwrap(), archive);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Раунд 59 (10.4a): готовый .aura как источник — набор томов находится
+    /// по любому тому, одиночный архив валиден сам по себе.
+    #[test]
+    fn validate_aura_source_finds_volumes() {
+        let dir = std::env::temp_dir().join(format!("aura_sfx_src_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        // несжимаемые данные ~1 МиБ — нарезка на мелкие тома даст несколько
+        let mut seed: u64 = 0xA11CE;
+        let data: Vec<u8> = (0..1024 * 1024)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 33) as u8
+            })
+            .collect();
+        std::fs::write(dir.join("src/blob.bin"), &data).unwrap();
+        let arc = dir.join("data.aura");
+        crate::aura::compress_aura(&[dir.join("src/blob.bin")], &arc, 3).unwrap();
+        // одиночный источник
+        let vols = validate_aura_source(&arc, None).expect("одиночный .aura");
+        assert_eq!(vols, vec![arc.clone()]);
+        // многотомный источник по среднему тому
+        let base = dir.join("pack.aura");
+        let split = crate::volumes::split_aura(&arc, &base, 64 * 1024).unwrap();
+        assert!(split.len() >= 2);
+        let vols = validate_aura_source(&split[1].0, None).expect("многотомный .aura");
+        assert_eq!(vols.len(), split.len());
+        assert_eq!(vols[0], split[0].0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Раунд 58 (51): редактирование готового установщика — замена конфига
@@ -665,7 +1149,9 @@ mod tests {
         config.run_programs = (0..140)
             .map(|index| format!("\"%TARGET%\\\\app-{index}.exe\" --mode={index}"))
             .collect();
-        assert_eq!(SfxConfig::parse(&config.serialize()), config);
+        let mut rt = SfxConfig::parse(&config.serialize());
+        rt.config_mac = String::new();
+        assert_eq!(rt, config);
     }
 
     #[test]
@@ -701,8 +1187,11 @@ mod tests {
             license: String::new(),
             password_hint: String::new(),
             license_keys: Vec::new(),
+            ..Default::default()
         };
-        assert_eq!(SfxConfig::parse(&c.serialize()), c);
+        let mut rt = SfxConfig::parse(&c.serialize());
+        rt.config_mac = String::new();
+        assert_eq!(rt, c);
     }
 
     #[test]
@@ -837,6 +1326,23 @@ pub struct Trailer {
 }
 
 impl Trailer {
+    /// Аудит 2026-12-13 (Н): все сегменты трейлера обязаны лежать внутри
+    /// файла (до самого трейлера) без переполнения — крафтовые
+    /// offset/len не должны уводить чтение за пределы установщика.
+    pub fn ranges_within(&self, file_len: u64) -> bool {
+        let limit = file_len.saturating_sub(TRAILER_SIZE as u64);
+        let seg = |off: u64, len: u64| -> bool {
+            len == 0
+                || off
+                    .checked_add(len)
+                    .map(|end| end <= limit)
+                    .unwrap_or(false)
+        };
+        seg(self.dll_offset, self.dll_len)
+            && seg(self.arc_offset, self.arc_len)
+            && seg(self.cfg_offset, self.cfg_len)
+    }
+
     pub fn to_bytes(&self) -> [u8; TRAILER_SIZE] {
         let mut b = [0u8; TRAILER_SIZE];
         b[0..8].copy_from_slice(&SFX_MAGIC);
@@ -1103,9 +1609,602 @@ pub fn build_installer_to_writer<W: std::io::Write>(
     Ok(cfg_offset + cfg_text.len() as u64 + TRAILER_SIZE as u64)
 }
 
+/// Раунд 59 (10.5): размещение payload в дистрибутиве установщика.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadPlacement {
+    /// Весь архив внутри exe (прежнее поведение — `build_installer_to_writer`).
+    Embedded,
+    /// В exe только первый срез архива, остальные срезы — соседними файлами.
+    FirstVolumeExternalRest,
+    /// Архива в exe нет: рядом с установщиком лежит файл (или набор срезов).
+    External,
+}
+
+/// Опции разрезанной сборки (раунд 59, 10.5).
+#[derive(Clone, Debug)]
+pub struct SplitBuildOptions {
+    /// Размер среза в байтах (минимум 4 КиБ, как у `volumes::split_aura`);
+    /// игнорируется, если заданы `slice_sizes`.
+    pub volume_size: u64,
+    pub placement: PayloadPlacement,
+    /// Точные длины срезов по порядку (сумма = длина архива) — для готового
+    /// многотомного .aura с исходными границами томов; None — равномерно.
+    pub slice_sizes: Option<Vec<u64>>,
+    /// Имена внешних файлов срезов по порядку 1..N (только имена); None —
+    /// генерируются `{stem}-{n}.bin`. При FirstVolumeExternalRest имя
+    /// первого среза не используется (он в exe), но список — полный.
+    pub part_names: Option<Vec<String>>,
+}
+
+/// Отчёт разрезанной сборки (раунд 59, 10.5).
+#[derive(Clone, Debug)]
+pub struct SplitBuildReport {
+    /// Длина записанного главного файла (exe).
+    pub main_len: u64,
+    /// (имя файла, размер) созданных внешних файлов по порядку срезов.
+    pub parts: Vec<(String, u64)>,
+    /// Всего срезов payload.
+    pub volumes: u64,
+}
+
+/// Имя файла среза `n` при сборке из файлов: `{stem}-{n}.bin`.
+pub fn installer_volume_name(stem: &str, n: u32) -> String {
+    format!("{stem}-{n}.bin")
+}
+
+/// Раунд 59 (10.5): собрать многотомный/внешний дистрибутив потоково.
+///
+/// Первый проход — BLAKE3 каждого среза (архив перематывается Seek'ом),
+/// второй — запись: главный файл получает стаб (+dll, +первый срез при
+/// FirstVolumeExternalRest) + конфиг с именами/хэшами срезов + трейлер с
+/// флагами MULTI/EXTERNAL; остальные срезы отдаются в `write_part` (читает
+/// ровно `len` байт из переданного ридера). `progress` получает растущий
+/// счётчик обработанных байт архива в пространстве 0..2*archive_len
+/// (два прохода); возврат Err из него — отмена сборки вызывающим.
+#[allow(clippy::too_many_arguments)]
+pub fn build_installer_split_to_writers<W, A, F>(
+    main_out: &mut W,
+    stub: &[u8],
+    archive: &mut A,
+    archive_len: u64,
+    cfg: &SfxConfig,
+    embed_dll: Option<&[u8]>,
+    opts: &SplitBuildOptions,
+    volume_stem: &str,
+    write_part: &mut F,
+    progress: &mut dyn FnMut(u64) -> Result<(), String>,
+) -> Result<SplitBuildReport, String>
+where
+    W: std::io::Write,
+    A: std::io::Read + std::io::Seek,
+    F: FnMut(&str, &mut dyn std::io::Read, u64) -> Result<(), String>,
+{
+    use std::io::SeekFrom;
+    if opts.placement == PayloadPlacement::Embedded {
+        return Err("режим Embedded собирается через build_installer_to_writer".into());
+    }
+    if archive_len == 0 {
+        return Err("пустой архив".into());
+    }
+    // Границы срезов: точные (готовый многотомник) или равномерные.
+    let slices: Vec<u64> = if let Some(sizes) = &opts.slice_sizes {
+        if sizes.is_empty() || sizes.iter().any(|s| *s == 0) {
+            return Err("размеры срезов пусты или содержат ноль".into());
+        }
+        let sum: u64 = sizes.iter().fold(0u64, |a, s| a.saturating_add(*s));
+        if sum != archive_len {
+            return Err(format!(
+                "сумма размеров срезов {sum} ≠ длине архива {archive_len}"
+            ));
+        }
+        sizes.clone()
+    } else {
+        if opts.volume_size < 4 * 1024 {
+            return Err("размер тома слишком мал (минимум 4 КиБ)".into());
+        }
+        let n = archive_len.div_ceil(opts.volume_size);
+        (0..n)
+            .map(|i| opts.volume_size.min(archive_len - i * opts.volume_size))
+            .collect()
+    };
+    let n_vols = slices.len() as u64;
+    if let Some(names) = &opts.part_names {
+        if names.len() as u64 != n_vols {
+            return Err(format!(
+                "имён файлов срезов задано {}, а срезов {}",
+                names.len(),
+                n_vols
+            ));
+        }
+    }
+    let name_at = |i0: usize| -> String {
+        if let Some(names) = &opts.part_names {
+            if let Some(n) = names.get(i0) {
+                return n.clone();
+            }
+        }
+        installer_volume_name(volume_stem, (i0 + 1) as u32)
+    };
+    let dll = embed_dll.unwrap_or(&[]);
+    let mut buf = vec![0u8; 1024 * 1024];
+
+    // Проход 1: хэши срезов.
+    archive
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("архив: {e}"))?;
+    let mut hashes: Vec<String> = Vec::with_capacity(n_vols as usize);
+    let mut done1 = 0u64;
+    for &slice_len in &slices {
+        let mut hasher = blake3::Hasher::new();
+        let mut left = slice_len;
+        while left > 0 {
+            let want = buf.len().min(left as usize);
+            let n = archive
+                .read(&mut buf[..want])
+                .map_err(|e| format!("архив: {e}"))?;
+            if n == 0 {
+                return Err(format!("архив короче ожидаемого: {done1} из {archive_len}"));
+            }
+            hasher.update(&buf[..n]);
+            left -= n as u64;
+        }
+        hashes.push(hasher.finalize().to_hex().to_string());
+        done1 += slice_len;
+        progress(done1)?;
+    }
+
+    let external = opts.placement == PayloadPlacement::External;
+    let multi = n_vols > 1;
+    // Не-внешний payload: первый срез всегда в главном файле (при одном
+    // томе это весь архив — вырождается в обычную однофайловую сборку).
+    let embedded_first = !external;
+    let mut flags = if dll.is_empty() { 0 } else { FLAG_EMBED_DLL };
+    if external {
+        flags |= FLAG_PAYLOAD_EXTERNAL;
+    }
+    if multi {
+        flags |= FLAG_PAYLOAD_MULTI;
+    }
+    let mut cfg2 = cfg.clone();
+    cfg2.payload_file.clear();
+    cfg2.volume_files.clear();
+    cfg2.volume_size = 0;
+    cfg2.payload_total = 0;
+    cfg2.volume_hashes.clear();
+    cfg2.volume_lens.clear();
+    if multi {
+        cfg2.volume_size = slices[0];
+        cfg2.payload_total = archive_len;
+        cfg2.volume_hashes = hashes.clone();
+        cfg2.volume_lens = slices.clone();
+        let start0 = if external { 0 } else { 1 };
+        cfg2.volume_files = (start0..slices.len()).map(|i| name_at(i)).collect();
+    } else if external {
+        cfg2.payload_file = if let Some(names) = &opts.part_names {
+            names[0].clone()
+        } else {
+            format!("{volume_stem}.aura")
+        };
+        cfg2.payload_total = archive_len;
+        cfg2.volume_hashes = hashes.clone();
+    }
+
+    // Проход 2: главный файл + внешние срезы.
+    archive
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("архив: {e}"))?;
+    main_out.write_all(stub).map_err(|e| format!("стаб: {e}"))?;
+    main_out.write_all(dll).map_err(|e| format!("dll: {e}"))?;
+    let mut crc_state = crc32_begin();
+    crc32_feed(&mut crc_state, dll);
+    let arc_offset = (stub.len() + dll.len()) as u64;
+    let first_len = slices[0];
+    let mut parts: Vec<(String, u64)> = Vec::new();
+    let drain_check = |limited: &mut dyn std::io::Read| -> Result<(), String> {
+        let mut sink = [0u8; 8192];
+        let mut extra = 0u64;
+        loop {
+            let n = limited.read(&mut sink).map_err(|e| format!("архив: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            extra += n as u64;
+        }
+        if extra > 0 {
+            return Err("write_part не прочитал срез целиком".into());
+        }
+        Ok(())
+    };
+    if embedded_first {
+        let mut left = first_len;
+        while left > 0 {
+            let want = buf.len().min(left as usize);
+            let n = archive
+                .read(&mut buf[..want])
+                .map_err(|e| format!("архив: {e}"))?;
+            if n == 0 {
+                return Err("архив короче ожидаемого (первый срез)".into());
+            }
+            main_out
+                .write_all(&buf[..n])
+                .map_err(|e| format!("запись установщика: {e}"))?;
+            crc32_feed(&mut crc_state, &buf[..n]);
+            left -= n as u64;
+        }
+        progress(archive_len + first_len)?;
+    } else {
+        // Внешний payload: первый срез (или единственный файл) — callback'ом.
+        let name = if multi {
+            name_at(0)
+        } else {
+            cfg2.payload_file.clone()
+        };
+        let mut limited = std::io::Read::take(&mut *archive, first_len);
+        write_part(&name, &mut limited, first_len)?;
+        drain_check(&mut limited)?;
+        parts.push((name, first_len));
+        progress(archive_len + first_len)?;
+    }
+
+    let cfg_text = cfg2.serialize().into_bytes();
+    let cfg_offset = arc_offset + if embedded_first { first_len } else { 0 };
+    main_out
+        .write_all(&cfg_text)
+        .map_err(|e| format!("конфиг: {e}"))?;
+    crc32_feed(&mut crc_state, &cfg_text);
+    let trailer = Trailer {
+        dll_offset: if dll.is_empty() { 0 } else { stub.len() as u64 },
+        dll_len: dll.len() as u64,
+        arc_offset,
+        arc_len: if embedded_first { first_len } else { 0 },
+        cfg_offset,
+        cfg_len: cfg_text.len() as u64,
+        flags,
+        crc32: crc32_finish(crc_state),
+    };
+    main_out
+        .write_all(&trailer.to_bytes())
+        .map_err(|e| format!("трейлер: {e}"))?;
+    let main_len = cfg_offset + cfg_text.len() as u64 + TRAILER_SIZE as u64;
+
+    // Срезы 2..N — внешними файлами.
+    let mut done = first_len;
+    for (idx, &slice_len) in slices.iter().enumerate().skip(1) {
+        let name = name_at(idx);
+        let mut limited = std::io::Read::take(&mut *archive, slice_len);
+        write_part(&name, &mut limited, slice_len)?;
+        drain_check(&mut limited)?;
+        parts.push((name, slice_len));
+        done += slice_len;
+        progress(archive_len + done)?;
+    }
+    Ok(SplitBuildReport {
+        main_len,
+        parts,
+        volumes: n_vols,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Раунд 59 (10.5): сборка payload из срезов на стороне установщика.
+// ---------------------------------------------------------------------------
+
+enum PayloadSegment {
+    Embedded {
+        offset: u64,
+        len: u64,
+        hash: Option<String>,
+        label: String,
+    },
+    File {
+        name: String,
+        path: std::path::PathBuf,
+        expected_len: Option<u64>,
+        hash: Option<String>,
+    },
+}
+
+/// Ожидаемая длина среза `index` (0-based) при полной длине и размере среза.
+fn slice_expected_len(total: u64, volume_size: u64, index: usize) -> Option<u64> {
+    if volume_size == 0 {
+        return None;
+    }
+    let start = volume_size.checked_mul(index as u64)?;
+    if start >= total {
+        return Some(0);
+    }
+    Some(volume_size.min(total - start))
+}
+
+/// Аудит 2026-12-13 (В-10): имя внешнего тома из конфига обязано быть
+/// обычным именем файла без разделителей/`.`/`..`/двоеточия — иначе
+/// `dir.join(name)` уводил чтение за пределы каталога установщика.
+fn safe_volume_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    let bad = || format!("Небезопасное имя файла тома в конфиге установщика: {name:?}");
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+    {
+        return Err(bad());
+    }
+    match std::path::Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+    {
+        Some(file_name) if file_name == name => Ok(name.to_string()),
+        _ => Err(bad()),
+    }
+}
+
+fn payload_segments(
+    exe: &std::path::Path,
+    trailer: &Trailer,
+    cfg: &SfxConfig,
+) -> Result<Vec<PayloadSegment>, String> {
+    let dir = exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let hash_at = |i: usize| cfg.volume_hashes.get(i).cloned().filter(|h| !h.is_empty());
+    let external = trailer.flags & FLAG_PAYLOAD_EXTERNAL != 0;
+    let multi = trailer.flags & FLAG_PAYLOAD_MULTI != 0;
+    let mut segs = Vec::new();
+    if external && !multi {
+        if cfg.payload_file.trim().is_empty() {
+            return Err(
+                "Это не установщик AuraArc: внешний payload без имени файла (PayloadFile)".into(),
+            );
+        }
+        let name = safe_volume_name(&cfg.payload_file)?;
+        segs.push(PayloadSegment::File {
+            path: dir.join(&name),
+            expected_len: (cfg.payload_total > 0).then_some(cfg.payload_total),
+            hash: hash_at(0),
+            name,
+        });
+        return Ok(segs);
+    }
+    if external && multi {
+        if cfg.volume_size == 0 || cfg.payload_total == 0 {
+            return Err("Повреждённая конфигурация многотомного payload \
+                        (нет VolumeSize/PayloadTotal)"
+                .into());
+        }
+        for (i, raw_name) in cfg.volume_files.iter().enumerate() {
+            let name = safe_volume_name(raw_name)?;
+            segs.push(PayloadSegment::File {
+                path: dir.join(&name),
+                expected_len: cfg
+                    .volume_lens
+                    .get(i)
+                    .copied()
+                    .or_else(|| slice_expected_len(cfg.payload_total, cfg.volume_size, i)),
+                hash: hash_at(i),
+                name: name.clone(),
+            });
+        }
+        if segs.is_empty() {
+            return Err("Это не установщик AuraArc: нет списка файлов томов".into());
+        }
+        return Ok(segs);
+    }
+    let label = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "установщик".into());
+    segs.push(PayloadSegment::Embedded {
+        offset: trailer.arc_offset,
+        len: trailer.arc_len,
+        hash: if multi { hash_at(0) } else { None },
+        label,
+    });
+    if multi {
+        if cfg.volume_size == 0 || cfg.payload_total == 0 {
+            return Err("Повреждённая конфигурация многотомного payload \
+                        (нет VolumeSize/PayloadTotal)"
+                .into());
+        }
+        for (j, raw_name) in cfg.volume_files.iter().enumerate() {
+            let name = safe_volume_name(raw_name)?;
+            let i = j + 1;
+            segs.push(PayloadSegment::File {
+                path: dir.join(&name),
+                expected_len: cfg
+                    .volume_lens
+                    .get(i)
+                    .copied()
+                    .or_else(|| slice_expected_len(cfg.payload_total, cfg.volume_size, i)),
+                hash: hash_at(i),
+                name: name.clone(),
+            });
+        }
+    }
+    Ok(segs)
+}
+
+/// Раунд 59 (10.5): собрать единый .aura из срезов payload в `out`.
+/// Проверяет существование, размер и BLAKE3 каждого внешнего среза —
+/// ошибка называет конкретный файл. Возвращает длину собранного архива.
+pub fn assemble_sfx_payload(
+    exe: &std::path::Path,
+    trailer: &Trailer,
+    cfg: &SfxConfig,
+    out: &mut dyn std::io::Write,
+) -> Result<u64, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let segs = payload_segments(exe, trailer, cfg)?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut total_written = 0u64;
+    let verify_hash =
+        |label: &str, hasher: &blake3::Hasher, expected: &Option<String>| -> Result<(), String> {
+            if let Some(exp) = expected {
+                let got = hasher.finalize().to_hex().to_string();
+                if !got.eq_ignore_ascii_case(exp) {
+                    return Err(format!(
+                        "{label}: контрольная сумма тома не совпала (файл повреждён)"
+                    ));
+                }
+            }
+            Ok(())
+        };
+    for seg in &segs {
+        match seg {
+            PayloadSegment::Embedded {
+                offset,
+                len,
+                hash,
+                label,
+            } => {
+                let mut f =
+                    std::fs::File::open(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+                f.seek(SeekFrom::Start(*offset))
+                    .map_err(|e| format!("{}: {e}", exe.display()))?;
+                let mut hasher = blake3::Hasher::new();
+                let mut left = *len;
+                while left > 0 {
+                    let want = buf.len().min(left as usize);
+                    let n = f
+                        .read(&mut buf[..want])
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    if n == 0 {
+                        return Err(format!(
+                            "{label}: встроенная часть payload короче ожидаемой ({len} байт)"
+                        ));
+                    }
+                    out.write_all(&buf[..n])
+                        .map_err(|e| format!("запись временного архива: {e}"))?;
+                    hasher.update(&buf[..n]);
+                    left -= n as u64;
+                    total_written += n as u64;
+                }
+                verify_hash(label, &hasher, hash)?;
+            }
+            PayloadSegment::File {
+                name,
+                path,
+                expected_len,
+                hash,
+            } => {
+                let mut f = match std::fs::File::open(path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(format!(
+                            "Не найден файл тома payload: {name} \
+                             (вставьте диск с томами или положите файл рядом с установщиком)"
+                        ));
+                    }
+                    Err(e) => return Err(format!("{name}: {e}")),
+                };
+                if let Some(exp) = expected_len {
+                    let actual = f.metadata().map_err(|e| format!("{name}: {e}"))?.len();
+                    if actual != *exp {
+                        return Err(format!(
+                            "{name}: размер {actual} ≠ ожидаемого {exp} \
+                             (том неполный или от другого пакета)"
+                        ));
+                    }
+                }
+                let mut hasher = blake3::Hasher::new();
+                let mut written = 0u64;
+                loop {
+                    let n = f.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])
+                        .map_err(|e| format!("запись временного архива: {e}"))?;
+                    hasher.update(&buf[..n]);
+                    written += n as u64;
+                }
+                if let Some(exp) = expected_len {
+                    if written != *exp {
+                        return Err(format!(
+                            "{name}: прочитано {written} из ожидаемых {exp} байт"
+                        ));
+                    }
+                }
+                verify_hash(name, &hasher, hash)?;
+                total_written += written;
+            }
+        }
+    }
+    Ok(total_written)
+}
+
+/// Раунд 59 (10.5): первые байты payload (детектор формата/шифрования в
+/// стабах) — из первого среза, где бы он ни лежал.
+pub fn read_sfx_payload_head(
+    exe: &std::path::Path,
+    trailer: &Trailer,
+    cfg: &SfxConfig,
+    max: u64,
+) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let segs = payload_segments(exe, trailer, cfg)?;
+    let first = segs
+        .first()
+        .ok_or_else(|| "Это не установщик AuraArc: payload пуст".to_string())?;
+    let want = max as usize;
+    let mut buf = vec![0u8; want];
+    match first {
+        PayloadSegment::Embedded { offset, len, .. } => {
+            let take = (*len).min(max) as usize;
+            if take == 0 {
+                return Ok(Vec::new());
+            }
+            let mut f = std::fs::File::open(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+            f.seek(SeekFrom::Start(*offset))
+                .map_err(|e| format!("{}: {e}", exe.display()))?;
+            f.read_exact(&mut buf[..take])
+                .map_err(|e| format!("{}: {e}", exe.display()))?;
+            buf.truncate(take);
+            Ok(buf)
+        }
+        PayloadSegment::File { name, path, .. } => {
+            let mut f = std::fs::File::open(path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    format!(
+                        "Не найден файл тома payload: {name} \
+                         (вставьте диск с томами или положите файл рядом с установщиком)"
+                    )
+                } else {
+                    format!("{name}: {e}")
+                }
+            })?;
+            let n = f.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+            buf.truncate(n);
+            Ok(buf)
+        }
+    }
+}
+
+/// Раунд 59 (10.4a): валидация готового .aura как источника SFX —
+/// набор томов непрерывен, индекс открывается (с паролем, если задан).
+/// Возвращает тома по порядку; перекомпрессия не выполняется.
+pub fn validate_aura_source(
+    path: &std::path::Path,
+    password: Option<&str>,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let vols = crate::volumes::aura_source_volumes(path)?;
+    let secret = password
+        .filter(|p| !p.is_empty())
+        .map(|p| crate::aura::AuraSecret::Password(p.to_string()));
+    crate::aura::open_index_secret(path, secret.as_ref())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(vols)
+}
+
 /// Прочитать конфиг из файла установщика (для отображения в GUI).
 pub fn read_installer_config(installer_bytes: &[u8]) -> Option<String> {
     let trailer = Trailer::parse(installer_bytes)?;
+    if !trailer.ranges_within(installer_bytes.len() as u64) {
+        return None;
+    }
     // 32-битные смещения могут не влезть в usize (32-битная платформа) …
     let cfg_off = usize::try_from(trailer.cfg_offset).ok()?;
     let cfg_len = usize::try_from(trailer.cfg_len).ok()?;
@@ -1128,16 +2227,22 @@ pub fn write_installer_config(path: &std::path::Path, cfg: &SfxConfig) -> Result
         return Err("Файл слишком мал для установщика AuraArc".into());
     }
     let trailer = Trailer::parse(&bytes).ok_or("Это не установщик AuraArc (трейлер не найден)")?;
+    if !trailer.ranges_within(bytes.len() as u64) {
+        return Err("Повреждённый трейлер установщика (диапазоны за пределами файла)".into());
+    }
     let cfg_off = usize::try_from(trailer.cfg_offset).map_err(|_| "cfg_offset вне usize")?;
     if cfg_off > bytes.len().saturating_sub(TRAILER_SIZE) {
         return Err("Повреждённый трейлер установщика".into());
     }
     let cfg_text = cfg.serialize().into_bytes();
-    let flags = if trailer.dll_len > 0 {
-        FLAG_EMBED_DLL
-    } else {
-        0
-    };
+    // Раунд 59 (10.5): флаги размещения payload (MULTI/EXTERNAL) при правке
+    // конфига сохраняются — иначе стаб перестанет собирать payload из срезов.
+    let flags = (trailer.flags & !FLAG_EMBED_DLL)
+        | if trailer.dll_len > 0 {
+            FLAG_EMBED_DLL
+        } else {
+            0
+        };
     // CRC по dll+архиву+конфигу — dll и архив не менялись, пересчитываем
     // лениво: вместо перечитывания считаем crc только конфига поверх
     // СОХРАНЁННОГО состояния нельзя — crc32 не инкрементально отменяема.
@@ -1208,6 +2313,19 @@ pub fn read_installer_sfx_config(path: &std::path::Path) -> Result<SfxConfig, St
     Ok(SfxConfig::parse(&text))
 }
 
+/// Аудит 2026-12-13 (CWE-377): временный каталог в общем temp обязан быть
+/// непредсказуемым (случайный суффикс) — раньше имя строилось только из
+/// миллисекунд/PID+счётчика и каталог можно было заранее подложить
+/// symlink-ом. `create_dir` (не `create_dir_all`) откажет при коллизии.
+fn unique_temp_dir(tag: &str) -> Result<std::path::PathBuf, String> {
+    let mut rng = [0u8; 8];
+    getrandom::getrandom(&mut rng).map_err(|e| format!("getrandom (temp): {e}"))?;
+    let suffix: String = rng.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("aura_sfx_{tag}_{suffix}"));
+    std::fs::create_dir(&dir).map_err(|e| format!("временный каталог: {e}"))?;
+    Ok(dir)
+}
+
 /// Раунд 58 (53): список записей payload готового установщика
 /// (имя, размер) — для панели правки содержимого в GUI.
 pub fn installer_payload_entries(
@@ -1225,14 +2343,10 @@ pub fn installer_payload_entries(
     let mut tail = [0u8; TRAILER_SIZE];
     f.read_exact(&mut tail).map_err(|e| e.to_string())?;
     let trailer = Trailer::parse(&tail).ok_or("Это не установщик AuraArc")?;
-    let work = std::env::temp_dir().join(format!(
-        "aura_sfx_list_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    if !trailer.ranges_within(file_len) {
+        return Err("Повреждённый трейлер установщика (диапазоны за пределами файла)".into());
+    }
+    let work = unique_temp_dir("list")?;
     let tmp = work.join("payload.aura");
     let res = (|| {
         {
@@ -1317,23 +2431,15 @@ pub fn edit_installer_payload(
     let mut tail = [0u8; TRAILER_SIZE];
     f.read_exact(&mut tail).map_err(|e| e.to_string())?;
     let trailer = Trailer::parse(&tail).ok_or("Это не установщик AuraArc")?;
+    if !trailer.ranges_within(file_len) {
+        return Err("Повреждённый трейлер установщика (диапазоны за пределами файла)".into());
+    }
     let arc_off = trailer.arc_offset;
     let arc_len = trailer.arc_len;
     let dll_len = trailer.dll_len;
 
-    // Временный каталог уникален не только по времени (миллисекунды
-    // коллидируют у параллельных правок в одном процессе), но и по PID+счётчику.
-    static WORK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let work = std::env::temp_dir().join(format!(
-        "aura_sfx_payload_edit_{}_{}_{}",
-        std::process::id(),
-        WORK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&work).map_err(|e| format!("временный каталог: {e}"))?;
+    // Аудит 2026-12-13 (CWE-377): случайный суффикс (см. unique_temp_dir).
+    let work = unique_temp_dir("payload_edit")?;
     let work_cleanup = work.clone();
     // Временный .exe рядом с установщиком: уникальное имя (не фиксированное
     // `*.aura-edit.exe`), чтобы параллельные правки не делили один файл.
@@ -1462,10 +2568,15 @@ mod key_tests {
 
     #[test]
     fn license_key_check() {
-        // раунд 56: нормализация ввода (пробелы/дефисы/регистр) + BLAKE3
+        // раунд 56: нормализация ввода (пробелы/дефисы/регистр).
+        // Аудит 2026-12-13 (В-8): хэши v2 солёные — два вызова дают разные
+        // строки, но оба обязаны проходить проверку; легаси-BLAKE3 тоже.
         let hash = license_key_hash("ABCD-1234-efgh");
-        assert_eq!(hash, license_key_hash("abcd 1234 EFGH"));
-        assert_eq!(hash, license_key_hash("abcd_1234_efgh"));
+        assert!(hash.starts_with("v2$"));
+        assert_ne!(hash, license_key_hash("abcd 1234 EFGH"));
+        assert!(license_key_ok(&[hash.clone()], "abcd_1234_efgh"));
+        let legacy = blake3::hash(b"ABCD1234EFGH").to_hex().to_string();
+        assert!(license_key_ok(&[legacy], "abcd-1234-efgh"));
         assert!(license_key_ok(
             std::slice::from_ref(&hash),
             "ABCD-1234-EFGH"

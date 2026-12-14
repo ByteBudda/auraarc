@@ -205,26 +205,54 @@ pub fn restrict_keyfile_acl(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn restrict_keyfile_acl(_path: &std::path::Path) -> Result<(), String> {
+pub fn restrict_keyfile_acl(path: &std::path::Path) -> Result<(), String> {
+    // Аудит 2026-12-13 (В-5): раньше на Unix функция была пустой —
+    // .key/vault создавались с правами umask и seed мог читать любой
+    // локальный пользователь. Теперь — жёсткие 0600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("kem: права файла ключей: {e}"))?;
+    }
     Ok(())
 }
 
-/// Сохранить пару ключей в файл (публичный + SEED). Файл содержит секрет —
-/// вызывающий отвечает за права доступа.
+/// Сохранить пару ключей в файл (публичный + SEED).
+/// Аудит 2026-12-13 (В-5/Н): запись атомарна — временный соседний файл с
+/// `create_new` (не следует заранее подложенным symlink-ам), ACL/0600
+/// выставляется ДО записи секрета (как и раньше, но на tmp), затем
+/// fsync и атомарная замена назначения.
 pub fn save_pair_file(
     path: &std::path::Path,
     sk: &MlKemSecretKey,
     pk: &MlKemPublicKey,
 ) -> Result<(), String> {
     use std::io::Write as _;
-    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    restrict_keyfile_acl(path)?; // до записи секрета
-    f.write_all(KEYFILE_MAGIC).map_err(|e| e.to_string())?;
-    f.write_all(&1u16.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    f.write_all(pk.as_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(sk.seed()).map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())
+    let tmp_path = crate::disk::unique_tmp_sibling(path, "tmp");
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| e.to_string())?;
+        restrict_keyfile_acl(&tmp_path)?; // до записи секрета
+        f.write_all(KEYFILE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(&1u16.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.write_all(pk.as_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(sk.seed()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = crate::disk::atomic_replace_from_temp(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Загрузить пару ключей из файла `save_pair_file`.
@@ -252,6 +280,14 @@ pub fn load_pair_file(path: &std::path::Path) -> Result<(MlKemSecretKey, MlKemPu
     let mut seed = zeroize::Zeroizing::new([0u8; MLKEM768_SEED_LEN]);
     seed.copy_from_slice(&buf[10 + MLKEM768_EK_LEN..]);
     let sk = MlKemSecretKey::from_seed(*seed);
+    // Аудит 2026-12-13 (Н): публичный ключ обязан соответствовать seed —
+    // иначе fingerprint/экспорт относились бы к чужому ключу.
+    let expected = public_of(&sk)?;
+    if expected.as_bytes() != ek.as_ref() {
+        return Err(
+            "Повреждённый файл ключей ML-KEM (публичный ключ не соответствует секретному)".into(),
+        );
+    }
     Ok((sk, MlKemPublicKey(ek)))
 }
 
@@ -268,6 +304,17 @@ fn envelope_nonce(salt: &[u8; 16], ct: &[u8]) -> [u8; 24] {
             .as_bytes()[..24],
     );
     n
+}
+
+/// Аудит 2026-12-13 (В-6): проверка публичного ключа как точки на кривой
+/// (FIPS 203 §7.2) — для импорта .pub до сохранения в хранилище.
+/// Длина обязана быть ровно ML-KEM-768 EK.
+pub fn is_valid_public_key(bytes: &[u8]) -> bool {
+    let Ok(chunk) = <&[u8; MLKEM768_EK_LEN]>::try_from(bytes) else {
+        return false;
+    };
+    let arr = Array::from(*chunk);
+    ml_kem::EncapsulationKey::<MlKem768>::new(&arr).is_ok()
 }
 
 /// Инкапсулировать свежий DEK получателю: `(DEK, запись конверта)`.
@@ -373,14 +420,16 @@ pub fn decap_dek(
     if entry.len() != MLKEM_ENVELOPE_ENTRY_LEN {
         return Err("Повреждённая запись конверта ML-KEM".into());
     }
-    let seed_arr = Array::from(*sk.0);
-    let dk = ml_kem::DecapsulationKey::<MlKem768>::from_seed(seed_arr);
+    // Аудит 2026-12-13 (Н): seed-копия и shared secret — под Zeroizing;
+    // сам DecapsulationKey зануляется на drop (фича ml-kem/zeroize).
+    let seed_arr = Zeroizing::new(Array::from(*sk.0));
+    let dk = ml_kem::DecapsulationKey::<MlKem768>::from_seed(*seed_arr);
     let ct_arr = Array::try_from(&entry[..MLKEM768_CT_LEN])
         .map_err(|_| "Повреждённая запись конверта ML-KEM".to_string())?;
     let shared = dk
         .try_decapsulate(&ct_arr)
         .map_err(|_| "Не удалось декапсулировать ключ архива".to_string())?;
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(shared.as_slice());
     let ct = &entry[..MLKEM768_CT_LEN];
     let nonce = envelope_nonce(salt, ct);

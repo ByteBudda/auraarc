@@ -132,11 +132,11 @@ pub fn password_required(path: &Path) -> bool {
     aura_arc::password_required(path).unwrap_or(false)
 }
 
-/// Зашифрован ли .aura-архив (этап 3): флаг трейлера.
+/// Зашифрован ли .aura-архив (этап 3). Аудит 2026-12-13 (В-1): по
+/// криптомагике заголовка, а не по неаутентифицированному флагу трейлера
+/// (снятие флага больше не уводит UI в «без пароля»).
 pub fn aura_encrypted(path: &Path) -> bool {
-    crate::aura::read_trailer_file(path)
-        .map(|(_, _, _, _, flags)| flags & crate::aura::FLAG_ENCRYPTED != 0)
-        .unwrap_or(false)
+    crate::aura::read_crypto_mode(path).is_some()
 }
 
 /// Архив, который движок умеет открывать (по расширению, без чтения файла).
@@ -752,14 +752,23 @@ pub fn list_entries_with_password(
     )
 }
 
-/// Раунд 58 (64): список записей с явным секретом. Зашифрованный .aura
-/// запечатан (MAC футера) — без секрета список не читается.
-pub fn list_entries_with_secret(
+/// Аудит 2026-12-13 (В-3): вариант листинга с флагом восстановления по
+/// резервному трейлеру (backscan) — UI предупреждает пользователя.
+pub fn list_entries_flagged(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<(Vec<ArchiveEntry>, bool)> {
+    let secret = password.map(|p| crate::aura::AuraSecret::Password(p.to_string()));
+    list_entries_with_secret_flagged(path, secret.as_ref())
+}
+
+fn list_entries_with_secret_flagged(
     path: &Path,
     secret: Option<&crate::aura::AuraSecret>,
-) -> Result<Vec<ArchiveEntry>> {
+) -> Result<(Vec<ArchiveEntry>, bool)> {
     if is_aura(path) {
         let (index, _, _) = crate::aura::open_index_secret(path, secret)?;
+        let recovered = index.recovered_trailer;
         // раунд 52 (кли): колонка «Сжатие» в Обзоре была всегда 0% — packed
         // не заполнялся. Solid-чанки общие между файлами: атрибуция сжатого
         // объёма пропорционально доле исходных байтов файла в чанке.
@@ -806,7 +815,7 @@ pub fn list_entries_with_secret(
             })
             .collect();
         synthesize_dirs(&mut entries);
-        return Ok(entries);
+        return Ok((entries, recovered));
     }
     let pw = secret.and_then(|s| match s {
         crate::aura::AuraSecret::Password(p) => Some(p.as_str()),
@@ -820,7 +829,16 @@ pub fn list_entries_with_secret(
         .map(|(i, e)| to_entry(i as u32, e))
         .collect();
     synthesize_dirs(&mut entries);
-    Ok(entries)
+    Ok((entries, false))
+}
+
+/// Раунд 58 (64): список записей с явным секретом. Зашифрованный .aura
+/// запечатан (MAC футера) — без секрета список не читается.
+pub fn list_entries_with_secret(
+    path: &Path,
+    secret: Option<&crate::aura::AuraSecret>,
+) -> Result<Vec<ArchiveEntry>> {
+    Ok(list_entries_with_secret_flagged(path, secret)?.0)
 }
 
 /// Некоторые форматы (7z) не хранят записи каталогов — синтезируем их
@@ -982,6 +1000,30 @@ pub fn extract_selected(path: &Path, dir: &Path, indices: &[u32]) -> Result<()> 
 }
 
 /// Извлечь выбранные записи с паролем.
+/// Аудит 2026-12-13 (Н-3): проба пароля для форматов, где листинг его НЕ
+/// проверяет (zip — центральный каталог открыт; 7z без шифрованного
+/// заголовка). Расшифровывает первую файловую запись во временный
+/// каталог: неверный пароль падает на decrypt/HMAC, верный — Ok.
+/// Для .aura проба не нужна (листинг защищён footer-MAC).
+pub fn verify_password_probe(path: &Path, password: &str) -> Result<()> {
+    if is_aura(path) {
+        list_entries_with_password(path, Some(password))?;
+        return Ok(());
+    }
+    let entries = list_entries_with_password(path, Some(password))?;
+    let Some(first) = entries.iter().find(|e| !e.is_dir) else {
+        // пустой архив/только каталоги: проверять нечего
+        return Ok(());
+    };
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    extract_selected_with_auth(
+        path,
+        temp.path(),
+        &[first.index],
+        Some(&AuraAuth::Password(password.to_string())),
+    )
+}
+
 pub fn extract_selected_with_password(
     path: &Path,
     dir: &Path,
@@ -1478,6 +1520,36 @@ pub fn test_with_secret(path: &Path, sk: &crate::kem::MlKemSecretKey) -> Result<
 pub fn compress(files: &[PathBuf], out: &Path, opts: &CompressOptions) -> Result<()> {
     if files.is_empty() {
         return Err("Нет файлов для упаковки".into());
+    }
+    // Аудит 2026-12-13 (Н-5): fail-closed для паролей. Раньше пароль для
+    // tar/cab/… молча игнорировался (архив создавался открытым), а пустой
+    // пароль создавал шифрование с известным пустым секретом.
+    if let Some(p) = &opts.password {
+        if p.is_empty() {
+            return Err("Пустой пароль не поддерживается: укажите пароль или None".into());
+        }
+    }
+    if let Some(AuraAuth::Password(p)) = &opts.auth {
+        if p.is_empty() {
+            return Err("Пустой пароль не поддерживается: укажите пароль или None".into());
+        }
+    }
+    if opts.format != Format::Aura {
+        let wants_secret = opts.password.is_some() || opts.auth.is_some();
+        let supports = matches!(opts.format, Format::Zip | Format::SevenZip);
+        if wants_secret && !supports {
+            return Err(format!(
+                "Формат {} не поддерживает парольное шифрование — \
+                 архив без шифрования не создаётся",
+                opts.format.ext()
+            ));
+        }
+        if matches!(
+            opts.auth,
+            Some(AuraAuth::MlKem(_)) | Some(AuraAuth::MlKemPk(_))
+        ) {
+            return Err("ML-KEM-авторизация поддерживается только для формата .aura".into());
+        }
     }
     // собственный формат — не через aura-arc
     if opts.format == Format::Aura {
