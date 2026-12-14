@@ -1,13 +1,3 @@
-# Форк totebag (автор оригинала: Haruaki Tamada, MIT) — локальный крейт AuraArc.
-# Улучшения относительно upstream:
-#  - убран CLI-слой (clap) и форматы вывода списка JSON/XML;
-#  - обход каталогов при упаковке — собственный walker: архив получает ВСЕ
-#    файлы (дефолтные .gitignore-правила upstream незаметно выбрасывали
-#    файлы), reparse-точки (junction/симлинки) не разворачиваются,
-#    глубина ограничена 64;
-#  - крейт cpio (kpea, unix-only) заменён заглушками;
-#  - handle-relative SafeDir/SafeFile для защиты от symlink/reparse extraction paths;
-#  - OleInitialize/балансировка — см. src.
 [package]
 name = "aura-arc"
 version = "0.9.0-aura.1"
