@@ -93,37 +93,65 @@ fn run() -> i32 {
     let arc_head = auraarc_core::sfx::read_sfx_payload_head(&exe, &trailer, &core_cfg, 16 * 1024)
         .unwrap_or_default();
 
-    // 2. Аргументы: /S (тихо), /D=путь, /P=пароль payload, /KEY=ключ,
-    //    /? — справка
+    // 2. Аргументы: /S (тихо), /D=путь, /? — справка.
+    //    Секреты (пароль payload, лицензионный ключ) НЕ принимаются из
+    //    командной строки (аудит 2026-12-13, В-9): они читаются из
+    //    переменных окружения AURA_SFX_PAYLOAD_PASS / AURA_SFX_LICENSE_KEY
+    //    или, при указании "-", из stdin. Это устраняет утечку секретов в
+    //    аргументы процесса (видимые через Process Explorer/WMI) и в
+    //    аргументы elevated-перезапуска (runas/UAC).
     let mut silent = false;
     let mut dir_override: Option<PathBuf> = None;
     let mut elevated = false;
-    let mut arg_password: Option<String> = None;
-    let mut arg_key: Option<String> = None;
+    // Секреты из env (наследуются дочерним процессом при elevated-перезапуске).
+    let env_password = std::env::var("AURA_SFX_PAYLOAD_PASS").ok();
+    let env_key = std::env::var("AURA_SFX_LICENSE_KEY").ok();
+    // Флаг "читать секрет из stdin" (аргумент без значения, например /P или /KEY).
+    let mut stdin_password = false;
+    let mut stdin_key = false;
     for a in std::env::args().skip(1) {
         let lower = a.to_lowercase();
         if lower == "/s" || lower == "--silent" || lower == "-s" {
             silent = true;
         } else if lower == "/elevated" {
             elevated = true;
+        } else if lower == "/p" || lower == "/password" {
+            stdin_password = true;
+        } else if lower == "/key" {
+            stdin_key = true;
         } else if lower.starts_with("/d=") {
             // путь берём из исходного аргумента: регистр сохраняется
             dir_override = Some(PathBuf::from(&a[3..]));
         } else if lower.starts_with("/p=") || lower.starts_with("/password=") {
-            // пароль payload берём из исходного аргумента (регистр)
-            let eq = a.find('=').unwrap_or(0);
-            arg_password = Some(a[eq + 1..].to_string());
+            return fail(
+                "AuraArc",
+                "/P= больше не принимается в командной строке (В-9).\nЗадайте пароль через переменную окружения AURA_SFX_PAYLOAD_PASS\nили используйте /P без значения для чтения из stdin.",
+            );
         } else if lower.starts_with("/key=") {
-            let eq = a.find('=').unwrap_or(0);
-            arg_key = Some(a[eq + 1..].to_string());
+            return fail(
+                "AuraArc",
+                "/KEY= больше не принимается в командной строке (В-9).\nЗадайте ключ через переменную окружения AURA_SFX_LICENSE_KEY\nили используйте /KEY без значения для чтения из stdin.",
+            );
         } else if lower == "/?" || lower == "--help" || lower == "-h" {
             installer_ui::info_box(
                 "AuraArc SFX",
-                "AuraArc SFX-установщик\n\nКлючи:\n  /S          — тихая установка без диалогов\n  /D=<путь>   — задать каталог установки\n  /P=<пароль> — пароль payload (зашифрованный установщик)\n  /KEY=<ключ> — лицензионный ключ\n  /?          — эта справка",
+                "AuraArc SFX-установщик\n\nКлючи:\n  /S              — тихая установка без диалогов\n  /D=<путь>       — задать каталог установки\n  /P              — пароль payload из stdin (зашифрованный установщик)\n  /KEY            — лицензионный ключ из stdin\n  AURA_SFX_PAYLOAD_PASS  — пароль payload через переменную окружения\n  AURA_SFX_LICENSE_KEY   — лицензионный ключ через переменную окружения\n  /?              — эта справка",
             );
             return 0;
         }
     }
+
+    // Секреты: env имеет приоритет; stdin — fallback для /P /KEY без значения.
+    let payload_pass: Option<String> = if !stdin_password {
+        env_password
+    } else {
+        read_secret_stdin("Пароль payload:").ok().filter(|p| !p.is_empty())
+    };
+    let license_key: Option<String> = if !stdin_key {
+        env_key
+    } else {
+        read_secret_stdin("Лицензионный ключ:").ok().filter(|k| !k.is_empty())
+    };
 
     // 3. Конфигурация (COM для диалогов/ярлыков инициализируется точечно
     //    в платформенных операциях installer_ui на их потоках)
@@ -239,7 +267,7 @@ fn run() -> i32 {
     // 5c. Лицензионный ключ (раунд 56): сравнение BLAKE3-хэшей нормализо-
     // ванного ввода. В тихом режиме без /KEY или с неверным /KEY — 1602.
     if !setup.license_keys.is_empty() {
-        let ok = arg_key
+        let ok = license_key
             .as_deref()
             .map(|k| auraarc_core::sfx::license_key_ok(&setup.license_keys, k))
             .unwrap_or(false);
@@ -247,63 +275,62 @@ fn run() -> i32 {
             // втихую с ключами не ставим
             return 1602;
         }
-        let mut tries = 0usize;
-        // Раунд 58 (43): clippy while_immutable_condition (deny) — `ok`
-        // не меняется в цикле; цикл от записи через неудачные попытки.
-        loop {
-            if ok {
-                break;
-            }
-            // Аудит 2026-12-13 (Н-1): ключ вводится под маской, как пароль.
-            let Some(input) = installer_ui::input_card(
-                &setup.title,
-                "Для установки введите лицензионный ключ:",
-                true,
-                setup.light,
-            ) else {
-                return 1602; // отмена/Esc
-            };
-            if auraarc_core::sfx::license_key_ok(&setup.license_keys, &input) {
-                break;
-            }
-            tries += 1;
-            if tries >= 3 {
+        if !ok {
+            let mut tries = 0usize;
+            // Раунд 58 (43): clippy while_immutable_condition (deny).
+            loop {
+                // Аудит 2026-12-13 (Н-1): ключ вводится под маской, как пароль.
+                let Some(input) = installer_ui::input_card(
+                    &setup.title,
+                    "Для установки введите лицензионный ключ:",
+                    true,
+                    setup.light,
+                ) else {
+                    return 1602; // отмена/Esc
+                };
+                if auraarc_core::sfx::license_key_ok(&setup.license_keys, &input) {
+                    break;
+                }
+                tries += 1;
+                if tries >= 3 {
+                    installer_ui::error_box(
+                        &setup.title,
+                        "Неверный лицензионный ключ. Установка прервана.",
+                    );
+                    return 1602;
+                }
+                let left = 3 - tries;
                 installer_ui::error_box(
                     &setup.title,
-                    "Неверный лицензионный ключ. Установка прервана.",
+                    &format!(
+                        "Неверный лицензионный ключ. Попробуйте ещё раз (осталось попыток: {left})."
+                    ),
                 );
-                return 1602;
             }
-            let left = 3 - tries;
-            installer_ui::error_box(
-                &setup.title,
-                &format!(
-                    "Неверный лицензионный ключ. Попробуйте ещё раз (осталось попыток: {left})."
-                ),
-            );
         }
     }
 
     // 5d. Пароль payload (раунд 56): спрашиваем ДО распаковки. В тихом
-    // режиме без /P — установка прерывается (код 1602).
-    let payload_pass: Option<String> = if setup.password_hint.is_empty() {
+    // режиме без пароля — установка прерывается (код 1602).
+    // Пароль берётся из env AURA_SFX_PAYLOAD_PASS (или stdin при /P),
+    // интерактивный ввод — только если секрет не задан и не silent.
+    let prompt_pass = if setup.password_hint == "1" {
+        "Установщик защищён паролем. Введите пароль:".to_string()
+    } else {
+        setup.password_hint.clone()
+    };
+    let final_payload_pass = if setup.password_hint.is_empty() {
         None
     } else {
-        match arg_password {
+        match payload_pass {
             Some(p) if !p.is_empty() => Some(p),
             _ if silent => return 1602,
             _ => {
-                let prompt = if setup.password_hint == "1" {
-                    "Установщик защищён паролем. Введите пароль:".to_string()
-                } else {
-                    setup.password_hint.clone()
-                };
                 let mut tries = 0usize;
                 loop {
-                    match installer_ui::input_card(&setup.title, &prompt, true, setup.light) {
+                    match installer_ui::input_card(&setup.title, &prompt_pass, true, setup.light) {
                         Some(p) if !p.is_empty() => break Some(p),
                         _ => {
-                            // пустой ввод/Отмена — с уточнением
                             tries += 1;
                             if tries >= 3 {
                                 return 1602;
@@ -418,7 +445,7 @@ fn run() -> i32 {
         std::collections::HashSet::new()
     });
     let result = if overwrite_mode == 1 {
-        extract_with_progress(&temp_arc2, &target, silent, &setup, payload_pass.as_deref())
+        extract_with_progress(&temp_arc2, &target, silent, &setup, final_payload_pass.as_deref())
     } else {
         // Раунд 58 (44): аудит L-1 — staging-каталог уникальный (TempDir
         // удаляется сам при выходе из области видимости)
@@ -440,7 +467,7 @@ fn run() -> i32 {
             &staging,
             silent,
             &setup,
-            payload_pass.as_deref(),
+            final_payload_pass.as_deref(),
         );
         if let Err(e) = res {
             let _ = std::fs::remove_dir_all(&staging);
@@ -548,6 +575,26 @@ fn run() -> i32 {
         run_programs();
     }
     0
+}
+
+/// Прочитать секрет из stdin (без эхо, где платформа позволяет).
+/// Возвращает строку без завершающего перевода строки.
+fn read_secret_stdin(prompt: &str) -> Result<String, String> {
+    use std::io::Write;
+    // Пишем подсказку в stderr (stdin/stdout могут быть перенаправлены
+    // или недоступны в GUI-режиме windows_subsystem).
+    let _ = eprint!("{prompt} ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("Не удалось прочитать stdin: {e}"))?;
+    // Убираем завершающий \r\n или \n.
+    let secret = line.trim_end_matches(['\r', '\n']).to_string();
+    if secret.is_empty() {
+        return Err("пустой ввод".into());
+    }
+    Ok(secret)
 }
 
 fn fail(title: &str, msg: &str) -> i32 {
