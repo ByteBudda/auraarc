@@ -38,6 +38,11 @@ const FORMAT_ICONS: &[(&str, &[u8])] = &[
     ("tzst", include_bytes!("../assets/icons/arch-tzst.ico")),
     ("zstd", include_bytes!("../assets/icons/arch-zstd.ico")),
     ("jar", include_bytes!("../assets/icons/arch-jar.ico")),
+    // zip-контейнеры под чужими именами — иконка общая с zip
+    ("pk3", include_bytes!("../assets/icons/arch-zip.ico")),
+    ("pk4", include_bytes!("../assets/icons/arch-zip.ico")),
+    ("cbz", include_bytes!("../assets/icons/arch-zip.ico")),
+    ("zipx", include_bytes!("../assets/icons/arch-zip.ico")),
 ];
 
 /// Каталог извлечённых иконок форматов: %LOCALAPPDATA%\AuraArc\icons.
@@ -106,7 +111,7 @@ pub fn repair_icons() -> usize {
 /// Расширения, доступные для ассоциации (иконки arch-*.ico).
 pub const ASSOC_EXTS: &[&str] = &[
     "aura", "7z", "zip", "tar", "rar", "cab", "cpio", "lha", "lzh", "ar", "gz", "tgz", "bz2",
-    "tbz2", "xz", "txz", "zst", "tzst", "zstd", "jar",
+    "tbz2", "xz", "txz", "zst", "tzst", "zstd", "jar", "pk3", "pk4", "cbz", "zipx",
 ];
 
 #[cfg(windows)]
@@ -438,8 +443,8 @@ pub const MENU_EXTRACT_KEY: &str = "AuraArc.Extract";
 /// CLI перепроверит архив детектором движка и откажет одиночному .gz.
 #[cfg(windows)]
 pub const MENU_EXTRACT_EXTS: &[&str] = &[
-    "aura", "7z", "zip", "jar", "war", "ear", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
-    "zst", "tzst", "zstd", "rar", "cab", "cpio", "lha", "lzh",
+    "aura", "7z", "zip", "jar", "war", "ear", "pk3", "pk4", "cbz", "zipx", "tar", "gz", "tgz",
+    "bz2", "tbz2", "xz", "txz", "zst", "tzst", "zstd", "rar", "cab", "cpio", "lha", "lzh",
 ];
 
 #[cfg(windows)]

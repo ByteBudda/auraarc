@@ -144,9 +144,9 @@ pub fn is_media(path: &str) -> bool {
 }
 
 pub fn is_archive(path: &str) -> bool {
-    const EXT: [&str; 19] = [
-        "aura", "zip", "jar", "war", "ear", "7z", "rar", "tar", "tgz", "tbz2", "txz", "tzst", "gz",
-        "xz", "bz2", "zst", "cab", "cpio", "lzh",
+    const EXT: [&str; 23] = [
+        "aura", "zip", "jar", "war", "ear", "pk3", "pk4", "cbz", "zipx", "7z", "rar", "tar", "tgz",
+        "tbz2", "txz", "tzst", "gz", "xz", "bz2", "zst", "cab", "cpio", "lzh",
     ];
     ext_str(path)
         .map(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
@@ -178,9 +178,11 @@ pub fn file_icon_kind(path: &str) -> FileIconKind {
     };
     let ext = ext.to_ascii_lowercase();
     match ext.as_str() {
-        "aura" | "zip" | "jar" | "war" | "ear" | "7z" | "rar" | "tar" | "tgz" | "tbz2" | "txz"
-        | "tzst" | "gz" | "xz" | "bz2" | "zst" | "zstd" | "cab" | "cpio" | "lzh" | "lha" | "ar"
-        | "lz" | "lzma" | "br" | "deb" | "rpm" => FileIconKind::Archive,
+        "aura" | "zip" | "jar" | "war" | "ear" | "pk3" | "pk4" | "cbz" | "zipx" | "7z" | "rar"
+        | "tar" | "tgz" | "tbz2" | "txz" | "tzst" | "gz" | "xz" | "bz2" | "zst" | "zstd"
+        | "cab" | "cpio" | "lzh" | "lha" | "ar" | "lz" | "lzma" | "br" | "deb" | "rpm" => {
+            FileIconKind::Archive
+        }
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" | "tif"
         | "tiff" | "heic" | "psd" | "raw" => FileIconKind::Image,
         "mp3" | "wav" | "flac" | "ogg" | "opus" | "aac" | "m4a" | "wma" | "mid" | "midi" => {

@@ -1669,9 +1669,14 @@ impl AuraApp {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
+        // метод по расширению; у переименованного архива (`.pk3`/`.dat`)
+        // расширение молчит — берём по фактическому формату содержимого
         self.arc_method = auraarc_core::archives::method_for_ext(&ext)
-            .unwrap_or("")
-            .to_string();
+            .map(|m| m.to_string())
+            .or_else(|| {
+                auraarc_core::archives::detect_format(&path).map(|f| f.method_name().to_string())
+            })
+            .unwrap_or_default();
         self.entries = entries;
         self.arc_path = Some(path.clone());
         self.arc_title = path

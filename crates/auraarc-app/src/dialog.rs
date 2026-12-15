@@ -294,7 +294,7 @@ fn modern_open_archive(title: &str) -> DialogResult<PathBuf> {
         // буферы живут до конца функции — указатели внутри SPEC валидны при Show
         let bufs: Vec<(Vec<u16>, Vec<u16>)> = [
             (tr("dlg_filter_archives"),
-             "*.aura;*.7z;*.zip;*.jar;*.war;*.ear;*.tar;*.tgz;*.tar.gz;*.tbz2;*.tar.bz2;*.txz;*.tar.xz;*.tar.zst;*.tzst;*.rar;*.cab;*.cpio;*.ar;*.a;*.lib;*.lha;*.lzh"),
+             "*.aura;*.7z;*.zip;*.jar;*.war;*.ear;*.pk3;*.pk4;*.cbz;*.zipx;*.tar;*.tgz;*.tar.gz;*.tbz2;*.tar.bz2;*.txz;*.tar.xz;*.tar.zst;*.tzst;*.rar;*.cab;*.cpio;*.ar;*.a;*.lib;*.lha;*.lzh"),
             (".aura", "*.aura"),
             (tr("dlg_filter_7z_zip"), "*.7z;*.zip"),
         ]
@@ -746,9 +746,9 @@ pub fn open_archive_dialog(title: &str) -> Receiver<DialogResult<PathBuf>> {
             .add_filter(
                 tr("dlg_filter_archives"),
                 &[
-                    "aura", "7z", "zip", "jar", "war", "ear", "tar", "tgz", "tbz2", "bz2", "txz",
-                    "xz", "zst", "tzst", "zstd", "rar", "cab", "cpio", "ar", "a", "lib", "lha",
-                    "lzh", "gz",
+                    "aura", "7z", "zip", "jar", "war", "ear", "pk3", "pk4", "cbz", "zipx", "tar",
+                    "tgz", "tbz2", "bz2", "txz", "xz", "zst", "tzst", "zstd", "rar", "cab", "cpio",
+                    "ar", "a", "lib", "lha", "lzh", "gz",
                 ],
             )
             .add_filter(".aura", &["aura"])

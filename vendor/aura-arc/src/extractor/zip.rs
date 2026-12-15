@@ -31,8 +31,12 @@ impl ToteExtractor for Extractor {
         let mut zip = open(&archive_file)?;
         let mut result = vec![];
         for i in 0..zip.len() {
+            // Метаданные — без расшифровки: by_index на зашифрованной записи
+            // падает («Password required to decrypt file»), а список нужен
+            // и до ввода пароля (центральный каталог открыт). convert()
+            // читает только имя/размеры/дату — raw-доступ это даёт.
             let file = zip
-                .by_index(i)
+                .by_index_raw(i)
                 .map_err(|e| Error::Extractor(e.to_string()))?;
             result.push(convert(file));
         }

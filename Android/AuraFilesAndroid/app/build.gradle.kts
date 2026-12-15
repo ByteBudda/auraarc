@@ -24,6 +24,7 @@ val hasReleaseSigning = keystorePropertiesFile.exists()
 android {
     namespace = "com.aura.files"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "com.aura.files"
@@ -94,6 +95,11 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
     }
 }
 

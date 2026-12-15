@@ -64,7 +64,7 @@ impl Format {
         // aura-arc даёт имена с заглавной буквы («Zip», «TarGz»), а настройки
         // хранят расширения в нижнем регистре — сравниваем без учёта регистра
         match label.to_lowercase().as_str() {
-            "zip" | "jar" | "war" | "ear" => Format::Zip,
+            "zip" | "jar" | "war" | "ear" | "pk3" | "pk4" | "cbz" | "zipx" => Format::Zip,
             "tar" => Format::Tar,
             "targz" | "tar.gz" => Format::TarGz,
             "tarbz2" | "tar.bz2" => Format::TarBz2,
@@ -115,8 +115,74 @@ pub struct CompressOptions {
     pub volume_size: Option<u64>,
 }
 
+/// Детектор формата: сначала расширение (движок aura-arc), затем сигнатура
+/// файла. Сигнатурный запас нужен переименованным архивам — ZIP под `.pk3`
+/// (ресурсы Quake 3), `.dat`, без расширения и т. п.: узнаваемого расширения
+/// у них может не быть, но содержимое выдаёт формат однозначно.
+struct HybridDetector {
+    by_ext: Box<dyn FormatDetector>,
+}
+
+impl FormatDetector for HybridDetector {
+    fn detect(&self, path: &Path) -> Option<&aura_arc::format::Format> {
+        if let Some(f) = self.by_ext.detect(path) {
+            return Some(f);
+        }
+        let name = magic_format_name(path)?;
+        aura_arc::format::find_format_by_name(name)
+    }
+}
+
+/// Формат по сигнатуре первых байтов файла (None — не узнали / не читается).
+/// Читается только заголовок (512 Б — хватает и на `ustar` у tar, смещение 257).
+/// Это запасной путь для неизвестных расширений: известный формат по
+/// расширению сюда не попадает, расхождений «расширение врёт» он не лечит.
+fn magic_format_name(path: &Path) -> Option<&'static str> {
+    use std::io::Read as _;
+    let f = std::fs::File::open(path).ok()?;
+    let mut head = Vec::with_capacity(512);
+    f.take(512).read_to_end(&mut head).ok()?;
+    let starts = |sig: &[u8]| head.len() >= sig.len() && &head[..sig.len()] == sig;
+    if starts(&[0x50, 0x4B, 0x03, 0x04]) // PK\x03\x04 — zip: локальный заголовок
+        || starts(&[0x50, 0x4B, 0x05, 0x06]) // PK\x05\x06 — пустой zip (только EOCD)
+        || starts(&[0x50, 0x4B, 0x07, 0x08])
+    {
+        // PK\x07\x08 — spanned zip
+        return Some("Zip");
+    }
+    if starts(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Some("SevenZ");
+    }
+    if starts(b"Rar!\x1A\x07") {
+        return Some("Rar");
+    }
+    if starts(b"MSCF") {
+        return Some("Cab");
+    }
+    if starts(&[0x1F, 0x8B]) {
+        // Голый gzip от tar.gz по сигнатуре не отличить; путь запасной
+        // (неизвестное расширение), ошибка листинга на обычном .gz видна сразу.
+        return Some("TarGz");
+    }
+    if starts(b"BZh") {
+        return Some("TarBz2");
+    }
+    if starts(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
+        return Some("TarXz");
+    }
+    if starts(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        return Some("TarZstd");
+    }
+    if head.len() >= 262 && &head[257..262] == b"ustar" {
+        return Some("Tar");
+    }
+    None
+}
+
 fn detector() -> Box<dyn FormatDetector> {
-    default_format_detector()
+    Box::new(HybridDetector {
+        by_ext: default_format_detector(),
+    })
 }
 
 fn err_str(e: aura_arc::Error) -> String {
@@ -129,7 +195,9 @@ pub fn password_required(path: &Path) -> bool {
         // этап 3: зашифрованный .aura требует пароль (флаг трейлера)
         return aura_encrypted(path);
     }
-    aura_arc::password_required(path).unwrap_or(false)
+    // через гибридный детектор: зашифрованный переименованный zip
+    // (`.pk3`, `.dat`…) по расширению движок не узнаёт
+    aura_arc::password_required_with(path, detector().as_ref()).unwrap_or(false)
 }
 
 /// Зашифрован ли .aura-архив (этап 3). Аудит 2026-12-13 (В-1): по
@@ -139,9 +207,10 @@ pub fn aura_encrypted(path: &Path) -> bool {
     crate::aura::read_crypto_mode(path).is_some()
 }
 
-/// Архив, который движок умеет открывать (по расширению, без чтения файла).
-/// Список определяется самим aura-arc: 7z, zip/jar, tar (+gz/bz2/xz/zstd),
-/// rar, cab, cpio, ar/a/lib, lha/lzh.
+/// Архив, который движок умеет открывать: по расширению (список aura-arc —
+/// 7z, zip/jar/pk3…, tar (+gz/bz2/xz/zstd), rar, cab, cpio, ar/a/lib, lha/lzh),
+/// а при неизвестном расширении — по сигнатуре файла (переименованные zip
+/// и прочие архивы под произвольными именами).
 pub fn is_openable_archive(path: &Path) -> bool {
     path.is_file() && (is_aura(path) || detector().detect(path).is_some())
 }
@@ -152,7 +221,9 @@ pub fn method_for_ext(ext: &str) -> Option<&'static str> {
     match ext {
         "aura" => Some(Format::Aura.method_name()),
         "7z" => Some(Format::SevenZip.method_name()),
-        "zip" | "jar" | "war" | "ear" => Some(Format::Zip.method_name()),
+        "zip" | "jar" | "war" | "ear" | "pk3" | "pk4" | "cbz" | "zipx" => {
+            Some(Format::Zip.method_name())
+        }
         "tar" => Some(Format::Tar.method_name()),
         // одиночные gz/bz2/xz/zst движок не открывает, поэтому «архив.gz»
         // может быть только tar-контейнером
@@ -196,8 +267,9 @@ mod tests {
     use crate::LockRecover as _;
 
     use super::{
-        compress, entry_in_folder, extract, extract_selected, is_openable_archive, list_entries,
-        safe_rel, smart_root_dir, ArchiveEntry, CompressMethod, CompressOptions, Format,
+        compress, detect_format, entry_in_folder, extract, extract_selected, is_openable_archive,
+        list_entries, list_entries_with_password, password_required, safe_rel, smart_root_dir,
+        ArchiveEntry, CompressMethod, CompressOptions, Format,
     };
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -305,6 +377,10 @@ mod tests {
             "a.7z",
             "a.zip",
             "a.jar",
+            "a.pk3",
+            "a.pk4",
+            "a.cbz",
+            "a.zipx",
             "a.tar",
             "a.tgz",
             "a.tar.gz",
@@ -333,6 +409,85 @@ mod tests {
                 "не должен открываться: {name}"
             );
         }
+    }
+
+    /// Переименованный ZIP: содержимое выдаёт формат при незнакомом
+    /// расширении (`.dat`, без расширения) и известном игровом (`.pk3`).
+    #[test]
+    fn renamed_zip_detected_by_magic() {
+        let _cwd = cwd_lock();
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("pak0");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("map.bsp"), b"fake bsp content").unwrap();
+        let real = d.path().join("pak0.pk3src.zip");
+        compress(
+            std::slice::from_ref(&src),
+            &real,
+            &CompressOptions {
+                format: Format::Zip,
+                ..test_opts()
+            },
+        )
+        .unwrap();
+        let bytes = std::fs::read(&real).unwrap();
+        for name in ["pak0.pk3", "payload.dat", "archive"] {
+            let renamed = d.path().join(name);
+            std::fs::write(&renamed, &bytes).unwrap();
+            assert!(
+                is_openable_archive(&renamed),
+                "переименованный zip должен открываться: {name}"
+            );
+            assert_eq!(
+                detect_format(&renamed),
+                Some(Format::Zip),
+                "{name}: формат по сигнатуре"
+            );
+            let entries = list_entries(&renamed).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                entries.iter().any(|e| e.path.ends_with("map.bsp")),
+                "{name}: запись не найдена"
+            );
+            let dst = d.path().join(format!("out-{name}"));
+            std::fs::create_dir_all(&dst).unwrap();
+            extract(&renamed, &dst).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                std::fs::read(dst.join("pak0").join("map.bsp")).unwrap(),
+                b"fake bsp content",
+                "{name}: содержимое"
+            );
+        }
+        // обычный текстовый файл под любым именем архивом не становится
+        let txt = d.path().join("notes.dat");
+        std::fs::write(&txt, b"just some text, not an archive").unwrap();
+        assert!(!is_openable_archive(&txt));
+        assert_eq!(detect_format(&txt), None);
+    }
+
+    /// Зашифрованный zip под чужим именем: пароль запрашивается по сигнатуре.
+    #[test]
+    fn renamed_encrypted_zip_password_by_magic() {
+        let _cwd = cwd_lock();
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("data");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("secret.txt"), b"s3cret").unwrap();
+        let real = d.path().join("data.zip");
+        compress(
+            std::slice::from_ref(&src),
+            &real,
+            &CompressOptions {
+                format: Format::Zip,
+                password: Some("pw123".to_string()),
+                ..test_opts()
+            },
+        )
+        .unwrap();
+        let renamed = d.path().join("data.pk3");
+        std::fs::copy(&real, &renamed).unwrap();
+        assert!(password_required(&renamed), "pk3: нужен пароль");
+        let entries = list_entries_with_password(&renamed, Some("pw123")).unwrap();
+        assert!(entries.iter().any(|e| e.path.ends_with("secret.txt")));
     }
 
     #[test]
@@ -983,7 +1138,12 @@ fn extract_with_auth(path: &Path, dir: &Path, auth: Option<&AuraAuth>) -> Result
         return crate::aura::extract_aura_secret(path, dir, &index, secret.as_ref());
     }
     let password = auth_parts(auth).0;
-    let builder = ExtractConfig::builder().dest(dir).overwrite(true);
+    // гибридный детектор: дефолт aura-arc смотрит только расширение и
+    // переименованный архив (.pk3/.dat) не откроет
+    let builder = ExtractConfig::builder()
+        .dest(dir)
+        .overwrite(true)
+        .format_detector(detector());
     let cfg = if let Some(p) = password {
         builder.password(Some(p)).build()
     } else {
@@ -1155,7 +1315,8 @@ fn extract_only_selected(
     let config = |dest: &Path| {
         let builder = ExtractConfig::builder()
             .dest(dest.to_path_buf())
-            .overwrite(true);
+            .overwrite(true)
+            .format_detector(detector());
         if let Some(p) = password {
             builder.password(Some(p.to_string())).build()
         } else {

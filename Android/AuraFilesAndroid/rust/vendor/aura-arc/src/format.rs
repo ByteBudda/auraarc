@@ -157,7 +157,14 @@ impl Default for Manager {
             Format::new("TarBz2", vec![".tar.bz2", ".tbz2"]),
             Format::new("TarXz", vec![".tar.xz", ".txz"]),
             Format::new("TarZstd", vec![".tar.zst", ".tzst", ".tar.zstd", ".tzstd"]),
-            Format::new("Zip", vec![".zip", ".jar", ".war", ".ear"]),
+            // .pk3 (Quake 3), .pk4 (Doom 3 / Quake 4), .cbz (комиксы) и
+            // .zipx — подлинные ZIP-контейнеры под чужими именами.
+            Format::new(
+                "Zip",
+                vec![
+                    ".zip", ".jar", ".war", ".ear", ".pk3", ".pk4", ".cbz", ".zipx",
+                ],
+            ),
         ])
     }
 }
@@ -360,6 +367,14 @@ mod tests {
             fd.detect(&PathBuf::from("test.war")),
             Some(&MANAGER.formats[11])
         );
+        // переименованные ZIP-контейнеры: pk3 (Quake 3), pk4 (Doom 3), cbz, zipx
+        for name in ["test.pk3", "test.pk4", "test.cbz", "test.zipx", "test.PK3"] {
+            assert_eq!(
+                fd.detect(&PathBuf::from(name)),
+                Some(&MANAGER.formats[11]),
+                "{name} должен распознаваться как Zip"
+            );
+        }
     }
 
     #[test]
@@ -426,6 +441,10 @@ mod tests {
             ("Jar", "Zip"),
             ("War", "Zip"),
             ("Ear", "Zip"),
+            ("Pk3", "Zip"),
+            ("Pk4", "Zip"),
+            ("Cbz", "Zip"),
+            ("Zipx", "Zip"),
         ];
         for (given, expected) in cases {
             let found = find_format(given)

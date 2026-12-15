@@ -191,9 +191,20 @@ impl Error {
 /// Требуется ли пароль для этого архива (зашифрованный 7z-заголовок
 /// или зашифрованные записи zip).
 pub fn password_required<P: AsRef<Path>>(archive_file: P) -> Result<bool> {
-    let archive_file = archive_file.as_ref();
     let detector = default_format_detector();
-    let format = detector.detect(archive_file);
+    password_required_with(archive_file, detector.as_ref())
+}
+
+/// Требуется ли пароль (вариант с явным детектором формата): нужен
+/// вызывающим, чей детектор смотрит не только расширение, но и сигнатуру
+/// файла (переименованные ZIP вроде `.pk3`), — дефолтный детектор по
+/// расширению такой файл не узнает.
+pub fn password_required_with<P: AsRef<Path>>(
+    archive_file: P,
+    format_detector: &dyn FormatDetector,
+) -> Result<bool> {
+    let archive_file = archive_file.as_ref();
+    let format = format_detector.detect(archive_file);
     let extractor = crate::extractor::create_with(archive_file, format)?;
     Ok(extractor.requires_password(archive_file.to_path_buf()))
 }
