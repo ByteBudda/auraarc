@@ -2,7 +2,7 @@
 //! без внешних DLL). Все функции синхронные и блокирующие — вызывайте
 //! из фонового потока.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use aura_arc::extractor::{EntrySelection, SafeDir};
@@ -269,7 +269,7 @@ mod tests {
     use super::{
         compress, detect_format, entry_in_folder, extract, extract_selected, is_openable_archive,
         list_entries, list_entries_with_password, password_required, safe_rel, smart_root_dir,
-        ArchiveEntry, CompressMethod, CompressOptions, Format,
+        synthesize_dirs, ArchiveEntry, CompressMethod, CompressOptions, Format,
     };
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -330,6 +330,40 @@ mod tests {
         // пустая папка в корне
         let es = vec![entry("empty/", true)];
         assert_eq!(smart_root_dir(&es), None);
+    }
+
+    #[test]
+    fn rar_dirs_without_slash_not_duplicated() {
+        // RAR хранит каталоги без завершающего слеша: экстрактор отдаёт имя
+        // «folder», и to_entry видит 0-байтный файл. synthesize_dirs рядом
+        // синтезировала настоящую папку — в листинге дубль «folder» файлом.
+        let mut folder = entry("folder", false);
+        folder.size = 0;
+        let mut sub = entry("folder/sub", false);
+        sub.size = 0;
+        let mut empty = entry("empty.txt", false);
+        empty.size = 0;
+        let mut es = vec![
+            folder,
+            sub,
+            entry("folder/sub/file.txt", false),
+            entry("folder/a.txt", false),
+            empty,
+        ];
+        synthesize_dirs(&mut es);
+        // Настоящий пустой файл в корне не должен стать каталогом.
+        let file = es.iter().find(|e| e.path == "empty.txt").unwrap();
+        assert!(!file.is_dir);
+        // Каталоги — ровно по одному на путь, и все как папки.
+        for dir in ["folder", "folder/sub"] {
+            let found: Vec<_> = es
+                .iter()
+                .filter(|e| e.path.trim_end_matches('/') == dir)
+                .collect();
+            assert_eq!(found.len(), 1, "дубль/пропажа каталога {dir}: {es:?}");
+            assert!(found[0].is_dir, "{dir} не помечен каталогом: {es:?}");
+        }
+        assert_eq!(es.iter().filter(|e| e.is_dir).count(), 2);
     }
 
     /// prepare_targets меняет cwd процесса — глобальное состояние;
@@ -999,11 +1033,21 @@ pub fn list_entries_with_secret(
 /// Некоторые форматы (7z) не хранят записи каталогов — синтезируем их
 /// из путей файлов, иначе вложенные папки невидимы и в них нельзя зайти.
 fn synthesize_dirs(entries: &mut Vec<ArchiveEntry>) {
+    // Существующие каталоги — по пути без завершающего слеша: экстракторы
+    // расходятся в его наличии (7z дорисовывает, rar — нет).
     let existing: HashSet<String> = entries
         .iter()
         .filter(|e| e.is_dir)
-        .map(|e| e.path.clone())
+        .map(|e| e.path.trim_end_matches('/').to_string())
         .collect();
+    // «Файлы-каталоги»: нулевые записи без слеша, чьё имя — префикс других
+    // путей (каталоги rar). Превращаем их в каталоги вместо дублей рядом.
+    let mut fake_dirs: HashMap<String, usize> = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        if !e.is_dir && e.size == 0 {
+            fake_dirs.insert(e.path.trim_end_matches('/').to_string(), i);
+        }
+    }
     // ARCH-01: HashSet вместо Vec — O(1) вместо O(N²) на глубоких деревьях
     let mut dirs: HashSet<String> = HashSet::new();
     let mut dirs_sorted: Vec<String> = Vec::new();
@@ -1020,14 +1064,19 @@ fn synthesize_dirs(entries: &mut Vec<ArchiveEntry>) {
             }
             acc.push_str(part);
             let dir_path = format!("{acc}/");
-            if !existing.contains(&dir_path) && dirs.insert(dir_path.clone()) {
+            if !existing.contains(acc.as_str()) && dirs.insert(dir_path.clone()) {
                 dirs_sorted.push(dir_path);
             }
         }
     }
     dirs_sorted.sort();
-    let base = entries.len() as u32;
-    for (i, p) in dirs_sorted.into_iter().enumerate() {
+    let mut next_index = entries.len() as u32;
+    for p in dirs_sorted {
+        if let Some(&idx) = fake_dirs.get(p.trim_end_matches('/')) {
+            entries[idx].is_dir = true;
+            entries[idx].path = p;
+            continue;
+        }
         let name = p
             .trim_end_matches('/')
             .rsplit('/')
@@ -1035,7 +1084,7 @@ fn synthesize_dirs(entries: &mut Vec<ArchiveEntry>) {
             .unwrap_or("")
             .to_string();
         entries.push(ArchiveEntry {
-            index: base + i as u32,
+            index: next_index,
             is_dir: true,
             name,
             path: p,
@@ -1043,6 +1092,7 @@ fn synthesize_dirs(entries: &mut Vec<ArchiveEntry>) {
             packed: 0,
             mtime_ft: None,
         });
+        next_index += 1;
     }
 }
 

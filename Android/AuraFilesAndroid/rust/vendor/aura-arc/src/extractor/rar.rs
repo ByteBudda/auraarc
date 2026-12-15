@@ -117,7 +117,15 @@ impl ToteExtractor for Extractor {
 }
 
 fn convert(fh: FileHeader) -> Entry {
-    let name = fh.filename.to_str().unwrap_or("unknown");
+    let raw = fh.filename.to_str().unwrap_or("unknown");
+    // Каталоги RAR хранятся без завершающего слеша — дорисовываем его
+    // (как экстрактор 7z), иначе листинг ядра видит папку 0-байтным
+    // файлом и синтезирует рядом настоящий каталог (дубль).
+    let name = if !fh.is_file() && !raw.ends_with('/') && !raw.ends_with('\\') {
+        format!("{raw}/")
+    } else {
+        raw.to_string()
+    };
     let uncompressed_size = fh.unpacked_size;
     let mtime = fh.file_time as i64;
     let dt = DateTime::from_timestamp(mtime, 0).map(|d| d.naive_utc());
