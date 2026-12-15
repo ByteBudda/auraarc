@@ -11,10 +11,11 @@ name: Release builds
 #   ANDROID_KEY_ALIAS       — алиас ключа
 # задаются в Settings -> Secrets and variables -> Actions.
 # Без ключа/секретов собирается неподписанный APK.
+# Тулчейн — stable: зависимости в lockfile требуют свежий rustc (MSRV >> 1.88).
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', '[0-9]*']
   workflow_dispatch:
 
 permissions:
@@ -33,7 +34,7 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.88.0
+          toolchain: stable
 
       - uses: Swatinem/rust-cache@v2
 
@@ -79,17 +80,17 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.88.0
+          toolchain: stable
 
       - uses: Swatinem/rust-cache@v2
 
       - name: System deps
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y \
             libglib2.0-dev libxkbcommon-dev libwayland-dev \
             libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config \
-            dpkg-deb rpm flatpak flatpak-builder
+            dpkg-dev rpm flatpak flatpak-builder
           curl -fsSL -o /tmp/appimagetool.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           sudo install -m 0755 /tmp/appimagetool.AppImage /root/appimagetool-x86_64.AppImage
@@ -145,14 +146,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install SDK components
-        run: sdkmanager "ndk;$ANDROID_NDK_VERSION" "platforms;android-35" "build-tools;35.0.0"
+      - name: Install Android SDK + NDK (manual cmdline-tools)
+        env:
+          SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
+        run: |
+          SDK_ROOT="${SDK_ROOT:-$HOME/android-sdk}"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          curl -fsSL -o /tmp/cmdline-tools.zip \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q /tmp/cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
+          mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+          SM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SM" --licenses >/dev/null 2>&1 || true
+          "$SM" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;$ANDROID_NDK_VERSION"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.88.0
+          toolchain: stable
 
       - uses: Swatinem/rust-cache@v2
         with:
