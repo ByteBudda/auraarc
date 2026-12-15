@@ -1,7 +1,7 @@
 # AuraArc RPM spec. Sources are staged by build_linux_packages.sh into
 # rpmbuild SOURCES (prebuilt binary + desktop file + icon).
 Name:           auraarc
-Version:        0.3.1
+Version:        %{_aura_version}
 Release:        1%{?dist}
 Summary:        Archive manager for .aura, 7z, zip, tar and more
 License:        LicenseRef-AuraArc

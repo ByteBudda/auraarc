@@ -123,8 +123,10 @@ jobs:
           cp target/sfxfull/auraarc-sfx "dist-linux/auraarc-sfx-$VERSION-linux-x64"
           cp target/sfxlite/auraarc-sfx-lite "dist-linux/auraarc-sfx-lite-$VERSION-linux-x64"
 
-      - name: Package deb/rpm/AppImage/flatpak
-        run: sudo bash packaging/linux/build_linux_packages.sh "$PWD/target/release/AuraArc" "$PWD/dist-linux"
+      # flatpak в CI пропускаем: flatpak-builder не может поставить системный
+      # runtime в раннере без dbus/systemd (собирается локально).
+      - name: Package deb/rpm/AppImage (flatpak — локально)
+        run: sudo env SKIP_PACKAGES=flatpak bash packaging/linux/build_linux_packages.sh "$PWD/target/release/AuraArc" "$PWD/dist-linux"
 
       - uses: actions/upload-artifact@v4
         with:

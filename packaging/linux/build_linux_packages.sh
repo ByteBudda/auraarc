@@ -15,6 +15,12 @@ cd "$REPO_ROOT"
 
 VERSION="$(grep -m1 '^version' Cargo.toml | sed 's/.*= *"//; s/"//')"
 : "${VERSION:=0.3.1}"
+
+# SKIP_PACKAGES="flatpak rpm" — не собирать перечисленные пакеты
+# (нужно CI: flatpak-builder в раннере без dbus/systemd не ставит
+# системный runtime — там flatpak собирают локально).
+SKIP="${SKIP_PACKAGES:-}"
+skip_pkg() { case " $SKIP " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 OUT_DIR="${2:-$REPO_ROOT/release}"
 mkdir -p "$OUT_DIR"
 
@@ -56,7 +62,7 @@ FAILED=""
 
 # ---------------------------------------------------------------- .deb
 echo "== .deb =="
-if command -v dpkg-deb >/dev/null 2>&1; then
+if ! skip_pkg deb && command -v dpkg-deb >/dev/null 2>&1; then
   DEBROOT="$WORK/debroot"; make_rootfs "$DEBROOT"
   mkdir -p "$DEBROOT/DEBIAN"
   DEPENDS="libwayland-client0, libxkbcommon0, libfontconfig1, libfreetype6, libc6, libgcc-s1"
@@ -84,7 +90,7 @@ else echo "skip deb (no dpkg-deb)"; fi
 
 # ---------------------------------------------------------------- .rpm
 echo "== .rpm =="
-if command -v rpmbuild >/dev/null 2>&1; then
+if ! skip_pkg rpm && command -v rpmbuild >/dev/null 2>&1; then
   TOP="$WORK/rpmbuild"
   mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS}
   install -Dm755 "$BIN" "$TOP/SOURCES/auraarc"
@@ -94,7 +100,7 @@ if command -v rpmbuild >/dev/null 2>&1; then
   [ -f "$LICENSE_FILE" ] && install -Dm644 "$LICENSE_FILE" "$TOP/SOURCES/License.md"
   cp "$SCRIPT_DIR/auraarc.spec" "$TOP/SPECS/"
   OUT="$OUT_DIR/AuraArc-$VERSION-linux-x64.rpm"
-  if rpmbuild -bb --define "_topdir $TOP" "$TOP/SPECS/auraarc.spec" > "$WORK/rpm.log" 2>&1; then
+  if rpmbuild -bb --define "_topdir $TOP" --define "_aura_version $VERSION" "$TOP/SPECS/auraarc.spec" > "$WORK/rpm.log" 2>&1; then
     find "$TOP/RPMS" -name "*.rpm" -exec cp {} "$OUT" \; && echo "ok: $OUT"
   else FAILED="$FAILED rpm"; tail -20 "$WORK/rpm.log" >&2; fi
 else echo "skip rpm (no rpmbuild)"; fi
@@ -109,7 +115,7 @@ LINUXDEPLOY=""
 for cand in /root/linuxdeploy-x86_64.AppImage "$(command -v linuxdeploy || true)"; do
   [ -n "$cand" ] && [ -x "$cand" ] && LINUXDEPLOY="$cand" && break
 done
-if [ -n "$APPIMAGETOOL" ] || [ -n "$LINUXDEPLOY" ]; then
+if ! skip_pkg appimage && { [ -n "$APPIMAGETOOL" ] || [ -n "$LINUXDEPLOY" ]; }; then
   APPDIR="$WORK/AppDir"
   make_rootfs "$APPDIR"
   install -Dm644 "$DESKTOP" "$APPDIR/auraarc.desktop"
@@ -136,7 +142,7 @@ else echo "skip AppImage (no appimagetool/linuxdeploy)"; fi
 
 # ---------------------------------------------------------------- .flatpak
 echo "== .flatpak =="
-if command -v flatpak-builder >/dev/null 2>&1; then
+if ! skip_pkg flatpak && command -v flatpak-builder >/dev/null 2>&1; then
   STAGE_SRC="$SCRIPT_DIR/flatpak-src"
   rm -rf "$STAGE_SRC"; mkdir -p "$STAGE_SRC"
   install -Dm755 "$BIN" "$STAGE_SRC/auraarc"
