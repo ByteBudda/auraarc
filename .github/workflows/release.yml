@@ -148,23 +148,33 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android SDK + NDK (manual cmdline-tools)
+      # SDK берём предустановленный в образе раннера (cmdline-tools и NDK уже
+      # на месте) — без скачивания с dl.google.com, которое умирало за секунды.
+      # Маркеры ::error:: падают в annotations: видно, на какой стадии отказ.
+      - name: Locate Android SDK + NDK (preinstalled in runner image)
         run: |
           set -x
-          SDK_ROOT="$HOME/android-sdk"
-          mkdir -p "$SDK_ROOT/cmdline-tools"
-          curl -fsSL --retry 3 -o /tmp/cmdline-tools.zip \
-            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          command -v unzip >/dev/null 2>&1 || sudo apt-get install -y unzip
-          unzip -q /tmp/cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
-          mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+          fail() { echo "::error::ANDROID-SDK-STAGE[$1] rc=$2"; exit 1; }
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ls "$SDK_ROOT" "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools" "$SDK_ROOT/ndk" || true
+          [ -d "$SDK_ROOT" ] || fail sdk-root-missing 1
           SM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SM" ] || fail sdkmanager-missing 1
           yes | "$SM" --licenses >/dev/null 2>&1 || true
-          "$SM" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;$ANDROID_NDK_VERSION"
+          [ -d "$SDK_ROOT/platforms/android-35" ] || "$SM" "platforms;android-35" || fail platform35 $?
+          [ -d "$SDK_ROOT/build-tools/35.0.0" ] || "$SM" "build-tools;35.0.0" || fail buildtools350 $?
+          NDK_DIR="$(ls -d "$SDK_ROOT"/ndk/26.3.11579265 2>/dev/null || ls -d "$SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$NDK_DIR" ]; then
+            "$SM" "ndk;$ANDROID_NDK_VERSION" || fail ndk-install $?
+            NDK_DIR="$SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          fi
+          [ -f "$NDK_DIR/source.properties" ] || fail ndk-missing 1
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           printf 'sdk.dir=%s\n' "$SDK_ROOT" > Android/AuraFilesAndroid/local.properties
+          echo "NDK_DIR=$NDK_DIR"
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -181,8 +191,6 @@ jobs:
 
       - name: Build native libraries
         working-directory: Android/AuraFilesAndroid
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.3.11579265
         run: bash scripts/build_rust_android.sh
 
       - name: Release signing from repo keystore + secrets
