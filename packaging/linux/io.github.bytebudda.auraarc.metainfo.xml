@@ -28,6 +28,16 @@
     <keyword>aura</keyword>
   </keywords>
   <releases>
+    <release version="0.3.3" date="2026-12-15">
+      <description>
+        <p>Renamed archives (e.g. .pk3) detected by signature; encrypted ZIP listing fixed.</p>
+      </description>
+    </release>
+    <release version="0.3.2" date="2026-12-14">
+      <description>
+        <p>Encryption audit fixes (crypto-bound license, SFX config MAC, stronger 7z KDF).</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-13">
       <description>
         <p>Multi-volume SFX installers, ready-.aura payloads, English UI.</p>
