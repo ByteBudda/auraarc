@@ -220,7 +220,8 @@ jobs:
 
       - name: Assemble release APK
         working-directory: Android/AuraFilesAndroid
-        run: ./gradlew assembleRelease --no-daemon
+        # gradlew в git без бита +x (репо создан на Windows) — exit 126 без chmod
+        run: chmod +x gradlew && ./gradlew assembleRelease --no-daemon
 
       - name: Stage APK
         shell: bash
