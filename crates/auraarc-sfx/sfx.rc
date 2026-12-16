@@ -1,8 +1,8 @@
 1 ICON "assets/sfx.ico"
 
 1 VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     0,3,31,0
+PRODUCTVERSION  0,3,31,0
 FILEOS          0x40004L
 FILETYPE        0x1L
 BEGIN
@@ -12,8 +12,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "AuraArc SFX installer stub"
       VALUE "ProductName",     "AuraArc"
-      VALUE "FileVersion",     "1.0.0"
-      VALUE "ProductVersion",  "1.0.0"
+      VALUE "FileVersion",     "0.3.31-rc"
+      VALUE "ProductVersion",  "0.3.31-rc"
       VALUE "OriginalFilename","auraarc-sfx.exe"
     END
   END

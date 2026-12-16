@@ -28,6 +28,11 @@
     <keyword>aura</keyword>
   </keywords>
   <releases>
+    <release version="0.3.31-rc" date="2026-12-16">
+      <description>
+        <p>Диалог выбора формата сжатия теперь использует общую тему приложения.</p>
+      </description>
+    </release>
     <release version="0.3.3" date="2026-12-15">
       <description>
         <p>Renamed archives (e.g. .pk3) detected by signature; encrypted ZIP listing fixed.</p>

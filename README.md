@@ -6,7 +6,7 @@
   <p align="center">
     <a href="https://github.com/ByteBudda/auraarc/releases"><img src="https://img.shields.io/badge/Download-Releases-blue?style=for-the-badge" alt="Releases"></a>
     <a href="https://bytebudda.github.io/auraarc/"><img src="https://img.shields.io/badge/Website-bytebudda.github.io-green?style=for-the-badge" alt="Website"></a>
-    <img src="https://img.shields.io/badge/Version-0.3.3-orange?style=for-the-badge" alt="Version 0.3.1">
+    <img src="https://img.shields.io/badge/Version-0.3.31-rc-orange?style=for-the-badge" alt="Version 0.3.31-rc">
     <img src="https://img.shields.io/badge/Rust-2021-red?style=for-the-badge&logo=rust" alt="Rust 2021">
   </p>
   <p align="center">

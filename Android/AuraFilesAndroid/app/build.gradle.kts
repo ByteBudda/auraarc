@@ -30,8 +30,8 @@ android {
         applicationId = "com.aura.files"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.3.3"
+        versionCode = 3
+        versionName = "0.3.31-rc"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
