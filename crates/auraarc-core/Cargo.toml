@@ -3,6 +3,10 @@ name = "auraarc-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Аппаратный Signer: PKCS#11 (Рутокен и др. Cryptoki-модули)
+pkcs11-sign = ["dep:pkcs11"]
+
 [dependencies]
 aura-arc = { workspace = true, features = ["rar"] }
 tempfile = { workspace = true }
@@ -30,6 +34,16 @@ getrandom = "0.2"
 zeroize = "1"
 # Аудит 2026-12-13 (Н-8): constant-time сравнения MAC/ключей
 subtle = "2"
+
+# Раунд 65: Signer (PKCS#11/Рутокен + программный RSA) и detached CMS-подпись
+# sha2 берём через rsa::sha2 (0.11, та же версия digest, что у rsa 0.10)
+der = "0.8"
+spki = "0.8"
+x509-cert = { version = "0.3", features = ["builder"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+streebog = "0.11"
+# PKCS#11 бэкенд (dlopen модуля токена) — по фиче, в Android/сборках по умолчанию выключен
+pkcs11 = { version = "0.5", optional = true }
 
 # Этап 3+: ML-KEM-768 (FIPS 203) — post-quantum конверт ключа архива
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }

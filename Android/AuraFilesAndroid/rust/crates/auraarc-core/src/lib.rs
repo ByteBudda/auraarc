@@ -9,6 +9,9 @@ mod extract_order;
 pub mod kem;
 pub mod png;
 pub mod sfx;
+pub mod signer;
+#[cfg(feature = "pkcs11-sign")]
+pub mod signer_pkcs11;
 pub mod vault;
 pub mod volumes;
 
