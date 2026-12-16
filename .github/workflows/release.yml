@@ -96,7 +96,7 @@ jobs:
           mkdir -p "$HOME/.local/bin" /tmp/appimage-extract
           # Извлекаем сам бинарь appimagetool (как локально): запуск сырого
           # .AppImage в раннере падает, извлечённый ELF работает.
-          (cd /tmp/appimage-extract && APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool.AppImage --appimage-extract >/dev/null 2>&1 || true)
+          (cd /tmp/appimage-extract && /tmp/appimagetool.AppImage --appimage-extract >/dev/null 2>&1 || true)
           install -m 0755 /tmp/appimage-extract/squashfs-root/usr/bin/appimagetool "$HOME/.local/bin/appimagetool"
 
       - name: Version
