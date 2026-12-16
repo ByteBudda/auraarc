@@ -121,6 +121,8 @@ if ! skip_pkg appimage && { [ -n "$APPIMAGETOOL" ] || [ -n "$LINUXDEPLOY" ]; }; 
   install -Dm644 "$DESKTOP" "$APPDIR/auraarc.desktop"
   install -Dm644 "$ICON" "$APPDIR/auraarc.png"
   ln -sf auraarc.png "$APPDIR/.DirIcon"
+  # Актуальный appimagetool не генерирует AppRun сам (старый — генерировал):
+  ln -sf usr/bin/auraarc "$APPDIR/AppRun"
   OUT="$OUT_DIR/AuraArc-$VERSION-linux-x86_64.AppImage"
   (cd "$WORK" && APPIMAGE_EXTRACT_AND_RUN=1 bash -c '
     if [ -n "'"$LINUXDEPLOY"'" ]; then
