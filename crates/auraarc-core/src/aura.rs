@@ -80,6 +80,12 @@ pub const FOOTER_SEC_ARCHIVE_UID: u8 = 3;
 /// Payload: u64 LE. parse_footer не интерпретирует Unknown секции, но
 /// carry-список переносит их при append — мы заменяем старую секцию новой.
 pub const FOOTER_SEC_NONCE_PREFIX: u8 = 4;
+/// Раунд 66: detached CMS-подпись (PKCS#7/RFC 5652, DER) каноничного
+/// plaintext-футера БЕЗ этой секции (см. `sign_aura`). Payload — DER
+/// ContentInfo signedData, данные не вложены. Любая перестройка футера
+/// (append, удаление, gc, смена uid) недействит подпись: мутирующие пути
+/// секцию отбрасывают, а не переносят.
+pub const FOOTER_SEC_SIGNATURE: u8 = 5;
 /// Лимит числа секций футера и буфер на один payload.
 const MAX_AURA_SECTIONS: usize = 64;
 const MAX_AURA_SECTION_BYTES: usize = 8 * 1024 * 1024;
@@ -747,7 +753,8 @@ pub fn set_archive_uid(
     let mut sections: Vec<FooterSection> = index
         .sections
         .iter()
-        .filter(|s| s.kind != FOOTER_SEC_ARCHIVE_UID)
+        // Раунд 66: смена uid меняет футер — подпись недействительна, не переносим.
+        .filter(|s| s.kind != FOOTER_SEC_ARCHIVE_UID && s.kind != FOOTER_SEC_SIGNATURE)
         .cloned()
         .collect();
     sections.push(FooterSection {
@@ -763,7 +770,16 @@ pub fn set_archive_uid(
         footer_write_version(uid_key),
     )?;
     let footer = finalize_footer(&footer_plain, &env_range, uid_key)?;
-    let hash: [u8; 32] = footer_mac(&footer, uid_key);
+    append_footer_blob(path, &index, &footer)
+}
+
+/// Раунд 66: дописать готовый финализированный футер в хвост архива
+/// (новый футер поверх старого трейлера; при ошибке записи — откат
+/// обрезкой к прежнему EOF). Выделено из `set_archive_uid` для переиспользования
+/// в `sign_aura`.
+fn append_footer_blob(path: &Path, index: &AuraIndex, footer: &[u8]) -> Result<(), String> {
+    let uid_key = index.crypto_key.as_ref();
+    let hash: [u8; 32] = footer_mac(footer, uid_key);
 
     // Куда дописываем и какое глобальное смещение у нового футера:
     // - обычный файл: локальный EOF;
@@ -773,7 +789,7 @@ pub fn set_archive_uid(
     //   внутри этого файла): локальный EOF, как у обычного файла.
     let target = crate::volumes::resolve_archive_file(path)?;
     let local_eof = std::fs::metadata(&target)
-        .map_err(|e| format!("Не удалось прочитать .aura для записи uid: {e}"))?
+        .map_err(|e| format!("Не удалось прочитать .aura для записи футера: {e}"))?
         .len();
     let global_eof = if crate::volumes::parse_volume_name(&target).is_some() {
         let standalone = read_trailer_file(&target)
@@ -783,7 +799,7 @@ pub fn set_archive_uid(
         } else {
             let (vols, _) = crate::volumes::find_volumes(&target)?;
             if !vols.last().is_some_and(|(p, _)| p == &target) {
-                return Err("uid: целевой файл не является последним томом".into());
+                return Err("футер: целевой файл не является последним томом".into());
             }
             vols.iter().map(|(_, l)| *l).sum()
         }
@@ -803,11 +819,11 @@ pub fn set_archive_uid(
         .read(true)
         .write(true)
         .open(&target)
-        .map_err(|e| format!("Не удалось открыть .aura для записи uid: {e}"))?;
+        .map_err(|e| format!("Не удалось открыть .aura для записи футера: {e}"))?;
     let appended = (|| -> Result<(), String> {
         f.seek(SeekFrom::End(0))
             .map_err(|e| format!("seek конца .aura: {e}"))?;
-        f.write_all(&footer)
+        f.write_all(footer)
             .map_err(|e| format!("запись футера .aura: {e}"))?;
         f.write_all(&trailer)
             .map_err(|e| format!("запись трейлера .aura: {e}"))?;
@@ -821,6 +837,91 @@ pub fn set_archive_uid(
         return Err(e);
     }
     Ok(())
+}
+
+/// Раунд 66: подписать футер архива — detached CMS (секция kind=5) поверх
+/// каноничных plaintext-байтов футера без секции подписи. Подпись делается
+/// по plaintext ДО v6-шифрования футера, поэтому работает одинаково для
+/// открытых и зашифрованных архивов (секрет нужен только чтобы прочитать
+/// индекс и переписать футер). Переподпись заменяет прежнюю. Любое
+/// последующее изменение футера (append/удаление/gc/смена uid) подпись
+/// отбрасывает — она не переносится на новый футер.
+pub fn sign_aura<S: crate::signer::Signer>(
+    path: &Path,
+    secret: Option<&AuraSecret>,
+    signer: &S,
+    alg: crate::signer::SignAlg,
+) -> Result<(), String> {
+    let (index, _old_footer_offset, _old_footer_len) = open_index_secret(path, secret)?;
+    let key = index.crypto_key.as_ref();
+    let mut sections: Vec<FooterSection> = index
+        .sections
+        .iter()
+        .filter(|s| s.kind != FOOTER_SEC_SIGNATURE)
+        .cloned()
+        .collect();
+    let (canonical, _) = build_footer(
+        &index.files,
+        &index.chunks,
+        &index.tombstones,
+        &sections,
+        footer_write_version(key),
+    )?;
+    let cms = crate::signer::sign_detached_cms(signer, alg, &canonical)
+        .map_err(|e| format!("Подпись футера .aura: {e}"))?;
+    sections.push(FooterSection {
+        kind: FOOTER_SEC_SIGNATURE,
+        payload: cms,
+    });
+    let (footer_plain, env_range) = build_footer(
+        &index.files,
+        &index.chunks,
+        &index.tombstones,
+        &sections,
+        footer_write_version(key),
+    )?;
+    let footer = finalize_footer(&footer_plain, &env_range, key)?;
+    append_footer_blob(path, &index, &footer)
+}
+
+/// Раунд 66: проверить подпись футера. `Ok(None)` — подписи нет (архив не
+/// подписан); `Ok(Some(cert_der))` — подпись валидна, возвращён DER
+/// сертификата подписанта из CMS; `Err` — подпись есть, но не сходится
+/// (подменён футер/подпись, чужой сертификат) либо не поддерживается
+/// программно (ГОСТ — нужна верификация токеном `C_Verify`).
+/// Цепочка доверия и сроки сертификата здесь НЕ проверяются.
+pub fn verify_aura_signature(
+    path: &Path,
+    secret: Option<&AuraSecret>,
+) -> Result<Option<Vec<u8>>, String> {
+    let (index, _old_footer_offset, _old_footer_len) = open_index_secret(path, secret)?;
+    let mut sigs = index
+        .sections
+        .iter()
+        .filter(|s| s.kind == FOOTER_SEC_SIGNATURE);
+    let Some(sig) = sigs.next() else {
+        return Ok(None);
+    };
+    if sigs.next().is_some() {
+        return Err("Подпись .aura: несколько секций подписи".into());
+    }
+    let key = index.crypto_key.as_ref();
+    let sections: Vec<FooterSection> = index
+        .sections
+        .iter()
+        .filter(|s| s.kind != FOOTER_SEC_SIGNATURE)
+        .cloned()
+        .collect();
+    let (canonical, _) = build_footer(
+        &index.files,
+        &index.chunks,
+        &index.tombstones,
+        &sections,
+        footer_write_version(key),
+    )?;
+    let cert = crate::signer::verify_detached_cms(&sig.payload, &canonical)
+        .map_err(|e| format!("Проверка подписи .aura: {e}"))?;
+    Ok(Some(cert))
 }
 
 /// Раунд 58 (50): прочитать uid архива (hex, 32 символа) из футера.
@@ -5014,11 +5115,17 @@ fn finish_footer_only_append(
         merged_chunks[i].offset = off;
     }
     let total_orig = total_original_size(&merged_files)?;
+    // Раунд 66: футер перестраивается — прежняя подпись недействительна.
+    let carried: Vec<FooterSection> = carried
+        .iter()
+        .filter(|s| s.kind != FOOTER_SEC_SIGNATURE)
+        .cloned()
+        .collect();
     let (footer_plain, env_range) = build_footer(
         &merged_files,
         &merged_chunks,
         &tombstones,
-        carried,
+        &carried,
         footer_write_version(key),
     )?;
     let footer = finalize_footer(&footer_plain, &env_range, key)?;
@@ -5079,12 +5186,13 @@ fn append_aura_dedup(
     // повторного использования диапазона nonce. Префикс хранится в футере
     // (зашифрованном/MAC-защищённом) — он аутентифицирован и переживает append.
     let mut nonce_prefix = [0u8; 8];
-    getrandom::getrandom(&mut nonce_prefix).map_err(|e| format!("getrandom (nonce prefix): {e}"))?;
+    getrandom::getrandom(&mut nonce_prefix)
+        .map_err(|e| format!("getrandom (nonce prefix): {e}"))?;
     let nonce_prefix_u64 = u64::from_le_bytes(nonce_prefix);
     let mut sections: Vec<FooterSection> = index
         .sections
         .iter()
-        .filter(|s| s.kind != FOOTER_SEC_NONCE_PREFIX)
+        .filter(|s| s.kind != FOOTER_SEC_NONCE_PREFIX && s.kind != FOOTER_SEC_SIGNATURE)
         .cloned()
         .collect();
     sections.push(FooterSection {
@@ -5423,12 +5531,13 @@ pub fn append_aura_secret_m_with_removals(
     // повторного использования диапазона nonce. Префикс хранится в футере
     // (зашифрованном/MAC-защищённом) — он аутентифицирован и переживает append.
     let mut nonce_prefix = [0u8; 8];
-    getrandom::getrandom(&mut nonce_prefix).map_err(|e| format!("getrandom (nonce prefix): {e}"))?;
+    getrandom::getrandom(&mut nonce_prefix)
+        .map_err(|e| format!("getrandom (nonce prefix): {e}"))?;
     let nonce_prefix_u64 = u64::from_le_bytes(nonce_prefix);
     let mut sections: Vec<FooterSection> = index
         .sections
         .iter()
-        .filter(|s| s.kind != FOOTER_SEC_NONCE_PREFIX)
+        .filter(|s| s.kind != FOOTER_SEC_NONCE_PREFIX && s.kind != FOOTER_SEC_SIGNATURE)
         .cloned()
         .collect();
     sections.push(FooterSection {
@@ -8057,6 +8166,144 @@ mod crypto_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn aura_test_signer() -> &'static crate::signer::SoftwareSigner {
+        static SIGNER: std::sync::OnceLock<crate::signer::SoftwareSigner> =
+            std::sync::OnceLock::new();
+        SIGNER.get_or_init(|| {
+            crate::signer::SoftwareSigner::generate_self_signed(
+                "AuraArc Aura Sign Test",
+                crate::signer::SignAlg::RsaPkcs1Sha256,
+            )
+            .expect("test signer")
+        })
+    }
+
+    #[test]
+    fn signature_plain_roundtrip_strip_and_tamper() {
+        use crate::signer::Signer as _;
+        let d = std::env::temp_dir().join(format!("aura_sig_plain_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src1 = d.join("one.txt");
+        let src2 = d.join("two.txt");
+        std::fs::write(&src1, b"first file payload ".repeat(2000)).unwrap();
+        std::fs::write(&src2, b"second file payload ".repeat(2000)).unwrap();
+        let arc = d.join("signed.aura");
+        compress_aura_pw(std::slice::from_ref(&src1), &arc, 5, None).unwrap();
+
+        // без подписи — None, не ошибка
+        assert!(verify_aura_signature(&arc, None).unwrap().is_none());
+
+        let signer = aura_test_signer();
+        sign_aura(&arc, None, signer, crate::signer::SignAlg::RsaPkcs1Sha256).unwrap();
+        let cert = verify_aura_signature(&arc, None)
+            .unwrap()
+            .expect("подпись валидна");
+        assert_eq!(cert, signer.certificate_der().unwrap());
+
+        // append меняет футер — подпись отброшена, а не перенесена
+        append_aura(&arc, std::slice::from_ref(&src2), 5, None).unwrap();
+        assert!(
+            verify_aura_signature(&arc, None).unwrap().is_none(),
+            "append должен сбросить подпись"
+        );
+
+        // переподпись поверх двух файлов (PSS)
+        sign_aura(&arc, None, signer, crate::signer::SignAlg::RsaPssSha384).unwrap();
+        assert!(verify_aura_signature(&arc, None).unwrap().is_some());
+
+        // удаление-only переписывает футер — подпись снова сброшена
+        append_aura_m_with_removals(
+            &arc,
+            &[],
+            5,
+            None,
+            CompressMethod::Hybr,
+            &["two.txt".to_string()],
+        )
+        .unwrap();
+        assert!(
+            verify_aura_signature(&arc, None).unwrap().is_none(),
+            "удаление должно сбросить подпись"
+        );
+
+        // подпись обратно
+        sign_aura(&arc, None, signer, crate::signer::SignAlg::RsaPkcs1Sha256).unwrap();
+        assert!(verify_aura_signature(&arc, None).unwrap().is_some());
+
+        // грубая порча байта футера: blake3 трейлера не сходится — ридер
+        // уходит в backscan на предыдущий футер (без подписи). Главное —
+        // никогда не Ok(Some).
+        let mut bytes = std::fs::read(&arc).unwrap();
+        let (foff, flen, _, _, _) = read_trailer(&bytes).unwrap();
+        let pos = (foff + flen - 10) as usize;
+        bytes[pos] ^= 0xFF;
+        std::fs::write(&arc, &bytes).unwrap();
+        assert!(
+            !matches!(verify_aura_signature(&arc, None), Ok(Some(_))),
+            "подменённый футер не может дать валидную подпись"
+        );
+
+        // тонкая подмена: футер пересобран ЧЕСТНО (хеш трейлера валиден),
+        // но внутри секции подписи испорчен байт самой подписи RSA —
+        // верификатор обязан отклонить именно подпись.
+        sign_aura(&arc, None, signer, crate::signer::SignAlg::RsaPkcs1Sha256).unwrap();
+        assert!(verify_aura_signature(&arc, None).unwrap().is_some());
+        let (index, _, _) = open_index_secret(&arc, None).unwrap();
+        let mut sections = index.sections.clone();
+        let sig = sections
+            .iter_mut()
+            .find(|s| s.kind == FOOTER_SEC_SIGNATURE)
+            .expect("секция подписи на месте");
+        let n = sig.payload.len();
+        sig.payload[n - 10] ^= 0xFF;
+        let key = index.crypto_key.as_ref();
+        let (fp, er) = build_footer(
+            &index.files,
+            &index.chunks,
+            &index.tombstones,
+            &sections,
+            footer_write_version(key),
+        )
+        .unwrap();
+        let footer = finalize_footer(&fp, &er, key).unwrap();
+        append_footer_blob(&arc, &index, &footer).unwrap();
+        assert!(
+            verify_aura_signature(&arc, None).is_err(),
+            "подменённая подпись обязана отклоняться"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn signature_encrypted_roundtrip() {
+        use crate::signer::Signer as _;
+        let d = std::env::temp_dir().join(format!("aura_sig_enc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("secret.txt");
+        std::fs::write(&src, b"encrypted signed payload ".repeat(2000)).unwrap();
+        let arc = d.join("enc-signed.aura");
+        compress_aura_pw(std::slice::from_ref(&src), &arc, 5, Some("пароль123")).unwrap();
+        let secret = AuraSecret::Password("пароль123".into());
+
+        let signer = aura_test_signer();
+        sign_aura(
+            &arc,
+            Some(&secret),
+            signer,
+            crate::signer::SignAlg::RsaPkcs1Sha256,
+        )
+        .unwrap();
+        let cert = verify_aura_signature(&arc, Some(&secret))
+            .unwrap()
+            .expect("подпись валидна");
+        assert_eq!(cert, signer.certificate_der().unwrap());
+        // без секрета футер v6 не прочитать — честная ошибка, не None
+        assert!(verify_aura_signature(&arc, None).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn selected_extract_wrong_password_errors_without_panic() {
         // раньше воркер выборочного извлечения клал пустой Vec, и срез
@@ -8860,11 +9107,8 @@ mod append_tests {
             // НЕ ПОВТОРЯТЬ ни nonce отменённого чанка, ни nonce уже существующих
             // чанков. Случайный префикс не гарантирует строгого возрастания, но
             // гарантирует отсутствие коллизий (вероятность 2^-64 на пару аппендов).
-            let old_nonces: std::collections::HashSet<u64> = before
-                .chunks
-                .iter()
-                .filter_map(|c| c.nonce_index)
-                .collect();
+            let old_nonces: std::collections::HashSet<u64> =
+                before.chunks.iter().filter_map(|c| c.nonce_index).collect();
             assert!(
                 retry_nonce != failed_nonce && !old_nonces.contains(&retry_nonce),
                 "{label}: nonce range was reused after rollback"
