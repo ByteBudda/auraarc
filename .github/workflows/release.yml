@@ -6,9 +6,9 @@ name: Release builds
 # workflow_dispatch -> только артефакты (без релиза).
 #
 # Android-подпись: файл ключа (.keystore) лежит в репозитории, а секреты
-#   ANDROID_KEYSTORE_PASSWORD — пароль хранилища
-#   ANDROID_KEY_PASSWORD    — пароль ключа (пусто = как у хранилища)
-#   ANDROID_KEY_ALIAS       — алиас ключа
+#   KEYSTORE_PASSWORD — пароль хранилища
+#   KEY_PASSWORD      — пароль ключа (пусто = как у хранилища)
+#   KEY_ALIAS         — алиас ключа
 # задаются в Settings -> Secrets and variables -> Actions.
 # Без ключа/секретов собирается неподписанный APK.
 # Тулчейн — stable: зависимости в lockfile требуют свежий rustc (MSRV >> 1.88).
@@ -202,9 +202,9 @@ jobs:
       - name: Release signing from repo keystore + secrets
         working-directory: Android/AuraFilesAndroid
         env:
-          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           KS="$(find "$GITHUB_WORKSPACE" -name '*.keystore' -not -path '*/jniLibs/*' | head -n1)"
           if [ -z "$KS" ]; then
@@ -212,7 +212,7 @@ jobs:
             exit 0
           fi
           if [ -z "$STORE_PASSWORD" ]; then
-            echo "Секрет ANDROID_KEYSTORE_PASSWORD не задан — собираю неподписанный APK."
+            echo "Секрет KEYSTORE_PASSWORD не задан — собираю неподписанный APK."
             exit 0
           fi
           base="$(basename "$KS")"
