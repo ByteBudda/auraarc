@@ -94,6 +94,7 @@ jobs:
           curl -fsSL -o /tmp/appimagetool.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           mkdir -p "$HOME/.local/bin" /tmp/appimage-extract
+          chmod +x /tmp/appimagetool.AppImage
           # Извлекаем сам бинарь appimagetool (как локально): запуск сырого
           # .AppImage в раннере падает, извлечённый ELF работает.
           (cd /tmp/appimage-extract && /tmp/appimagetool.AppImage --appimage-extract >/dev/null 2>&1 || true)
