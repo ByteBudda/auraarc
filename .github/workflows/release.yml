@@ -93,7 +93,8 @@ jobs:
             dpkg-dev rpm flatpak flatpak-builder
           curl -fsSL -o /tmp/appimagetool.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          sudo install -m 0755 /tmp/appimagetool.AppImage /root/appimagetool-x86_64.AppImage
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 /tmp/appimagetool.AppImage "$HOME/.local/bin/appimagetool"
 
       - name: Version
         run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*= *"//; s/"//')" >> "$GITHUB_ENV"
@@ -124,9 +125,10 @@ jobs:
           cp target/sfxlite/auraarc-sfx-lite "dist-linux/auraarc-sfx-lite-$VERSION-linux-x64"
 
       # flatpak в CI пропускаем: flatpak-builder не может поставить системный
-      # runtime в раннере без dbus/systemd (собирается локально).
+      # runtime в раннере без dbus/systemd (собирается локально). Без sudo:
+      # AppImage-рантайм от root не запускается, deb/rpm собираются от пользователя.
       - name: Package deb/rpm/AppImage (flatpak — локально)
-        run: sudo env SKIP_PACKAGES=flatpak bash packaging/linux/build_linux_packages.sh "$PWD/target/release/AuraArc" "$PWD/dist-linux"
+        run: PATH="$HOME/.local/bin:$PATH" SKIP_PACKAGES=flatpak bash packaging/linux/build_linux_packages.sh "$PWD/target/release/AuraArc" "$PWD/dist-linux"
 
       - uses: actions/upload-artifact@v4
         with:

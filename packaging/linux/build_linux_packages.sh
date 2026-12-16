@@ -166,5 +166,5 @@ else echo "skip flatpak (no flatpak-builder)"; fi
 
 echo "== done =="
 ls -lh "$OUT_DIR"
-if [ -n "$FAILED" ]; then echo "FAILED PACKAGES:$FAILED" >&2; exit 2; fi
+if [ -n "$FAILED" ]; then echo "FAILED PACKAGES:$FAILED" >&2; echo "::error::FAILED_PACKAGES:$FAILED"; exit 2; fi
 echo "PACKAGING_OK"
