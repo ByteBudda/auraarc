@@ -257,6 +257,9 @@ jobs:
 
       - name: SHA256SUMS
         run: |
+          # В windows-артефакте лежит подкаталог payload/ — в релиз не нужен,
+          # а glob dist/* иначе цепляет директорию и акшен падает.
+          rm -rf dist/payload
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -265,3 +268,4 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+          overwrite_files: true
