@@ -76,6 +76,39 @@ impl Format {
     }
 }
 
+/// Информация о подписи архива (для .aura).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureStatus {
+    /// Архив не подписан (нет секции kind=5).
+    None,
+    /// Подпись есть и валидна; содержит DER сертификата подписанта.
+    Valid(Vec<u8>),
+    /// Подпись есть, но не сходится (подмена футера/подписи).
+    Invalid(String),
+    /// Подпись есть, но алгоритм не поддерживается программно (ГОСТ —
+    /// требуется верификация через токен C_Verify).
+    Unsupported(String),
+    /// Ошибка чтения/проверки (файл не .aura, повреждён, нет секрета для зашифрованного).
+    Error(String),
+}
+
+/// Метаданные архива (уровень архива, не записи).
+#[derive(Debug, Clone)]
+pub struct ArchiveMeta {
+    /// Формат архива.
+    pub format: Format,
+    /// Требует пароль/ключ для чтения списка.
+    pub needs_secret: bool,
+    /// Зашифрован (флаг трейлера FLAG_ENCRYPTED).
+    pub encrypted: bool,
+    /// Индекс восстановлен по резервному трейлеру (backscan).
+    pub recovered_trailer: bool,
+    /// Версия футера (v5 plaintext / v6 encrypted).
+    pub footer_version: u32,
+    /// Статус подписи .aura (только для формата Aura).
+    pub signature: SignatureStatus,
+}
+
 /// Запись архива для таблицы «Обзор».
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
@@ -1028,6 +1061,58 @@ pub fn list_entries_with_secret(
     secret: Option<&crate::aura::AuraSecret>,
 ) -> Result<Vec<ArchiveEntry>> {
     Ok(list_entries_with_secret_flagged(path, secret)?.0)
+}
+
+/// Раунд 67: получить метаданные архива (формат, шифрование, подпись).
+/// Для .aura — читает индекс и проверяет подпись футера через
+/// `verify_aura_signature`. Для других форматов — только базовая инфа.
+pub fn get_archive_meta(
+    path: &Path,
+    secret: Option<&crate::aura::AuraSecret>,
+) -> Result<ArchiveMeta> {
+    let format = detect_format(path).unwrap_or(Format::SevenZip);
+    let needs_secret = matches!(format, Format::Aura)
+        && (password_required(path) || aura_is_kem(path));
+    let mut meta = ArchiveMeta {
+        format,
+        needs_secret,
+        encrypted: false,
+        recovered_trailer: false,
+        footer_version: 0,
+        signature: SignatureStatus::None,
+    };
+
+    if format == Format::Aura {
+        // Для .aura читаем полный индекс (нужен секрет для зашифрованных).
+        match crate::aura::open_index_secret(path, secret) {
+            Ok((index, _, _)) => {
+                meta.encrypted = (index.flags & crate::aura::FLAG_ENCRYPTED) != 0;
+                meta.recovered_trailer = index.recovered_trailer;
+                meta.footer_version = index.footer_version;
+                // Подпись через существующий verify_aura_signature.
+                match crate::aura::verify_aura_signature(path, secret) {
+                    Ok(None) => {
+                        meta.signature = SignatureStatus::None;
+                    }
+                    Ok(Some(cert_der)) => {
+                        meta.signature = SignatureStatus::Valid(cert_der);
+                    }
+                    Err(e) => {
+                        let es = e.to_string();
+                        if es.contains("ГОСТ") || es.contains("GOST") {
+                            meta.signature = SignatureStatus::Unsupported(es);
+                        } else {
+                            meta.signature = SignatureStatus::Invalid(es);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                meta.signature = SignatureStatus::Error(format!("open_index: {e}"));
+            }
+        }
+    }
+    Ok(meta)
 }
 
 /// Некоторые форматы (7z) не хранят записи каталогов — синтезируем их

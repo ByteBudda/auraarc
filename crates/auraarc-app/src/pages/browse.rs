@@ -1,9 +1,9 @@
 //! Обзор архива: крошки + поиск, сайдбар категорий, таблица записей.
 
 use gpui::{
-    div, prelude::FluentBuilder as _, px, uniform_list, AnyElement, Context, Div, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, StatefulInteractiveElement,
-    Styled,
+    div, prelude::FluentBuilder as _, px, uniform_list, AnyElement, Context, Div, Element,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -14,7 +14,7 @@ use gpui_component::{
 };
 
 use crate::state::{AuraApp, Filter, SortKey};
-use auraarc_core::archives::mtime_display;
+use auraarc_core::archives::{mtime_display, ArchiveMeta, SignatureStatus, Format};
 use auraarc_ui::fmt::{fmt_date, fmt_size};
 use auraarc_ui::i18n::{tr, trf};
 use auraarc_ui::theme::{
@@ -27,6 +27,43 @@ const ROW_H: f32 = 34.0;
 const COL_SIZE: f32 = 85.0;
 const COL_PACKED: f32 = 85.0;
 const COL_DATE: f32 = 112.0;
+
+/// Раунд 67: бейдж статуса подписи архива.
+fn render_signature_badge(meta: &ArchiveMeta) -> AnyElement {
+    let (label, color_u32) = match &meta.signature {
+        SignatureStatus::Valid(_) => (tr("browse_sig_valid"), ACCENT),      // циан
+        SignatureStatus::Invalid(_) => (tr("browse_sig_invalid"), 0xff4444_u32), // красный
+        SignatureStatus::Unsupported(_) => (tr("browse_sig_unsupported"), 0xffaa00_u32), // оранжевый
+        SignatureStatus::Error(_) => (tr("browse_sig_error"), 0xff4444_u32),
+        SignatureStatus::None => (tr("browse_sig_none"), TEXT_FAINT),
+    };
+    let color = rgb_h(color_u32);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded_md()
+        .bg(tint(color_u32, 0.12))
+        .border_1()
+        .border_color(tint(color_u32, 0.3))
+        .child(
+            div()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(color),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .child(label),
+        )
+        .into_any()
+}
 
 impl AuraApp {
     pub fn render_browse(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -73,7 +110,10 @@ impl AuraApp {
                                 this.recompute_browse_view();
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .when_some(self.arc_meta.as_ref().filter(|m| m.format == Format::Aura), |this, meta| {
+                        this.child(render_signature_badge(meta))
+                    }),
             )
             .when(self.browse.loading, |d| {
                 d.child(overlay_note(tr("browse_reading")))

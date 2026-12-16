@@ -651,6 +651,8 @@ pub struct AuraApp {
     /// без файловых проб на каждый mousedown по строке.
     pub arc_is_kem: bool,
     pub arc_password_required: bool,
+    /// Раунд 67: метаданные открытого архива (включая статус подписи .aura).
+    pub arc_meta: Option<auraarc_core::archives::ArchiveMeta>,
     /// Drag-out заблокирован отсутствием KEM-ключа (тост — после update).
     pub drag_kem_missing: bool,
     pub search: Entity<InputState>,
@@ -1231,6 +1233,7 @@ impl AuraApp {
             arc_watch_at: Instant::now(),
             arc_is_kem: false,
             arc_password_required: false,
+            arc_meta: None,
             drag_kem_missing: false,
             search,
             key_search,
@@ -1703,6 +1706,15 @@ impl AuraApp {
         // Классификация архива один раз при открытии (drag-out без проб).
         self.arc_is_kem = auraarc_core::archives::aura_is_kem(&path);
         self.arc_password_required = auraarc_core::archives::password_required(&path);
+        // Раунд 67: загрузить метаданные архива (включая подпись .aura).
+        let secret = if self.arc_is_kem {
+            self.kem_key.as_ref().map(|k| auraarc_core::aura::AuraSecret::MlKem(k.clone()))
+        } else if self.arc_password_required {
+            self.last_password.as_ref().map(|p| auraarc_core::aura::AuraSecret::Password(p.clone()))
+        } else {
+            None
+        };
+        self.arc_meta = auraarc_core::archives::get_archive_meta(&path, secret.as_ref()).ok();
         // История папок принадлежит открытому архиву — сброс при новом
         // открытии (иначе «←» уводит в папки прежнего архива).
         // Если все записи лежат в одной корневой папке («архив/файл…»),
