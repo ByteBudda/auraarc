@@ -4570,18 +4570,20 @@ impl AuraApp {
         if !self.settings.kem_keys.iter().any(|k| k == keyfile) {
             return;
         }
-        match auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
-            Ok((sk, _)) => {
+        match self.load_secret_for_keyfile(keyfile) {
+            Some(_sk) => {
                 // Раунд 58 (57): выбор СВОЕГО ключа отменяет чужой .pub
                 // (pub_fp в start_create имеет приоритет — иначе выбор
                 // своего ключа молча игнорировался)
                 self.create_kem_pub_fp = None;
                 self.create_kem_pick = Some(keyfile.to_string());
-                self.kem_key = Some(sk);
-                self.kem_key_from = Some(keyfile.to_string());
             }
-            Err(e) => {
-                self.toast_err(format!("Ключ недоступен: {e}"), window, cx);
+            None => {
+                self.toast_err(
+                    format!("Ключ недоступен: секрет не найден ни в хранилище, ни в файле {keyfile}"),
+                    window,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -5929,11 +5931,7 @@ impl AuraApp {
                     .or_else(|| self.settings.kem_keys.first().cloned());
                 let sk = picked
                     .clone()
-                    .and_then(|kf| {
-                        auraarc_core::kem::load_pair_file(std::path::Path::new(&kf))
-                            .ok()
-                            .map(|(sk, _)| sk)
-                    })
+                    .and_then(|kf| self.load_secret_for_keyfile(&kf))
                     .or_else(|| self.kem_secret());
                 match sk {
                     Some(sk) => {
