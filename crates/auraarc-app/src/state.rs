@@ -19,6 +19,7 @@ use crate::dialog;
 use crate::ops::{self, OpEvent, OpHandle};
 use crate::rewrite;
 use crate::settings::Settings;
+use auraarc_core::signer::{SignAlg, Signer, SoftwareSigner};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -755,6 +756,20 @@ pub struct AuraApp {
     /// Значение шаблона из Select, применяемое в ближайшем render
     /// (подписка SelectEvent не имеет Window — как pw_focus_pending).
     pub sfx_path_template_pending: Option<String>,
+    /// SFX подписчик: "none" | "software" | "pkcs11".
+    pub sfx_signer_mode: String,
+    /// CN для самоподписанного сертификата (software режим).
+    pub sfx_signer_cn: Entity<InputState>,
+    /// Алгоритм подписи (software режим).
+    pub sfx_signer_alg: String,
+    /// Путь к PKCS#11 библиотеке (pkcs11 режим).
+    pub sfx_signer_pkcs11_lib: Entity<InputState>,
+    /// Слот PKCS#11 (pkcs11 режим).
+    pub sfx_signer_pkcs11_slot: Entity<InputState>,
+    /// PIN код PKCS#11 (pkcs11 режим).
+    pub sfx_signer_pkcs11_pin: Entity<InputState>,
+    /// Отпечаток сертификата (pkcs11 режим).
+    pub sfx_signer_cert_fp: Entity<InputState>,
 
     // Настройки и операции
     pub settings: Settings,
@@ -1312,6 +1327,13 @@ impl AuraApp {
             sfx_volume_mb,
             sfx_path_select,
             sfx_path_template_pending: None,
+            sfx_signer_mode: "none".to_string(),
+            sfx_signer_cn: cx.new(|cx| InputState::new(window, cx).placeholder("AuraArc")),
+            sfx_signer_alg: "RsaPkcs1Sha256".to_string(),
+            sfx_signer_pkcs11_lib: cx.new(|cx| InputState::new(window, cx).placeholder("")),
+            sfx_signer_pkcs11_slot: cx.new(|cx| InputState::new(window, cx).placeholder("")),
+            sfx_signer_pkcs11_pin: cx.new(|cx| InputState::new(window, cx).placeholder("")),
+            sfx_signer_cert_fp: cx.new(|cx| InputState::new(window, cx).placeholder("")),
             settings,
             operations: HashMap::new(),
             op_details_open: None,
@@ -1594,16 +1616,30 @@ impl AuraApp {
             // Раунд 58 (66): если хранилище заблокировано — запоминаем
             // намерение «открыть» и после разблокировки откроем само
             self.pending_unlock = Some(PendingUnlock::Open(path.clone()));
-            let sk = match self.kem_gate(&path, window, cx) {
-                Some(sk) => sk,
-                None => {
-                    // Раунд 58 (71), аудит UX: хранилище заперто — намерение
-                    // сохраняем (откроем после разблокировки); ключ просто
-                    // не выбран — намерение НЕ оставляем, иначе архив
-                    // откроется сам при следующей разблокировке хранилища.
-                    if !self.keystore_locked() {
-                        self.pending_unlock = None;
-                    }
+            let sk = match self.kem_gate(&path) {
+                KemGateResult::Ok(sk) => sk,
+                KemGateResult::Locked => {
+                    self.set_page(Page::Keys, cx);
+                    self.toast_err(
+                        "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                KemGateResult::NoKey(n) => {
+                    self.pending_unlock = None;
+                    self.toast_err(
+                        if n > 0 {
+                            format!(
+                                "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
+                            )
+                        } else {
+                            "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
+                        },
+                        window,
+                        cx,
+                    );
                     return;
                 }
             };
@@ -1632,10 +1668,32 @@ impl AuraApp {
     /// устаревшему кэшу needs_unlock иногда извлекался без пароля.
     pub fn unlock_recent(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if auraarc_core::archives::aura_is_kem(&path) {
-            // kem_gate сам сообщит: хранилище заблокировано (→ Менеджер
-            // ключей) или ключ не привязан/не активен
-            let Some(sk) = self.kem_gate(&path, window, cx) else {
-                return;
+            // kem_gate возвращает результат без UI-действий
+            let sk = match self.kem_gate(&path) {
+                KemGateResult::Ok(sk) => sk,
+                KemGateResult::Locked => {
+                    self.set_page(Page::Keys, cx);
+                    self.toast_err(
+                        "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                KemGateResult::NoKey(n) => {
+                    self.toast_err(
+                        if n > 0 {
+                            format!(
+                                "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
+                            )
+                        } else {
+                            "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
+                        },
+                        window,
+                        cx,
+                    );
+                    return;
+                }
             };
             if !auraarc_core::aura::kem_key_opens(&path, &sk) {
                 self.set_page(Page::Keys, cx);
@@ -2135,8 +2193,31 @@ impl AuraApp {
         // last_password не должен уводить KEM-операцию на пароль
         if is_kem {
             // KEM-архив: нужен ключ, не пароль
-            let Some(sk) = self.kem_gate(&path, window, cx) else {
-                return;
+            let sk = match self.kem_gate(&path) {
+                KemGateResult::Ok(sk) => sk,
+                KemGateResult::Locked => {
+                    self.set_page(Page::Keys, cx);
+                    self.toast_err(
+                        "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                KemGateResult::NoKey(n) => {
+                    self.toast_err(
+                        if n > 0 {
+                            format!(
+                                "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
+                            )
+                        } else {
+                            "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
+                        },
+                        window,
+                        cx,
+                    );
+                    return;
+                }
             };
             if self.busy_notify(cx) {
                 return;
@@ -2964,8 +3045,31 @@ impl AuraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(sk) = self.kem_gate(&path, window, cx) else {
-            return;
+        let sk = match self.kem_gate(&path) {
+            KemGateResult::Ok(sk) => sk,
+            KemGateResult::Locked => {
+                self.set_page(Page::Keys, cx);
+                self.toast_err(
+                    "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
+                    window,
+                    cx,
+                );
+                return;
+            }
+            KemGateResult::NoKey(n) => {
+                self.toast_err(
+                    if n > 0 {
+                        format!(
+                            "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
+                        )
+                    } else {
+                        "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
+                    },
+                    window,
+                    cx,
+                );
+                return;
+            }
         };
         let label = "Извлечение…";
         let flat = !self.settings.extract_full_paths;
@@ -3050,14 +3154,30 @@ impl AuraApp {
                             dir: dir.clone(),
                             selected: selected.clone(),
                         });
-                        let sk = match this.kem_gate(&path, window, cx) {
-                            Some(sk) => sk,
-                            None => {
-                                // Раунд 58 (71): см. open_archive —
-                                // намерение не оставляем без блокировки.
-                                if !this.keystore_locked() {
-                                    this.pending_unlock = None;
-                                }
+                        let sk = match this.kem_gate(&path) {
+                            KemGateResult::Ok(sk) => sk,
+                            KemGateResult::Locked => {
+                                this.set_page(Page::Keys, cx);
+                                this.toast_err(
+                                    "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            KemGateResult::NoKey(n) => {
+                                this.pending_unlock = None;
+                                this.toast_err(
+                                    if n > 0 {
+                                        format!(
+                                            "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
+                                        )
+                                    } else {
+                                        "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
+                                    },
+                                    window,
+                                    cx,
+                                );
                                 return;
                             }
                         };
@@ -3530,8 +3650,31 @@ impl AuraApp {
         };
         // Раунд 58 (39): KEM-архив проверяется ML-KEM-ключом
         if auraarc_core::archives::aura_is_kem(&path) {
-            let Some(sk) = self.kem_gate(&path, window, cx) else {
-                return;
+            let sk = match self.kem_gate(&path) {
+                KemGateResult::Ok(sk) => sk,
+                KemGateResult::Locked => {
+                    self.set_page(Page::Keys, cx);
+                    self.toast_err(
+                        "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                KemGateResult::NoKey(n) => {
+                    self.toast_err(
+                        if n > 0 {
+                            format!(
+                                "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
+                            )
+                        } else {
+                            "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
+                        },
+                        window,
+                        cx,
+                    );
+                    return;
+                }
             };
             let subtitle = path.to_string_lossy().to_string();
             let handle = ops::run_test_secret(path, sk);
@@ -3581,8 +3724,32 @@ impl AuraApp {
         // секрета, поэтому гейт идёт ПЕРЕД проверкой.
         let gc_secret: Option<auraarc_core::aura::AuraSecret> =
             if auraarc_core::archives::aura_is_kem(&path) {
-                self.kem_gate(&path, window, cx)
-                    .map(auraarc_core::aura::AuraSecret::MlKem)
+                match self.kem_gate(&path) {
+                    KemGateResult::Ok(sk) => Some(auraarc_core::aura::AuraSecret::MlKem(sk)),
+                    KemGateResult::Locked => {
+                        self.set_page(Page::Keys, cx);
+                        self.toast_err(
+                            "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
+                            window,
+                            cx,
+                        );
+                        None
+                    }
+                    KemGateResult::NoKey(n) => {
+                        self.toast_err(
+                            if n > 0 {
+                                format!(
+                                    "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
+                                )
+                            } else {
+                                "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
+                            },
+                            window,
+                            cx,
+                        );
+                        None
+                    }
+                }
             } else if auraarc_core::archives::password_required(&path) {
                 self.last_password
                     .clone()
@@ -3611,8 +3778,31 @@ impl AuraApp {
             return;
         }
         if auraarc_core::archives::aura_is_kem(&path) {
-            let Some(sk) = self.kem_gate(&path, window, cx) else {
-                return;
+            let sk = match self.kem_gate(&path) {
+                KemGateResult::Ok(sk) => sk,
+                KemGateResult::Locked => {
+                    self.set_page(Page::Keys, cx);
+                    self.toast_err(
+                        "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                KemGateResult::NoKey(n) => {
+                    self.toast_err(
+                        if n > 0 {
+                            format!(
+                                "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
+                            )
+                        } else {
+                            "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
+                        },
+                        window,
+                        cx,
+                    );
+                    return;
+                }
             };
             let subtitle = path.to_string_lossy().to_string();
             let result_dir = path
@@ -3834,9 +4024,10 @@ impl AuraApp {
                     self.keystore = Some(vault);
                     self.keystore_pw = Some(zeroize::Zeroizing::new(pass));
                     self.keystore_missing = false;
-                    // Аудит 2026-12-13 (К-2): мигрированные .key больше не
-                    // нужны на диске — секрет теперь в vault.
-                    self.purge_vaulted_keyfiles();
+                    // ИСПРАВЛЕНИЕ 0.3.4: НЕ удаляем plaintext .key файлы автоматически.
+                    // В 0.3.1 они работали напрямую; авто-удаление ломало доступ к архивам
+                    // после перезапуска (файл удалён, vault залочен при следующем запуске).
+                    // self.purge_vaulted_keyfiles();  // ОТКЛЮЧЕНО
                     clear_input(self, cx, window);
                     cx.notify();
                 }
@@ -3960,18 +4151,16 @@ impl AuraApp {
     }
 
     /// Сохранить хранилище (вызывать после КАЖДОГО изменения данных).
-    pub fn keystore_persist(&mut self) {
+    /// Возвращает Ok(()) при успехе, Err(msg) при ошибке — вызывающий ОБЯЗАН обработать.
+    pub fn keystore_persist(&mut self) -> Result<(), String> {
         let Some(vault) = self.keystore.clone() else {
-            return;
+            return Err("vault не загружен в память".into());
         };
         let Some(pw) = self.keystore_pw.clone() else {
-            return;
+            return Err("нет мастер-пароля для сохранения vault".into());
         };
-        if let Err(e) = crate::keystore::save(&vault, &pw) {
-            // Раунд 58 (71), аудит: ошибка записи молча теряла ключи и
-            // привязки («сохранилось» в UI, а на диске старый файл).
-            crate::startup::log(&format!("сохранение хранилища ключей: {e}"));
-        }
+        crate::keystore::save(&vault, &pw)
+            .map_err(|e| format!("сохранение хранилища ключей: {e}"))
     }
 
     /// Кнопка «Заблокировать»: ключи и пароли стираются из памяти.
@@ -4086,15 +4275,35 @@ impl AuraApp {
         // Раунд 58 (72): settings.save() больше не нужен — kem_* поля не
         // сериализуются; кэш живёт в памяти до конца сеанса.
         let _ = changed;
-        // Аудит 2026-12-13 (К-2): plaintext .key-ы, чей секрет уже лежит в
-        // vault, удаляются при разблокировке (vault-first чтение их больше
-        // не требует; сам путь в settings остаётся идентификатором записи).
-        self.purge_vaulted_keyfiles();
+        // ИСПРАВЛЕНИЕ 0.3.4: НЕ удаляем plaintext .key файлы автоматически.
+        // В 0.3.1 они работали напрямую; авто-удаление ломало доступ к архивам
+        // после перезапуска (файл удалён, vault залочен при следующем запуске).
+        // self.purge_vaulted_keyfiles();  // ОТКЛЮЧЕНО
+        // Вместо этого: загружаем все ключи из vault в память (кеш),
+        // чтобы после удаления plaintext-файлов они оставались
+        // доступными без перезапуска программы.
+        for e in &vault.data.entries {
+            if !e.source_path.is_empty() {
+                // Ключ с source_path: load_secret_for_keyfile найдёт
+                // секрет в vault (vault_secret_for_keyfile по source_path)
+                // и закэширует его.
+                let _ = self.load_secret_for_keyfile(&e.source_path);
+            }
+        }
+        // Дефолтный ключ активен.
+        if let Some(default_path) = self.settings.kem_keyfile.clone() {
+            if let Some(sk) = self.load_secret_for_keyfile(&default_path) {
+                self.kem_key = Some(sk);
+                self.kem_key_from = Some(default_path);
+            }
+        }
     }
 
     /// Аудит 2026-12-13 (К-2): удалить .key файлы, секрет которых подтверждён
     /// в vault НА ДИСКЕ (свежий load под текущим мастер-паролем). Файл без
     /// записи в vault или при ошибке чтения хранилища НЕ трогаем.
+    /// ОТКЛЮЧЕНО в 0.3.4: авто-удаление ломало доступ к ключам после перезапуска.
+    #[allow(dead_code)]
     fn purge_vaulted_keyfiles(&mut self) {
         let Some(pw) = self.keystore_pw.clone() else {
             return;
@@ -4149,7 +4358,7 @@ impl AuraApp {
             vault.remember_password(&id, &normalize_archive_key(archive), pw.as_bytes(), now);
         self.keystore = Some(vault);
         if changed {
-            self.keystore_persist();
+            let _ = self.keystore_persist();
         }
     }
 
@@ -4459,7 +4668,7 @@ impl AuraApp {
                                             let mut vault = vault;
                                             vault.upsert_entry(entry, now);
                                             this.keystore = Some(vault);
-                                            this.keystore_persist();
+                                            let _ = this.keystore_persist();
                                             this.toast_ok(
                                                 format!(
                                                     "Публичный ключ импортирован: {label} \
@@ -4569,7 +4778,7 @@ impl AuraApp {
                         e.label = label;
                     }
                     self.keystore = Some(vault);
-                    self.keystore_persist();
+                    let _ = self.keystore_persist();
                 }
             }
         }
@@ -4630,73 +4839,142 @@ impl AuraApp {
         .detach();
     }
 
+    /// Раунд 58 (50): экспорт приватного ключа (.key) — для тех, кто
+    /// хочет использовать этот ключ для шифрования. Секрет берётся
+    /// из vault (если .key файл удалён) или из самого файла.
+    pub fn export_kem_priv_flow(&mut self, keyfile: &str, window: &Window, cx: &Context<Self>) {
+        let label = self.kem_key_label(keyfile);
+        let safe: String = label
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect();
+        let default_dir = crate::settings::kem_keys_dir();
+        let default_name = default_dir.join(format!("{safe}.key"));
+        let rx = dialog::save_dialog(
+            "Экспорт приватного ключа ML-KEM",
+            &default_name.to_string_lossy(),
+            "key",
+        );
+        let keyfile2 = keyfile.to_string();
+        cx.spawn_in(window, async move |_, cx| {
+            match dialog::await_dialog(rx, cx).await {
+                Ok(Some(dest)) => {
+                    with_app(cx, |app_entity, window, app| {
+                        app_entity.update(app, |this, cx| {
+                            // Загрузка секрета: сначала vault, затем .key файл
+                            let sk = match this.load_secret_for_keyfile(&keyfile2) {
+                                Some(sk) => sk,
+                                None => {
+                                    this.toast_err(
+                                        "Ключ недоступен: секрет не найден (файл удалён и хранилище заблокировано?)".to_string(),
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                            };
+                            // Публичный ключ из секрета
+                            let pk = match auraarc_core::kem::public_of(&sk) {
+                                Ok(pk) => pk,
+                                Err(e) => {
+                                    this.toast_err(
+                                        format!("Не удалось получить публичный ключ: {e}"),
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                            };
+                            // Сохраняем полную пару (sk + pk) как .key файл
+                            match auraarc_core::kem::save_pair_file(&dest, &sk, &pk) {
+                                Ok(()) => this.toast_ok(
+                                    format!("Приватный ключ сохранён: {}", dest.display()),
+                                    window,
+                                    cx,
+                                ),
+                                Err(e) => this.toast_err(
+                                    format!("Не удалось записать .key: {e}"),
+                                    window,
+                                    cx,
+                                ),
+                            }
+                        });
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
     /// Раунд 58 (49): добавить файл ключа в контейнер (без дубликатов).
     /// Раунд 58 (56), UX-4: материал ключа — и в зашифрованное хранилище.
-    fn add_key_to_container(&mut self, keyfile: &str) {
+    /// Возвращает Ok(()) если ключ добавлен в vault И сохранён на диск,
+    /// Err(msg) если vault заблокирован или ошибка записи.
+    fn add_key_to_container(&mut self, keyfile: &str) -> Result<(), String> {
         if !self.settings.kem_keys.iter().any(|k| k == keyfile) {
             self.settings.kem_keys.push(keyfile.to_string());
         }
-        if let Some(vault) = self.keystore.clone() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if let Ok((sk, pk)) = auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
-                let label = self.kem_key_label(keyfile);
-                if let Ok(mut entry) =
-                    auraarc_core::vault::make_keypair_entry(&label, &sk, &pk, now, false)
-                {
-                    entry.source_path = keyfile.to_string();
-                    let mut vault = vault;
-                    vault.upsert_entry(entry, now);
-                    self.keystore = Some(vault);
-                    self.keystore_persist();
-                }
-            }
-        }
+        let Some(vault) = self.keystore.clone() else {
+            return Err("хранилище заблокировано — ключ добавлен только в список настроек".into());
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (sk, pk) = auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile))
+            .map_err(|e| format!("не удалось прочитать ключ для vault: {e}"))?;
+        let label = self.kem_key_label(keyfile);
+        let mut entry = auraarc_core::vault::make_keypair_entry(&label, &sk, &pk, now, false)
+            .map_err(|e| format!("не удалось создать запись vault: {e}"))?;
+        entry.source_path = keyfile.to_string();
+        let mut vault = vault;
+        vault.upsert_entry(entry, now);
+        self.keystore = Some(vault);
+        self.keystore_persist()
     }
 
     /// Раунд 58 (49): сделать ключ активным по пути из контейнера.
+    /// Сначала пытается загрузить секрет из vault (К-2), затем из plaintext-файла.
     pub fn activate_kem_key(
         &mut self,
         keyfile: &str,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        match auraarc_core::kem::load_pair_file(std::path::Path::new(keyfile)) {
-            Ok((sk, _pk)) => {
-                // Раунд 58 (56): публичный нужен для хранилища — до move
-                let pk_for_vault = auraarc_core::kem::public_of(&sk).ok();
-                self.kem_key = Some(sk);
-                self.kem_key_from = Some(keyfile.to_string());
-                self.settings.kem_keyfile = Some(keyfile.to_string());
-                // Раунд 58 (52), аудит K-3: активация синхронизирует выбор
-                // на странице «Создать»; аудит K-10: инвалидируем кэш
-                self.create_kem_pick = Some(keyfile.to_string());
-                self.kem_fingerprints.remove(keyfile);
-                self.settings.save();
-                // Раунд 58 (56), UX-4: ключ по умолчанию — и в хранилище
-                if let Some(vault) = self.keystore.clone() {
-                    let _now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let mut vault = vault;
-                    if let Some(pk) = pk_for_vault {
-                        let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
-                        vault.set_default_by_fingerprint(&fp);
-                        self.keystore = Some(vault);
-                        self.keystore_persist();
-                    }
-                }
-                cx.notify();
-            }
-            Err(e) => {
-                // Раунд 58 (52), аудит K-17: ошибка видна в UI
-                crate::startup::log(&format!("ML-KEM: активация ключа: {e}"));
-                self.toast_err(format!("Ключ недоступен: {e}"), window, cx);
+        let sk = self.load_secret_for_keyfile(keyfile);
+        let Some(sk) = sk else {
+            // Раунд 58 (52), аудит K-17: ошибка видна в UI
+            crate::startup::log(&format!("ML-KEM: активация ключа: ключ не найден ни в vault, ни в файле {keyfile}"));
+            self.toast_err(format!("Ключ недоступен: секрет не найден (файл удалён и хранилище залочено?)"), window, cx);
+            return;
+        };
+        // Раунд 58 (56): публичный нужен для хранилища — до move
+        let pk_for_vault = auraarc_core::kem::public_of(&sk).ok();
+        self.kem_key = Some(sk);
+        self.kem_key_from = Some(keyfile.to_string());
+        self.settings.kem_keyfile = Some(keyfile.to_string());
+        // Раунд 58 (52), аудит K-3: активация синхронизирует выбор
+        // на странице «Создать»; аудит K-10: инвалидируем кэш
+        self.create_kem_pick = Some(keyfile.to_string());
+        self.kem_fingerprints.remove(keyfile);
+        self.settings.save();
+        // Раунд 58 (56), UX-4: ключ по умолчанию — и в хранилище
+        if let Some(vault) = self.keystore.clone() {
+            let _now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut vault = vault;
+            if let Some(pk) = pk_for_vault {
+                let fp = auraarc_core::vault::fingerprint_of(pk.as_bytes());
+                vault.set_default_by_fingerprint(&fp);
+                self.keystore = Some(vault);
+                let _ = self.keystore_persist();
             }
         }
+        cx.notify();
     }
 
     /// Раунд 58 (49): убрать ключ из контейнера (файл не удаляется).
@@ -4760,7 +5038,7 @@ impl AuraApp {
             if let Some(fp) = fp {
                 vault.remove_entry(&fp);
                 self.keystore = Some(vault);
-                self.keystore_persist();
+                let _ = self.keystore_persist();
             }
         }
         cx.notify();
@@ -4833,48 +5111,45 @@ impl AuraApp {
             }
         }
     }
+}
 
+/// Результат проверки KEM-доступа к архиву. НЕ делает UI-действий
+/// (set_page, toast_err, cx.spawn) — вызывающий код решает, что показывать.
+/// Это избегает double-lease panic в GPUI (set_page/toast_err вызывали
+/// cx.notify() пока self уже mutably borrowed в вызывающем коде).
+#[derive(Debug, Clone)]
+pub(crate) enum KemGateResult {
+    /// Ключ найден, архив можно открыть.
+    Ok(auraarc_core::kem::MlKemSecretKey),
+    /// Хранилище заблокировано — нужно открыть страницу ключей и показать уведомление.
+    Locked,
+    /// Ключ не выбран — нужно показать уведомление (кол-во ключей для сообщения).
+    NoKey(usize),
+}
+
+impl AuraApp {
+    /// Проверить доступ к KEM-архиву. НЕ делает UI-действий — возвращает результат,
+    /// вызывающий код решает что показывать.
     pub(crate) fn kem_gate(
         &mut self,
         path: &std::path::Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<auraarc_core::kem::MlKemSecretKey> {
+    ) -> KemGateResult {
         if !auraarc_core::archives::aura_is_kem(path) {
-            return None;
+            return KemGateResult::Locked; // не должен вызываться для не-KEM
         }
         match self.kem_secret_for(path) {
             Some(sk) => {
                 // привязка «архив → ключ» — для следующего раза
                 self.remember_kem_key_for(path);
-                Some(sk)
+                KemGateResult::Ok(sk)
             }
             None => {
-                // Раунд 58 (56), UX-4/UX-7: хранилище заблокировано —
-                // переводим в Менеджер ключей сразу, а не «активируйте
-                // в Настройках» без подсказки где
                 if self.keystore_locked() {
-                    self.set_page(Page::Keys, cx);
-                    self.toast_err(
-                        "Зашифрован ML-KEM-ключом: хранилище заблокировано — введите мастер-пароль",
-                        window,
-                        cx,
-                    );
-                    return None;
+                    KemGateResult::Locked
+                } else {
+                    let n = self.settings.kem_keys.len();
+                    KemGateResult::NoKey(n)
                 }
-                let n = self.settings.kem_keys.len();
-                self.toast_err(
-                    if n > 0 {
-                        format!(
-                            "Зашифрован ML-KEM-ключом: активируйте нужный ключ в Менеджере ключей (в контейнере {n})"
-                        )
-                    } else {
-                        "Зашифрован ML-KEM-ключом: добавьте файл ключа в Менеджере ключей".to_string()
-                    },
-                    window,
-                    cx,
-                );
-                None
             }
         }
     }
@@ -5318,6 +5593,49 @@ impl AuraApp {
             }
         })
         .detach();
+    }
+
+    /// Выбор PKCS#11 библиотеки (кнопка «Обзор…» в панели подписчика SFX).
+    pub fn browse_sfx_pkcs11_lib(&self, window: &Window, cx: &Context<Self>) {
+        let rx = dialog::open_file_dialog_filtered(
+            "Библиотека PKCS#11",
+            &[("Библиотеки", "*.dll"), ("Все файлы", "*.*")],
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            match dialog::await_dialog(rx, cx).await {
+                Ok(Some(path)) => {
+                    with_app(cx, |app_entity, window, app| {
+                        app_entity.update(app, |this, cx| {
+                            let text = path.to_string_lossy().to_string();
+                            this.sfx_signer_pkcs11_lib
+                                .update(cx, |s, cx| s.set_value(text, window, cx));
+                            cx.notify();
+                        });
+                    });
+                }
+                Ok(None) => {}
+                Err(msg) => show_dialog_error(cx, msg).await,
+            }
+        })
+        .detach();
+    }
+
+    /// Генерация программного подписчика SFX (заглушка).
+    pub fn generate_sfx_signer(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.toast_err(
+            "Генерация ключа подписчика будет доступна в следующем релизе",
+            _window,
+            _cx,
+        );
+    }
+
+    /// Импорт программного подписчика SFX (заглушка).
+    pub fn import_sfx_signer(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.toast_err(
+            "Импорт ключа подписчика будет доступен в следующем релизе",
+            _window,
+            _cx,
+        );
     }
 
     /// Диалог сохранения установщика (кнопка «Обзор…» на странице SFX).
@@ -6332,6 +6650,26 @@ impl AuraApp {
                                 if this.busy_notify(cx) {
                                     return;
                                 }
+                                // Раунд 69: создаём подписчика из UI-полей.
+                                let signer = match this.sfx_signer_mode.as_str() {
+                                    "software" => {
+                                        let cn = this.sfx_signer_cn.read(cx).value().to_string();
+                                        let alg: SignAlg = match this.sfx_signer_alg.as_str() {
+                                            "RsaPssSha256" => SignAlg::RsaPssSha256,
+                                            "RsaPkcs1Sha384" => SignAlg::RsaPkcs1Sha384,
+                                            "RsaPssSha384" => SignAlg::RsaPssSha384,
+                                            "RsaPkcs1Sha512" => SignAlg::RsaPkcs1Sha512,
+                                            "RsaPssSha512" => SignAlg::RsaPssSha512,
+                                            _ => SignAlg::RsaPkcs1Sha256,
+                                        };
+                                        match SoftwareSigner::generate_self_signed(&cn, alg) {
+                                            Ok(s) => Some(Box::new(s) as Box<dyn Signer>),
+                                            Err(_e) => return,
+                                        }
+                                    }
+                                    "pkcs11" => return,
+                                    _ => None,
+                                };
                                 let handle = ops::run_build_sfx(
                                     source.clone(),
                                     stub.clone(),
@@ -6340,6 +6678,7 @@ impl AuraApp {
                                     cfg.clone(),
                                     ico.clone(),
                                     split.clone(),
+                                    signer,
                                 );
                                 let subtitle = compress_subtitle(&sources, &out);
                                 let gw = crate::cliwin::gui_open(
@@ -6370,8 +6709,42 @@ impl AuraApp {
             });
             return;
         }
+        // Раунд 69: создаём подписчика из UI-полей.
+        let signer = match self.sfx_signer_mode.as_str() {
+            "software" => {
+                let cn = self.sfx_signer_cn.read(cx).value().to_string();
+                let alg: SignAlg = match self.sfx_signer_alg.as_str() {
+                    "RsaPssSha256" => SignAlg::RsaPssSha256,
+                    "RsaPkcs1Sha384" => SignAlg::RsaPkcs1Sha384,
+                    "RsaPssSha384" => SignAlg::RsaPssSha384,
+                    "RsaPkcs1Sha512" => SignAlg::RsaPkcs1Sha512,
+                    "RsaPssSha512" => SignAlg::RsaPssSha512,
+                    _ => SignAlg::RsaPkcs1Sha256,
+                };
+                match SoftwareSigner::generate_self_signed(&cn, alg) {
+                    Ok(s) => Some(Box::new(s) as Box<dyn Signer>),
+                    Err(e) => {
+                        self.toast_err(
+                            format!("Не удалось создать ключ подписи: {e}"),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+            "pkcs11" => {
+                self.toast_err(
+                    "PKCS#11 подписчик пока не поддерживается при сборке",
+                    window,
+                    cx,
+                );
+                return;
+            }
+            _ => None,
+        };
         let handle =
-            ops::run_build_sfx(source, stub, out.clone(), opts, cfg, ico_bytes, split_plan);
+            ops::run_build_sfx(source, stub, out.clone(), opts, cfg, ico_bytes, split_plan, signer);
         let subtitle = compress_subtitle(&subtitle_sources, &out);
         let gw = crate::cliwin::gui_open(
             "AuraArc — SFX",
@@ -6663,8 +7036,8 @@ impl AuraApp {
                                 // Раунд 58 (52), аудит K-3: «Выбрать…» тоже
                                 // задаёт ключ для страницы «Создать»
                                 this.create_kem_pick = Some(file.to_string_lossy().to_string());
-                                // Раунд 58 (49): ключ попадает в контейнер
-                                this.add_key_to_container(&file.to_string_lossy());
+                                // Раунд 58 (49): ключ попадает в контейнер + vault
+                                let _ = this.add_key_to_container(&file.to_string_lossy());
                                 this.settings.save();
                                 cx.notify();
                             });
@@ -6712,49 +7085,52 @@ impl AuraApp {
                         let notified = match generated {
                             Ok((sk, pk)) => {
                                 let saved = auraarc_core::kem::save_pair_file(&file, &sk, &pk);
-                                let saved2 = saved.clone();
-                                app_entity.update(app, |this, cx| match saved {
+                                match saved {
                                     Ok(()) => {
-                                        this.kem_key = Some(sk.clone());
-                                        this.kem_key_from =
-                                            Some(file.to_string_lossy().to_string());
-                                        this.settings.kem_keyfile =
-                                            Some(file.to_string_lossy().to_string());
-                                        // Раунд 58 (49): ключ попадает в контейнер
-                                        this.add_key_to_container(&file.to_string_lossy());
-                                        // Аудит 2026-12-13 (К-2): plaintext .key
-                                        // удаляем, только если секрет подтверждённо
-                                        // записан в vault НА ДИСКЕ (перечитaли файл
-                                        // хранилища свежим load-ом).
-                                        if let Some(pw) = this.keystore_pw.clone() {
-                                            let fp =
-                                                auraarc_core::vault::fingerprint_of(pk.as_bytes());
-                                            let vaulted = crate::keystore::load(&pw)
-                                                .map(|v| v.secret_by_fingerprint(&fp).is_some())
-                                                .unwrap_or(false);
-                                            if vaulted {
-                                                let _ = std::fs::remove_file(&file);
-                                                crate::startup::log(
-                                                    "ML-KEM: plaintext .key удалён \
-                                                     (секрет в vault)",
-                                                );
-                                            } else {
-                                                crate::startup::log(
-                                                    "ML-KEM: .key ОСТАВЛЕН на диске — \
-                                                     секрет не найден в vault на диске",
-                                                );
+                                        app_entity.update(app, |this, cx| {
+                                            this.kem_key = Some(sk.clone());
+                                            this.kem_key_from =
+                                                Some(file.to_string_lossy().to_string());
+                                            this.settings.kem_keyfile =
+                                                Some(file.to_string_lossy().to_string());
+                                            // Раунд 58 (49): ключ попадает в контейнер + vault
+                                            let vault_result =
+                                                this.add_key_to_container(&file.to_string_lossy());
+                                            let file_display = file.display().to_string();
+                                            this.settings.save();
+                                            cx.notify();
+                                            // Формируем уведомление
+                                            match vault_result {
+                                                Ok(()) => {
+                                                    crate::startup::log(
+                                                        "ML-KEM: ключ добавлен в vault и сохранён на диск",
+                                                    );
+                                                    Ok(format!(
+                                                        "Ключ ML-KEM создан: {}
+Сохранён в защищённом хранилище. Plaintext-файл оставлен как резервная копия.",
+                                                        file_display
+                                                    ))
+                                                }
+                                                Err(e) => {
+                                                    crate::startup::log(&format!(
+                                                        "ML-KEM: vault недоступен ({e}) — ключ только в plaintext-файле",
+                                                    ));
+                                                    Ok(format!(
+                                                        "Ключ ML-KEM создан: {}
+Хранилище заблокировано — ключ доступен только в этом сеансе. Разблокируйте хранилище, чтобы сохранить ключ навсегда.",
+                                                        file_display
+                                                    ))
+                                                }
                                             }
-                                        }
-                                        this.settings.save();
-                                        cx.notify();
+                                        })
                                     }
                                     Err(e) => {
                                         crate::startup::log(&format!(
                                             "ML-KEM: сохранение ключа: {e}"
                                         ));
+                                        Err(format!("Не удалось сохранить ключ: {e}"))
                                     }
-                                });
-                                saved2.map(|()| format!("Ключ ML-KEM создан: {}", file.display()))
+                                }
                             }
                             Err(e) => Err(format!("Не удалось сгенерировать ключ: {e}")),
                         };

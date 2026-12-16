@@ -5,7 +5,8 @@
 
 use crate::cliwin::LockRecover;
 use auraarc_core::archives::CompressOptions;
-use auraarc_core::sfx::SfxConfig;
+use auraarc_core::sfx::{build_installer, SfxConfig};
+use auraarc_core::signer::Signer;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -1402,6 +1403,7 @@ pub fn run_build_sfx(
     cfg: SfxConfig,
     ico: Vec<u8>,
     split: Option<SfxSplitPlan>,
+    signer: Option<Box<dyn Signer>>,
 ) -> OpHandle {
     spawn_job(move |tx, slot, cancel, pause| {
         let extension = out_path
@@ -1662,9 +1664,26 @@ pub fn run_build_sfx(
                         result_suffix = format!(" (томов: {n_vols})");
                     }
                 } else {
-                    write_installer_stream_with_progress(
-                        &tx, &temporary, &out_path, &stub, &temp_arc, arc_len, &cfg, cancel, pause,
-                    )?;
+                    match signer {
+                        Some(s) => {
+                            // Раунд 69: подписанный установщик — собираем в
+                            // памяти через build_installer (streaming-режим
+                            // игнорирует подпись, см. build_installer_to_writer).
+                            let archive_bytes = std::fs::read(&temp_arc)
+                                .map_err(|e| format!("{}: {e}", temp_arc.display()))?;
+                            let installer =
+                                build_installer(&stub, &archive_bytes, &cfg, None, Some(s.as_ref()))
+                                    .map_err(|e| format!("ошибка подписи установщика: {e}"))?;
+                            std::fs::write(&temporary, &installer)
+                                .map_err(|e| format!("{}: {e}", temporary.display()))?;
+                        }
+                        None => {
+                            write_installer_stream_with_progress(
+                                &tx, &temporary, &out_path, &stub, &temp_arc, arc_len, &cfg,
+                                cancel, pause,
+                            )?;
+                        }
+                    }
                     backups = commit_file_set(
                         slot,
                         vec![temporary.clone()],

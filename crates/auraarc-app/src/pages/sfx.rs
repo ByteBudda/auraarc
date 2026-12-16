@@ -611,11 +611,184 @@ impl AuraApp {
                 ));
         }
 
+        // Раунд 69: подписчик SFX-установщика (None / Software RSA / PKCS#11).
+        let signer_panel = glass_panel()
+            .w_full()
+            .v_flex()
+            .p(px(12.0))
+            .gap(px(10.0))
+            .child(section_title(tr("sfx_signing_title")))
+            .child(field(
+                tr("sfx_signer_label"),
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .items_center()
+                    .child(
+                        seg_button(
+                            "sfx-signer-none",
+                            tr("sfx_signer_none"),
+                            self.sfx_signer_mode == "none",
+                            cx.listener(|this, _, _, cx| {
+                                this.sfx_signer_mode = "none".to_string();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        seg_button(
+                            "sfx-signer-software",
+                            tr("sfx_signer_software"),
+                            self.sfx_signer_mode == "software",
+                            cx.listener(|this, _, _, cx| {
+                                this.sfx_signer_mode = "software".to_string();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        seg_button(
+                            "sfx-signer-pkcs11",
+                            tr("sfx_signer_pkcs11"),
+                            self.sfx_signer_mode == "pkcs11",
+                            cx.listener(|this, _, _, cx| {
+                                this.sfx_signer_mode = "pkcs11".to_string();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            ))
+            .children(
+                (self.sfx_signer_mode == "software").then(|| {
+                        v_flex()
+                            .gap(px(8.0))
+                            .child(field(
+                                tr("sfx_signer_cn_label"),
+                                Input::new(&self.sfx_signer_cn).flex_1(),
+                            ))
+                            .child(field(
+                                tr("sfx_signer_alg_label"),
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(seg_button(
+                                        "sfx-alg-rsa-pkcs1-sha256",
+                                        "RSA PKCS#1 SHA-256",
+                                        self.sfx_signer_alg == "RsaPkcs1Sha256",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sfx_signer_alg = "RsaPkcs1Sha256".to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(seg_button(
+                                        "sfx-alg-rsa-pss-sha256",
+                                        "RSA PSS SHA-256",
+                                        self.sfx_signer_alg == "RsaPssSha256",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sfx_signer_alg = "RsaPssSha256".to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(seg_button(
+                                        "sfx-alg-rsa-pkcs1-sha384",
+                                        "RSA PKCS#1 SHA-384",
+                                        self.sfx_signer_alg == "RsaPkcs1Sha384",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sfx_signer_alg = "RsaPkcs1Sha384".to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(seg_button(
+                                        "sfx-alg-rsa-pss-sha384",
+                                        "RSA PSS SHA-384",
+                                        self.sfx_signer_alg == "RsaPssSha384",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sfx_signer_alg = "RsaPssSha384".to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(seg_button(
+                                        "sfx-alg-rsa-pkcs1-sha512",
+                                        "RSA PKCS#1 SHA-512",
+                                        self.sfx_signer_alg == "RsaPkcs1Sha512",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sfx_signer_alg = "RsaPkcs1Sha512".to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(seg_button(
+                                        "sfx-alg-rsa-pss-sha512",
+                                        "RSA PSS SHA-512",
+                                        self.sfx_signer_alg == "RsaPssSha512",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sfx_signer_alg = "RsaPssSha512".to_string();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ))
+                            .child(
+                                h_flex().gap(px(6.0))
+                                    .child(
+                                        Button::new("sfx-signer-generate")
+                                            .label(tr("sfx_signer_generate"))
+                                            .small()
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.generate_sfx_signer(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sfx-signer-import")
+                                            .label(tr("sfx_signer_import"))
+                                            .small()
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.import_sfx_signer(window, cx);
+                                            })),
+                                    ),
+                            )
+                    }),
+            )
+            .children(
+                (self.sfx_signer_mode == "pkcs11").then(|| {
+                        v_flex()
+                            .gap(px(8.0))
+                            .child(field(
+                                tr("sfx_signer_pkcs11_lib"),
+                                h_flex()
+                                    .w_full()
+                                    .gap(px(8.0))
+                                    .child(Input::new(&self.sfx_signer_pkcs11_lib).flex_1().cleanable(true))
+                                    .child(
+                                        Button::new("sfx-pkcs11-browse-lib")
+                                            .label(tr("btn_browse"))
+                                            .small()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.browse_sfx_pkcs11_lib(window, cx);
+                                            })),
+                                    ),
+                            ))
+                            .child(field(
+                                tr("sfx_signer_pkcs11_slot"),
+                                Input::new(&self.sfx_signer_pkcs11_slot).flex_1(),
+                            ))
+                            .child(field(
+                                tr("sfx_signer_pkcs11_pin"),
+                                Input::new(&self.sfx_signer_pkcs11_pin).mask_toggle().flex_1(),
+                            ))
+                            .child(field(
+                                tr("sfx_signer_cert_fp"),
+                                Input::new(&self.sfx_signer_cert_fp).flex_1(),
+                            ))
+                    }),
+            );
+
         let mut right_column = v_flex()
             .flex_1()
             .min_w(px(360.0))
             .gap(px(12.0))
-            .child(protection_panel);
+            .child(protection_panel)
+            .child(signer_panel);
 
         // Раунд 58 (54), аудит K-12: свой слайдер SFX — фиксированная
         // шкала .aura 0–22 (общий зажимался форматом страницы «Создать»)

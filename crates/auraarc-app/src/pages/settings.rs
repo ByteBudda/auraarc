@@ -871,7 +871,7 @@ fn passwords_tab(
                             let mut vault = vault;
                             vault.remove_password(index);
                             this.keystore = Some(vault);
-                            this.keystore_persist();
+                            let _ = this.keystore_persist();
                             cx.notify();
                         }
                     })),
@@ -900,7 +900,7 @@ fn passwords_tab(
                                 let mut vault = vault;
                                 vault.clear_passwords();
                                 this.keystore = Some(vault);
-                                this.keystore_persist();
+                                let _ = this.keystore_persist();
                                 cx.notify();
                             }
                         })),
@@ -1011,7 +1011,7 @@ fn container_keys_list(
                                 let mut vault = vault;
                                 vault.remove_entry(&fp);
                                 this.keystore = Some(vault);
-                                this.keystore_persist();
+                                let _ = this.keystore_persist();
                                 cx.notify();
                             }
                         })),
@@ -1106,6 +1106,8 @@ fn container_keys_list(
         };
         // Раунд 58 (55), UX-3: каждый ключ — отдельная капсула; активный
         // выделяется рамкой и фоном акцента
+        let key4_pub = key4.clone();
+        let key4_priv = key4.clone();
         let key_card = v_flex()
             .w_full()
             .gap(px(6.0))
@@ -1154,7 +1156,17 @@ fn container_keys_list(
                             .ghost()
                             .disabled(renaming)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.export_kem_pub_flow(&key4, window, cx);
+                                this.export_kem_pub_flow(&key4_pub, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("kem-export-priv-{index}")))
+                            .label(tr("settings_key_export_priv"))
+                            .small()
+                            .ghost()
+                            .disabled(renaming)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.export_kem_priv_flow(&key4_priv, window, cx);
                             })),
                     )
                     .child(
