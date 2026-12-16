@@ -1517,7 +1517,6 @@ pub(crate) fn run_compress_dialog(
         .with_assets(AllAssets)
         .run(move |cx: &mut App| {
             init_ui(cx);
-            crate::fmtchooser::apply_dialog_theme(cx);
             auraarc_ui::theme::apply_theme(dark, cx);
             crate::startup::log(&format!(
                 "cli: диалог GPUI готов через {} мс (инициализация приложения)",
