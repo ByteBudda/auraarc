@@ -161,7 +161,7 @@ fn main_impl() {
         }],
         ..Default::default()
     };
-    let installer = auraarc_core::sfx::build_installer(&with_icon_stub, &payload, &cfg, None)
+    let installer = auraarc_core::sfx::build_installer(&with_icon_stub, &payload, &cfg, None, None)
         .expect("сборка установщика");
     std::fs::create_dir_all(&target).expect("каталог установки");
     let out = Path::new(&target).join("icon-probe-installer.exe");

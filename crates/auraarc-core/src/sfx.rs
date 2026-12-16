@@ -19,7 +19,9 @@
 //! между маркерами ;;!@AuraArcInstall@!UTF-8! и ;;!@AuraArcInstallEnd@!.
 
 pub const SFX_MAGIC: [u8; 8] = *b"AArcSFX1";
+pub const SFX_MAGIC_V2: [u8; 8] = *b"AArcSFX2";
 pub const TRAILER_SIZE: usize = 64;
+pub const TRAILER_SIZE_V2: usize = 72; // +8 bytes sig_len
 pub const FLAG_EMBED_DLL: u32 = 0x1;
 /// Раунд 59 (10.5): payload разрезан на срезы; в файле установщика лежит
 /// только первый срез (`arc_len` = его длина), остальные — соседними
@@ -28,6 +30,14 @@ pub const FLAG_PAYLOAD_MULTI: u32 = 0x2;
 /// Раунд 59 (10.5): payload полностью внешний (`arc_len` = 0; рядом с exe —
 /// `payload_file` (один файл) или набор `volume_files` при MULTI).
 pub const FLAG_PAYLOAD_EXTERNAL: u32 = 0x4;
+/// Раунд 68: установщик подписан (CMS detached signature в overlay
+/// между конфигом и трейлером). Трейлер V2 имеет поле sig_len.
+pub const FLAG_HAS_SIGNATURE: u32 = 0x8;
+
+/// Магик секции подписи в overlay (после конфига, перед трейлером).
+const SIG_SECTION_MAGIC: [u8; 4] = *b"SIG1";
+
+use crate::signer::Signer;
 
 pub const CFG_BEGIN: &str = ";;!@AuraArcInstall@!UTF-8!";
 pub const CFG_END: &str = ";;!@AuraArcInstallEnd@!";
@@ -723,7 +733,7 @@ mod tests {
             title: "Тест".into(),
             ..SfxConfig::default()
         };
-        let expected = build_installer(&stub, &archive, &cfg, None).unwrap();
+        let expected = build_installer(&stub, &archive, &cfg, None, None).unwrap();
         let mut streamed = Vec::new();
         let len = build_installer_to_writer(
             &mut streamed,
@@ -731,6 +741,7 @@ mod tests {
             &mut std::io::Cursor::new(&archive),
             archive.len() as u64,
             &cfg,
+            None,
             None,
         )
         .unwrap();
@@ -1007,7 +1018,7 @@ mod tests {
         let archive: Vec<u8> = (0..80_000u32).map(|i| (i % 97) as u8).collect();
         let mut cfg = SfxConfig::default();
         cfg.title = "Версия 1".into();
-        let installer = build_installer(&stub, &archive, &cfg, None).unwrap();
+        let installer = build_installer(&stub, &archive, &cfg, None, None).unwrap();
         let trailer = Trailer::parse(&installer).expect("трейлер исходного");
         let dir = std::env::temp_dir().join(format!("aura_sfx_edit_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1077,7 +1088,7 @@ mod tests {
         let archive = std::fs::read(&payload).unwrap();
 
         let cfg = SfxConfig::default();
-        let installer = build_installer(&stub, &archive, &cfg, None).unwrap();
+        let installer = build_installer(&stub, &archive, &cfg, None, None).unwrap();
         let dir = std::env::temp_dir().join(format!("aura_sfx_pl_edit_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1325,6 +1336,8 @@ pub struct Trailer {
     pub cfg_len: u64,
     pub flags: u32,
     pub crc32: u32,
+    /// Раунд 68: длина секции подписи (0 = V1 без подписи, >0 = V2 с подписью).
+    pub sig_len: u64,
 }
 
 impl Trailer {
@@ -1332,7 +1345,8 @@ impl Trailer {
     /// файла (до самого трейлера) без переполнения — крафтовые
     /// offset/len не должны уводить чтение за пределы установщика.
     pub fn ranges_within(&self, file_len: u64) -> bool {
-        let limit = file_len.saturating_sub(TRAILER_SIZE as u64);
+        let trailer_size = if self.sig_len > 0 { TRAILER_SIZE_V2 } else { TRAILER_SIZE };
+        let limit = file_len.saturating_sub(trailer_size as u64);
         let seg = |off: u64, len: u64| -> bool {
             len == 0
                 || off
@@ -1343,11 +1357,29 @@ impl Trailer {
         seg(self.dll_offset, self.dll_len)
             && seg(self.arc_offset, self.arc_len)
             && seg(self.cfg_offset, self.cfg_len)
+            && (self.sig_len == 0 || seg(self.cfg_offset + self.cfg_len, self.sig_len))
     }
 
-    pub fn to_bytes(&self) -> [u8; TRAILER_SIZE] {
-        let mut b = [0u8; TRAILER_SIZE];
-        b[0..8].copy_from_slice(&SFX_MAGIC);
+    /// Версия трейлера: 1 = V1 (64 байта), 2 = V2 (72 байта, с sig_len).
+    pub fn version(&self) -> u8 {
+        if self.sig_len > 0 { 2 } else { 1 }
+    }
+
+    /// Размер трейлера в байтах (64 для V1, 72 для V2).
+    pub fn size(&self) -> usize {
+        if self.sig_len > 0 { TRAILER_SIZE_V2 } else { TRAILER_SIZE }
+    }
+
+    /// Магик для данной версии.
+    fn magic(&self) -> &[u8; 8] {
+        if self.sig_len > 0 { &SFX_MAGIC_V2 } else { &SFX_MAGIC }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let v2 = self.sig_len > 0;
+        let sz = if v2 { TRAILER_SIZE_V2 } else { TRAILER_SIZE };
+        let mut b = vec![0u8; sz];
+        b[0..8].copy_from_slice(self.magic());
         b[8..16].copy_from_slice(&self.dll_offset.to_le_bytes());
         b[16..24].copy_from_slice(&self.dll_len.to_le_bytes());
         b[24..32].copy_from_slice(&self.arc_offset.to_le_bytes());
@@ -1356,11 +1388,40 @@ impl Trailer {
         b[48..56].copy_from_slice(&self.cfg_len.to_le_bytes());
         b[56..60].copy_from_slice(&self.flags.to_le_bytes());
         b[60..64].copy_from_slice(&self.crc32.to_le_bytes());
+        if v2 {
+            b[64..72].copy_from_slice(&self.sig_len.to_le_bytes());
+        }
         b
     }
 
-    /// Разобрать последние 64 байта файла установщика.
+    /// Разобрать хвост файла: пробует V2 (72 байта), затем V1 (64 байта).
     pub fn parse(tail: &[u8]) -> Option<Trailer> {
+        // Сначала пробуем V2 (72 байта).
+        if tail.len() >= TRAILER_SIZE_V2 {
+            let b = &tail[tail.len() - TRAILER_SIZE_V2..];
+            if b[0..8] == SFX_MAGIC_V2 {
+                let rd64 = |o: usize| -> Option<u64> {
+                    let arr: [u8; 8] = b[o..o + 8].try_into().ok()?;
+                    Some(u64::from_le_bytes(arr))
+                };
+                let rd32 = |o: usize| -> Option<u32> {
+                    let arr: [u8; 4] = b[o..o + 4].try_into().ok()?;
+                    Some(u32::from_le_bytes(arr))
+                };
+                return Some(Trailer {
+                    dll_offset: rd64(8)?,
+                    dll_len: rd64(16)?,
+                    arc_offset: rd64(24)?,
+                    arc_len: rd64(32)?,
+                    cfg_offset: rd64(40)?,
+                    cfg_len: rd64(48)?,
+                    flags: rd32(56)?,
+                    crc32: rd32(60)?,
+                    sig_len: rd64(64)?,
+                });
+            }
+        }
+        // Фолбэк на V1.
         if tail.len() < TRAILER_SIZE {
             return None;
         }
@@ -1385,7 +1446,132 @@ impl Trailer {
             cfg_len: rd64(48)?,
             flags: rd32(56)?,
             crc32: rd32(60)?,
+            sig_len: 0,
         })
+    }
+}
+
+/// Статус проверки подписи SFX-установщика.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SfxSignatureStatus {
+    /// Подпись валидна, возвращается DER сертификата подписанта.
+    Valid(Vec<u8>),
+    /// Подпись есть, но невалидна (данные изменены).
+    Invalid(String),
+    /// Алгоритм не поддерживается (например, ГОСТ без токена).
+    Unsupported(String),
+    /// Ошибка проверки (повреждённый файл, нет секции подписи и т.д.).
+    Error(String),
+    /// Установщик не подписан (V1 трейлер или флаг отсутствует).
+    None,
+}
+
+/// Проверить подпись SFX-установщика.
+/// Возвращает статус: Valid(cert_der) / Invalid / Unsupported / Error / None.
+/// Работает для V2 установщиков (магик AArcSFX2) с флагом FLAG_HAS_SIGNATURE.
+pub fn verify_sfx_signature(path: &std::path::Path) -> SfxSignatureStatus {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return SfxSignatureStatus::Error(format!("не удалось открыть файл: {e}")),
+    };
+    let file_len = match f.metadata().and_then(|m| Ok(m.len())) {
+        Ok(len) => len,
+        Err(e) => return SfxSignatureStatus::Error(format!("не удалось получить размер: {e}")),
+    };
+    // Читаем хвост файла для парсинга трейлера.
+    let mut tail_buf = vec![0u8; TRAILER_SIZE_V2];
+    if let Err(e) = f.seek(SeekFrom::End(-(TRAILER_SIZE_V2 as i64))) {
+        return SfxSignatureStatus::Error(format!("seek к трейлеру: {e}"));
+    }
+    if let Err(e) = f.read_exact(&mut tail_buf) {
+        return SfxSignatureStatus::Error(format!("чтение трейлера: {e}"));
+    }
+    let trailer = match Trailer::parse(&tail_buf) {
+        Some(t) => t,
+        None => return SfxSignatureStatus::Error("невалидный трейлер".into()),
+    };
+    // Проверяем флаг подписи и версию.
+    if trailer.sig_len == 0 || trailer.version() != 2 {
+        return SfxSignatureStatus::None;
+    }
+    if trailer.flags & FLAG_HAS_SIGNATURE == 0 {
+        return SfxSignatureStatus::None;
+    }
+    // Проверяем CRC32 всего файла (stub+dll+archive+config+sig_section).
+    // CRC32 в трейлере считается по всем данным ДО трейлера.
+    let trailer_size = trailer.size() as u64;
+    let data_len = file_len.saturating_sub(trailer_size);
+    if !trailer.ranges_within(file_len) {
+        return SfxSignatureStatus::Error("сегменты выходят за границы файла".into());
+    }
+    // Перечитываем и проверяем CRC32.
+    let mut crc_state = crc32_begin();
+    let mut buf = vec![0u8; 1024 * 1024];
+    if let Err(e) = f.seek(SeekFrom::Start(0)) {
+        return SfxSignatureStatus::Error(format!("seek к началу: {e}"));
+    }
+    let mut remaining = data_len;
+    while remaining > 0 {
+        let want = buf.len().min(remaining as usize);
+        let n = match f.read(&mut buf[..want]) {
+            Ok(n) => n,
+            Err(e) => return SfxSignatureStatus::Error(format!("чтение для CRC: {e}")),
+        };
+        if n == 0 {
+            return SfxSignatureStatus::Error("неожиданный конец файла при CRC".into());
+        }
+        crc32_feed(&mut crc_state, &buf[..n]);
+        remaining -= n as u64;
+    }
+    let calc_crc = crc32_finish(crc_state);
+    if calc_crc != trailer.crc32 {
+        return SfxSignatureStatus::Error(format!("CRC32 mismatch: expected {:08x}, got {:08x}", trailer.crc32, calc_crc));
+    }
+    // Теперь читаем секцию подписи.
+    let sig_offset = trailer.cfg_offset + trailer.cfg_len;
+    if let Err(e) = f.seek(SeekFrom::Start(sig_offset)) {
+        return SfxSignatureStatus::Error(format!("seek к секции подписи: {e}"));
+    }
+    let mut sig_magic = [0u8; 4];
+    if let Err(e) = f.read_exact(&mut sig_magic) {
+        return SfxSignatureStatus::Error(format!("чтение sig magic: {e}"));
+    }
+    if sig_magic != SIG_SECTION_MAGIC {
+        return SfxSignatureStatus::Error(format!("неверный magic секции подписи: {:?}", sig_magic));
+    }
+    let mut sig_len_bytes = [0u8; 4];
+    if let Err(e) = f.read_exact(&mut sig_len_bytes) {
+        return SfxSignatureStatus::Error(format!("чтение sig len: {e}"));
+    }
+    let sig_payload_len = u32::from_le_bytes(sig_len_bytes) as usize;
+    if sig_payload_len > 1024 * 1024 {
+        return SfxSignatureStatus::Error("слишком большая секция подписи".into());
+    }
+    let mut cms_data = vec![0u8; sig_payload_len];
+    if let Err(e) = f.read_exact(&mut cms_data) {
+        return SfxSignatureStatus::Error(format!("чтение CMS payload: {e}"));
+    }
+    // Данные для верификации: всё от начала файла до секции подписи.
+    let signed_data_len = sig_offset;
+    let mut signed_data = vec![0u8; signed_data_len as usize];
+    if let Err(e) = f.seek(SeekFrom::Start(0)) {
+        return SfxSignatureStatus::Error(format!("seek к началу для верификации: {e}"));
+    }
+    if let Err(e) = f.read_exact(&mut signed_data) {
+        return SfxSignatureStatus::Error(format!("чтение подписанных данных: {e}"));
+    }
+    // Верифицируем CMS.
+    match crate::signer::verify_detached_cms(&cms_data, &signed_data) {
+        Ok(cert_der) => SfxSignatureStatus::Valid(cert_der),
+        Err(e) => {
+            let err_str = e.to_string();
+            if err_str.contains("ГОСТ") || err_str.contains("GOST") || err_str.contains("unsupported") {
+                SfxSignatureStatus::Unsupported(err_str)
+            } else {
+                SfxSignatureStatus::Invalid(err_str)
+            }
+        }
     }
 }
 
@@ -1535,26 +1721,85 @@ pub fn crc32_finish(state: u32) -> u32 {
 // ---------------------------------------------------------------------------
 
 /// Собрать установщик: заглушка + [7z.dll] + архив + конфиг + трейлер.
+/// Раунд 68: если передан `signer` — подписывает установщик (detached CMS
+/// overlay между конфигом и трейлером). Алгоритм берётся из `signer.algorithm()`.
+/// ВАЖНО: подпись работает только для in-memory сборки (где архив полностью в памяти).
+/// Для streaming-сборки используйте `build_installer_to_writer` с `signer=None`.
 pub fn build_installer(
     stub: &[u8],
     archive: &[u8],
     cfg: &SfxConfig,
     embed_dll: Option<&[u8]>,
+    signer: Option<&dyn Signer>,
 ) -> Result<Vec<u8>, String> {
+    let cfg_text = cfg.serialize().into_bytes();
+    let dll = embed_dll.unwrap_or(&[]);
+    
+    // Собираем всё в буфер для подписи: stub + dll + archive + config
+    let mut to_sign = Vec::with_capacity(stub.len() + dll.len() + archive.len() + cfg_text.len());
+    to_sign.extend_from_slice(stub);
+    to_sign.extend_from_slice(dll);
+    to_sign.extend_from_slice(archive);
+    to_sign.extend_from_slice(&cfg_text);
+    
+    // Считаем CRC32 по данным (без секции подписи и трейлера)
+    let mut crc_state = crc32_begin();
+    crc32_feed(&mut crc_state, dll);
+    crc32_feed(&mut crc_state, archive);
+    crc32_feed(&mut crc_state, &cfg_text);
+    
+    // Подписываем если есть signer
+    let mut sig_len: u64 = 0;
+    let mut signature_section = Vec::new();
+    if let Some(signer) = signer {
+        let alg = signer.algorithm();
+        let cms = crate::signer::sign_detached_cms(signer, alg, &to_sign)
+            .map_err(|e| format!("подпись установщика: {e}"))?;
+        // Формируем секцию подписи: magic(4) + len(4) + payload
+        signature_section.extend_from_slice(&SIG_SECTION_MAGIC);
+        signature_section.extend_from_slice(&(cms.len() as u32).to_le_bytes());
+        signature_section.extend_from_slice(&cms);
+        sig_len = signature_section.len() as u64;
+        // CRC32 включает секцию подписи
+        crc32_feed(&mut crc_state, &SIG_SECTION_MAGIC);
+        crc32_feed(&mut crc_state, &(cms.len() as u32).to_le_bytes());
+        crc32_feed(&mut crc_state, &cms);
+    }
+    
+    let mut flags = if dll.is_empty() { 0 } else { FLAG_EMBED_DLL };
+    if sig_len > 0 {
+        flags |= FLAG_HAS_SIGNATURE;
+    }
+    
+    let trailer = Trailer {
+        dll_offset: if dll.is_empty() { 0 } else { stub.len() as u64 },
+        dll_len: dll.len() as u64,
+        arc_offset: (stub.len() + dll.len()) as u64,
+        arc_len: archive.len() as u64,
+        cfg_offset: (stub.len() + dll.len() + archive.len()) as u64,
+        cfg_len: cfg_text.len() as u64,
+        flags,
+        crc32: crc32_finish(crc_state),
+        sig_len,
+    };
+    
+    // Собираем итоговый установщик
     let mut out = Vec::new();
-    build_installer_to_writer(
-        &mut out,
-        stub,
-        &mut std::io::Cursor::new(archive),
-        archive.len() as u64,
-        cfg,
-        embed_dll,
-    )?;
+    out.extend_from_slice(stub);
+    out.extend_from_slice(dll);
+    out.extend_from_slice(archive);
+    out.extend_from_slice(&cfg_text);
+    out.extend_from_slice(&signature_section);
+    out.extend_from_slice(&trailer.to_bytes());
+    
     Ok(out)
 }
 
 /// Раунд 58 (44): аудит K-9/A-4 — сборка установщика БЕЗ удержания всего
 /// архива в памяти: архив идёт потоком из Read, CRC считается на лету.
+/// Подпись в streaming-режиме не поддерживается (нужен Tee writer для одновременной
+/// записи в out и сборки данных для подписи). Используйте `build_installer` для
+/// подписанных установщиков. Параметр `signer` игнорируется.
 /// Возвращает длину записанного установщика.
 pub fn build_installer_to_writer<W: std::io::Write>(
     out: &mut W,
@@ -1563,6 +1808,7 @@ pub fn build_installer_to_writer<W: std::io::Write>(
     archive_len: u64,
     cfg: &SfxConfig,
     embed_dll: Option<&[u8]>,
+    _signer: Option<&dyn Signer>, // игнорируется в streaming-режиме
 ) -> Result<u64, String> {
     let cfg_text = cfg.serialize().into_bytes();
     let dll = embed_dll.unwrap_or(&[]);
@@ -1595,6 +1841,8 @@ pub fn build_installer_to_writer<W: std::io::Write>(
         .map_err(|e| format!("конфиг: {e}"))?;
     crc32_feed(&mut crc_state, &cfg_text);
 
+    // Streaming: подпись не поддерживается (sig_len = 0, V1 трейлер)
+    let sig_len: u64 = 0;
     let flags = if dll.is_empty() { 0 } else { FLAG_EMBED_DLL };
     let trailer = Trailer {
         dll_offset,
@@ -1605,10 +1853,12 @@ pub fn build_installer_to_writer<W: std::io::Write>(
         cfg_len: cfg_text.len() as u64,
         flags,
         crc32: crc32_finish(crc_state),
+        sig_len,
     };
     out.write_all(&trailer.to_bytes())
         .map_err(|e| format!("трейлер: {e}"))?;
-    Ok(cfg_offset + cfg_text.len() as u64 + TRAILER_SIZE as u64)
+    let trailer_size = if sig_len > 0 { TRAILER_SIZE_V2 } else { TRAILER_SIZE };
+    Ok(cfg_offset + cfg_text.len() as u64 + sig_len + trailer_size as u64)
 }
 
 /// Раунд 59 (10.5): размещение payload в дистрибутиве установщика.
@@ -1863,6 +2113,7 @@ where
         cfg_len: cfg_text.len() as u64,
         flags,
         crc32: crc32_finish(crc_state),
+        sig_len: 0,
     };
     main_out
         .write_all(&trailer.to_bytes())
@@ -2282,6 +2533,7 @@ pub fn write_installer_config(path: &std::path::Path, cfg: &SfxConfig) -> Result
         cfg_len: cfg_text.len() as u64,
         flags,
         crc32: crc32_finish(crc_state),
+        sig_len: trailer.sig_len,
     };
     bytes.truncate(cfg_off);
     bytes.extend_from_slice(&cfg_text);
@@ -2543,7 +2795,7 @@ pub fn edit_installer_payload(
                 } else {
                     Some(dll.as_slice())
                 }
-            })?;
+            }, None)?;
             out.sync_all().map_err(|e| e.to_string())?;
         }
         // 5) атомарная замена установщика.

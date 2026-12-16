@@ -453,7 +453,7 @@ pub(crate) fn alg_for_certificate(
 }
 
 /// Собрать detached CMS (ContentInfo/SignedData) для `data` подписантом `signer`.
-pub fn sign_detached_cms<S: Signer>(signer: &S, alg: SignAlg, data: &[u8]) -> Result<Vec<u8>> {
+pub fn sign_detached_cms<S: Signer + ?Sized>(signer: &S, alg: SignAlg, data: &[u8]) -> Result<Vec<u8>> {
     let cert_der = signer.certificate_der()?;
     let cert = parse_certificate(&cert_der)?;
     let digest = alg.digest(data);

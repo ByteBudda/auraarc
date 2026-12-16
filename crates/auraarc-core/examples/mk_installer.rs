@@ -102,7 +102,7 @@ fn main() {
     };
 
     let stub = std::fs::read(&stub_path).expect("стаб auraarc-sfx.exe");
-    let installer = build_installer(&stub, &archive, &cfg, None).expect("сборка установщика");
+    let installer = build_installer(&stub, &archive, &cfg, None, None).expect("сборка установщика");
     std::fs::write(&out_path, &installer).expect("запись установщика");
     println!("установщик: {} ({} байт)", out_path.display(), installer.len());
 }

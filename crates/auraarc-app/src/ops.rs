@@ -525,6 +525,7 @@ fn write_installer_stream_with_progress(
         cfg_len: cfg_text.len() as u64,
         flags,
         crc32: auraarc_core::sfx::crc32_finish(crc_state),
+        sig_len: 0,
     };
     check_cancel_pause(cancel, pause)?;
     write_report(&trailer.to_bytes(), &mut offset)?;

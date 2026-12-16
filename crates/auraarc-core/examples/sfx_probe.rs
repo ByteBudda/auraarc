@@ -146,7 +146,7 @@ fn main() {
         drop(write_part);
         main_buf
     } else {
-        auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None).expect("сборка установщика")
+        auraarc_core::sfx::build_installer(&stub, &archive, &cfg, None, None).expect("сборка установщика")
     };
     for (name, data) in &part_files {
         println!("том payload: {name} ({} байт)", data.len());

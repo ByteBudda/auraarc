@@ -11,7 +11,7 @@ use auraarc_sfx::common::*;
 use auraarc_sfx::config;
 use auraarc_sfx::installer_ui;
 
-use auraarc_core::sfx::Trailer;
+use auraarc_core::sfx::{Trailer, verify_sfx_signature, SfxSignatureStatus};
 use std::path::PathBuf;
 
 fn main() {
@@ -84,6 +84,38 @@ fn run() -> i32 {
             "AuraArc",
             "Файл установщика повреждён (не совпала контрольная сумма).\nПересоберите установщик или скачайте его заново.",
         );
+    }
+    // Раунд 68: проверка подписи установщика (если есть).
+    match verify_sfx_signature(&exe) {
+        SfxSignatureStatus::Valid(cert_der) => {
+            // Подпись валидна — можно показать инфу о сертификате в UI позже.
+            // Пока просто логируем успех (в debug-билде).
+            #[cfg(debug_assertions)]
+            eprintln!("[SFX] Подпись валидна, сертификат: {} байт", cert_der.len());
+        }
+        SfxSignatureStatus::Invalid(e) => {
+            return fail(
+                "AuraArc",
+                &format!("Подпись установщика невалидна: {e}\nФайл мог быть изменён после подписания."),
+            );
+        }
+        SfxSignatureStatus::Unsupported(e) => {
+            return fail(
+                "AuraArc",
+                &format!("Алгоритм подписи не поддерживается: {e}\nДля ГОСТ-подписей нужен PKCS#11 токен."),
+            );
+        }
+        SfxSignatureStatus::Error(e) => {
+            return fail(
+                "AuraArc",
+                &format!("Ошибка проверки подписи: {e}"),
+            );
+        }
+        SfxSignatureStatus::None => {
+            // Установщик не подписан — это нормально для V1 или неподписанных V2.
+            #[cfg(debug_assertions)]
+            eprintln!("[SFX] Установщик не подписан (V1 или без флага подписи)");
+        }
     }
     let cfg_text = String::from_utf8_lossy(&cfg_bytes).to_string();
     // Аудит 2026-12-13 (К-4): проверить MAC конфига перед использованием.
