@@ -87,11 +87,11 @@ fn run() -> i32 {
     }
     // Раунд 68: проверка подписи установщика (если есть).
     match verify_sfx_signature(&exe) {
-        SfxSignatureStatus::Valid(cert_der) => {
+        SfxSignatureStatus::Valid(_cert_der) => {
             // Подпись валидна — можно показать инфу о сертификате в UI позже.
             // Пока просто логируем успех (в debug-билде).
             #[cfg(debug_assertions)]
-            eprintln!("[SFX] Подпись валидна, сертификат: {} байт", cert_der.len());
+            eprintln!("[SFX] Подпись валидна, сертификат: {} байт", _cert_der.len());
         }
         SfxSignatureStatus::Invalid(e) => {
             return fail(
