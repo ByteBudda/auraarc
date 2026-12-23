@@ -2206,6 +2206,17 @@ fn compress_chunk_plain(data: &[u8], cfg: &CodecCfg) -> Result<(Vec<u8>, u8), St
         }
         return Ok((data.to_vec(), CODEC_ZSTD));
     }
+    // Lzma2-only path: try LZMA2 compression directly
+    if cfg.method == CompressMethod::Lzma2 {
+        if let Some(dict) = cfg.lzma_dict {
+            if let Some(lz) = lzma2_compress(data, dict) {
+                if lz.len() < data.len() * 97 / 100 {
+                    return Ok((lz, CODEC_LZMA2));
+                }
+            }
+        }
+        return Ok((data.to_vec(), CODEC_ZSTD));
+    }
     let Some(l) = cfg.zstd else {
         return Ok((data.to_vec(), CODEC_ZSTD));
     };
@@ -2243,7 +2254,7 @@ fn compress_chunk_owned(
     cfg: &CodecCfg,
 ) -> Result<(Vec<u8>, u8, bool, [u8; 32]), String> {
     let chunk_hash = *blake3::hash(&data).as_bytes();
-    if cfg.zstd.is_none() {
+    if cfg.zstd.is_none() && cfg.lzma_dict.is_none() {
         return Ok((data, CODEC_ZSTD, true, chunk_hash));
     }
     if cfg.method == CompressMethod::Hybr {
