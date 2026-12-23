@@ -93,14 +93,15 @@ impl AuraApp {
                                                 }),
                                             ))
                                             .children(auraarc_ui::i18n::LANG_OPTIONS.iter().map(
-                                                |(code, name)| {
+                                                |(name, code)| {
                                                     let code = *code;
+                                                    let name = *name;
                                                     let id = SharedString::from(format!(
                                                         "set-lang-{code}"
                                                     ));
                                                     seg_button(
                                                         id,
-                                                        *name,
+                                                        name,
                                                         self.settings.language == code,
                                                         cx.listener(move |this, _, _, cx| {
                                                             this.set_language(code, cx)

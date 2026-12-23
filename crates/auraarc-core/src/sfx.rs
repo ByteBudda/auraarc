@@ -56,6 +56,21 @@ pub struct ShortcutSpec {
     pub icon: String,
 }
 
+/// Раунд 67 (10.7): запись в реестр Windows (или эквивалент на unix).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegistrySpec {
+    /// Ветка реестра: "HKLM" | "HKCU" | "HKCR" | "HKU".
+    pub hive: String,
+    /// Путь к ключу, например "Software\\MyApp".
+    pub key: String,
+    /// Имя значения; "" — значение по умолчанию.
+    pub name: String,
+    /// Тип значения: "REG_SZ" | "REG_DWORD" | "REG_EXPAND_SZ" | "REG_MULTI_SZ".
+    pub value_type: String,
+    /// Значение (для REG_DWORD — десятичная строка).
+    pub value: String,
+}
+
 /// Модель конфигурации установщика AuraArc.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SfxConfig {
@@ -66,6 +81,8 @@ pub struct SfxConfig {
     pub run_programs: Vec<String>, // относительно каталога установки; %TARGET% — путь установки
     pub run_wait: bool,            // ждать завершения RunProgram
     pub shortcuts: Vec<ShortcutSpec>,
+    /// Раунд 67 (10.7): записи в реестр (hive,key,name,type,value).
+    pub registry: Vec<RegistrySpec>,
     pub finish_message: String, // "" — без сообщения
     pub auto_start: bool,       // запустить RunProgram после закрытия
     pub silent: bool,           // без диалогов
@@ -111,6 +128,11 @@ pub struct SfxConfig {
     /// Раунд 59 (10.8): язык карточек установщика — «ru» | «en»;
     /// "" — автоопределение по системной локали при запуске стаба.
     pub language: String,
+    /// Раунд 66 (10.6): создавать ли деинсталлятор (записать manifest.json,
+    /// uninstall.exe, ключ Uninstall в реестре).
+    pub uninstall: bool,
+    /// Раунд 66 (10.6): имя uninstall.exe (по умолчанию "uninstall.exe").
+    pub uninstall_name: String,
     /// Аудит 2026-12-13 (К-4): BLAKE3 keyed-хэш от сериализованного конфига.
     /// Ключ — константа ядра SFX. Позволяет обнаружить подмену конфига с
     /// пересчётом CRC32 (CRC32 не криптостойкий). Пусто — без проверки MAC.
@@ -127,6 +149,7 @@ impl Default for SfxConfig {
             run_programs: Vec::new(),
             run_wait: true,
             shortcuts: Vec::new(),
+            registry: Vec::new(),
             finish_message: String::new(),
             auto_start: true,
             silent: false,
@@ -149,6 +172,8 @@ impl Default for SfxConfig {
             volume_hashes: Vec::new(),
             volume_lens: Vec::new(),
             language: String::new(),
+            uninstall: false,
+            uninstall_name: String::new(),
             config_mac: String::new(),
         }
     }
@@ -208,6 +233,19 @@ impl SfxConfig {
                 v.push_str(&escape(&sc.icon));
             }
             s.push_str(&format!("Shortcut=\"{v}\"\r\n"));
+        }
+        for r in &self.registry {
+            // Формат: Registry="hive,key,name,type,value"
+            let mut v = format!(
+                "{},{},{},{}",
+                escape(&r.hive),
+                escape(&r.key),
+                escape(&r.name),
+                escape(&r.value_type),
+            );
+            v.push(',');
+            v.push_str(&escape(&r.value));
+            s.push_str(&format!("Registry=\"{v}\"\r\n"));
         }
         add_line(&mut s, "FinishMessage", &self.finish_message);
         if self.auto_start {
@@ -274,6 +312,12 @@ impl SfxConfig {
             s.push_str(&format!("VolumeLen=\"{len}\"\r\n"));
         }
         add_line(&mut s, "Language", &self.language);
+        if self.uninstall {
+            s.push_str("Uninstall=\"1\"\r\n");
+        }
+        if !self.uninstall_name.is_empty() {
+            add_line(&mut s, "UninstallName", &self.uninstall_name);
+        }
         // Аудит 2026-12-13 (К-4): MAC конфига — BLAKE3 keyed от байт конфига
         // (без самого поля ConfigMac), ключ — константа ядра SFX. Позволяет
         // обнаружить подмену конфига с пересчётом CRC32.
@@ -304,6 +348,7 @@ impl SfxConfig {
             run_programs: Vec::new(),
             run_wait: false,
             shortcuts: Vec::new(),
+            registry: Vec::new(),
             finish_message: String::new(),
             auto_start: false,
             silent: false,
@@ -325,6 +370,8 @@ impl SfxConfig {
             volume_hashes: Vec::new(),
             volume_lens: Vec::new(),
             language: String::new(),
+            uninstall: false,
+            uninstall_name: String::new(),
             config_mac: String::new(),
             // раунд 55: если ключа Light нет — тема по модулю (старые конфиги)
             light: true,
@@ -388,6 +435,19 @@ impl SfxConfig {
                         });
                     }
                 }
+                "Registry" => {
+                    let fields = split_shortcut_fields(&raw_value);
+                    if fields.len() >= 5 {
+                        let un = |p: &str| unescape(p.trim());
+                        s.registry.push(RegistrySpec {
+                            hive: un(&fields[0]),
+                            key: un(&fields[1]),
+                            name: un(&fields[2]),
+                            value_type: un(&fields[3]),
+                            value: un(&fields[4]),
+                        });
+                    }
+                }
                 "FinishMessage" => s.finish_message = value,
                 "AutoStart" => s.auto_start = value == "1",
                 "Silent" => s.silent = value == "1",
@@ -426,6 +486,8 @@ impl SfxConfig {
                     }
                 }
                 "Language" => s.language = value,
+                "Uninstall" => s.uninstall = value == "1",
+                "UninstallName" => s.uninstall_name = value,
                 "ConfigMac" => s.config_mac = value,
                 _ => {}
             }
@@ -2847,5 +2909,55 @@ mod key_tests {
         let back = SfxConfig::parse(&c.serialize());
         assert_eq!(back.password_hint, c.password_hint);
         assert_eq!(back.license_keys, c.license_keys);
+    }
+
+    #[test]
+    fn registry_roundtrip() {
+        let mut c = SfxConfig::default();
+        c.registry = vec![
+            RegistrySpec {
+                hive: "HKLM".into(),
+                key: "Software\\MyApp".into(),
+                name: "Version".into(),
+                value_type: "REG_DWORD".into(),
+                value: "1".into(),
+            },
+            RegistrySpec {
+                hive: "HKCU".into(),
+                key: "Environment".into(),
+                name: "Path".into(),
+                value_type: "REG_EXPAND_SZ".into(),
+                value: "%PATH%;C:\\MyApp".into(),
+            },
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: ".myapp".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "MyApp.Document".into(),
+            },
+            RegistrySpec {
+                hive: "HKU".into(),
+                key: ".DEFAULT\\Environment".into(),
+                name: "TEMP".into(),
+                value_type: "REG_MULTI_SZ".into(),
+                value: "C:\\Temp;D:\\Temp".into(),
+            },
+        ];
+        let back = SfxConfig::parse(&c.serialize());
+        assert_eq!(back.registry.len(), c.registry.len());
+        for (i, (orig, rt)) in c.registry.iter().zip(back.registry.iter()).enumerate() {
+            assert_eq!(orig.hive, rt.hive, "registry[{i}].hive");
+            assert_eq!(orig.key, rt.key, "registry[{i}].key");
+            assert_eq!(orig.name, rt.name, "registry[{i}].name");
+            assert_eq!(orig.value_type, rt.value_type, "registry[{i}].value_type");
+            assert_eq!(orig.value, rt.value, "registry[{i}].value");
+        }
+    }
+
+    #[test]
+    fn registry_default_empty() {
+        let c = SfxConfig::default();
+        assert!(c.registry.is_empty());
     }
 }

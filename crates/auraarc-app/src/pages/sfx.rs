@@ -545,6 +545,15 @@ impl AuraApp {
                             cx.notify();
                         })),
                 )
+                .child(
+                    Switch::new("uninstall")
+                        .checked(self.uninstall)
+                        .label(tr("sfx_create_uninstaller"))
+                        .on_change(cx.listener(|this, value: &bool, _, cx| {
+                            this.uninstall = *value;
+                            cx.notify();
+                        })),
+                )
                 .child(field(
                     tr("sfx_readme_label"),
                     h_flex()

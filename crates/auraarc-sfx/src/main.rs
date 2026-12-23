@@ -12,7 +12,7 @@ use auraarc_sfx::config;
 use auraarc_sfx::installer_ui;
 
 use auraarc_core::sfx::{Trailer, verify_sfx_signature, SfxSignatureStatus};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     std::process::exit(installer_ui::run_flow(run));
@@ -142,6 +142,7 @@ fn run() -> i32 {
     let mut silent = false;
     let mut dir_override: Option<PathBuf> = None;
     let mut elevated = false;
+    let mut uninstall_mode = false;
     // Секреты из env (наследуются дочерним процессом при elevated-перезапуске).
     let env_password = std::env::var("AURA_SFX_PAYLOAD_PASS").ok();
     let env_key = std::env::var("AURA_SFX_LICENSE_KEY").ok();
@@ -152,6 +153,8 @@ fn run() -> i32 {
         let lower = a.to_lowercase();
         if lower == "/s" || lower == "--silent" || lower == "-s" {
             silent = true;
+        } else if lower == "/uninstall" {
+            uninstall_mode = true;
         } else if lower == "/elevated" {
             elevated = true;
         } else if lower == "/p" || lower == "/password" {
@@ -203,6 +206,12 @@ fn run() -> i32 {
         silent = true;
     }
     installer_ui::set_ui_silent(silent);
+    // Раунд 66 (10.6): режим деинсталляции — запуск uninstall.exe (или того же
+    // стаба с ключом /UNINSTALL). Читаем manifest.json из каталога установки
+    // и откатываем всё, что было установлено: файлы, ярлыки, ключ реестра.
+    if uninstall_mode {
+        return run_uninstall(&setup, &exe);
+    }
     // DeleteTemp: чистим осиротевшие временные файлы прошлых установок
     // (от упавших/убитых копий), если флаг включён в конфигурации
     if setup.delete_temp {
@@ -570,6 +579,47 @@ fn run() -> i32 {
                     &setup.title,
                     &format!("Не удалось создать ярлык «{name}»:\n{e}"),
                 );
+            } else {
+                eprintln!("AuraArcSfx: не удалось создать ярлык «{name}\": {e}");
+            }
+        }
+    }
+
+    // Раунд 66 (10.6): скопировать себя как uninstall.exe в каталог установки.
+    if setup.uninstall {
+        // Раунд 66 (10.6): uninstall.exe уже извлечён из payload (архива)
+        // как обычный файл — копировать ничего не нужно. Только генерируем
+        // manifest.json и ключ реестра.
+        if let Err(e) = write_install_manifest(&target, &setup) {
+            if !silent {
+                installer_ui::error_box(
+                    &setup.title,
+                    &format!("Не удалось записать manifest.json: {e}"),
+                );
+            } else {
+                eprintln!("AuraArcSfx: не удалось записать manifest.json: {e}");
+            }
+        }
+        if let Err(e) = installer_ui::write_uninstall_registry(&target, &setup.uninstall_name, &setup.title) {
+            if !silent {
+                installer_ui::error_box(
+                    &setup.title,
+                    &format!("Не удалось зарегистрировать деинсталлятор: {e}"),
+                );
+            } else {
+                eprintln!("AuraArcSfx: не удалось зарегистрировать деинсталлятор: {e}");
+            }
+        }
+    }
+
+    // Раунд 67 (10.7): применить записи реестра.
+    if !setup.registry.is_empty() {
+        let errors = installer_ui::apply_registry_entries(&setup.registry);
+        for e in &errors {
+            if !silent {
+                installer_ui::error_box(&setup.title, e);
+            } else {
+                eprintln!("AuraArcSfx: {e}");
             }
         }
     }
@@ -623,7 +673,7 @@ fn read_secret_stdin(prompt: &str) -> Result<String, String> {
     use std::io::Write;
     // Пишем подсказку в stderr (stdin/stdout могут быть перенаправлены
     // или недоступны в GUI-режиме windows_subsystem).
-    let _ = eprint!("{prompt} ");
+    eprint!("{prompt} ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     std::io::stdin()
@@ -640,4 +690,247 @@ fn read_secret_stdin(prompt: &str) -> Result<String, String> {
 fn fail(title: &str, msg: &str) -> i32 {
     installer_ui::error_box(title, msg);
     1
+}
+
+// ---------------------------------------------------------------------------
+// Раунд 66 (10.6): деинсталляция — manifest.json и откат установки
+// ---------------------------------------------------------------------------
+
+/// Раунд 66 (10.6): записать manifest.json для деинсталляции.
+/// Перечисляет все файлы в каталоге установки (относительные пути),
+/// ярлыки и имя uninstall.exe.
+fn write_install_manifest(install_dir: &Path, setup: &config::SfxSetup) -> Result<(), String> {
+    let mut files: Vec<String> = Vec::new();
+    collect_files_recursive(install_dir, "", &mut files)?;
+
+    fn json_str(s: &str) -> String {
+        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r");
+        format!("\"{escaped}\"")
+    }
+
+    let uninstall_name = if setup.uninstall_name.is_empty() {
+        "uninstall.exe"
+    } else {
+        &setup.uninstall_name
+    };
+
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str("  \"version\": 1,\n");
+    json.push_str(&format!("  \"install_dir\": {},\n", json_str(&install_dir.to_string_lossy())));
+    json.push_str(&format!("  \"uninstall_name\": {},\n", json_str(uninstall_name)));
+
+    json.push_str("  \"shortcuts\": [\n");
+    for (i, sc) in setup.shortcuts.iter().enumerate() {
+        let comma = if i < setup.shortcuts.len() - 1 { "," } else { "" };
+        json.push_str(&format!(
+            "    {{\"loc\": {}, \"name\": {}, \"target\": {}}}{comma}\n",
+            json_str(&sc.loc),
+            json_str(&sc.name),
+            json_str(&sc.target),
+        ));
+    }
+    json.push_str("  ],\n");
+
+    json.push_str("  \"files\": [\n");
+    for (i, f) in files.iter().enumerate() {
+        let comma = if i < files.len() - 1 { "," } else { "" };
+        json.push_str(&format!("    {}{comma}\n", json_str(f)));
+    }
+    json.push_str("  ]\n");
+    json.push_str("}\n");
+
+    let manifest_path = install_dir.join("manifest.json");
+    std::fs::write(&manifest_path, json)
+        .map_err(|e| format!("Не удалось записать {}: {e}", manifest_path.display()))
+}
+
+/// Рекурсивно собрать относительные пути всех файлов под `dir`.
+fn collect_files_recursive(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let rel = format!("{}{}", prefix, entry.file_name().to_string_lossy());
+        if path.is_dir() {
+            collect_files_recursive(&path, &format!("{rel}/"), out)?;
+        } else {
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+/// Раунд 66 (10.6): режим деинсталляции.
+/// Читает manifest.json из каталога установки (родитель exe) и откатывает
+/// установку: удаляет ярлыки, файлы, ключ реестра Uninstall, каталог.
+fn run_uninstall(setup: &config::SfxSetup, exe: &Path) -> i32 {
+    let silent = setup.silent;
+    let title = &setup.title;
+
+    // Каталог установки — родитель uninstall.exe
+    let install_dir = match exe.parent() {
+        Some(d) => d.to_path_buf(),
+        None => {
+            return fail(title, "Не удалось определить каталог установки");
+        }
+    };
+
+    // Читать manifest.json
+    let manifest_path = install_dir.join("manifest.json");
+    let manifest = match std::fs::read_to_string(&manifest_path) {
+        Ok(content) => match parse_manifest(&content) {
+            Ok(m) => m,
+            Err(e) => return fail(title, &format!("Повреждённый manifest.json: {e}")),
+        },
+        Err(e) => {
+            return fail(
+                title,
+                &format!("Не найден manifest.json ({e}) — деинсталляция невозможна"),
+            );
+        }
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Удалить ярлыки
+    for sc in &manifest.shortcuts {
+        let dir = installer_ui::shortcut_dir(&sc.loc);
+        let lnk_path = Path::new(&dir).join(&sc.name);
+        if lnk_path.exists() {
+            if let Err(e) = std::fs::remove_file(&lnk_path) {
+                errors.push(format!("Не удалось удалить ярлык «{}»: {e}", sc.name));
+            }
+        }
+    }
+
+    // 2. Удалить файлы (от глубоких к корню — чтобы не остались пустые подкаталоги)
+    let mut files_sorted = manifest.files.clone();
+    files_sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for rel in &files_sorted {
+        let path = install_dir.join(Path::new(rel));
+        if path.exists() {
+            if let Err(e) = std::fs::remove_file(&path) {
+                errors.push(format!("Не удалось удалить «{rel}\": {e}"));
+            }
+        }
+    }
+
+    // 3. Удалить ключ реестра Uninstall
+    if let Err(e) = installer_ui::remove_uninstall_registry() {
+        errors.push(format!("Не удалось удалить ключ реестра: {e}"));
+    }
+
+    // 4. Удалить self: manifest.json и uninstall.exe
+    let _ = std::fs::remove_file(&manifest_path);
+    let _ = std::fs::remove_file(exe);
+
+    // 5. Попытаться удалить каталог установки (если пуст)
+    if install_dir.read_dir().map(|d| d.count()).unwrap_or(0) == 0 {
+        let _ = std::fs::remove_dir(&install_dir);
+    }
+
+    // Сообщить о результате
+    if errors.is_empty() {
+        if silent {
+            eprintln!("AuraArcSfx: деинсталляция завершена");
+        } else {
+            installer_ui::info_box(title, "Деинсталляция завершена.\nПрограмма удалена.");
+        }
+        0
+    } else {
+        let msg = format!("Деинсталляция завершена с ошибками:\n\n{}", errors.join("\n"));
+        if silent {
+            eprintln!("AuraArcSfx: {msg}");
+        } else {
+            installer_ui::error_box(title, &msg);
+        }
+        1
+    }
+}
+
+struct ManifestShortcut {
+    loc: String,
+    name: String,
+    #[allow(dead_code)]
+    target: String,
+}
+
+struct Manifest {
+    shortcuts: Vec<ManifestShortcut>,
+    files: Vec<String>,
+}
+
+/// Раунд 66 (10.6): упрощённый парсер manifest.json (без serde — формат строгий,
+/// генерируется своими же write_install_manifest).
+fn parse_manifest(content: &str) -> Result<Manifest, String> {
+    let mut shortcuts: Vec<ManifestShortcut> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+
+    let shortcuts_marker = "\"shortcuts\": [";
+    let files_marker = "\"files\": [";
+
+    let shortcuts_start = content
+        .find(shortcuts_marker)
+        .ok_or("manifest.json: не найдена секция shortcuts")?;
+    let shortcuts_end = content[shortcuts_start..]
+        .find(']')
+        .map(|i| shortcuts_start + i)
+        .ok_or("manifest.json: не найден конец секции shortcuts")?;
+    let shortcuts_section = &content[shortcuts_start + shortcuts_marker.len()..shortcuts_end];
+
+    for line in shortcuts_section.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "{" || line == "}" {
+            continue;
+        }
+        let loc = extract_json_field(line, "loc").unwrap_or_default();
+        let name = extract_json_field(line, "name").unwrap_or_default();
+        let target = extract_json_field(line, "target").unwrap_or_default();
+        if !loc.is_empty() && !name.is_empty() {
+            shortcuts.push(ManifestShortcut {
+                loc,
+                name,
+                target,
+            });
+        }
+    }
+
+    let files_start = content
+        .find(files_marker)
+        .ok_or("manifest.json: не найдена секция files")?;
+    let files_end = content[files_start..]
+        .find(']')
+        .map(|i| files_start + i)
+        .ok_or("manifest.json: не найден конец секции files")?;
+    let files_section = &content[files_start + files_marker.len()..files_end];
+
+    for line in files_section.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "[" || line == "]" {
+            continue;
+        }
+        let f = line
+            .trim()
+            .trim_matches('"')
+            .trim_end_matches(',')
+            .trim()
+            .to_string();
+        if !f.is_empty() {
+            files.push(f);
+        }
+    }
+
+    Ok(Manifest { shortcuts, files })
+}
+
+/// Извлечь значение строкового поля JSON по ключу (упрощённый).
+fn extract_json_field(line: &str, key: &str) -> Option<String> {
+    let pattern = format!("\"{key}\": \"");
+    if let Some(start) = line.find(&pattern) {
+        let after = &line[start + pattern.len()..];
+        if let Some(end) = after.find('"') {
+            return Some(after[..end].to_string());
+        }
+    }
+    None
 }

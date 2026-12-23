@@ -1875,9 +1875,13 @@ fn create_shortcut_windows(
     icon: &str,
 ) -> Result<(), String> {
     use windows::core::{Interface, PCWSTR};
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::IShellLinkW;
     unsafe {
+        // COM должен быть инициализирован в текущем потоке перед CoCreateInstance.
+        // В нетихом режиме GPUI делает это как побочный эффект; в тихом (/S) GPUI
+        // не стартует, поэтому инициализируем явно здесь (аналогично pick_folder_windows).
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let link: IShellLinkW = CoCreateInstance(&CLSID_SHELL_LINK, None, CLSCTX_ALL)
             .map_err(|e| format!("IShellLinkW: {e}"))?;
         link.SetPath(PCWSTR::from_raw(wide(target).as_ptr()))
@@ -2121,6 +2125,404 @@ fn register_dialog_class_in_hkcu() -> bool {
         let _ = RegCloseKey(hk);
     }
     true
+}
+
+/// Раунд 66 (10.6): записать ключ Uninstall в реестре Windows
+/// (HKLM, с фолбэком на HKCU). Позволяет найти программу в
+/// «Параметры → Приложения → Установленные приложения».
+#[cfg(windows)]
+pub fn write_uninstall_registry(
+    install_dir: &std::path::Path,
+    uninstall_name: &str,
+    title: &str,
+) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, REG_SZ,
+    };
+
+    const UNINSTALL_SUBKEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AuraArc";
+
+    unsafe {
+        let mut hk = HKEY::default();
+        let mut opened = false;
+
+        // Пробуем HKLM, при отказе — HKCU
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            let status = RegCreateKeyW(
+                root,
+                PCWSTR::from_raw(wide(UNINSTALL_SUBKEY).as_ptr()),
+                &mut hk,
+            );
+            if status.is_ok() {
+                opened = true;
+                break;
+            }
+        }
+        if !opened {
+            return Err("Не удалось создать/открыть ключ реестра Uninstall".into());
+        }
+
+        let uninstall_path = install_dir.join(uninstall_name);
+        // Раунд 66 (10.6): UninstallString должен содержать /UNINSTALL,
+        // иначе стаб запустит обычную установку вместо деинсталляции.
+        let uninstall_cmd = format!("\"{}\" /UNINSTALL", uninstall_path.to_string_lossy());
+        let uninstall_s = uninstall_path.to_string_lossy().to_string();
+
+        macro_rules! set_sz {
+            ($name:expr, $val:expr) => {{
+                let v = wide($val);
+                let _ = RegSetValueExW(
+                    hk,
+                    PCWSTR::from_raw(wide($name).as_ptr()),
+                    0,
+                    REG_SZ,
+                    Some(std::slice::from_raw_parts(
+                        v.as_ptr() as *const u8,
+                        v.len() * 2,
+                    )),
+                );
+            }};
+        }
+
+        set_sz!("DisplayName", title);
+        set_sz!("UninstallString", &uninstall_cmd);
+        set_sz!("DisplayIcon", &uninstall_s);
+        set_sz!("Publisher", "AuraArc");
+
+        let _ = RegCloseKey(hk);
+        Ok(())
+    }
+}
+
+/// Раунд 66 (10.6): удалить ключ Uninstall из реестра Windows.
+#[cfg(windows)]
+pub fn remove_uninstall_registry() -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegDeleteKeyExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_WOW64_64KEY,
+    };
+
+    const UNINSTALL_SUBKEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AuraArc";
+
+    unsafe {
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            let flags = if root == HKEY_LOCAL_MACHINE {
+                KEY_WOW64_64KEY.0
+            } else {
+                0
+            };
+            let status = RegDeleteKeyExW(
+                root,
+                PCWSTR::from_raw(wide(UNINSTALL_SUBKEY).as_ptr()),
+                flags,
+                0,
+            );
+            if status.is_ok() {
+                return Ok(());
+            }
+        }
+        Err("Не удалось удалить ключ реестра Uninstall".into())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn write_uninstall_registry(
+    _install_dir: &std::path::Path,
+    _uninstall_name: &str,
+    _title: &str,
+) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn remove_uninstall_registry() -> Result<(), String> {
+    Ok(())
+}
+
+/// Раунд 67 (10.7): применить записи реестра (Windows).
+/// Возвращает список ошибок (пустой — всё успешно).
+#[cfg(windows)]
+pub fn apply_registry_entries(entries: &[auraarc_core::sfx::RegistrySpec]) -> Vec<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, HKEY_CLASSES_ROOT, HKEY_USERS, REG_SZ, REG_DWORD,
+        REG_EXPAND_SZ, REG_MULTI_SZ,
+    };
+    let mut errors = Vec::new();
+    for entry in entries {
+        let root = match entry.hive.as_str() {
+            "HKLM" => HKEY_LOCAL_MACHINE,
+            "HKCU" => HKEY_CURRENT_USER,
+            "HKCR" => HKEY_CLASSES_ROOT,
+            "HKU" => HKEY_USERS,
+            _ => {
+                errors.push(format!("Неизвестная ветка реестра: {}", entry.hive));
+                continue;
+            }
+        };
+        unsafe {
+            let mut hk = HKEY::default();
+            let status = RegCreateKeyW(
+                root,
+                PCWSTR::from_raw(wide(&entry.key).as_ptr()),
+                &mut hk,
+            );
+            if status.is_err() {
+                errors.push(format!("Не удалось открыть ключ {}: {:?}", entry.key, status));
+                continue;
+            }
+
+            let name_pcw = if entry.name.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR::from_raw(wide(&entry.name).as_ptr())
+            };
+
+            let result = match entry.value_type.as_str() {
+                "REG_SZ" => {
+                    let v = wide(&entry.value);
+                    RegSetValueExW(
+                        hk,
+                        name_pcw,
+                        0,
+                        REG_SZ,
+                        Some(std::slice::from_raw_parts(
+                            v.as_ptr() as *const u8,
+                            v.len() * 2,
+                        )),
+                    )
+                }
+                "REG_EXPAND_SZ" => {
+                    let v = wide(&entry.value);
+                    RegSetValueExW(
+                        hk,
+                        name_pcw,
+                        0,
+                        REG_EXPAND_SZ,
+                        Some(std::slice::from_raw_parts(
+                            v.as_ptr() as *const u8,
+                            v.len() * 2,
+                        )),
+                    )
+                }
+                "REG_DWORD" => {
+                    let val: u32 = entry.value.parse().unwrap_or(0);
+                    RegSetValueExW(
+                        hk,
+                        name_pcw,
+                        0,
+                        REG_DWORD,
+                        Some(std::slice::from_raw_parts(
+                            &val as *const u32 as *const u8,
+                            std::mem::size_of::<u32>(),
+                        )),
+                    )
+                }
+                "REG_MULTI_SZ" => {
+                    // Разделитель — \0, завершающий \0\0
+                    let mut bytes: Vec<u16> = Vec::new();
+                    for part in entry.value.split(';') {
+                        bytes.extend(wide(part));
+                        bytes.push(0);
+                    }
+                    bytes.push(0);
+                    RegSetValueExW(
+                        hk,
+                        name_pcw,
+                        0,
+                        REG_MULTI_SZ,
+                        Some(std::slice::from_raw_parts(
+                            bytes.as_ptr() as *const u8,
+                            bytes.len() * 2,
+                        )),
+                    )
+                }
+                _ => {
+                    errors.push(format!("Неизвестный тип реестра: {}", entry.value_type));
+                    let _ = RegCloseKey(hk);
+                    continue;
+                }
+            };
+            if result.is_err() {
+                errors.push(format!(
+                    "Не удалось записать значение {} в {}: {:?}",
+                    entry.name, entry.key, result
+                ));
+            }
+            let _ = RegCloseKey(hk);
+        }
+    }
+    errors
+}
+
+/// Раунд 67 (10.7): применить записи реестра (не-Windows — заглушка).
+#[cfg(not(windows))]
+pub fn apply_registry_entries(_entries: &[auraarc_core::sfx::RegistrySpec]) -> Vec<String> {
+    Vec::new()
+}
+
+/// Раунд 67 (10.7): добавить каталог в PATH пользователя (Windows).
+/// Использует RegWriteEnvironment + WM_SETTINGCHANGE.
+#[cfg(windows)]
+pub fn add_to_path(dir: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+
+    const ENV_KEY: &str = "Environment";
+    const PATH_NAME: &str = "Path";
+
+    unsafe {
+        let mut hk = HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(wide(ENV_KEY).as_ptr()),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut hk,
+        );
+        if status.is_err() {
+            return Err(format!("Не удалось открыть ключ Environment: {:?}", status));
+        }
+
+        // Читаем текущий PATH
+        let mut buf = vec![0u16; 32768];
+        let mut size = (buf.len() * 2) as u32;
+        let mut typ = REG_SZ;
+        let q = RegQueryValueExW(
+            hk,
+            PCWSTR::from_raw(wide(PATH_NAME).as_ptr()),
+            Some(std::ptr::null()),
+            Some(&mut typ),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size),
+        );
+        let current = if q.is_ok() {
+            let len = (size as usize / 2).saturating_sub(1);
+            String::from_utf16_lossy(&buf[..len])
+        } else {
+            String::new()
+        };
+
+        // Проверяем, не добавлен ли уже
+        if current.split(';').any(|p| p.trim() == dir) {
+            let _ = RegCloseKey(hk);
+            return Ok(());
+        }
+
+        // Добавляем
+        let new_path = if current.is_empty() {
+            dir.to_string()
+        } else {
+            format!("{current};{dir}")
+        };
+        let new_w = wide(&new_path);
+        let result = RegSetValueExW(
+            hk,
+            PCWSTR::from_raw(wide(PATH_NAME).as_ptr()),
+            0,
+            REG_EXPAND_SZ,
+            Some(std::slice::from_raw_parts(
+                new_w.as_ptr() as *const u8,
+                new_w.len() * 2,
+            )),
+        );
+        let _ = RegCloseKey(hk);
+
+        if result.is_err() {
+            return Err(format!("Не удалось записать PATH: {:?}", result));
+        }
+
+        // Уведомляем систему об изменении переменных среды
+        let env_w = wide("Environment");
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(env_w.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            5000,
+            Some(std::ptr::null_mut()),
+        );
+
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn add_to_path(_dir: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Раунд 67 (10.7): изменить INI-файл (Windows — WritePrivateProfileString).
+#[cfg(windows)]
+pub fn write_ini_value(
+    file: &str,
+    section: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    // Чистая Rust-реализация (windows crate в этой версии не экспортирует
+    // WritePrivateProfileStringW). Читаем INI, обновляем/добавляем ключ.
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    let content = fs::read_to_string(file).unwrap_or_default();
+    let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut current = String::new();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current = line[1..line.len() - 1].to_string();
+            sections.entry(current.clone()).or_default();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            sections
+                .entry(current.clone())
+                .or_default()
+                .insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+
+    // Убеждаемся, что секция существует
+    sections.entry(section.to_string()).or_default();
+    // Обновляем/добавляем значение
+    sections
+        .get_mut(section)
+        .unwrap()
+        .insert(key.to_string(), value.to_string());
+
+    // Записываем обратно
+    let mut out = String::new();
+    for (sec, kv) in &sections {
+        out.push_str(&format!("[{sec}]\r\n"));
+        for (k, v) in kv {
+            out.push_str(&format!("{k}={v}\r\n"));
+        }
+        out.push_str("\r\n");
+    }
+    fs::write(file, out).map_err(|e| format!("Не удалось записать INI {file}: {e}"))
+}
+
+#[cfg(not(windows))]
+pub fn write_ini_value(_file: &str, _section: &str, _key: &str, _value: &str) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]

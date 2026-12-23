@@ -44,6 +44,8 @@ pub struct SfxSetup {
     pub license_keys: Vec<String>,
     /// Раунд 59 (10.8): язык карточек («ru»|«en»); "" — авто по локали.
     pub language: String,
+    /// Раунд 67 (10.7): записи в реестр Windows.
+    pub registry: Vec<sfx::RegistrySpec>,
     /// Раунд 59 (10.5): размещение payload (имена/размеры/хэши срезов) —
     /// зеркало SfxConfig для сборки payload в main (`assemble_sfx_payload`
     /// работает напрямую с SfxConfig, поля нужны полноте представления).
@@ -53,6 +55,10 @@ pub struct SfxSetup {
     pub payload_total: u64,
     pub volume_hashes: Vec<String>,
     pub volume_lens: Vec<u64>,
+    /// Раунд 66 (10.6): создавать ли деинсталлятор.
+    pub uninstall: bool,
+    /// Раунд 66 (10.6): имя uninstall.exe.
+    pub uninstall_name: String,
 }
 
 impl From<sfx::SfxConfig> for SfxSetup {
@@ -103,12 +109,15 @@ impl From<sfx::SfxConfig> for SfxSetup {
             password_hint: c.password_hint,
             license_keys: c.license_keys,
             language: c.language,
+            registry: c.registry,
             payload_file: c.payload_file,
             volume_files: c.volume_files,
             volume_size: c.volume_size,
             payload_total: c.payload_total,
             volume_hashes: c.volume_hashes,
             volume_lens: c.volume_lens,
+            uninstall: c.uninstall,
+            uninstall_name: c.uninstall_name,
         }
     }
 }

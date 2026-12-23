@@ -11,7 +11,7 @@
 //!
 //! Используется локальной пересборкой и GitHub Actions (release.yml).
 use auraarc_core::archives::{compress_to_bytes, CompressMethod, CompressOptions, Format};
-use auraarc_core::sfx::{build_installer, ShortcutSpec, SfxConfig};
+use auraarc_core::sfx::{build_installer, RegistrySpec, ShortcutSpec, SfxConfig};
 use std::path::PathBuf;
 
 fn main() {
@@ -29,7 +29,7 @@ fn main() {
 
     // payload: три бинаря в корне (как в релизном установщике)
     let mut sources: Vec<PathBuf> = Vec::new();
-    for name in ["AuraArc.exe", "auraarc-sfx.exe", "auraarc-sfx-lite.exe"] {
+    for name in ["AuraArc.exe", "auraarc-sfx.exe", "auraarc-sfx-lite.exe", "uninstall.exe"] {
         let p = payload_dir.join(name);
         assert!(p.is_file(), "payload: нет файла {}", p.display());
         sources.push(p);
@@ -39,10 +39,10 @@ fn main() {
         &CompressOptions {
             auth: None,
             format: Format::Aura,
-            level: 9,
+            level: 22,
             password: None,
             dedup: false,
-            method: CompressMethod::Hybr,
+            method: CompressMethod::Lzma2,
             volume_size: None,
         },
     )
@@ -98,6 +98,85 @@ fn main() {
         volume_hashes: Vec::new(),
         volume_lens: Vec::new(),
         language: "ru".into(),
+        registry: vec![
+            // .aura file association
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: ".aura".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "AuraArc.Archive".into(),
+            },
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: "AuraArc.Archive".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "AuraArc Archive".into(),
+            },
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: "AuraArc.Archive\\DefaultIcon".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "%TARGET%\\AuraArc.exe,0".into(),
+            },
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: "AuraArc.Archive\\shell\\open\\command".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "\"%TARGET%\\AuraArc.exe\" \"%1\"".into(),
+            },
+            // Context menu for all files
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: "*\\shell\\AuraArc".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "Open with AuraArc".into(),
+            },
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: "*\\shell\\AuraArc\\command".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "\"%TARGET%\\AuraArc.exe\" \"%1\"".into(),
+            },
+            // Context menu for directories
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: "Directory\\shell\\AuraArc".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "Compress with AuraArc".into(),
+            },
+            RegistrySpec {
+                hive: "HKCR".into(),
+                key: "Directory\\shell\\AuraArc\\command".into(),
+                name: String::new(),
+                value_type: "REG_SZ".into(),
+                value: "\"%TARGET%\\AuraArc.exe\" \"%1\"".into(),
+            },
+            // App registration in HKLM
+            RegistrySpec {
+                hive: "HKLM".into(),
+                key: "Software\\AuraArc".into(),
+                name: "InstallPath".into(),
+                value_type: "REG_SZ".into(),
+                value: "%TARGET%".into(),
+            },
+            RegistrySpec {
+                hive: "HKLM".into(),
+                key: "Software\\AuraArc".into(),
+                name: "Version".into(),
+                value_type: "REG_SZ".into(),
+                value: "0.3.31-rc".into(),
+            },
+        ],
+        // Раунд 66 (10.6): создать деинсталлятор.
+        uninstall: true,
+        uninstall_name: "uninstall.exe".into(),
         config_mac: String::new(),
     };
 

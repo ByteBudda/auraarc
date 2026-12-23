@@ -347,9 +347,6 @@ pub fn stage_move(
     struct Undo {
         created: Vec<std::path::PathBuf>,
         created_dirs: Vec<std::path::PathBuf>,
-        // (бэкап-файл, цель) — цель была перезаписана, бэкап содержит оригинал
-        backups: Vec<(std::path::PathBuf, std::path::PathBuf)>,
-        next_bak: u64,
     }
     fn rec(
         src: &std::path::Path,
@@ -367,19 +364,8 @@ pub fn stage_move(
                 }
                 rec(&e.path(), &d, skip_existing, undo)?;
             } else if !(skip_existing && d.exists()) {
-                if d.exists() {
-                    // перезапись: оригинал сначала в бэкап (rename рядом)
-                    let bak = d.with_file_name(format!(
-                        "{}.aura_sfx_bak_{}",
-                        e.file_name().to_string_lossy(),
-                        undo.next_bak
-                    ));
-                    undo.next_bak += 1;
-                    let _ = std::fs::remove_file(&bak);
-                    std::fs::rename(&d, &bak)
-                        .map_err(|err| format!("бэкап {}: {err}", d.display()))?;
-                    undo.backups.push((bak, d.clone()));
-                }
+                // Раунд 66 (10.6): без бэкапов — просто перезаписываем.
+                // Бэкапы (.aura_sfx_bak_*) создавали мусор при сбоях.
                 std::fs::copy(e.path(), &d)
                     .map_err(|err| format!("{}: {err}", e.path().display()))?;
                 undo.created.push(d);
@@ -391,26 +377,14 @@ pub fn stage_move(
     let mut undo = Undo {
         created: Vec::new(),
         created_dirs: Vec::new(),
-        backups: Vec::new(),
-        next_bak: std::process::id() as u64,
     };
     match rec(staging, target, skip_existing, &mut undo) {
-        Ok(()) => {
-            // успех: бэкапы больше не нужны
-            for (bak, _) in &undo.backups {
-                let _ = std::fs::remove_file(bak);
-            }
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(err) => {
-            // откат: скопированное удаляем, оригиналы возвращаем,
+            // откат: скопированное удаляем,
             // созданные каталоги снимаем снизу вверх (пустые)
             for p in &undo.created {
                 let _ = std::fs::remove_file(p);
-            }
-            for (bak, d) in &undo.backups {
-                let _ = std::fs::remove_file(d);
-                let _ = std::fs::rename(bak, d);
             }
             for dir in undo.created_dirs.iter().rev() {
                 let _ = std::fs::remove_dir(dir);

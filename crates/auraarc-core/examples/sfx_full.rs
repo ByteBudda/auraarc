@@ -93,6 +93,10 @@ fn main() {
         volume_hashes: Vec::new(),
         volume_lens: Vec::new(),
         language: "ru".into(),
+        registry: Vec::new(),
+        // Раунд 66 (10.6): деинсталлятор не создаём в этом примере.
+        uninstall: false,
+        uninstall_name: String::new(),
         config_mac: String::new(),
     };
 

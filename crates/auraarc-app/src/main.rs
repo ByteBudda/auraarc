@@ -225,7 +225,12 @@ fn main() {
             init_ui(cx);
             auraarc_ui::theme::apply_theme(settings.dark_theme, cx);
             // Раунд 59 (10.8): язык интерфейса из настроек ("" — авто).
-            auraarc_ui::i18n::set_lang(auraarc_ui::i18n::resolve_lang(&settings.language));
+            let lang_code = if settings.language.is_empty() {
+                "ru"
+            } else {
+                &settings.language
+            };
+            auraarc_ui::i18n::set_lang(auraarc_ui::i18n::resolve_lang(lang_code));
 
             let bounds = Bounds::centered(None, size(px(1080.0), px(680.0)), cx);
             let options = WindowOptions {

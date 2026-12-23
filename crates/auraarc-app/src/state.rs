@@ -20,6 +20,7 @@ use crate::ops::{self, OpEvent, OpHandle};
 use crate::rewrite;
 use crate::settings::Settings;
 use auraarc_core::signer::{SignAlg, Signer, SoftwareSigner};
+use auraarc_ui::i18n::tr;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -727,6 +728,7 @@ pub struct AuraApp {
     pub auto_start: bool,
     pub silent: bool,
     pub elevation: bool,
+    pub uninstall: bool,
     /// Обычный SFX — только распаковка (без шагов установки).
     pub plain_sfx: bool,
     /// SFX-модуль карточек установщика: "glass" | "classic".
@@ -1311,6 +1313,7 @@ impl AuraApp {
             auto_start: true,
             silent: false,
             elevation: false,
+            uninstall: true,
             plain_sfx: settings.plain_sfx,
             // Раунд 58 (54), аудит K-18: чекбокс ML-KEM переживает рестарт
             encrypt_ml_kem: settings.create_ml_kem,
@@ -1708,7 +1711,7 @@ impl AuraApp {
             // следующее извлечение пройдёт без вопросов
             self.kem_key = Some(sk);
             self.remember_kem_key_for(&path);
-            self.toast_ok("Архив разблокирован: ключ применён", window, cx);
+            self.toast_ok(tr("toast_arkhiv_razblokirovan_klyuch_primenyon"), window, cx);
         }
         // парольный архив: open_archive запросит пароль оверлеем —
         // после проверки архив откроется, пароль сохранится в сессии
@@ -1804,7 +1807,7 @@ impl AuraApp {
 
     /// Поток «Открыть архив»: диалог → открытие.
     pub fn open_archive_flow(&self, window: &Window, cx: &Context<Self>) {
-        let rx = dialog::open_archive_dialog("Открыть архив");
+        let rx = dialog::open_archive_dialog(tr("dlg_open_archive"));
         cx.spawn_in(window, async move |_this, cx| {
             match dialog::await_dialog(rx, cx).await {
                 Ok(Some(path)) => {
@@ -1830,7 +1833,7 @@ impl AuraApp {
         };
         let indices: Vec<u32> = self.browse.selected.iter().copied().collect();
         if indices.is_empty() {
-            self.toast_err("Ничего не выделено — кликните по файлам архива", window, cx);
+            self.toast_err(tr("toast_nichego_ne_vydeleno_kliknite_po_faylam_arkhiva"), window, cx);
             return;
         }
         // Деструктивная перезапись архива — только после подтверждения
@@ -1870,7 +1873,7 @@ impl AuraApp {
             .unwrap_or("")
             .to_string();
         if leaf.is_empty() {
-            self.toast_err("Нельзя переименовать эту запись", window, cx);
+            self.toast_err(tr("toast_nelzya_pereimenovat_etu_zapis"), window, cx);
             return;
         }
         self.rename_entry = Some(idx);
@@ -1956,7 +1959,7 @@ impl AuraApp {
             }
         });
         if collision {
-            self.toast_err(format!("Запись «{new_full}» уже есть в архиве"), window, cx);
+            self.toast_err(tr("toast_zapis_arg_uzhe_est_v_arkhive"), window, cx);
             return;
         }
         self.rename_entry = None;
@@ -2159,7 +2162,7 @@ impl AuraApp {
         let Some(path) = self.arc_path.clone() else {
             return;
         };
-        let rx = dialog::open_files_dialog("Добавить в архив");
+        let rx = dialog::open_files_dialog(tr("dlg_add_to_archive"));
         cx.spawn_in(window, async move |_, cx| {
             let paths = match dialog::await_dialog(rx, cx).await {
                 Ok(Some(paths)) if !paths.is_empty() => paths,
@@ -2925,7 +2928,7 @@ impl AuraApp {
     }
 
     pub fn add_files_flow(&self, window: &Window, cx: &Context<Self>) {
-        let rx = dialog::open_files_dialog("Добавить файлы");
+        let rx = dialog::open_files_dialog(tr("dlg_add_files"));
         cx.spawn_in(window, async move |_, cx| {
             match dialog::await_dialog(rx, cx).await {
                 Ok(Some(paths)) => {
@@ -2935,7 +2938,7 @@ impl AuraApp {
                             this.add_sources(paths, window, cx);
                             let added = this.sources.len() - before;
                             if added > 0 {
-                                this.toast_ok(format!("Добавлено источников: {added}"), window, cx);
+                                this.toast_ok(tr("toast_dobavleno_istochnikov_arg"), window, cx);
                             }
                         });
                     });
@@ -2948,7 +2951,7 @@ impl AuraApp {
     }
 
     pub fn add_folder_flow(&self, window: &Window, cx: &Context<Self>) {
-        let rx = dialog::pick_folder_dialog("Добавить папку");
+        let rx = dialog::pick_folder_dialog(tr("dlg_add_folder"));
         cx.spawn_in(window, async move |_, cx| {
             match dialog::await_dialog(rx, cx).await {
                 Ok(Some(path)) => {
@@ -2957,7 +2960,7 @@ impl AuraApp {
                             let added = if this.sources.contains(&path) { 0 } else { 1 };
                             this.add_sources(vec![path], window, cx);
                             if added > 0 {
-                                this.toast_ok("Добавлена папка-источник", window, cx);
+                                this.toast_ok(tr("toast_dobavlena_papka_istochnik"), window, cx);
                             }
                         });
                     });
@@ -3026,7 +3029,7 @@ impl AuraApp {
                 self.out
                     .update(cx, |s, cx| s.set_value(def_text, window, cx));
             }
-            self.toast_ok(format!("Добавлено источников: {added}"), window, cx);
+            self.toast_ok(tr("toast_dobavleno_istochnikov_arg"), window, cx);
         }
         cx.notify();
     }
@@ -3717,7 +3720,7 @@ impl AuraApp {
             return;
         };
         if !auraarc_core::archives::is_aura(&path) {
-            self.toast_err("GC доступен только для архивов .aura", window, cx);
+            self.toast_err(tr("toast_gc_dostupen_tolko_dlya_arkhivov_aura"), window, cx);
             return;
         }
         // Раунд 58 (64): запечатанный архив — проверка tombstones требует
@@ -4176,7 +4179,7 @@ impl AuraApp {
         self.last_password = None;
         self.pw_candidates.clear();
         self.keys_tab = 0;
-        self.toast_ok("Хранилище заблокировано", window, cx);
+        self.toast_ok(tr("toast_khranilishche_zablokirovano"), window, cx);
         cx.notify();
     }
 
@@ -4423,7 +4426,7 @@ impl AuraApp {
                 self.kem_key = Some(sk);
                 self.kem_key_from = Some(keyfile.to_string());
                 self.pw = None;
-                self.toast_ok("Ключ подставлен — повторите операцию", window, cx);
+                self.toast_ok(tr("toast_klyuch_podstavlen_povtorite_operatsiyu"), window, cx);
                 cx.notify();
             }
         }
@@ -4830,7 +4833,7 @@ impl AuraApp {
                                     ),
                                 },
                             },
-                            Err(e) => this.toast_err(format!("Ключ недоступен: {e}"), window, cx),
+                            Err(_) => this.toast_err(tr("toast_klyuch_nedostupen_arg"), window, cx),
                         });
                     });
                 }
@@ -4949,7 +4952,7 @@ impl AuraApp {
         let Some(sk) = sk else {
             // Раунд 58 (52), аудит K-17: ошибка видна в UI
             crate::startup::log(&format!("ML-KEM: активация ключа: ключ не найден ни в vault, ни в файле {keyfile}"));
-            self.toast_err(format!("Ключ недоступен: секрет не найден (файл удалён и хранилище залочено?)"), window, cx);
+            self.toast_err(tr("toast_klyuch_nedostupen_sekret_ne_nayden_fayl_udalyon_i_"), window, cx);
             return;
         };
         // Раунд 58 (56): публичный нужен для хранилища — до move
@@ -5465,13 +5468,13 @@ impl AuraApp {
                     entity.update(app, |this, cx| {
                         this.pw_busy = false;
                         match res {
-                            Err(e) => {
+                            Err(_) => {
                                 // неверный пароль — оверлей снова, поле очищаем
                                 this.reask_password();
                                 this.pw_entry.update(cx, |s, cx| {
                                     s.set_value("", window, cx);
                                 });
-                                this.toast_err(format!("Неверный пароль: {e}"), window, cx);
+                                this.toast_err(tr("toast_nevernyy_parol_arg"), window, cx);
                             }
                             Ok((entries, recovered)) => {
                                 // Аудит 2026-12-13 (Н-1): поле ввода не
@@ -5553,7 +5556,7 @@ impl AuraApp {
             .first()
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_else(|| "AuraArc".to_string());
-        let rx = dialog::save_dialog("Сохранить архив как", &default_name, &fmt_ext);
+        let rx = dialog::save_dialog(tr("dlg_save_archive_as"), &default_name, &fmt_ext);
         cx.spawn_in(window, async move |_, cx| {
             match dialog::await_dialog(rx, cx).await {
                 Ok(Some(path)) => {
@@ -5814,7 +5817,7 @@ impl AuraApp {
     /// Создать архив (страница «Создать»).
     pub fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sources.is_empty() {
-            self.toast_err("Добавьте файлы или папки", window, cx);
+            self.toast_err(tr("toast_dobavte_fayly_ili_papki"), window, cx);
             return;
         }
         let raw = self.out.read(cx).value().to_string();
@@ -5838,7 +5841,7 @@ impl AuraApp {
         };
         let out = normalize_output_path(&raw, ext);
         if out.as_os_str().is_empty() {
-            self.toast_err("Укажите имя и путь архива", window, cx);
+            self.toast_err(tr("toast_ukazhite_imya_i_put_arkhiva"), window, cx);
             return;
         }
         if let Some(parent) = out.parent() {
@@ -5919,7 +5922,7 @@ impl AuraApp {
                 match pk {
                     Some(pk) => Some((AuraAuth::MlKemPk(pk), None::<String>)),
                     None => {
-                        self.toast_err("Чужой ключ недоступен в хранилище", window, cx);
+                        self.toast_err(tr("toast_chuzhoy_klyuch_nedostupen_v_khranilishche"), window, cx);
                         return;
                     }
                 }
@@ -6164,7 +6167,7 @@ impl AuraApp {
 
     /// Раунд 58 (53): добавить файлы в payload.
     pub fn sfx_pick_add(&mut self, window: &Window, cx: &Context<Self>) {
-        let rx = dialog::open_files_dialog("Добавить файлы в установщик");
+        let rx = dialog::open_files_dialog(tr("dlg_add_files_to_installer"));
         cx.spawn_in(window, async move |_, cx| {
             match dialog::await_dialog(rx, cx).await {
                 Ok(Some(paths)) if !paths.is_empty() => {
@@ -6230,6 +6233,8 @@ impl AuraApp {
         cfg.install_path = self.sfx_path.read(cx).value().to_string();
         cfg.silent = self.silent;
         cfg.elevation = self.elevation;
+        cfg.uninstall = self.uninstall;
+        cfg.uninstall = self.uninstall;
         cfg.auto_start = self.auto_start;
         cfg.run_wait = self.run_wait;
         cfg.module = self.sfx_module.clone();
@@ -6289,7 +6294,7 @@ impl AuraApp {
                 return;
             }
         } else if self.sources.is_empty() {
-            self.toast_err("Добавьте содержимое установщика", window, cx);
+            self.toast_err(tr("toast_dobavte_soderzhimoe_ustanovshchika"), window, cx);
             return;
         }
         self.save_current_sfx_file_properties(cx);
@@ -6299,7 +6304,7 @@ impl AuraApp {
             .ok()
             .and_then(|path| path.parent().map(|dir| dir.to_path_buf()));
         let Some(exe_dir) = exe_dir else {
-            self.toast_err("Не удалось определить каталог программы", window, cx);
+            self.toast_err(tr("toast_ne_udalos_opredelit_katalog_programmy"), window, cx);
             return;
         };
         let stub_name = if self.plain_sfx {
@@ -6319,7 +6324,7 @@ impl AuraApp {
         let raw = self.sfx_out.read(cx).value().to_string();
         let out = normalize_output_path(&raw, "exe");
         if out.as_os_str().is_empty() {
-            self.toast_err("Укажите имя установщика", window, cx);
+            self.toast_err(tr("toast_ukazhite_imya_ustanovshchika"), window, cx);
             return;
         }
         if let Some(parent) = out.parent() {
@@ -6483,6 +6488,9 @@ impl AuraApp {
             volume_hashes: Vec::new(),
             volume_lens: Vec::new(),
             language: auraarc_ui::i18n::lang_code().to_string(),
+            registry: Vec::new(),
+            uninstall: true,
+            uninstall_name: "uninstall.exe".into(),
             config_mac: String::new(),
         };
         // раунд 54: payload установщика — только собственный движок:
@@ -6530,6 +6538,9 @@ impl AuraApp {
                 volume_hashes: Vec::new(),
                 volume_lens: Vec::new(),
                 language: auraarc_ui::i18n::lang_code().to_string(),
+                registry: Vec::new(),
+                uninstall: false,
+                uninstall_name: String::new(),
                 config_mac: String::new(),
             }
         } else {
@@ -6598,7 +6609,7 @@ impl AuraApp {
                         .parse()
                         .unwrap_or(0);
                     if mib == 0 {
-                        self.toast_err("Укажите размер тома в МиБ (больше нуля)", window, cx);
+                        self.toast_err(tr("toast_ukazhite_razmer_toma_v_mib_bolshe_nulya"), window, cx);
                         return;
                     }
                     mib.saturating_mul(1024 * 1024)
@@ -6872,17 +6883,17 @@ impl AuraApp {
     pub fn save_sfx_path_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.sfx_path.read(cx).value().trim().to_string();
         if value.is_empty() {
-            self.toast_err("Сначала укажите каталог установки", window, cx);
+            self.toast_err(tr("toast_snachala_ukazhite_katalog_ustanovki"), window, cx);
             return;
         }
         if self.settings.sfx_path_templates.iter().any(|t| t == &value) {
-            self.toast_ok(format!("Шаблон уже сохранён: {value}"), window, cx);
+            self.toast_ok(tr("toast_shablon_uzhe_sokhranyon_arg"), window, cx);
             return;
         }
         self.settings.sfx_path_templates.push(value.clone());
         self.settings.save();
         self.refresh_sfx_path_select(window, cx);
-        self.toast_ok(format!("Шаблон сохранён: {value}"), window, cx);
+        self.toast_ok(tr("toast_shablon_sokhranyon_arg"), window, cx);
         cx.notify();
     }
 
@@ -7148,10 +7159,13 @@ impl AuraApp {
     /// Раунд 58 (49): тема установщика по выбранному модулю: «Классическая»
     /// — всегда светлая; Glass — тема приложения на момент сборки.
     fn sfx_light_for_module(&self) -> bool {
+        // Раунд 66 (10.6): тема установщика НЕ зависит от темы основного
+        // приложения — иначе Glass и Classic выглядят одинаково при светлой теме.
+        // Classic — всегда светлый, Glass — всегда тёмный.
         if self.sfx_module == "classic" {
             true
         } else {
-            !self.settings.dark_theme
+            false
         }
     }
 
@@ -7191,12 +7205,12 @@ impl AuraApp {
         match res {
             Ok(()) => {
                 if v {
-                    self.toast_ok(format!("Ассоциация «.{ext}» установлена"), window, cx)
+                    self.toast_ok(tr("toast_assotsiatsiya_arg_ustanovlena"), window, cx)
                 } else {
-                    self.toast_ok(format!("Ассоциация «.{ext}» снята"), window, cx)
+                    self.toast_ok(tr("toast_assotsiatsiya_arg_snyata"), window, cx)
                 }
             }
-            Err(e) => self.toast_err(format!("Ошибка ассоциации: {e}"), window, cx),
+            Err(_) => self.toast_err(tr("toast_oshibka_assotsiatsii_arg"), window, cx),
         }
         self.assoc_list = assoc::ASSOC_EXTS
             .iter()
@@ -7225,9 +7239,9 @@ impl AuraApp {
             .collect();
         if errors.is_empty() {
             if on {
-                self.toast_ok("Все ассоциации установлены", window, cx)
+                self.toast_ok(tr("toast_vse_assotsiatsii_ustanovleny"), window, cx)
             } else {
-                self.toast_ok("Все ассоциации сняты", window, cx)
+                self.toast_ok(tr("toast_vse_assotsiatsii_snyaty"), window, cx)
             }
         } else {
             self.toast_err(
@@ -7289,7 +7303,7 @@ impl AuraApp {
                     cx,
                 );
             }
-            Err(e) => self.toast_err(format!("Меню Проводника: {e}"), window, cx),
+            Err(_) => self.toast_err(tr("toast_menyu_provodnika_arg"), window, cx),
         }
         cx.notify();
     }
@@ -7316,7 +7330,7 @@ impl AuraApp {
                     cx,
                 );
             }
-            Err(e) => self.toast_err(format!("Меню Проводника: {e}"), window, cx),
+            Err(_) => self.toast_err(tr("toast_menyu_provodnika_arg"), window, cx),
         }
         cx.notify();
     }
@@ -8142,3 +8156,5 @@ mod browse_tests {
         assert!(run2.is_empty() && shortcuts2.is_empty());
     }
 }
+
+

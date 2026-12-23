@@ -1,0 +1,11 @@
+[package]
+name = "auraarc-uninstall"
+version = "0.3.31-rc"
+edition = "2021"
+description = "Лёгкий деинсталлятор AuraArc (без payload, ~100-800 KB)"
+
+[dependencies]
+
+[[bin]]
+name = "uninstall"
+path = "src/main.rs"

@@ -96,6 +96,10 @@ fn main() {
         volume_hashes: Vec::new(),
         volume_lens: Vec::new(),
         language: "ru".into(),
+        registry: Vec::new(),
+        // Раунд 66 (10.6): деинсталлятор не требуется для пробы.
+        uninstall: false,
+        uninstall_name: String::new(),
         config_mac: String::new(),
     };
     // Раунд 59 (10.5): необязательный режим размещения 9-м аргументом —
