@@ -18,6 +18,8 @@
 
 ---
 
+🌍 UI in 18 languages — English, Russian, Ukrainian, German, French, Spanish, Portuguese, Italian, Dutch, Polish, Turkish, Arabic, Hebrew, Indonesian, Vietnamese, Japanese, Korean, Chinese. The language is auto-selected from the system locale or chosen manually in Settings (also via AURAARC_LANG).
+
 **AuraArc** — архиватор для **Windows**, **Linux** и **Android** с графическим интерфейсом на **GPUI Kit** (GPU-рендер, безрамочное окно с собственной шапкой) и **полностью собственным движком архивации на чистом Rust — без внешних DLL**.
 
 В центре — собственный кодек **HYBR** и формат **`.aura`**: сплит-сжатие, rANS, дедупликация, постквантовое шифрование ML-KEM-768 и запечатанная целостность. Рядом — мультиформатный движок **aura-arc** для 7z/zip/tar и конструктор **SFX-установщиков** собственного формата `AArcSFX1` (полный — с графическим мастером, и лёгкий Lite — чисто CLI).
